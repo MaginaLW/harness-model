@@ -1,18 +1,22 @@
 # Changelog
 
-本项目使用语义化版本。`0.1.0`、`0.2.0`、`0.3.0`、`0.3.1` 与 `0.3.2` 均固定本地可安装、可审计的源码基线；不代表
+本项目使用语义化版本。`0.1.0`、`0.2.0`、`0.3.0`、`0.3.1`、`0.3.2` 与 `0.3.3` 均固定本地可安装、可审计的源码基线；不代表
 package 已发布到外部 registry。
 
 ## Unreleased
 
+## 0.3.3 - 2026-11-28
+
 ### Changed
 
-- 将收尾与保留账本校验能力抽离至可安装模块 `src/aiflow/closeout_check.py`（自包含只读 `_git_bytes` 含 `GIT_OPTIONAL_LOCKS=0`、仅导入 `aiflow.*` 公共符号并通过 `schema_directory_context(root / SCHEMA_RELATIVE_DIRECTORY)` 从目标仓库加载 Schema），在 `src/aiflow/task_service.py` 公开 `is_subject_sync_staged_patch` 与 `require_merge_commit`（保留私有别名向后兼容），将 `tools/ci/verify_closeout.py` 收敛为兼容薄包装，并在 `tests/unit/test_verify_closeout.py` 补充直接 API 与 `python -m aiflow.closeout_check` 子进程便携性测试（TASK-0202，PR #247）。
+- 将源码包版本、运行期 `__version__`、`CLI_VERSION`、`uv.lock` 元数据、版本断言与发布文档从 `0.3.2` 提升至 `0.3.3`（TASK-0204，仅完成仓库内发布准备，尚未创建 `v0.3.3` Git tag 或 GitHub Release）。
+- 将收尾与保留账本校验能力抽离至可安装模块 `src/aiflow/closeout_check.py`（自包含只读 `_git_bytes` 含 `GIT_OPTIONAL_LOCKS=0`、仅导入 `aiflow.*` 公共符号并通过 `schema_directory_context(root / SCHEMA_RELATIVE_DIRECTORY)` 从目标仓库加载 Schema），在 `src/aiflow/task_service.py` 公开 `is_subject_sync_staged_patch` 与 `require_merge_commit`（保留私有别名向后兼容），将 `tools/ci/verify_closeout.py` 收敛为兼容薄包装，并在 `tests/unit/test_verify_closeout.py` 补充直接 API 与 `python -m aiflow.closeout_check` 子进程便携性测试（TASK-0202，PR #247 / #248）。
+- 在外仓 Python CI 参考工作流 [external-python-ci.yml](examples/adoption/external-python-ci.yml) 与运维文档（`adoption.md`、`initialization.md`）接入基于已安装包 `python -m aiflow.closeout_check` 的合入后 `MERGED` 收尾 PR 校验分支，并在 [test_external_python_verify.py](tests/integration/test_external_python_verify.py) 补充端到端验证（PR #249）。
 
 ### Fixed
 
-- 为 `setup.py` 中 `ResourceEggInfo.finalize_options` 自建的 `build/aiflow-egg-info-*` 临时目录注册 `atexit` 安全清理函数 `_cleanup_owned_egg_base`（校验 `aiflow-egg-info-*` 前缀与 `build/` 父路径并复用 `_guard_metadata_path(path, inspect_children=True)`，自底向上 `os.unlink`/`os.rmdir` 删除自建目录且不触碰 `build/` 本身或兄弟目录），并在 `tests/integration/test_resource_bundle_distribution.py` 补充 wheel 构建与 PEP 517 元数据准备退出清理及兄弟目录保留回归测试（TASK-0203，PR #250）。
-- 为 `src/aiflow/cli.py` 默认文本 stdout 与 stderr 输出新增 `_write_line(...)` 回退（仅对当前流编码无法表示的字符执行 `backslashreplace`，UTF-8 流与可编码字符 100% 字节一致，且保持 `aiflow observe` stdout、`atomic_write_json` 与规范摘要零变更），并在 `tests/unit/test_cli_error_output.py` 补充 `cp1252` / `gbk` / `utf-8` 流单测与子进程回归测试（TASK-0201，PR #245）。
+- 为 `setup.py` 中 `ResourceEggInfo.finalize_options` 自建的 `build/aiflow-egg-info-*` 临时目录注册 `atexit` 安全清理函数 `_cleanup_owned_egg_base`（校验 `aiflow-egg-info-*` 前缀与 `build/` 父路径并复用 `_guard_metadata_path(path, inspect_children=True)`，自底向上 `os.unlink`/`os.rmdir` 删除自建目录且不触碰 `build/` 本身或兄弟目录），并在 `tests/integration/test_resource_bundle_distribution.py` 补充 wheel 构建与 PEP 517 元数据准备退出清理及兄弟目录保留回归测试（TASK-0203，PR #250 / #251）。
+- 为 `src/aiflow/cli.py` 默认文本 stdout 与 stderr 输出新增 `_write_line(...)` 回退（仅对当前流编码无法表示的字符执行 `backslashreplace`，UTF-8 流与可编码字符 100% 字节一致，且保持 `aiflow observe` stdout、`atomic_write_json` 与规范摘要零变更），并在 `tests/unit/test_cli_error_output.py` 补充 `cp1252` / `gbk` / `utf-8` 流单测与子进程回归测试（TASK-0201，PR #245 / #246）。
 
 ## 0.3.2 - 2026-11-28
 
