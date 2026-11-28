@@ -4,7 +4,7 @@ allowed_scope:
 base_commit: d403284fecb943b45304a7614c32fdb6961d3671
 branch: codex/setup-egg-info-cleanup
 created_at: '2026-11-28T14:31:37Z'
-current_state: APPROVED_FOR_MERGE
+current_state: MERGED
 decision_units:
 - business_direction_count: 1
   change_characteristics:
@@ -61,6 +61,6 @@ schema_version: '1.0'
 spec_frozen_at: '2026-11-28T14:33:02Z'
 subject_commit: c316c2530730a6bdacabca638eeedb4b4bb27dba
 task_id: TASK-0203
-updated_at: '2026-11-28T15:07:01Z'
+updated_at: '2026-11-28T15:19:12Z'
 worktree_dirty: false
 worktree_dirty_paths: []

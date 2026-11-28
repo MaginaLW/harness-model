@@ -11,6 +11,7 @@ package 已发布到外部 registry。
 
 ### Fixed
 
+- 为 `setup.py` 中 `ResourceEggInfo.finalize_options` 自建的 `build/aiflow-egg-info-*` 临时目录注册 `atexit` 安全清理函数 `_cleanup_owned_egg_base`（校验 `aiflow-egg-info-*` 前缀与 `build/` 父路径并复用 `_guard_metadata_path(path, inspect_children=True)`，自底向上 `os.unlink`/`os.rmdir` 删除自建目录且不触碰 `build/` 本身或兄弟目录），并在 `tests/integration/test_resource_bundle_distribution.py` 补充 wheel 构建与 PEP 517 元数据准备退出清理及兄弟目录保留回归测试（TASK-0203，PR #250）。
 - 为 `src/aiflow/cli.py` 默认文本 stdout 与 stderr 输出新增 `_write_line(...)` 回退（仅对当前流编码无法表示的字符执行 `backslashreplace`，UTF-8 流与可编码字符 100% 字节一致，且保持 `aiflow observe` stdout、`atomic_write_json` 与规范摘要零变更），并在 `tests/unit/test_cli_error_output.py` 补充 `cp1252` / `gbk` / `utf-8` 流单测与子进程回归测试（TASK-0201，PR #245）。
 
 ## 0.3.2 - 2026-11-28
