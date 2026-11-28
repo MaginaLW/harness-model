@@ -1944,3 +1944,37 @@ def test_metadata_refuses_links_before_any_outside_write(
             os.rmdir(link)
         else:
             link.unlink()
+
+
+@pytest.mark.parametrize("mode", ["wheel", "pep517_metadata"])
+def test_egg_info_temp_directories_cleaned_on_exit_preserving_siblings(
+    tmp_path: Path, synthetic_source: Path, mode: str
+) -> None:
+    source = synthetic_source
+    sibling_file = source / "build/preserve-sibling/marker.txt"
+    sibling_file.parent.mkdir(parents=True)
+    sibling_file.write_bytes(b"preserve-sibling\n")
+    if mode == "wheel":
+        wheel = _build(source, tmp_path / "wheel-out", "wheel", tmp_path)
+        assert wheel.is_file()
+    else:
+        metadata = tmp_path / "metadata"
+        metadata.mkdir()
+        code = (
+            "import setuptools.build_meta as b,sys; b.prepare_metadata_for_build_wheel(sys.argv[1])"
+        )
+        result = subprocess.run(
+            [sys.executable, "-I", "-c", code, str(metadata)],
+            cwd=source,
+            env=_environment(tmp_path),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=180,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert list(metadata.glob("aiflow-*.dist-info/METADATA"))
+    assert list((source / "build").glob("aiflow-egg-info-*")) == []
+    assert sibling_file.read_bytes() == b"preserve-sibling\n"
+    assert sorted(path.name for path in sibling_file.parent.iterdir()) == ["marker.txt"]
