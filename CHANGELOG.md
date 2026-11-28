@@ -9,7 +9,7 @@ package 已发布到外部 registry。
 
 ### Changed
 
-- 将源码包版本、运行期 `__version__`、`CLI_VERSION`、`uv.lock` 元数据、版本断言与发布文档从 `0.3.2` 提升至 `0.3.3`（TASK-0204，仅完成仓库内发布准备，尚未创建 `v0.3.3` Git tag 或 GitHub Release）。
+- 将源码包版本、运行期 `__version__`、`CLI_VERSION`、`uv.lock` 元数据、版本断言与发布文档从 `0.3.2` 提升至 `0.3.3`（TASK-0204，PR #252 / #253；经项目所有者授权，于 `bb20bc14` 同步完成 `v0.3.3` annotated tag `5ede3d2c` 与 GitHub Release 发布）。
 - 将收尾与保留账本校验能力抽离至可安装模块 `src/aiflow/closeout_check.py`（自包含只读 `_git_bytes` 含 `GIT_OPTIONAL_LOCKS=0`、仅导入 `aiflow.*` 公共符号并通过 `schema_directory_context(root / SCHEMA_RELATIVE_DIRECTORY)` 从目标仓库加载 Schema），在 `src/aiflow/task_service.py` 公开 `is_subject_sync_staged_patch` 与 `require_merge_commit`（保留私有别名向后兼容），将 `tools/ci/verify_closeout.py` 收敛为兼容薄包装，并在 `tests/unit/test_verify_closeout.py` 补充直接 API 与 `python -m aiflow.closeout_check` 子进程便携性测试（TASK-0202，PR #247 / #248）。
 - 在外仓 Python CI 参考工作流 [external-python-ci.yml](examples/adoption/external-python-ci.yml) 与运维文档（`adoption.md`、`initialization.md`）接入基于已安装包 `python -m aiflow.closeout_check` 的合入后 `MERGED` 收尾 PR 校验分支，并在 [test_external_python_verify.py](tests/integration/test_external_python_verify.py) 补充端到端验证（PR #249）。
 
