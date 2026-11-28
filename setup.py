@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import importlib.util
 import json
@@ -48,6 +49,33 @@ def _guard_metadata_path(path: Path, *, inspect_children: bool = False) -> None:
                 raise ValueError("metadata output contains a link or invalid file")
 
 
+def _cleanup_owned_egg_base(path: Path) -> None:
+    """Safely remove a self-created build/aiflow-egg-info-* temporary directory."""
+    if not os.path.lexists(path):
+        return
+    if not path.name.startswith("aiflow-egg-info-") or path.parent != (
+        Path(__file__).parent.absolute() / "build"
+    ):
+        raise ValueError("refusing to clean up non-owned egg-info path")
+    _guard_metadata_path(path, inspect_children=True)
+    for item in sorted((path, *path.rglob("*")), key=lambda entry: entry.parts, reverse=True):
+        try:
+            info = item.lstat()
+            reparse = getattr(info, "st_file_attributes", 0) & getattr(
+                stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400
+            )
+            if stat.S_ISLNK(info.st_mode) or reparse:
+                raise ValueError("refusing to clean up link or reparse point")
+            if stat.S_ISDIR(info.st_mode):
+                os.rmdir(item)
+            elif stat.S_ISREG(info.st_mode):
+                os.unlink(item)
+            else:
+                raise ValueError("refusing to clean up non-regular metadata entry")
+        except FileNotFoundError:
+            continue
+
+
 class ResourceEggInfo(egg_info):
     def initialize_options(self) -> None:
         super().initialize_options()
@@ -61,6 +89,7 @@ class ResourceEggInfo(egg_info):
             build_root.mkdir(parents=True, exist_ok=True)
             _guard_metadata_path(build_root)
             self._owned_egg_base = tempfile.mkdtemp(prefix="aiflow-egg-info-", dir=build_root)
+            atexit.register(_cleanup_owned_egg_base, Path(self._owned_egg_base))
         self.egg_base = self._owned_egg_base
         super().finalize_options()
 

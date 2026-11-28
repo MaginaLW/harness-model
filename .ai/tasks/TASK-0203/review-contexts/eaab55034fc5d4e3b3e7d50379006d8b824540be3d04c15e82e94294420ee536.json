@@ -1,0 +1,37 @@
+{
+  "base_commit": "d403284fecb943b45304a7614c32fdb6961d3671",
+  "branch": "codex/setup-egg-info-cleanup",
+  "classification_input_sha256": "b565f005006501b829043cc7a272cdedcf41a7d6c119ac374c188a5ae925ff06",
+  "content": {
+    "allowed_scope": [
+      "setup.py",
+      "tests/integration/test_resource_bundle_distribution.py"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Safely clean up self-created build/aiflow-egg-info-* temporary directories on setup.py exit",
+        "impact_scope": [
+          "setup.py",
+          "tests/integration/test_resource_bundle_distribution.py"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "goal": "Safely clean up self-created build/aiflow-egg-info-* temporary directories on setup.py exit",
+    "route": "REVIEW",
+    "verification_level": "V1"
+  },
+  "context_sha256": "eaab55034fc5d4e3b3e7d50379006d8b824540be3d04c15e82e94294420ee536",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "design",
+  "schema_version": "1.0",
+  "spec_sha256": "3a29f43af143b55a2e74cd3279ea91af278b67bec625c5782e1af1cdc26f33be",
+  "task_id": "TASK-0203"
+}

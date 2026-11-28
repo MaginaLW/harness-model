@@ -1,0 +1,119 @@
+{
+  "base_commit": "d403284fecb943b45304a7614c32fdb6961d3671",
+  "branch": "codex/setup-egg-info-cleanup",
+  "classification_input_sha256": "b565f005006501b829043cc7a272cdedcf41a7d6c119ac374c188a5ae925ff06",
+  "content": {
+    "allowed_scope": [
+      "setup.py",
+      "tests/integration/test_resource_bundle_distribution.py"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Safely clean up self-created build/aiflow-egg-info-* temporary directories on setup.py exit",
+        "impact_scope": [
+          "setup.py",
+          "tests/integration/test_resource_bundle_distribution.py"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "diff_summary": {
+      "changed_paths": [
+        "setup.py",
+        "tests/integration/test_resource_bundle_distribution.py"
+      ],
+      "files": [
+        {
+          "additions": 29,
+          "binary": false,
+          "deletions": 0,
+          "path": "setup.py"
+        },
+        {
+          "additions": 34,
+          "binary": false,
+          "deletions": 0,
+          "path": "tests/integration/test_resource_bundle_distribution.py"
+        }
+      ],
+      "totals": {
+        "additions": 63,
+        "deletions": 0,
+        "files": 2
+      }
+    },
+    "goal": "Safely clean up self-created build/aiflow-egg-info-* temporary directories on setup.py exit",
+    "route": "REVIEW",
+    "verification_level": "V1",
+    "verification_summary": {
+      "reproduce_command": [
+        "python",
+        "-m",
+        "aiflow",
+        "verify",
+        "TASK-0203",
+        "--actor",
+        "setup-author"
+      ],
+      "required_checks": [
+        {
+          "check_id": "contract",
+          "status": "passed"
+        },
+        {
+          "check_id": "coverage_xml",
+          "status": "passed"
+        },
+        {
+          "check_id": "diff_coverage",
+          "status": "passed"
+        },
+        {
+          "check_id": "mypy",
+          "status": "passed"
+        },
+        {
+          "check_id": "regression_tests",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_format_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "scope",
+          "status": "passed"
+        },
+        {
+          "check_id": "smoke",
+          "status": "passed"
+        },
+        {
+          "check_id": "unit_tests",
+          "status": "passed"
+        }
+      ],
+      "unverified_scenarios": [],
+      "verification_level": "V1"
+    }
+  },
+  "context_sha256": "1f6b82a798718459d2f48d42cde851d7fb14e48603c562ea74584b3daef13ca5",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "evidence_sha256": "5b6eae3a35c43a5f637a13d4f23bd4bf83e770f6a53e58650978d363a7b82b6f",
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "implementation",
+  "schema_version": "1.0",
+  "spec_sha256": "3a29f43af143b55a2e74cd3279ea91af278b67bec625c5782e1af1cdc26f33be",
+  "subject_commit": "c316c2530730a6bdacabca638eeedb4b4bb27dba",
+  "task_id": "TASK-0203"
+}
