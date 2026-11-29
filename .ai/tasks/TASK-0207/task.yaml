@@ -72,8 +72,8 @@ goal: Add safe, non-destructive aiflow init upgrade command for initialized exte
 repository_id: b85e5a53-4935-4436-bdbc-c26a241bfae8
 schema_version: '1.0'
 spec_frozen_at: '2026-11-29T11:09:36Z'
-subject_commit: 50d625ba7336a0ab64a2c3e6d741f141e7d7feaf
+subject_commit: f43593826bfb23e0757b77a279d6781fc58cbef1
 task_id: TASK-0207
-updated_at: '2026-11-29T12:04:58Z'
+updated_at: '2026-11-29T12:49:50Z'
 worktree_dirty: false
 worktree_dirty_paths: []

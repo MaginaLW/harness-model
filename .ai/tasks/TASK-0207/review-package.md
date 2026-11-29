@@ -2,7 +2,7 @@
 
 ## 审核目标
 
-裁决 `TASK-0207` 在提交 `50d625ba7336a0ab64a2c3e6d741f141e7d7feaf`（分支 `codex/init-upgrade`，基线 `7a6d12befe02d520c2d873f12964cdb8722d8826`）上的实现是否完整满足冻结规格 `spec.md`（sha256: `97a212854c88255c504f6184d2d06b52d2418b91054638ff93dcf6303f969d65`）与全部质量门禁，可进入常设授权代码批准与 Gate 放行阶段。
+裁决 `TASK-0207` 在提交 `f43593826bfb23e0757b77a279d6781fc58cbef1`（分支 `codex/init-upgrade`，基线 `7a6d12befe02d520c2d873f12964cdb8722d8826`；含 CI 单测前向修复提交 `f4359382`）上的实现是否完整满足冻结规格 `spec.md`（sha256: `97a212854c88255c504f6184d2d06b52d2418b91054638ff93dcf6303f969d65`）与全部质量门禁，可进入常设授权代码批准与 Gate 放行阶段。
 
 ## 背景
 
@@ -33,13 +33,14 @@
 
 ## 证据
 
-- **已验证结果（本地原生 V1 全量验证）**（`python -m aiflow verify TASK-0207 --actor implementer`，提交 `50d625ba7336a0ab64a2c3e6d741f141e7d7feaf`）：10/10 项必需检查全部 `passed`（`contract`、`scope`、`ruff_check`、`ruff_format_check`、`smoke`、`unit_tests`、`regression_tests`、`mypy`、`coverage_xml`、`diff_coverage`）。
-  - `pytest`：`5,433 passed, 9 skipped`（耗时 `1881.11s` / `31m21s`）。
+- **已验证结果（本地原生 V1 全量验证）**（`python -m aiflow verify TASK-0207 --actor implementer`，提交 `f43593826bfb23e0757b77a279d6781fc58cbef1`）：10/10 项必需检查全部 `passed`（`contract`、`scope`、`ruff_check`、`ruff_format_check`、`smoke`、`unit_tests`、`regression_tests`、`mypy`、`coverage_xml`、`diff_coverage`）。
+  - `pytest`：`5,433 passed, 9 skipped`（耗时 `1820.40s` / `30m20s`）。
   - 核心分支覆盖率：`91%`（`>= 85%` 门禁）；`src/aiflow/initialization_manage.py` 分支覆盖率 `95%`，`src/aiflow/initialization.py` `90%`，`src/aiflow/cli.py` `95%`。
   - `diff_coverage`：**`98%`**（Total 322 行，Missing 6 行：`src/aiflow/cli.py` 100%，`src/aiflow/initialization.py` 100%，`src/aiflow/initialization_manage.py` 98.0%，远高于 `>= 90%` 门禁）。
   - 真实构建 wheel 端到端测试 `test_built_wheel_init_upgrade_preserves_history_uuid_and_restores_governance` 与全部 7 组新增单测通过。
-- **独立设计审核**：`REV-0001`（`APPROVE`，`findings: []`，4 条非阻塞提醒已全部落实）。
-- **未验证场景**：远端 Ubuntu `ai-quality-gate`（含 POSIX 真实文件系统与 Linux 路径行为）将在推送分支并开 PR 后由 GitHub Actions 执行。
+- **首轮 Ubuntu CI 诊断与修复**：首轮推送 `94ac2ca4` 在 Ubuntu `ai-quality-gate`（[run 46260489002](https://github.com/MaginaLW/harness-model/actions/runs/46260489002)）通过 5,357/5,358 项测试，仅因 `actions/checkout@v7` 向 `ROOT/.git/config` 写入扩展头导致 `test_upgrade_rejects_missing_unmanaged_partial_corrupted_and_invalid_options` 中对 `ROOT` 的断言命中 `INIT_GIT_CONFIG_UNSUPPORTED`（早于 `.ai/` 检查）；前向提交 `f4359382` 在干净临时仓构建完整无标记 `.ai/` 目录（含 `policy`/`schemas`/`templates`/`repository-id`）确定性验证 `INITIALIZATION_UNMANAGED_INSTALLATION`，同时断言 `ROOT` fail-closed 拒绝（`INITIALIZATION_UNMANAGED_INSTALLATION` 或 `INIT_GIT_CONFIG_UNSUPPORTED`），核心代码零改动。
+- **独立审核记录**：设计审核 `REV-0001`（`APPROVE`，`findings: []`，4 条非阻塞提醒已全部落实）；首轮实现审核 `REV-0002`（针对 `50d625ba`，`APPROVE`，`findings: []`）。
+- **未验证场景**：远端 Ubuntu `ai-quality-gate` 对新候选 `f4359382` 将在复审与代码批准后推送 PR #263 由 GitHub Actions 执行。
 
 ## 审核问题
 
