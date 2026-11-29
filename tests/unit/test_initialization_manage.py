@@ -1121,16 +1121,24 @@ def test_upgrade_rejects_missing_unmanaged_partial_corrupted_and_invalid_options
     assert not_installed.value.code == "INITIALIZATION_NOT_INSTALLED"
     assert snapshot_tree(repo) == before
 
-    # Unmanaged .ai/ (including harness-model itself) rejected even with --force / --dry-run
-    (repo / ".ai").mkdir()
+    # Unmanaged .ai/ (including a harness-model-style .ai/ layout without init markers)
+    # is rejected even with --force / --dry-run
+    (repo / ".ai" / "policy").mkdir(parents=True)
+    (repo / ".ai" / "schemas").mkdir(parents=True)
+    (repo / ".ai" / "templates").mkdir(parents=True)
     (repo / ".ai" / "repository-id").write_text("legacy\n", encoding="utf-8")
     for kwargs in ({"dry_run": True}, {"force": True}):
         with pytest.raises(AiflowError) as unmanaged:
             initialization_manage.upgrade_initialization(repo, bundle_root=seed_bundle, **kwargs)
         assert unmanaged.value.code == "INITIALIZATION_UNMANAGED_INSTALLATION"
+        # Source checkout ROOT is also rejected fail-closed (either unmanaged .ai/ locally
+        # or INIT_GIT_CONFIG_UNSUPPORTED when CI actions/checkout writes extra git config headers)
         with pytest.raises(AiflowError) as self_repo:
             initialization_manage.upgrade_initialization(ROOT, bundle_root=seed_bundle, **kwargs)
-        assert self_repo.value.code == "INITIALIZATION_UNMANAGED_INSTALLATION"
+        assert self_repo.value.code in {
+            "INITIALIZATION_UNMANAGED_INSTALLATION",
+            "INIT_GIT_CONFIG_UNSUPPORTED",
+        }
     shutil.rmtree(repo / ".ai")
 
     # Option validation errors
