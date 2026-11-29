@@ -1,0 +1,182 @@
+{
+  "base_commit": "7a6d12befe02d520c2d873f12964cdb8722d8826",
+  "branch": "codex/init-upgrade",
+  "classification_input_sha256": "8fc495874ec50a511da176b8b06c31c50ee18e99c27a678dc1ef781a6914f008",
+  "content": {
+    "allowed_scope": [
+      "src/aiflow/initialization.py",
+      "src/aiflow/initialization_manage.py",
+      "src/aiflow/cli.py",
+      "tests/unit/test_initialization_manage.py",
+      "tests/integration/test_external_python_verify.py",
+      "docs/operations/initialization.md",
+      "docs/operations/adoption.md",
+      "docs/operations/sdk-and-engine-plan.md",
+      "CHANGELOG.md"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Add safe, non-destructive aiflow init upgrade command for initialized external repositories",
+        "impact_scope": [
+          "src/aiflow/initialization.py",
+          "src/aiflow/initialization_manage.py",
+          "src/aiflow/cli.py",
+          "tests/unit/test_initialization_manage.py",
+          "tests/integration/test_external_python_verify.py",
+          "docs/operations/initialization.md",
+          "docs/operations/adoption.md",
+          "docs/operations/sdk-and-engine-plan.md",
+          "CHANGELOG.md"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "diff_summary": {
+      "changed_paths": [
+        "CHANGELOG.md",
+        "docs/operations/adoption.md",
+        "docs/operations/initialization.md",
+        "docs/operations/sdk-and-engine-plan.md",
+        "src/aiflow/cli.py",
+        "src/aiflow/initialization.py",
+        "src/aiflow/initialization_manage.py",
+        "tests/integration/test_external_python_verify.py",
+        "tests/unit/test_initialization_manage.py"
+      ],
+      "files": [
+        {
+          "additions": 4,
+          "binary": false,
+          "deletions": 0,
+          "path": "CHANGELOG.md"
+        },
+        {
+          "additions": 2,
+          "binary": false,
+          "deletions": 2,
+          "path": "docs/operations/adoption.md"
+        },
+        {
+          "additions": 19,
+          "binary": false,
+          "deletions": 1,
+          "path": "docs/operations/initialization.md"
+        },
+        {
+          "additions": 1,
+          "binary": false,
+          "deletions": 1,
+          "path": "docs/operations/sdk-and-engine-plan.md"
+        },
+        {
+          "additions": 22,
+          "binary": false,
+          "deletions": 0,
+          "path": "src/aiflow/cli.py"
+        },
+        {
+          "additions": 67,
+          "binary": false,
+          "deletions": 0,
+          "path": "src/aiflow/initialization.py"
+        },
+        {
+          "additions": 754,
+          "binary": false,
+          "deletions": 20,
+          "path": "src/aiflow/initialization_manage.py"
+        },
+        {
+          "additions": 373,
+          "binary": false,
+          "deletions": 0,
+          "path": "tests/integration/test_external_python_verify.py"
+        },
+        {
+          "additions": 781,
+          "binary": false,
+          "deletions": 2,
+          "path": "tests/unit/test_initialization_manage.py"
+        }
+      ],
+      "totals": {
+        "additions": 2023,
+        "deletions": 26,
+        "files": 9
+      }
+    },
+    "goal": "Add safe, non-destructive aiflow init upgrade command for initialized external repositories",
+    "route": "REVIEW",
+    "verification_level": "V1",
+    "verification_summary": {
+      "reproduce_command": [
+        "python",
+        "-m",
+        "aiflow",
+        "verify",
+        "TASK-0207",
+        "--actor",
+        "implementer"
+      ],
+      "required_checks": [
+        {
+          "check_id": "contract",
+          "status": "passed"
+        },
+        {
+          "check_id": "coverage_xml",
+          "status": "passed"
+        },
+        {
+          "check_id": "diff_coverage",
+          "status": "passed"
+        },
+        {
+          "check_id": "mypy",
+          "status": "passed"
+        },
+        {
+          "check_id": "regression_tests",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_format_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "scope",
+          "status": "passed"
+        },
+        {
+          "check_id": "smoke",
+          "status": "passed"
+        },
+        {
+          "check_id": "unit_tests",
+          "status": "passed"
+        }
+      ],
+      "unverified_scenarios": [],
+      "verification_level": "V1"
+    }
+  },
+  "context_sha256": "1af7662b885baaef6f6ddfedefc98b4c2e401d84689b509a0e1f889d32ceed88",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "evidence_sha256": "3c1aa0ced4159df44bd9fa3a38d5c573589345ccc5a201af14032adee5b85ee1",
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "implementation",
+  "schema_version": "1.0",
+  "spec_sha256": "97a212854c88255c504f6184d2d06b52d2418b91054638ff93dcf6303f969d65",
+  "subject_commit": "50d625ba7336a0ab64a2c3e6d741f141e7d7feaf",
+  "task_id": "TASK-0207"
+}
