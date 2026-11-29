@@ -92,7 +92,7 @@ TASK-0083 已交付显式风险事实 `facts` CLI；[PR #138](https://github.com
 目标 CI 适配涉及核心验证代码，不只是修改 YAML：[验证器](../../src/aiflow/verification.py)
 的 Python 分支已于 [PR #216](https://github.com/MaginaLW/harness-model/pull/216)（`TASK-0192`）扩展为支持
 可配置 `--cov=<target>` 与可安装的 `python -m aiflow.coverage_check --source ...`（保留 `85%`/`90%`
-硬编码门槛、命令白名单与旧 `tools/ci/check_coverage.py` 兼容薄包装），并由 [PR #227](https://github.com/MaginaLW/harness-model/pull/227)（`TASK-0196`）新增非覆盖 `aiflow init render-python-policy` 生成对应的四份便携候选 Policy 供 `--policy-candidate-root` 传入，由 [PR #235](https://github.com/MaginaLW/harness-model/pull/235) 补齐内置资源包 wheel 端到端外仓验证与[外仓 Python CI 参考工作流](../../examples/adoption/external-python-ci.yml)，再由 [PR #247](https://github.com/MaginaLW/harness-model/pull/247)（`TASK-0202`）与 [PR #249](https://github.com/MaginaLW/harness-model/pull/249) 交付可安装收尾校验 `python -m aiflow.closeout_check` 及其外仓 `MERGED` 收尾 PR 分支；Node 分支仍只提供封闭本地合同，
+硬编码门槛、命令白名单与旧 `tools/ci/check_coverage.py` 兼容薄包装），并由 [PR #227](https://github.com/MaginaLW/harness-model/pull/227)（`TASK-0196`）新增非覆盖 `aiflow init render-python-policy` 生成对应的四份便携候选 Policy 供 `--policy-candidate-root` 传入，由 [PR #235](https://github.com/MaginaLW/harness-model/pull/235) 补齐内置资源包 wheel 端到端外仓验证与[外仓 Python CI 参考工作流](../../examples/adoption/external-python-ci.yml)，由 [PR #247](https://github.com/MaginaLW/harness-model/pull/247)（`TASK-0202`）与 [PR #249](https://github.com/MaginaLW/harness-model/pull/249) 交付可安装收尾校验 `python -m aiflow.closeout_check` 及其外仓 `MERGED` 收尾 PR 分支，再由 [PR #256](https://github.com/MaginaLW/harness-model/pull/256)（`TASK-0205`）交付一键接入 `aiflow init install`（含 Python 布局自动探测、可选 `--with-agents` / `--with-ci` 非覆盖托管与可读前置诊断）与安全分档卸载 `aiflow init uninstall`；Node 分支仍只提供封闭本地合同，
 CI 组合明确拒绝。只复制 `.ai` 不能让完整验证在任意外仓成立，也不能承诺支持任意语言和 CI。
 
 ### 最小分阶段交付
@@ -101,10 +101,10 @@ CI 组合明确拒绝。只复制 `.ai` 不能让完整验证在任意外仓成�
 |---|---|---|
 | 0．确定目标 | 已选择 agent-bridge；核对其完整任务、审核、验证和 Gate 的需求及当前规则。已交付的 Python 初始化要求已有 Git 提交、Python 源码及 `[project].name`，首次预览时没有 `.ai`，根目录无 `package.json`。`agent-bridge-node@1` 的固定 package.json 与四份候选 Policy 要求见 [Node 验证](node-verification.md#初始化与任务前置条件)。 | 目标、负责方、基线、原规则及质量要求明确；不为假设的其他目标建设通用安装框架。 |
 | 1．版本化资源 | [资源切片](resource-bundle.md)已交付：分发 15 份 Schema、四份待目标审核的 Policy 种子及规格模板；清单绑定 CLI 兼容范围、资源版本、Policy 版本及文件哈希。目标验证工具适配仍见阶段 3。 | 普通 wheel 在源码树外可校验和读取资源；直接构建及 sdist 重建不携带源仓身份或历史，不自动写入目标仓。 |
-| 2．非覆盖计划与应用 | 已交付 `native-python-v1` 及 `agent-bridge-node@1`、`agent-bridge-node@2`，以及便携 Python 候选策略渲染命令 `init render-python-policy`。Node 须显式输入与 profile 对应的四份完整 Policy（`3.1.0` 或 `3.2.0`）；外仓 Python 接入可先通过 `init render-python-policy` 生成四份候选 Policy 再传入 `--policy-candidate-root`。`init preview` 零写入，展示 Git 基线、写入清单、UUID 及资源／Policy 摘要；`apply` 重核内容审核与原预览。写入支持 Windows x64（CPython 3.11、本地 NTFS）与 POSIX / Linux（CPython >= 3.11）。 | 已有无关 `.ai` 拒绝拼接；精确 partial 以同一预览、同一 UUID 恢复；无历史的 complete 原样重放。命令与限制见[初始化用法](initialization.md)。 |
-| 3．指令与验证适配 | AGENTS 与 CI 适配独立交付，与资源安装分开。[Node 本地 V0/V1](node-verification.md)已交付固定材料、工具、检查顺序、TS line 85/90、环境、输出及只读重核合同。普通安装的本地 Node V2 支持固定变异与证据重放，目标 CI 另行验收。 | 配置版本及摘要绑定任务与验证证据；保留目标原规则和本仓质量门，不开放任意 shell。 |
+| 2．非覆盖计划与应用 | 已交付 `native-python-v1` 及 `agent-bridge-node@1`、`agent-bridge-node@2`，以及便携 Python 候选策略渲染命令 `init render-python-policy` 与一键编排 `init install`（支持 `--dry-run`、Python 布局自动探测及可选 `--with-agents` / `--with-ci` 非覆盖托管；默认 `--reviewer self-install` 明确标示非独立批准）。Node 须显式输入与 profile 对应的四份完整 Policy（`3.1.0` 或 `3.2.0`）。`init preview` 零写入，展示 Git 基线、写入清单、UUID 及资源／Policy 摘要；`apply` 重核内容审核与原预览。写入支持 Windows x64（CPython 3.11、本地 NTFS）与 POSIX / Linux（CPython >= 3.11）。 | 已有无关 `.ai` 拒绝拼接；精确 partial 以同一预览、同一 UUID 恢复；无历史的 complete 原样重放。命令与限制见[初始化用法](initialization.md)。 |
+| 3．指令与验证适配 | `init preview`/`apply` 本身不写 AGENTS 或 CI；Python 仓库可在 `init install` 显式传入 `--with-agents` / `--with-ci` 进行带 SHA-256 托管头的非覆盖生成（已有冲突前置拒绝），Node 与自定义适配仍须独立交付。[Node 本地 V0/V1](node-verification.md)已交付固定材料、工具、检查顺序、TS line 85/90、环境、输出及只读重核合同。普通安装的本地 Node V2 支持固定变异与证据重放，目标 CI 另行验收。 | 配置版本及摘要绑定任务与验证证据；保留目标原规则和本仓质量门，不开放任意 shell。 |
 | 4．外仓端到端验收 | 普通安装支持 Node 本地任务至 Gate 的生命周期。完整接入仍须审阅真实目标应用计划，并验收目标本地验证、目标 CI 和 combined Gate。 | 不借用父仓或 harness-model 克隆资源；本地与 CI 检查同一候选并覆盖真实目标源码。 |
-| 5．更新与恢复 | 已交付只读 `init inspect` 与 `migration-plan`，报告安装状态、资源差异和历史存在性，保留未知文件；不自动迁移或删除。 | 包升级不暗改目标资源；修改过的配置、任务、批准、事件和证据保留，实际迁移另行设计和审核。 |
+| 5．更新与恢复 | 已交付只读 `init inspect` 与 `migration-plan`（报告安装状态、资源差异和历史存在性，不自动迁移），以及分档安全卸载 `init uninstall`（拒绝非托管 `.ai/`、仅在静态白名单内移除未改托管对象，默认保护历史与修改，提供 `--dry-run`、`--keep-history`、`--purge-history` 与 `--force`，未知文件与损坏标记始终保留/拦截）。 | 包升级不暗改目标资源；修改过的配置、任务、批准、事件和证据默认保留，实际迁移另行设计和审核。 |
 
 初始化入口已可执行，默认读取普通 wheel 的版本化资源，生成目标自己的规范 UUIDv4。
 首次预览拒绝已有 `.ai`；对已有安装，apply 仅接受同一预览绑定且精确可验证的 partial 或无历史 complete，
@@ -123,7 +123,7 @@ CI 组合明确拒绝。只复制 `.ai` 不能让完整验证在任意外仓成�
 
 初始化通过固定清单、可识别的安装状态和最后无覆盖发布身份支持精确恢复；
 不提供整棵工作树原子锁、恶意同用户代码沙箱或断电事务保证，恢复时保留原预览与现场。
-AGENTS 和 CI 适配不由初始化生成或应用，须独立交付；未知文件保留，不递归清理目标目录。
+底层 `init preview`/`apply` 不生成或应用 AGENTS/CI；仅在 `init install` 显式启用 `--with-agents` / `--with-ci` 时按非覆盖与 SHA-256 托管头写入，未知文件始终保留，不递归盲删目标目录。
 
 ### 启动前材料
 
@@ -148,9 +148,10 @@ AGENTS 和 CI 适配不由初始化生成或应用，须独立交付；未知文
 | 中断及并发覆盖 | 故障注入后能识别未完成状态；重核基线和文件哈希，不覆盖后来修改，不重复建立身份。 |
 | 更新或卸载误删历史 | 修改过或非安装器拥有的文件不删除；历史事件、批准和证据字节保留，不能删除 `.ai` 重新初始化来回滚。 |
 
-卸载 Python 包只移除环境中的程序，不删除目标仓 `.ai`。尚未产生历史时，恢复也只能按清单
-处理安装器新建且未变化的资源；已有历史后通过正常 Git 提交恢复配置，并核对旧程序与
-现有资源及历史的兼容性。实际删除仍须遵守目标规则和具体授权，本文不提供删除许可。
+卸载 Python 包只移除环境中的程序，不删除目标仓 `.ai`。对于 `aiflow init` 托管安装，可使用
+`aiflow init uninstall`（默认只按清单移除未修改的托管文件、拒绝非托管 `.ai/` 并保护历史与未知文件；
+已有历史时须显式选择 `--keep-history` 仅卸配置保留历史，或经全量只读预检后使用 `--purge-history` 清理历史；
+修改过的托管对象须显式加 `--force`；损坏标记始终拒绝删除）。实际删除仍须遵守目标规则和具体授权，本文不提供删除许可。
 
 ## 后续依赖与项目流程
 

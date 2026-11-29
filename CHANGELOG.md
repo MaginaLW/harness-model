@@ -5,6 +5,13 @@ package 已发布到外部 registry。
 
 ## Unreleased
 
+### Added
+
+- 新增跨仓一键接入命令 `aiflow init install`、分档安全取消命令 `aiflow init uninstall` 及编排模块 `src/aiflow/initialization_manage.py`（TASK-0205，PR #256 / #257）：
+  - 支持外部 Python 仓库 `pyproject.toml` 布局自动探测（显式参数 → `[tool.coverage.run].source` → `[project].name` 匹配 `src/<pkg>`/`lib/<pkg>`/`<pkg>` → `src/` 唯一子包，采用 `(st_dev, st_ino)` 物理去重与磁盘真实大小写解析，歧义或非法目录 fail-closed 报错），仓外临时目录渲染便携 Policy 并复用 `preview_initialization` / `apply_initialization` 完成非覆盖原子安装；支持 `--dry-run`、默认 `--reviewer self-install`（输出显式标明 `independent_approval: false`）以及可选 `--with-agents`（带正文 SHA-256 的 HTML 注释标记区块）与 `--with-ci`（带 SHA-256 托管头的外仓 Python CI 工作流），冲突均在写 `.ai/` 前前置拒绝。
+  - `aiflow init uninstall` 强制拒绝非托管 `.ai/`、仅在静态硬编码白名单交集内执行移除、全量只读预检拦截符号链接/重解析点/多硬链接与超 50,000 条目目录，并提供正交分档（`--dry-run`、默认保守拦截历史/修改/未知文件、`--keep-history` 保留历史、`--purge-history` 自底向上安全清理历史、`--force` 移除已改托管对象但绝不删未知文件或损坏标记）及逆序删除（先撤销 `.ai/repository-id`，最后删 `.ai/init-state.json`）。
+  - 为 `src/aiflow/initialization.py` 与 `src/aiflow/initialization_git.py` 补齐脱敏可读的前置失败诊断（保持全部既有 `INIT_*` / `INITIALIZATION_*` 错误码、`_plain`/`_inventory` 契约与 `.ai/init-state.json` 格式不变，`.git/config` 拒绝不回显配置行原文），并补充单元测试及内置 wheel 端到端闭环集成测试与运维文档（`initialization.md`、`adoption.md`）。
+
 ## 0.3.3 - 2026-11-28
 
 ### Changed
