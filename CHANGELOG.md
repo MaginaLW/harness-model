@@ -9,7 +9,7 @@ package 已发布到外部 registry。
 
 ### Changed
 
-- 将源码包版本、运行期 `__version__`、`CLI_VERSION`、`uv.lock` 元数据、版本断言与发布文档从 `0.4.0` 提升至 `0.5.0`（TASK-0208，仅完成仓库内发布准备，尚未创建 `v0.5.0` Git tag 或 GitHub Release）。
+- 将源码包版本、运行期 `__version__`、`CLI_VERSION`、`uv.lock` 元数据、版本断言与发布文档从 `0.4.0` 提升至 `0.5.0`（TASK-0208，PR #265 / #266；经项目所有者授权，于 `5acd0322` 同步完成 `v0.5.0` annotated tag `a0927327` 与 [GitHub Release](https://github.com/MaginaLW/harness-model/releases/tag/v0.5.0) 发布，并附带经独立审核的 `aiflow-0.5.0-py3-none-any.whl`、`aiflow-0.5.0.tar.gz` 与 `SHA256SUMS.txt` 资产）。
 
 ### Added
 
