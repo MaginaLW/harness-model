@@ -1,0 +1,53 @@
+{
+  "base_commit": "f4ccd9bcc6e6127c2f426872d049f5d62be3d825",
+  "branch": "codex/fast-init-install-uninstall",
+  "classification_input_sha256": "bf0fdb03662b4978b1f1d433f4e54f0d05d1c0daef921d747b640cca07ea2da8",
+  "content": {
+    "allowed_scope": [
+      "src/aiflow/initialization.py",
+      "src/aiflow/initialization_git.py",
+      "src/aiflow/initialization_manage.py",
+      "src/aiflow/cli.py",
+      "tests/unit/test_initialization_manage.py",
+      "tests/unit/test_initialization.py",
+      "tests/unit/test_initialization_git.py",
+      "tests/integration/test_external_python_verify.py",
+      "docs/operations/initialization.md",
+      "docs/operations/adoption.md"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Add one-step aiflow init install/uninstall, Python layout auto-detection, optional managed AGENTS/CI scaffolding, and clearer init diagnostics",
+        "impact_scope": [
+          "src/aiflow/initialization.py",
+          "src/aiflow/initialization_git.py",
+          "src/aiflow/initialization_manage.py",
+          "src/aiflow/cli.py",
+          "tests/unit/test_initialization_manage.py",
+          "tests/unit/test_initialization.py",
+          "tests/unit/test_initialization_git.py",
+          "tests/integration/test_external_python_verify.py",
+          "docs/operations/initialization.md",
+          "docs/operations/adoption.md"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "goal": "Add one-step aiflow init install/uninstall, Python layout auto-detection, optional managed AGENTS/CI scaffolding, and clearer init diagnostics",
+    "route": "REVIEW",
+    "verification_level": "V1"
+  },
+  "context_sha256": "68793e03b6f354ec0c0f521aeb92b525541d371a058508524a410459e0f8d03d",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "design",
+  "schema_version": "1.0",
+  "spec_sha256": "2b34d5a10092532eca56afcdbc4186ce0f8333e68b875ad0ddcc259391d6d1ac",
+  "task_id": "TASK-0205"
+}

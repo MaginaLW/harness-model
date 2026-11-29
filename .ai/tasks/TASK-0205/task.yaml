@@ -1,0 +1,81 @@
+allowed_scope:
+- src/aiflow/initialization.py
+- src/aiflow/initialization_git.py
+- src/aiflow/initialization_manage.py
+- src/aiflow/cli.py
+- tests/unit/test_initialization_manage.py
+- tests/unit/test_initialization.py
+- tests/unit/test_initialization_git.py
+- tests/integration/test_external_python_verify.py
+- docs/operations/initialization.md
+- docs/operations/adoption.md
+base_commit: f4ccd9bcc6e6127c2f426872d049f5d62be3d825
+branch: codex/fast-init-install-uninstall
+created_at: '2026-11-29T01:05:15Z'
+current_state: APPROVED_FOR_MERGE
+decision_units:
+- business_direction_count: 1
+  change_characteristics:
+    behavior_changed: true
+    code_modified: true
+    error_detectability: low
+    interaction_scope: cross_module
+    mechanical: false
+    regression_risk: true
+  controlled_actions: []
+  decision_unit_id: DU-001
+  external_side_effects: []
+  goal: Add one-step aiflow init install/uninstall, Python layout auto-detection,
+    optional managed AGENTS/CI scaffolding, and clearer init diagnostics
+  impact:
+    level: medium
+  impact_categories: []
+  impact_scope:
+  - src/aiflow/initialization.py
+  - src/aiflow/initialization_git.py
+  - src/aiflow/initialization_manage.py
+  - src/aiflow/cli.py
+  - tests/unit/test_initialization_manage.py
+  - tests/unit/test_initialization.py
+  - tests/unit/test_initialization_git.py
+  - tests/integration/test_external_python_verify.py
+  - docs/operations/initialization.md
+  - docs/operations/adoption.md
+  inputs: []
+  permission_requirements: []
+  planned_actions:
+  - Implement the bounded task objective
+  protections:
+    dry_run: true
+    verified_backup: true
+  reversibility: reversible
+  schema_version: '1.0'
+  scope:
+    clear: true
+  task_id: TASK-0205
+  verification:
+    automatic: true
+    tools_missing: false
+  verification_methods:
+  - Define and run executable verification
+  verification_requirements:
+    acceptance_required: false
+    independent_verifier_required: false
+    integration_required: false
+    targeted_mutation_required: false
+forbidden_actions:
+- deploy
+- delete
+- secret_export
+- paid_external_call
+frozen_spec_sha256: 234253a47cdcb6607feb24bf1dc4bc47ff1d76b6598ce18138d50668ea1d0ef2
+goal: Add one-step aiflow init install/uninstall, Python layout auto-detection, optional
+  managed AGENTS/CI scaffolding, and clearer init diagnostics
+repository_id: b85e5a53-4935-4436-bdbc-c26a241bfae8
+schema_version: '1.0'
+spec_frozen_at: '2026-11-29T01:13:29Z'
+subject_commit: 55359ec5c3b4d6e7c3ff26d1a16744eff6077496
+task_id: TASK-0205
+updated_at: '2026-11-29T02:31:29Z'
+worktree_dirty: false
+worktree_dirty_paths: []

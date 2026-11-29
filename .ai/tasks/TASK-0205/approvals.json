@@ -1,0 +1,31 @@
+[
+  {
+    "actor": "project-owner",
+    "approval_type": "spec",
+    "approved_at": "2026-11-29T01:15:20Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "f4ccd9bcc6e6127c2f426872d049f5d62be3d825",
+    "decision_unit_id": "DU-001",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权：基于独立设计复审 REV-0002 APPROVE 且 REV-0001 全部发现已关闭，批准冻结规格进入实现阶段",
+    "schema_version": "1.0",
+    "spec_sha256": "234253a47cdcb6607feb24bf1dc4bc47ff1d76b6598ce18138d50668ea1d0ef2",
+    "subject_commit": "f4ccd9bcc6e6127c2f426872d049f5d62be3d825",
+    "task_id": "TASK-0205"
+  },
+  {
+    "actor": "project-owner",
+    "approval_type": "code",
+    "approved_at": "2026-11-29T02:31:29Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "f4ccd9bcc6e6127c2f426872d049f5d62be3d825",
+    "decision_unit_id": "DU-001",
+    "evidence_sha256": "294bfef87d30caf1b074a8a3a701524358c182a41dcad7c874af503b54c304ef",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权：基于当前版本 55359ec5 的独立实现审核 REV-0003 APPROVE、无未关闭 critical/high 发现且正式 V1 验证 10/10 项全部通过（核心分支覆盖率 91%、diff coverage 94%），记录代码批准",
+    "schema_version": "1.0",
+    "spec_sha256": "234253a47cdcb6607feb24bf1dc4bc47ff1d76b6598ce18138d50668ea1d0ef2",
+    "subject_commit": "55359ec5c3b4d6e7c3ff26d1a16744eff6077496",
+    "task_id": "TASK-0205"
+  }
+]
