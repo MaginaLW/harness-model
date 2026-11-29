@@ -11,7 +11,7 @@ allowed_scope:
 base_commit: 7a6d12befe02d520c2d873f12964cdb8722d8826
 branch: codex/init-upgrade
 created_at: '2026-11-29T11:07:54Z'
-current_state: APPROVED_FOR_MERGE
+current_state: MERGED
 decision_units:
 - business_direction_count: 1
   change_characteristics:
@@ -74,6 +74,6 @@ schema_version: '1.0'
 spec_frozen_at: '2026-11-29T11:09:36Z'
 subject_commit: f43593826bfb23e0757b77a279d6781fc58cbef1
 task_id: TASK-0207
-updated_at: '2026-11-29T12:49:50Z'
+updated_at: '2026-11-29T12:58:37Z'
 worktree_dirty: false
 worktree_dirty_paths: []
