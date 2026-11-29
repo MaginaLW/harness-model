@@ -1,0 +1,191 @@
+{
+  "base_commit": "ad1ac7a83e267bf32fae559b80d954ca1926c3af",
+  "branch": "codex/release-040-prep",
+  "classification_input_sha256": "0770756638cc5c064735895d321950e575b2b921bb6a5cf9e0c2d405bc6e1fed",
+  "content": {
+    "allowed_scope": [
+      "pyproject.toml",
+      "uv.lock",
+      "src/aiflow/__init__.py",
+      "src/aiflow/resource_bundle.py",
+      "tests/unit/test_cli.py",
+      "tests/unit/test_resource_bundle.py",
+      "tests/integration/test_resource_bundle_distribution.py",
+      "CHANGELOG.md",
+      "README.md",
+      "docs/operations/maintenance-status.md"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Prepare 0.4.0 milestone version metadata, tests, and release docs",
+        "impact_scope": [
+          "pyproject.toml",
+          "uv.lock",
+          "src/aiflow/__init__.py",
+          "src/aiflow/resource_bundle.py",
+          "tests/unit/test_cli.py",
+          "tests/unit/test_resource_bundle.py",
+          "tests/integration/test_resource_bundle_distribution.py",
+          "CHANGELOG.md",
+          "README.md",
+          "docs/operations/maintenance-status.md"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "diff_summary": {
+      "changed_paths": [
+        "CHANGELOG.md",
+        "README.md",
+        "docs/operations/maintenance-status.md",
+        "pyproject.toml",
+        "src/aiflow/__init__.py",
+        "src/aiflow/resource_bundle.py",
+        "tests/integration/test_resource_bundle_distribution.py",
+        "tests/unit/test_cli.py",
+        "tests/unit/test_resource_bundle.py",
+        "uv.lock"
+      ],
+      "files": [
+        {
+          "additions": 7,
+          "binary": false,
+          "deletions": 1,
+          "path": "CHANGELOG.md"
+        },
+        {
+          "additions": 1,
+          "binary": false,
+          "deletions": 1,
+          "path": "README.md"
+        },
+        {
+          "additions": 2,
+          "binary": false,
+          "deletions": 1,
+          "path": "docs/operations/maintenance-status.md"
+        },
+        {
+          "additions": 1,
+          "binary": false,
+          "deletions": 1,
+          "path": "pyproject.toml"
+        },
+        {
+          "additions": 1,
+          "binary": false,
+          "deletions": 1,
+          "path": "src/aiflow/__init__.py"
+        },
+        {
+          "additions": 1,
+          "binary": false,
+          "deletions": 1,
+          "path": "src/aiflow/resource_bundle.py"
+        },
+        {
+          "additions": 4,
+          "binary": false,
+          "deletions": 4,
+          "path": "tests/integration/test_resource_bundle_distribution.py"
+        },
+        {
+          "additions": 2,
+          "binary": false,
+          "deletions": 2,
+          "path": "tests/unit/test_cli.py"
+        },
+        {
+          "additions": 3,
+          "binary": false,
+          "deletions": 3,
+          "path": "tests/unit/test_resource_bundle.py"
+        },
+        {
+          "additions": 1,
+          "binary": false,
+          "deletions": 1,
+          "path": "uv.lock"
+        }
+      ],
+      "totals": {
+        "additions": 23,
+        "deletions": 16,
+        "files": 10
+      }
+    },
+    "goal": "Prepare 0.4.0 milestone version metadata, tests, and release docs",
+    "route": "REVIEW",
+    "verification_level": "V1",
+    "verification_summary": {
+      "reproduce_command": [
+        "python",
+        "-m",
+        "aiflow",
+        "verify",
+        "TASK-0206",
+        "--actor",
+        "release040-author"
+      ],
+      "required_checks": [
+        {
+          "check_id": "contract",
+          "status": "passed"
+        },
+        {
+          "check_id": "coverage_xml",
+          "status": "passed"
+        },
+        {
+          "check_id": "diff_coverage",
+          "status": "passed"
+        },
+        {
+          "check_id": "mypy",
+          "status": "passed"
+        },
+        {
+          "check_id": "regression_tests",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_format_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "scope",
+          "status": "passed"
+        },
+        {
+          "check_id": "smoke",
+          "status": "passed"
+        },
+        {
+          "check_id": "unit_tests",
+          "status": "passed"
+        }
+      ],
+      "unverified_scenarios": [],
+      "verification_level": "V1"
+    }
+  },
+  "context_sha256": "9c99903f6f14097d3f22161ff6215102291bf1272538f3cf25c9721cdf1e0a77",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "evidence_sha256": "fc6cc520f099d896413a499353f75f1b42df07f5ab81666d9c85d4f86b68b5ba",
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "implementation",
+  "schema_version": "1.0",
+  "spec_sha256": "4cb1f6f412700b1af926046d076bad28f9c6286859e1af955659e479bf1d3dda",
+  "subject_commit": "f4827a69da5c1ec35421ad888dc2349a2b9585b3",
+  "task_id": "TASK-0206"
+}
