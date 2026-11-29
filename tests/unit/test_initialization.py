@@ -1502,3 +1502,16 @@ def test_initialization_diagnostics_report_actionable_reasons(
     assert node_policy.value.code == "INITIALIZATION_NODE_POLICY_REQUIRED"
     assert "--policy-candidate-root" in node_policy.value.message
     (repository / "package.json").unlink()
+
+    # Editable-install missing _bundled_resources reports actionable hint
+    missing_bundle = repository.parent / "missing_bundled_resources"
+    real_bundle_dir = initialization._bundle_directory
+    try:
+        initialization._bundle_directory = lambda _root: missing_bundle  # type: ignore[assignment]
+        with pytest.raises(AiflowError) as missing_res:
+            initialization.preview_initialization(repository)
+        assert missing_res.value.code == "INITIALIZATION_PATH_UNAVAILABLE"
+        assert "--bundle-root" in missing_res.value.message
+        assert missing_res.value.details["reason"] == "bundled_resources_missing"
+    finally:
+        initialization._bundle_directory = real_bundle_dir  # type: ignore[assignment]

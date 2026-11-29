@@ -279,18 +279,39 @@ def _directory_has_python_files(directory: Path) -> bool:
     return False
 
 
-def _existing_python_dir(root: Path, relative: str) -> str | None:
+def _existing_python_dir_with_identity(
+    root: Path, relative: str
+) -> tuple[str, tuple[int, int]] | None:
     try:
         validated = validate_source_domain(relative)
     except ValueError:
         return None
-    candidate = root / validated
-    if not os.path.lexists(candidate):
-        return None
-    info = validate_plain_path(candidate)
+    current = root
+    actual_parts: list[str] = []
+    for part in validated.split("/"):
+        validate_plain_path(current, directory=True)
+        entries = _scandir_names(current)
+        exact = [entry for entry in entries if entry.name == part]
+        if exact:
+            matched = exact[0]
+        else:
+            folded = [entry for entry in entries if entry.name.casefold() == part.casefold()]
+            if len(folded) != 1:
+                return None
+            matched = folded[0]
+        current = matched
+        actual_parts.append(matched.name)
+    info = validate_plain_path(current)
     if not stat.S_ISDIR(info.st_mode):
         return None
-    return validated if _directory_has_python_files(candidate) else None
+    if not _directory_has_python_files(current):
+        return None
+    return "/".join(actual_parts), (info.st_dev, info.st_ino)
+
+
+def _existing_python_dir(root: Path, relative: str) -> str | None:
+    found = _existing_python_dir_with_identity(root, relative)
+    return None if found is None else found[0]
 
 
 def _resolve_item_to_source_dir(root: Path, item: str) -> str | None:
@@ -304,10 +325,15 @@ def _resolve_item_to_source_dir(root: Path, item: str) -> str | None:
     if cleaned and cleaned != normalized:
         probe_paths.append(cleaned)
     candidates: list[str] = []
+    seen_identities: set[tuple[int, int]] = set()
     for rel in probe_paths:
-        found = _existing_python_dir(root, rel)
-        if found is not None and found not in candidates:
-            candidates.append(found)
+        found = _existing_python_dir_with_identity(root, rel)
+        if found is None:
+            continue
+        actual_rel, identity = found
+        if identity not in seen_identities:
+            seen_identities.add(identity)
+            candidates.append(actual_rel)
     if len(candidates) > 1:
         raise _error(
             "PYTHON_LAYOUT_AMBIGUOUS",
@@ -316,6 +342,26 @@ def _resolve_item_to_source_dir(root: Path, item: str) -> str | None:
             details={"item": item, "candidates": candidates},
         )
     return candidates[0] if candidates else None
+
+
+def _finalize_detected_layout(
+    cov_target: str, sources: list[str], detection_source: str
+) -> dict[str, Any]:
+    try:
+        validated_cov = validate_coverage_target(cov_target)
+        validated_sources = [validate_source_domain(src) for src in sources]
+    except ValueError as error:
+        raise _error(
+            "PYTHON_LAYOUT_AMBIGUOUS",
+            f"detected Python layout ({cov_target!r} / {sources!r}) is not a valid "
+            "portable coverage target; pass explicit --cov-target and --source",
+            details={"cov_target": cov_target, "sources": sources},
+        ) from error
+    return {
+        "cov_target": validated_cov,
+        "sources": validated_sources,
+        "detection_source": detection_source,
+    }
 
 
 def _read_pyproject(root: Path) -> dict[str, Any]:
@@ -440,7 +486,23 @@ def detect_python_layout(
 
     pyproject = _read_pyproject(root)
 
-    coverage_sources = pyproject.get("tool", {}).get("coverage", {}).get("run", {}).get("source")
+    project_table = pyproject.get("project")
+    if project_table is not None and not isinstance(project_table, Mapping):
+        raise _error(
+            "TARGET_PROFILE_UNSUPPORTED",
+            "root pyproject.toml [project] entry must be a TOML table",
+            details={"reason": "pyproject_invalid"},
+        )
+
+    coverage_sources: object = None
+    tool_table = pyproject.get("tool")
+    if isinstance(tool_table, Mapping):
+        coverage_table = tool_table.get("coverage")
+        if isinstance(coverage_table, Mapping):
+            run_table = coverage_table.get("run")
+            if isinstance(run_table, Mapping):
+                coverage_sources = run_table.get("source")
+
     if isinstance(coverage_sources, list) and coverage_sources:
         if not all(isinstance(item, str) and item.strip() for item in coverage_sources):
             raise _error(
@@ -472,22 +534,14 @@ def detect_python_layout(
         try:
             cov_candidate = validate_coverage_target(raw_entry)
         except ValueError:
-            cov_candidate = validate_coverage_target(mapped_dirs[0])
-        return {
-            "cov_target": cov_candidate,
-            "sources": mapped_dirs,
-            "detection_source": "coverage_config",
-        }
+            cov_candidate = mapped_dirs[0]
+        return _finalize_detected_layout(cov_candidate, mapped_dirs, "coverage_config")
 
-    project_name = pyproject.get("project", {}).get("name")
+    project_name = project_table.get("name") if isinstance(project_table, Mapping) else None
     if isinstance(project_name, str) and project_name.strip():
         by_name = _resolve_item_to_source_dir(root, project_name)
         if by_name is not None:
-            return {
-                "cov_target": by_name,
-                "sources": [by_name],
-                "detection_source": "project_name",
-            }
+            return _finalize_detected_layout(by_name, [by_name], "project_name")
 
     src_dir = root / "src"
     candidates: list[str] = []
@@ -505,11 +559,7 @@ def detect_python_layout(
                 if stat.S_ISDIR(entry_info.st_mode) and _directory_has_python_files(entry):
                     candidates.append(f"src/{entry.name}")
     if len(candidates) == 1:
-        return {
-            "cov_target": candidates[0],
-            "sources": candidates,
-            "detection_source": "src_single_package",
-        }
+        return _finalize_detected_layout(candidates[0], candidates, "src_single_package")
 
     raise _error(
         "PYTHON_LAYOUT_AMBIGUOUS",
@@ -603,6 +653,7 @@ def _inspect_agents_file(root: Path) -> dict[str, Any]:
     return {
         "status": status,
         "path": AGENTS_FILENAME,
+        "raw": raw,
         "remaining_bytes": remaining_bytes,
     }
 
@@ -682,6 +733,12 @@ def _apply_managed_agents(root: Path, precheck: Mapping[str, Any]) -> dict[str, 
     if precheck["status"] == "absent":
         _write_new_exclusive(target_path, block.encode("utf-8"))
         return {"path": AGENTS_FILENAME, "action": "created"}
+    if read_bounded_file(target_path, MAX_JSON_BYTES) != precheck["raw"]:
+        raise _error(
+            "READ_CHANGED",
+            "AGENTS.md changed during initialization; refusing to overwrite concurrent edits",
+            details={"path": AGENTS_FILENAME},
+        )
     newline: str = precheck["newline"]
     current_text: str = precheck["text"]
     block_native = block.replace("\n", newline)
@@ -700,11 +757,17 @@ def _apply_managed_agents(root: Path, precheck: Mapping[str, Any]) -> dict[str, 
 def _apply_managed_ci(root: Path) -> dict[str, str]:
     github_dir = root / ".github"
     if not os.path.lexists(github_dir):
-        os.mkdir(github_dir)
+        try:
+            os.mkdir(github_dir)
+        except OSError as error:
+            raise _error("WRITE_FAILED", "failed to create '.github'") from error
     validate_plain_path(github_dir, directory=True)
     workflows_dir = github_dir / "workflows"
     if not os.path.lexists(workflows_dir):
-        os.mkdir(workflows_dir)
+        try:
+            os.mkdir(workflows_dir)
+        except OSError as error:
+            raise _error("WRITE_FAILED", "failed to create '.github/workflows'") from error
     validate_plain_path(workflows_dir, directory=True)
     _write_new_exclusive(workflows_dir / "ai-flow-python-gate.yml", render_managed_ci_workflow())
     return {"path": CI_WORKFLOW_RELATIVE_PATH, "action": "created"}
@@ -1288,11 +1351,18 @@ def uninstall_initialization(
 
     # 6. Remove or cleanly strip managed AGENTS.md block and managed CI workflow.
     if agents_info["status"] == "unmodified" or (agents_info["status"] == "modified" and force):
+        agents_path = root / AGENTS_FILENAME
+        if read_bounded_file(agents_path, MAX_JSON_BYTES) != agents_info["raw"]:
+            raise _error(
+                "READ_CHANGED",
+                "AGENTS.md changed during uninstall; refusing to overwrite concurrent edits",
+                details={"path": AGENTS_FILENAME},
+            )
         if agents_info["remaining_bytes"] is None:
             _safe_unlink(root, AGENTS_FILENAME)
             removed_files.append(AGENTS_FILENAME)
         else:
-            _atomic_replace_file(root / AGENTS_FILENAME, agents_info["remaining_bytes"])
+            _atomic_replace_file(agents_path, agents_info["remaining_bytes"])
             updated_files.append(AGENTS_FILENAME)
 
     if will_remove_ci:

@@ -151,12 +151,6 @@ def _plain(path: Path, *, directory: bool | None = None) -> os.stat_result:
             raise _error("PATH_TYPE")
         if directory is False and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
             raise _error("PATH_TYPE")
-        if (
-            directory is None
-            and not stat.S_ISDIR(info.st_mode)
-            and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1)
-        ):
-            raise _error("PATH_TYPE")
         return info
     except OSError as error:
         raise _error("PATH_UNAVAILABLE") from error
@@ -164,7 +158,18 @@ def _plain(path: Path, *, directory: bool | None = None) -> os.stat_result:
 
 def validate_plain_path(path: Path, *, directory: bool | None = None) -> os.stat_result:
     """Validate that path and all ancestors are plain directories or single-link regular files."""
-    return _plain(path, directory=directory)
+    info = _plain(path, directory=directory)
+    if (
+        directory is None
+        and not stat.S_ISDIR(info.st_mode)
+        and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1)
+    ):
+        raise _error(
+            "PATH_TYPE",
+            f"path '{path.name or '.'}' is not an ordinary single-link file",
+            details={"name": path.name or ".", "reason": "unsafe_file_type"},
+        )
+    return info
 
 
 def _read(path: Path, limit: int) -> bytes:
@@ -296,7 +301,15 @@ def _bundle_directory(bundle_root: Path | None) -> Path:
 def _validate_python_policy(root: Path, policy_directory: Path) -> PolicyBundle:
     policy = load_policy_bundle(root, policy_directory=policy_directory)
     if policy.policy_version.split(".", 1)[0] not in {"1", "2"}:
-        raise _error("TARGET_PROFILE_UNSUPPORTED")
+        raise _error(
+            "TARGET_PROFILE_UNSUPPORTED",
+            f"native-python-v1 requires Policy major version 1 or 2, got '{policy.policy_version}'",
+            details={
+                "profile": PROFILE,
+                "policy_version": policy.policy_version,
+                "reason": "policy_version_incompatible",
+            },
+        )
     context = VerificationContext(root, "TASK-0001", "0" * 40, "0" * 40, "python", "init")
     # Pure structural validation; never probes tools/import hooks.
     for level in ("V0", "V1", "V2"):
@@ -354,7 +367,17 @@ def _materials(
                     NODE_V2_POLICY_VERSION if profile == NODE_V2_PROFILE else NODE_POLICY_VERSION
                 )
                 if not is_node_policy(policy) or policy.policy_version != expected_version:
-                    raise _error("TARGET_PROFILE_UNSUPPORTED")
+                    raise _error(
+                        "TARGET_PROFILE_UNSUPPORTED",
+                        f"profile '{profile}' requires Node Policy version '{expected_version}', "
+                        f"got '{policy.policy_version}'",
+                        details={
+                            "profile": profile,
+                            "expected_policy_version": expected_version,
+                            "policy_version": policy.policy_version,
+                            "reason": "policy_version_incompatible",
+                        },
+                    )
             else:
                 policy = _validate_python_policy(root, selected)
         for name in POLICY_FILES:
@@ -362,7 +385,11 @@ def _materials(
             if current != resources["policy/" + name]:
                 raise _error("SOURCE_CHANGED")
     except (ValueError, OSError, UnicodeError, yaml.YAMLError, RecursionError) as error:
-        raise _error("BUNDLE_OR_POLICY_INVALID") from error
+        raise _error(
+            "BUNDLE_OR_POLICY_INVALID",
+            "resource bundle or candidate Policy files failed schema/integrity validation",
+            details={"reason": "bundle_or_policy_invalid"},
+        ) from error
     if source_facts() != before:
         raise _error("SOURCE_CHANGED")
     bundle_projection = {
@@ -1093,7 +1120,11 @@ def render_python_policy(
     try:
         _, resources = read_bundle(bundle)
     except (ValueError, OSError, UnicodeError, yaml.YAMLError, RecursionError) as error:
-        raise _error("BUNDLE_OR_POLICY_INVALID") from error
+        raise _error(
+            "BUNDLE_OR_POLICY_INVALID",
+            "resource bundle failed integrity or compatibility validation",
+            details={"reason": "bundle_invalid"},
+        ) from error
 
     rendered_verification = _render_verification_policy(
         resources["policy/verification-levels.yaml"],

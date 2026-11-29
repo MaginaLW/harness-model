@@ -746,11 +746,9 @@ def test_uninstall_init_state_variants_unknown_subdir_and_scan_limits(
 
     # Case-conflicting AGENTS.md filename when uninstalling / installing
     (repo / "agents.md").write_text("# wrong case\n", encoding="utf-8")
-    if (repo / "agents.md").name == "agents.md":
-        # On case-sensitive filesystems, case mismatch triggers case conflict
-        with pytest.raises(AiflowError) as case_err:
-            initialization_manage.uninstall_initialization(repo)
-        assert case_err.value.code == "INITIALIZATION_INSTALLATION_CASE_CONFLICT"
+    with pytest.raises(AiflowError) as case_err:
+        initialization_manage.uninstall_initialization(repo)
+    assert case_err.value.code == "INITIALIZATION_INSTALLATION_CASE_CONFLICT"
     (repo / "agents.md").unlink()
 
     # Non-UTF-8 CI file is treated as unmanaged and preserved; header-only CI is corrupted
@@ -854,3 +852,145 @@ def test_detect_python_layout_nested_subdir_empty_dir_and_direct_coverage_path(
     with pytest.raises(AiflowError) as file_err:
         initialization_manage.detect_python_layout(r, sources=["src/plain.txt"])
     assert file_err.value.code == "INITIALIZATION_PYTHON_SOURCE_INVALID"
+
+
+def test_detect_python_layout_uppercase_flat_dedup_hyphen_dirs_and_non_table_toml(
+    tmp_path: Path,
+) -> None:
+    # RF-001: Uppercase flat package name must not collide with itself on case-insensitive FS
+    r_upper = _make_python_repo(
+        tmp_path / "upper-flat",
+        pyproject_text='[project]\nname = "DemoPkg"\nversion = "0.1.0"\n',
+        layout="flat",
+        pkg_name="DemoPkg",
+    )
+    by_name = initialization_manage.detect_python_layout(r_upper)
+    assert by_name == {
+        "cov_target": "DemoPkg",
+        "sources": ["DemoPkg"],
+        "detection_source": "project_name",
+    }
+    by_cov = initialization_manage.detect_python_layout(r_upper, cov_target="DemoPkg")
+    assert by_cov == {
+        "cov_target": "DemoPkg",
+        "sources": ["DemoPkg"],
+        "detection_source": "explicit_cov_target",
+    }
+
+    # RF-002: Hyphenated directory in coverage_config / src_single_package fails closed cleanly
+    r_hyphen = _make_python_repo(
+        tmp_path / "hyphen-pkg",
+        pyproject_text=(
+            '[project]\nname = "other"\nversion = "0.1.0"\n'
+            '[tool.coverage.run]\nsource = ["src/my-pkg"]\n'
+        ),
+        layout="src",
+        pkg_name="my-pkg",
+    )
+    with pytest.raises(AiflowError) as cov_hyphen:
+        initialization_manage.detect_python_layout(r_hyphen)
+    assert cov_hyphen.value.code == "INITIALIZATION_PYTHON_LAYOUT_AMBIGUOUS"
+
+    (r_hyphen / "pyproject.toml").write_text(
+        '[project]\nname = "other"\nversion = "0.1.0"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(AiflowError) as src_hyphen:
+        initialization_manage.detect_python_layout(r_hyphen)
+    assert src_hyphen.value.code == "INITIALIZATION_PYTHON_LAYOUT_AMBIGUOUS"
+
+    # RF-002: Non-table tool/project entries do not raise AttributeError
+    (r_hyphen / "pyproject.toml").write_text(
+        'project = "not-a-table"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(AiflowError) as bad_project:
+        initialization_manage.detect_python_layout(r_hyphen)
+    assert bad_project.value.code == "INITIALIZATION_TARGET_PROFILE_UNSUPPORTED"
+
+    r_non_table_tool = _make_python_repo(
+        tmp_path / "non-table-tool",
+        pyproject_text='[project]\nname = "demo-pkg"\nversion = "0.1.0"\ntool = "not-a-table"\n',
+    )
+    resolved_tool = initialization_manage.detect_python_layout(r_non_table_tool)
+    assert resolved_tool["sources"] == ["src/demo_pkg"]
+
+
+def test_force_alone_still_blocks_history_and_symlink_or_concurrent_agents_edits_fail_closed(
+    repo: Path, seed_bundle: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # RF-005: --force alone NEVER bypasses history guard
+    (repo / "AGENTS.md").write_text("# Owner Rules\n", encoding="utf-8")
+    fixture_git(repo, "add", "AGENTS.md")
+    fixture_git(repo, "commit", "-m", "add owner agents")
+    initialization_manage.install_initialization(repo, bundle_root=seed_bundle, with_agents=True)
+    task_file = repo / ".ai" / "tasks" / "TASK-0001" / "task.yaml"
+    task_file.parent.mkdir(parents=True)
+    task_file.write_text("task_id: TASK-0001\n", encoding="utf-8")
+    before = snapshot_tree(repo)
+
+    with pytest.raises(AiflowError) as force_history:
+        initialization_manage.uninstall_initialization(repo, force=True)
+    assert force_history.value.code == "INITIALIZATION_UNINSTALL_BLOCKED"
+    assert any(
+        r["code"] == "history_present" for r in force_history.value.details["blocked_reasons"]
+    )
+    assert snapshot_tree(repo) == before
+
+    # RF-005: Symlink/reparse point inside .ai/tasks rejected by preflight with zero deletion
+    real_validate = initialization_manage.validate_plain_path
+
+    def fake_link_on_task(path: Path, *, directory: bool | None = None) -> os.stat_result:
+        if path.name == "task.yaml":
+            raise AiflowError("link", code="INITIALIZATION_PATH_LINK")
+        return real_validate(path, directory=directory)
+
+    monkeypatch.setattr(initialization_manage, "validate_plain_path", fake_link_on_task)
+    with pytest.raises(AiflowError) as link_err:
+        initialization_manage.uninstall_initialization(repo, purge_history=True)
+    assert link_err.value.code == "INITIALIZATION_PATH_LINK"
+    assert snapshot_tree(repo) == before
+    monkeypatch.setattr(initialization_manage, "validate_plain_path", real_validate)
+
+    # RF-003: Concurrent edit to AGENTS.md before uninstall write-back is rejected
+    real_unlink = initialization_manage._safe_unlink
+    mutated_once = {"done": False}
+
+    def mutate_agents_mid_uninstall(root: Path, relative: str) -> None:
+        real_unlink(root, relative)
+        if not mutated_once["done"] and relative == ".ai/init-state.json":
+            mutated_once["done"] = True
+            (root / "AGENTS.md").write_text("# concurrent owner edit\n", encoding="utf-8")
+
+    monkeypatch.setattr(initialization_manage, "_safe_unlink", mutate_agents_mid_uninstall)
+    with pytest.raises(AiflowError) as changed_err:
+        initialization_manage.uninstall_initialization(repo, purge_history=True)
+    assert changed_err.value.code == "INITIALIZATION_READ_CHANGED"
+    assert (repo / "AGENTS.md").read_text(encoding="utf-8") == "# concurrent owner edit\n"
+    monkeypatch.setattr(initialization_manage, "_safe_unlink", real_unlink)
+
+    # RF-003: Concurrent edit to AGENTS.md during install append is rejected
+    real_apply = initialization_manage.apply_initialization
+
+    def mutate_agents_mid_install(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        res = real_apply(*args, **kwargs)
+        (repo / "AGENTS.md").write_text("# changed during apply\n", encoding="utf-8")
+        return res
+
+    monkeypatch.setattr(initialization_manage, "apply_initialization", mutate_agents_mid_install)
+    with pytest.raises(AiflowError) as install_changed:
+        initialization_manage.install_initialization(
+            repo, bundle_root=seed_bundle, with_agents=True
+        )
+    assert install_changed.value.code == "INITIALIZATION_READ_CHANGED"
+    assert (repo / "AGENTS.md").read_text(encoding="utf-8") == "# changed during apply\n"
+    monkeypatch.setattr(initialization_manage, "apply_initialization", real_apply)
+
+    # RF-003: os.mkdir OSError in _apply_managed_ci is mapped to INITIALIZATION_WRITE_FAILED
+    def failing_mkdir(_path: Path) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(initialization_manage.os, "mkdir", failing_mkdir)
+    with pytest.raises(AiflowError) as mkdir_err:
+        initialization_manage._apply_managed_ci(repo)
+    assert mkdir_err.value.code == "INITIALIZATION_WRITE_FAILED"
