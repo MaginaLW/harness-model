@@ -1,9 +1,10 @@
 # Reference GitHub Actions workflow for external Python repositories using AI Flow.
 #
 # Prerequisites in your target repository (${REPO_ROOT}):
-# 1. Recommended (`v0.4.0` one-step path): initialize `${REPO_ROOT}/.ai`, `AGENTS.md`, and
-#    `.github/workflows/ai-flow-python-gate.yml` from an installed `aiflow` wheel via
-#    `aiflow init install --with-agents --with-ci` (use `--dry-run` first to preview).
+# 1. Recommended (`v0.4.0+` one-step path; upgrade via `aiflow init upgrade` from `v0.5.0+`):
+#    initialize `${REPO_ROOT}/.ai`, `AGENTS.md`, and `.github/workflows/ai-flow-python-gate.yml`
+#    from an installed `aiflow` wheel via `aiflow init install --with-agents --with-ci`
+#    (use `--dry-run` first to preview).
 #    Manual path (when independent offline policy review is required): run
 #    `aiflow init render-python-policy`, `preview`, and `apply`, then copy this workflow.
 #    Never copy `harness-model`'s `.ai/repository-id`, task history, or `.ai/bootstrap-mode.yaml`.
