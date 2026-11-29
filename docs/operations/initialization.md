@@ -2,11 +2,44 @@
 
 [PR #140](https://github.com/MaginaLW/harness-model/pull/140) 引入 Python 非覆盖初始化；[PR #143](https://github.com/MaginaLW/harness-model/pull/143) 增加 Node profile 和本地 V0/V1。
 
-普通 wheel 提供 `init preview`、`apply`、`inspect`、`migration-plan` 与 `render-python-policy`，支持 `native-python-v1`、`agent-bridge-node@1` 与 `agent-bridge-node@2`。目标均须是已有提交的普通 Git 工作树，首次预览尚无 `.ai`。Python profile 要求 Python 源码及 `[project].name`，根目录不能有 `package.json`；Node profile 要求根 `package.json` 的非空 name 和 check/build/test 脚本，以及显式输入的四份完整 `3.1.0`（`@1`）或 `3.2.0`（`@2`，本地 Node V2）Policy。写入支持 Windows x64（CPython 3.11、本地 NTFS）及 POSIX / Linux（CPython >= 3.11）；[Node 本地 V0/V1](node-verification.md)与[普通安装的本地 Node V2](node-verification.md#revision-2-local-v2)已提供，真实 agent-bridge 采用另行交付。
+普通 wheel 提供 `init install`、`uninstall`、`preview`、`apply`、`inspect`、`migration-plan` 与 `render-python-policy`，支持 `native-python-v1`、`agent-bridge-node@1` 与 `agent-bridge-node@2`。目标均须是已有提交的普通 Git 工作树，首次接入尚无 `.ai`。Python profile 要求 Python 源码及 `[project].name`，根目录不能有 `package.json`；Node profile 要求根 `package.json` 的非空 name 和 check/build/test 脚本，以及显式输入的四份完整 `3.1.0`（`@1`）或 `3.2.0`（`@2`，本地 Node V2）Policy。写入支持 Windows x64（CPython 3.11、本地 NTFS）及 POSIX / Linux（CPython >= 3.11）；[Node 本地 V0/V1](node-verification.md)与[普通安装的本地 Node V2](node-verification.md#revision-2-local-v2)已提供，真实 agent-bridge 采用另行交付。
 
-先按[资源包说明](resource-bundle.md)构建并安装普通 wheel。可编辑安装没有内置资源，不会隐式读取源码仓 `.ai`。运行材料中的绝对路径只保存在本地，预览和审核文件放在目标仓之外。
+先按[资源包说明](resource-bundle.md)构建并安装普通 wheel。可编辑安装没有内置资源，不会隐式读取源码仓 `.ai`（离线或源码环境可通过 `--bundle-root` 显式传入已校验资源包目录）。运行材料中的绝对路径只保存在本地，手工预览和审核文件放在目标仓之外。
 
-## 预览与审核
+## 快速接入与安全取消（推荐）
+
+面向外部 Python 仓库的一键接入与对称卸载封装了上述底层安全原语，省去手工渲染策略、仓外保存预览与手拼 `policy-review.json` 的步骤，同时保持全部防覆盖、防链接与前置诊断约束不变：
+
+```text
+# 先零写入预览自动探测结果与将创建的文件
+python -m aiflow init install --target <TARGET> --with-agents --with-ci --dry-run
+
+# 一键原子接入 .ai/，并可选托管 AGENTS.md 规则区块与外仓 Python CI 工作流
+python -m aiflow init install --target <TARGET> --with-agents --with-ci
+```
+
+- **Python 布局自动探测**：未传 `--policy-candidate-root` 时，按 `显式 --cov-target/--source` → `pyproject.toml` 的 `[tool.coverage.run].source` → `[project].name` 对应 `src/<pkg>`/`lib/<pkg>`/`<pkg>` → `src/` 唯一子包的顺序自动解析并在仓外临时目录渲染便携 Policy；遇到多包或歧义时 fail-closed 列出候选项，提示显式传入 `--cov-target` 与 `--source`。
+- **治理边界**：`init install` 默认以 `--reviewer self-install` 生成与本次预览摘要绑定的 `.ai/policy-review.json`，返回值明确标示 `independent_approval: false`；它只绑定本地初始化输入，不替代目标仓库规则要求的独立人工审批（需要独立线下审核时请继续使用下文 `preview` + `apply`）。
+- **可选托管附属文件**：`--with-agents` 以带正文 SHA-256 的 HTML 注释标记（`<!-- BEGIN AIFLOW:MANAGED-RULES v1 sha256=... -->`）非覆盖创建或追加到 `AGENTS.md`；`--with-ci` 仅支持 `native-python-v1`，以带 SHA-256 托管头的注释非覆盖创建 `.github/workflows/ai-flow-python-gate.yml`。两者的冲突均在写入 `.ai/` 之前前置拒绝，绝不留下半完成现场。
+
+**快速安全取消 / 分档卸载：**
+
+```text
+# 零写入查看将被删除、保留或拦截的原因
+python -m aiflow init uninstall --target <TARGET> --dry-run
+
+# 尚未产生历史且未修改托管文件时，一键恢复至接入前状态
+python -m aiflow init uninstall --target <TARGET>
+
+# 已有任务/变异历史（.ai/tasks 或 .ai/mutations）时二选一显式处置：
+python -m aiflow init uninstall --target <TARGET> --keep-history    # 仅卸载托管配置，完整保留历史与未知文件
+python -m aiflow init uninstall --target <TARGET> --purge-history   # 经全量安全预检后彻底清理历史与托管配置
+```
+
+- **安全边界**：`uninstall` 拒绝触碰无初始化标记的非托管 `.ai/` 仓库（如 `harness-model` 本仓），绝不删除非托管 `AGENTS.md`、非托管同名 CI 文件或 `.ai/` 内未知文件；托管文件被修改或 `init-state.json` 损坏时默认拒绝并列出路径，须显式加 `--force` 方可移除已改托管对象（损坏的 `AGENTS.md` 标记或损坏 CI 托管头在 `--force` 下仍拒绝删除，以防误伤用户文件）。
+- **预检与逆序删除**：任何删除前先完成全量只读预检（拒绝符号链接、重解析点、多硬链接及超 50,000 条目目录），执行时先撤销 `.ai/repository-id`、最后删除 `.ai/init-state.json` 再清理空目录。使用 `--keep-history` 后 `.ai/init-state.json` 已被移除，剩余历史目录不再被二次 `uninstall` 自动删除。
+
+## 底层手动流程：预览与审核
 
 ```text
 python -m aiflow init preview --target <TARGET> --profile native-python-v1

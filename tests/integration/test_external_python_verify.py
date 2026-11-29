@@ -988,3 +988,252 @@ def test_built_wheel_external_python_repo_portable_ci_and_list_pass(
         expected=1,
     )
     assert "closeout must update only task.yaml and events.jsonl" in tampered_result.stderr
+
+
+def test_built_wheel_one_step_install_governed_task_and_staged_uninstall(
+    tmp_path: Path, built_wheel_python: tuple[str, Path]
+) -> None:
+    """Real end-to-end path: wheel init install -> governed AUTO verify/gate -> staged uninstall."""
+    python_exe, _ = built_wheel_python
+    env = _clean_env()
+
+    # Copy A: install -> governed task -> verify & gate PASS -> --keep-history -> second refused
+    repo_a = tmp_path / "external-one-step-keep"
+    _init_external_repo(repo_a, with_ai=False, branch=None)
+
+    install_out = _run(
+        [
+            python_exe,
+            "-m",
+            "aiflow",
+            "init",
+            "install",
+            "--target",
+            ".",
+            "--with-agents",
+            "--with-ci",
+        ],
+        cwd=repo_a,
+        env=env,
+    ).stdout
+    installed = json.loads(install_out)
+    assert installed["phase"] == "installed"
+    assert installed["python_layout"]["detection_source"] == "coverage_config"
+    assert installed["python_layout"]["sources"] == ["src/sample_pkg"]
+    assert installed["review_attestation"]["independent_approval"] is False
+    assert (repo_a / "AGENTS.md").is_file()
+    assert (repo_a / ".github" / "workflows" / "ai-flow-python-gate.yml").is_file()
+
+    # Commit initialized governance assets, then run a real governed AUTO task on a feature branch.
+    _run(["git", "add", ".ai", "AGENTS.md", ".github"], cwd=repo_a, env=env)
+    _run(
+        [
+            "git",
+            "-c",
+            "user.name=External Repo",
+            "-c",
+            "user.email=external@example.invalid",
+            "commit",
+            "-m",
+            "adopt aiflow governance",
+        ],
+        cwd=repo_a,
+        env=env,
+    )
+    _run(["git", "switch", "-c", "feat/one-step-auto"], cwd=repo_a, env=env)
+
+    task_id = _run(
+        [
+            python_exe,
+            "-m",
+            "aiflow",
+            "start",
+            "--objective",
+            "Verify one-step installed external repo workflow",
+            "--allow",
+            "src/sample_pkg/__init__.py",
+            "--allow",
+            "tests/test_sample.py",
+        ],
+        cwd=repo_a,
+        env=env,
+    ).stdout.splitlines()[0]
+
+    facts_file = tmp_path / "one-step-facts.json"
+    facts_file.write_text(json.dumps(_facts_payload(review=False)), encoding="utf-8")
+    _run(
+        [
+            python_exe,
+            "-m",
+            "aiflow",
+            "facts",
+            task_id,
+            "--decision-unit",
+            "DU-001",
+            "--input",
+            str(facts_file),
+            "--actor",
+            "implementer",
+        ],
+        cwd=repo_a,
+        env=env,
+    )
+    _write_spec(repo_a, task_id)
+    _run(
+        [python_exe, "-m", "aiflow", "classify", task_id, "--actor", "implementer"],
+        cwd=repo_a,
+        env=env,
+    )
+    _run(
+        [python_exe, "-m", "aiflow", "freeze", task_id, "--actor", "implementer"],
+        cwd=repo_a,
+        env=env,
+    )
+    _run(
+        [python_exe, "-m", "aiflow", "begin", task_id, "--actor", "implementer"],
+        cwd=repo_a,
+        env=env,
+    )
+
+    # Make a real small code edit + test and pass V0/V1 verify + gate.
+    pkg_file = repo_a / "src" / "sample_pkg" / "__init__.py"
+    pkg_file.write_text(
+        pkg_file.read_text(encoding="utf-8")
+        + '\n\ndef is_zero(value: int) -> bool:\n    """Return True for zero."""\n'
+        + "    return value == 0\n",
+        encoding="utf-8",
+    )
+    test_file = repo_a / "tests" / "test_sample.py"
+    test_file.write_text(
+        test_file.read_text(encoding="utf-8")
+        + "\n\ndef test_is_zero() -> None:\n"
+        + "    from sample_pkg import is_zero\n\n"
+        + "    assert is_zero(0) is True\n"
+        + "    assert is_zero(2) is False\n",
+        encoding="utf-8",
+    )
+    _run(
+        ["git", "add", "src/sample_pkg/__init__.py", "tests/test_sample.py", ".ai/tasks"],
+        cwd=repo_a,
+        env=env,
+    )
+    _run(
+        [
+            "git",
+            "-c",
+            "user.name=External Repo",
+            "-c",
+            "user.email=external@example.invalid",
+            "commit",
+            "-m",
+            "add is_zero helper",
+        ],
+        cwd=repo_a,
+        env=env,
+    )
+    _run(
+        [python_exe, "-m", "aiflow", "sync", task_id, "--actor", "implementer"], cwd=repo_a, env=env
+    )
+    _run(
+        [python_exe, "-m", "aiflow", "verify", task_id, "--actor", "implementer"],
+        cwd=repo_a,
+        env=env,
+    )
+    gate_payload = json.loads(
+        _run(
+            [python_exe, "-m", "aiflow", "gate", task_id, "--format", "json"],
+            cwd=repo_a,
+            env=env,
+        ).stdout
+    )
+    assert gate_payload["passed"] is True
+
+    # Staged uninstall checks on Copy A
+    dry = json.loads(
+        _run(
+            [python_exe, "-m", "aiflow", "init", "uninstall", "--target", ".", "--dry-run"],
+            cwd=repo_a,
+            env=env,
+        ).stdout
+    )
+    assert dry["status"] == "blocked"
+    assert dry["blocked_reasons"][0]["code"] == "history_present"
+
+    _run(
+        [python_exe, "-m", "aiflow", "init", "uninstall", "--target", "."],
+        cwd=repo_a,
+        env=env,
+        expected=1,
+    )
+
+    kept = json.loads(
+        _run(
+            [python_exe, "-m", "aiflow", "init", "uninstall", "--target", ".", "--keep-history"],
+            cwd=repo_a,
+            env=env,
+        ).stdout
+    )
+    assert kept["status"] == "uninstalled_history_preserved"
+    assert (repo_a / ".ai" / "tasks" / task_id / "task.yaml").is_file()
+    assert not (repo_a / ".ai" / "init-state.json").exists()
+    assert not (repo_a / "AGENTS.md").exists()
+    assert not (repo_a / ".github").exists()
+
+    # Second uninstall after --keep-history is rejected as unmanaged.
+    second_err = _run(
+        [python_exe, "-m", "aiflow", "init", "uninstall", "--target", ".", "--purge-history"],
+        cwd=repo_a,
+        env=env,
+        expected=1,
+    )
+    assert "UNMANAGED_INSTALLATION" in second_err.stderr
+
+    # Copy B (independent repo): install -> task history -> --purge-history restores clean tree
+    repo_b = tmp_path / "external-one-step-purge"
+    _init_external_repo(repo_b, with_ai=False, branch=None)
+    pre_install_paths = set(_snapshot_tree(repo_b))
+
+    _run(
+        [
+            python_exe,
+            "-m",
+            "aiflow",
+            "init",
+            "install",
+            "--target",
+            ".",
+            "--with-agents",
+            "--with-ci",
+        ],
+        cwd=repo_b,
+        env=env,
+    )
+    _run(
+        [
+            python_exe,
+            "-m",
+            "aiflow",
+            "start",
+            "--objective",
+            "Create task history before full purge",
+            "--allow",
+            "src/sample_pkg/__init__.py",
+        ],
+        cwd=repo_b,
+        env=env,
+    )
+    assert (repo_b / ".ai" / "tasks").is_dir()
+
+    purged = json.loads(
+        _run(
+            [python_exe, "-m", "aiflow", "init", "uninstall", "--target", ".", "--purge-history"],
+            cwd=repo_b,
+            env=env,
+        ).stdout
+    )
+    assert purged["status"] == "uninstalled"
+    assert purged["purged_history"] is True
+    assert not (repo_b / ".ai").exists()
+    assert not (repo_b / "AGENTS.md").exists()
+    assert not (repo_b / ".github").exists()
+    assert set(_snapshot_tree(repo_b)) == pre_install_paths

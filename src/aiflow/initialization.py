@@ -63,6 +63,9 @@ PENDING = ".ai/.repository-id.pending"
 IDENTITY = ".ai/repository-id"
 DIRECTORIES = (".ai", ".ai/policy", ".ai/schemas", ".ai/templates")
 RUNTIME_DIRECTORIES = frozenset({"tasks", "mutations"})
+MANAGED_AI_FILES = frozenset(
+    {".ai/" + name for name in RESOURCE_KINDS} | {STATE, REVIEW, COMPLETE, PENDING, IDENTITY}
+)
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
 _DEFAULT_WINDOWS_FILESYSTEM = WindowsFilesystem
 
@@ -79,8 +82,16 @@ def _open_filesystem() -> WindowsFilesystem | PosixFilesystem:
     raise _error("UNSUPPORTED")
 
 
-def _error(reason: str) -> AiflowError:
-    return AiflowError("Initialization rejected: " + reason, code="INITIALIZATION_" + reason)
+def _error(
+    reason: str,
+    detail: str | None = None,
+    *,
+    details: Mapping[str, Any] | None = None,
+) -> AiflowError:
+    message = "Initialization rejected: " + reason
+    if detail:
+        message = f"{message}: {detail}"
+    return AiflowError(message, code="INITIALIZATION_" + reason, details=details)
 
 
 def _json(value: object) -> bytes:
@@ -129,7 +140,11 @@ def _plain(path: Path, *, directory: bool | None = None) -> os.stat_result:
         for component in (*reversed(path.absolute().parents), path.absolute()):
             info = component.lstat()
             if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
-                raise _error("PATH_LINK")
+                raise _error(
+                    "PATH_LINK",
+                    f"path '{component.name or '.'}' is a symlink or reparse point",
+                    details={"name": component.name or ".", "reason": "symlink_or_reparse"},
+                )
             if component != path.absolute() and not stat.S_ISDIR(info.st_mode):
                 raise _error("PATH_TYPE")
         if directory is True and not stat.S_ISDIR(info.st_mode):
@@ -139,6 +154,22 @@ def _plain(path: Path, *, directory: bool | None = None) -> os.stat_result:
         return info
     except OSError as error:
         raise _error("PATH_UNAVAILABLE") from error
+
+
+def validate_plain_path(path: Path, *, directory: bool | None = None) -> os.stat_result:
+    """Validate that path and all ancestors are plain directories or single-link regular files."""
+    info = _plain(path, directory=directory)
+    if (
+        directory is None
+        and not stat.S_ISDIR(info.st_mode)
+        and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1)
+    ):
+        raise _error(
+            "PATH_TYPE",
+            f"path '{path.name or '.'}' is not an ordinary single-link file",
+            details={"name": path.name or ".", "reason": "unsafe_file_type"},
+        )
+    return info
 
 
 def _read(path: Path, limit: int) -> bytes:
@@ -161,9 +192,19 @@ def _read(path: Path, limit: int) -> bytes:
     return data
 
 
+def read_bounded_file(path: Path, limit: int) -> bytes:
+    """Read a plain single-link regular file with a strict byte limit and race recheck."""
+    return _read(path, limit)
+
+
 def _profile(profile: object) -> None:
     if not isinstance(profile, str) or profile not in (PROFILE, *NODE_PROFILES):
-        raise _error("PROFILE_UNSUPPORTED")
+        supported = ", ".join((PROFILE, *NODE_PROFILES))
+        raise _error(
+            "PROFILE_UNSUPPORTED",
+            f"unsupported profile {profile!r}; expected one of: {supported}",
+            details={"supported_profiles": [PROFILE, *NODE_PROFILES]},
+        )
 
 
 def _entries(directory: Path, limit: int) -> list[Path]:
@@ -193,19 +234,51 @@ def _project(root: Path, profile: str = PROFILE) -> None:
                     for key in ("check", "build", "test")
                 )
             ):
-                raise _error("TARGET_PROFILE_UNSUPPORTED")
+                raise _error(
+                    "TARGET_PROFILE_UNSUPPORTED",
+                    "Node profile requires root package.json with non-empty name "
+                    "and check/build/test scripts",
+                    details={"profile": profile, "reason": "node_package_json_invalid"},
+                )
         except AiflowError as error:
-            raise _error("TARGET_PROFILE_UNSUPPORTED") from error
+            if error.code == "INITIALIZATION_TARGET_PROFILE_UNSUPPORTED":
+                raise
+            raise _error(
+                "TARGET_PROFILE_UNSUPPORTED",
+                "Node profile requires a readable root package.json",
+                details={"profile": profile, "reason": "node_package_json_missing"},
+            ) from error
         return
     if any(entry.name.casefold() == "package.json" for entry in _entries(root, 10_000)):
-        raise _error("TARGET_PROFILE_UNSUPPORTED")
+        raise _error(
+            "TARGET_PROFILE_UNSUPPORTED",
+            "native-python-v1 rejects repositories with a root package.json; "
+            "use a Node profile if appropriate",
+            details={"profile": profile, "reason": "root_package_json_present"},
+        )
     try:
         project = tomllib.loads(_read(root / "pyproject.toml", MAX_JSON_BYTES).decode("utf-8"))
         name = project.get("project", {}).get("name")
+    except AiflowError as error:
+        if error.code != "INITIALIZATION_PATH_UNAVAILABLE":
+            raise
+        raise _error(
+            "TARGET_PROFILE_UNSUPPORTED",
+            "native-python-v1 requires a root pyproject.toml with [project].name",
+            details={"profile": profile, "reason": "pyproject_missing"},
+        ) from error
     except (ValueError, TypeError, AttributeError, UnicodeError) as error:
-        raise _error("TARGET_PROFILE_UNSUPPORTED") from error
+        raise _error(
+            "TARGET_PROFILE_UNSUPPORTED",
+            "native-python-v1 requires a valid root pyproject.toml with [project].name",
+            details={"profile": profile, "reason": "pyproject_invalid"},
+        ) from error
     if not isinstance(name, str) or not name.strip():
-        raise _error("TARGET_PROFILE_UNSUPPORTED")
+        raise _error(
+            "TARGET_PROFILE_UNSUPPORTED",
+            "native-python-v1 requires a non-empty [project].name in pyproject.toml",
+            details={"profile": profile, "reason": "project_name_missing"},
+        )
 
 
 def _source_fact(path: Path, *, directory: bool = False) -> dict[str, Any]:
@@ -228,7 +301,15 @@ def _bundle_directory(bundle_root: Path | None) -> Path:
 def _validate_python_policy(root: Path, policy_directory: Path) -> PolicyBundle:
     policy = load_policy_bundle(root, policy_directory=policy_directory)
     if policy.policy_version.split(".", 1)[0] not in {"1", "2"}:
-        raise _error("TARGET_PROFILE_UNSUPPORTED")
+        raise _error(
+            "TARGET_PROFILE_UNSUPPORTED",
+            f"native-python-v1 requires Policy major version 1 or 2, got '{policy.policy_version}'",
+            details={
+                "profile": PROFILE,
+                "policy_version": policy.policy_version,
+                "reason": "policy_version_incompatible",
+            },
+        )
     context = VerificationContext(root, "TASK-0001", "0" * 40, "0" * 40, "python", "init")
     # Pure structural validation; never probes tools/import hooks.
     for level in ("V0", "V1", "V2"):
@@ -240,8 +321,20 @@ def _materials(
     root: Path, bundle_root: Path | None, policy_directory: Path | None, profile: str = PROFILE
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, bytes], list[dict[str, Any]]]:
     if profile in NODE_PROFILES and policy_directory is None:
-        raise _error("NODE_POLICY_REQUIRED")
+        raise _error(
+            "NODE_POLICY_REQUIRED",
+            "Node profiles require explicit --policy-candidate-root with all 4 "
+            "matching Policy files",
+            details={"profile": profile, "reason": "node_policy_required"},
+        )
     bundle = _bundle_directory(bundle_root)
+    if bundle_root is None and not os.path.lexists(bundle):
+        raise _error(
+            "PATH_UNAVAILABLE",
+            "bundled resources are missing (editable installs omit _bundled_resources); "
+            "install a built wheel or pass --bundle-root",
+            details={"reason": "bundled_resources_missing"},
+        )
     selected = bundle / "policy" if policy_directory is None else policy_directory.absolute()
     sources = [bundle, selected]
     source_files = [bundle / "manifest.json", *(bundle / name for name in RESOURCE_KINDS)]
@@ -274,7 +367,17 @@ def _materials(
                     NODE_V2_POLICY_VERSION if profile == NODE_V2_PROFILE else NODE_POLICY_VERSION
                 )
                 if not is_node_policy(policy) or policy.policy_version != expected_version:
-                    raise _error("TARGET_PROFILE_UNSUPPORTED")
+                    raise _error(
+                        "TARGET_PROFILE_UNSUPPORTED",
+                        f"profile '{profile}' requires Node Policy version '{expected_version}', "
+                        f"got '{policy.policy_version}'",
+                        details={
+                            "profile": profile,
+                            "expected_policy_version": expected_version,
+                            "policy_version": policy.policy_version,
+                            "reason": "policy_version_incompatible",
+                        },
+                    )
             else:
                 policy = _validate_python_policy(root, selected)
         for name in POLICY_FILES:
@@ -282,7 +385,11 @@ def _materials(
             if current != resources["policy/" + name]:
                 raise _error("SOURCE_CHANGED")
     except (ValueError, OSError, UnicodeError, yaml.YAMLError, RecursionError) as error:
-        raise _error("BUNDLE_OR_POLICY_INVALID") from error
+        raise _error(
+            "BUNDLE_OR_POLICY_INVALID",
+            "resource bundle or candidate Policy files failed schema/integrity validation",
+            details={"reason": "bundle_or_policy_invalid"},
+        ) from error
     if source_facts() != before:
         raise _error("SOURCE_CHANGED")
     bundle_projection = {
@@ -335,7 +442,12 @@ def _objects(resources: Mapping[str, bytes], repository_id: str) -> list[dict[st
 
 def _no_ai(root: Path) -> None:
     if any(entry.name.casefold() == ".ai" for entry in _entries(root, 10_000)):
-        raise _error("EXISTING_AI")
+        raise _error(
+            "EXISTING_AI",
+            "target repository already has .ai/; run 'aiflow init inspect --target <target>' "
+            "or 'aiflow init uninstall' first",
+            details={"path": ".ai", "reason": "existing_ai"},
+        )
 
 
 def preview_initialization(
@@ -349,7 +461,11 @@ def preview_initialization(
     _profile(profile)
     observed = git.observe_initialization_target(Path(target))
     if profile == PROFILE and observed["python_source_count"] < 1:
-        raise _error("TARGET_PROFILE_UNSUPPORTED")
+        raise _error(
+            "TARGET_PROFILE_UNSUPPORTED",
+            "native-python-v1 requires at least one .py source file in the target repository",
+            details={"profile": profile, "reason": "no_python_sources"},
+        )
     root = Path(observed["root"])
     _no_ai(root)
     _project(root, profile)
@@ -518,7 +634,12 @@ def _same_target(
     if profile == PROFILE and current["python_source_count"] < 1:
         raise _error("TARGET_PROFILE_UNSUPPORTED")
     if _json(current) != _json(original):
-        raise _error("PREVIEW_STALE")
+        raise _error(
+            "PREVIEW_STALE",
+            "target repository Git state, worktree files, or resource sources changed "
+            "since preview; regenerate preview",
+            details={"reason": "preview_stale"},
+        )
 
 
 def apply_initialization(
@@ -985,6 +1106,13 @@ def render_python_policy(
     _plain(output_abs.parent, directory=True)
 
     bundle = _bundle_directory(bundle_root)
+    if bundle_root is None and not os.path.lexists(bundle):
+        raise _error(
+            "PATH_UNAVAILABLE",
+            "bundled resources are missing (editable installs omit _bundled_resources); "
+            "install a built wheel or pass --bundle-root",
+            details={"reason": "bundled_resources_missing"},
+        )
     _plain(bundle, directory=True)
     _plain(bundle / "manifest.json", directory=False)
     for relative in RESOURCE_KINDS:
@@ -992,7 +1120,11 @@ def render_python_policy(
     try:
         _, resources = read_bundle(bundle)
     except (ValueError, OSError, UnicodeError, yaml.YAMLError, RecursionError) as error:
-        raise _error("BUNDLE_OR_POLICY_INVALID") from error
+        raise _error(
+            "BUNDLE_OR_POLICY_INVALID",
+            "resource bundle failed integrity or compatibility validation",
+            details={"reason": "bundle_invalid"},
+        ) from error
 
     rendered_verification = _render_verification_policy(
         resources["policy/verification-levels.yaml"],
