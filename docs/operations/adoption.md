@@ -102,10 +102,10 @@ Codex 的[官方 AGENTS.md 文档](https://learn.chatgpt.com/docs/agent-configur
   外仓必须映射自己的质量检查与治理模式，不能通过复制 `tools/ci/resolve_task.py` 或 `.ai/bootstrap-mode.yaml` 跳过原有 Gate；合入后的 `MERGED` 收尾 PR 可直接通过已安装包的 `python -m aiflow.closeout_check` 校验，外仓 Python CI 接入示例见[外仓 Python CI 参考工作流](../../examples/adoption/external-python-ci.yml)。
 
 `facts` 提供显式风险事实的本地录入入口，[PR #138](https://github.com/MaginaLW/harness-model/pull/138)已交付版本化资源分发。
-[PR #140](https://github.com/MaginaLW/harness-model/pull/140)已交付 `init preview/apply/inspect/migration-plan`，[PR #227](https://github.com/MaginaLW/harness-model/pull/227)已补充 `init render-python-policy`，当前进一步提供一键接入 `aiflow init install`（自动探测 Python 包与源码目录，支持 `--dry-run` 及可选 `--with-agents` / `--with-ci` 托管区块与工作流）与安全分档卸载 `aiflow init uninstall`（默认保守保护历史与修改，支持 `--dry-run`、`--keep-history`、`--purge-history`、`--force`）：
+[PR #140](https://github.com/MaginaLW/harness-model/pull/140)已交付 `init preview/apply/inspect/migration-plan`，[PR #227](https://github.com/MaginaLW/harness-model/pull/227)已补充 `init render-python-policy`，当前进一步提供一键接入 `aiflow init install`（自动探测 Python 包与源码目录，支持 `--dry-run` 及可选 `--with-agents` / `--with-ci` 托管区块与工作流）、非破坏性托管升级 `aiflow init upgrade`（严格保留 `.ai/repository-id`、任务/变异历史与未知文件，默认拦截本地修改与损坏标记，支持 `--dry-run` 与 `--force`）与安全分档卸载 `aiflow init uninstall`（默认保守保护历史与修改，支持 `--dry-run`、`--keep-history`、`--purge-history`、`--force`）：
 `native-python-v1` 面向已有提交、Python 源码及 `[project].name`、尚无 `.ai` 的普通 Git 工作树；
 apply 支持 Windows x64（CPython 3.11、本地 NTFS）与 POSIX / Linux（CPython >= 3.11）。它生成目标自己的 UUID，不覆盖旧配置；
-快速接入、分档卸载与精确恢复边界见[初始化用法](initialization.md)。初始化不准备验证工具或依赖。
+快速接入、安全升级、分档卸载与精确恢复边界见[初始化用法](initialization.md)。初始化不准备验证工具或依赖。
 已交付 Node 非覆盖初始化、[本地 V0/V1](node-verification.md)及[普通安装的本地 V2](node-verification.md#revision-2-local-v2)。目标 Node CI、combined Gate 与真实 agent-bridge 接入待验收。当前状态见[维护收尾与待办](maintenance-status.md#版本与用途)。
 
 CLI 的定位与兼容边界见[仓库根定位规格](../superpowers/specs/repository-root.md)：

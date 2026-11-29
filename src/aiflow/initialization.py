@@ -412,6 +412,20 @@ def _materials(
     return bundle_projection, policy_projection, resources, before
 
 
+def load_initialization_materials(
+    root: Path,
+    *,
+    bundle_root: Path | None = None,
+    policy_directory: Path | None = None,
+    profile: str = PROFILE,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, bytes]]:
+    """Validate target project structure and load verified bundle and Policy bytes."""
+    _profile(profile)
+    _project(root, profile)
+    bundle, policy, resources, _ = _materials(root, bundle_root, policy_directory, profile)
+    return bundle, policy, resources
+
+
 def _objects(resources: Mapping[str, bytes], repository_id: str) -> list[dict[str, Any]]:
     result: list[dict[str, Any]] = [{"path": path, "type": "directory"} for path in DIRECTORIES]
     result.extend(
@@ -573,6 +587,59 @@ def _payloads(
     )
     payloads[PENDING] = payloads[IDENTITY] = (preview["repository_id"] + "\n").encode()
     return payloads
+
+
+def build_initialization_payloads(
+    *,
+    repository_id: str,
+    profile: str,
+    bundle: Mapping[str, Any],
+    policy: Mapping[str, Any],
+    resources: Mapping[str, bytes],
+    reviewer: str,
+) -> tuple[dict[str, Any], dict[str, bytes]]:
+    """Build canonical state, review, complete, and resource bytes for an existing identity."""
+    _profile(profile)
+    identifier = _identifier(repository_id)
+    objects = _objects(resources, identifier)
+    bundle_copy = dict(bundle)
+    policy_copy = dict(policy)
+    proposal_sha256 = _digest(
+        {
+            "schema_version": "1.0",
+            "kind": "aiflow-init-upgrade-proposal",
+            "repository_id": identifier,
+            "profile": profile,
+            "bundle": bundle_copy,
+            "policy": policy_copy,
+            "objects": objects,
+        }
+    )
+    proposal_view: dict[str, Any] = {
+        "repository_id": identifier,
+        "profile": profile,
+        "preview_sha256": proposal_sha256,
+        "bundle": bundle_copy,
+        "policy": policy_copy,
+        "objects": objects,
+    }
+    decision = _review(
+        proposal_view,
+        {
+            "schema_version": "1.0",
+            "kind": "aiflow-policy-review",
+            "preview_sha256": proposal_sha256,
+            "repository_id": identifier,
+            "profile": profile,
+            "policy_version": policy_copy["policy_version"],
+            "policies": [
+                {"path": entry["path"], "sha256": entry["sha256"]} for entry in policy_copy["files"]
+            ],
+            "reviewer": reviewer,
+            "outcome": "APPROVE",
+        },
+    )
+    return proposal_view, _payloads(proposal_view, decision, resources)
 
 
 def _inventory(root: Path, *, allow_history: bool = False) -> dict[str, Path]:
