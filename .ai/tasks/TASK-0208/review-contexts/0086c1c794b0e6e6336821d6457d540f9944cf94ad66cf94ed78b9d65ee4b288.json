@@ -1,0 +1,53 @@
+{
+  "base_commit": "da88e4ad77a0b0d62fdc0da7ffc717403eb953ed",
+  "branch": "codex/release-050-prep",
+  "classification_input_sha256": "0ecc50e40f642cf33da2a366498ae68801eb209014cc0684be91b47ffe71df95",
+  "content": {
+    "allowed_scope": [
+      "pyproject.toml",
+      "uv.lock",
+      "src/aiflow/__init__.py",
+      "src/aiflow/resource_bundle.py",
+      "tests/unit/test_cli.py",
+      "tests/unit/test_resource_bundle.py",
+      "tests/integration/test_resource_bundle_distribution.py",
+      "CHANGELOG.md",
+      "README.md",
+      "docs/operations/maintenance-status.md"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Prepare 0.5.0 milestone version metadata, tests, and release docs",
+        "impact_scope": [
+          "pyproject.toml",
+          "uv.lock",
+          "src/aiflow/__init__.py",
+          "src/aiflow/resource_bundle.py",
+          "tests/unit/test_cli.py",
+          "tests/unit/test_resource_bundle.py",
+          "tests/integration/test_resource_bundle_distribution.py",
+          "CHANGELOG.md",
+          "README.md",
+          "docs/operations/maintenance-status.md"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "goal": "Prepare 0.5.0 milestone version metadata, tests, and release docs",
+    "route": "REVIEW",
+    "verification_level": "V1"
+  },
+  "context_sha256": "0086c1c794b0e6e6336821d6457d540f9944cf94ad66cf94ed78b9d65ee4b288",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "design",
+  "schema_version": "1.0",
+  "spec_sha256": "0c4c98739085dbb18c442710ad41f1e547b1b8ba2fe853fe4c11fc06de6d33fd",
+  "task_id": "TASK-0208"
+}
