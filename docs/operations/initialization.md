@@ -2,7 +2,7 @@
 
 [PR #140](https://github.com/MaginaLW/harness-model/pull/140) 引入 Python 非覆盖初始化；[PR #143](https://github.com/MaginaLW/harness-model/pull/143) 增加 Node profile 和本地 V0/V1。
 
-普通 wheel 提供 `init install`、`uninstall`、`preview`、`apply`、`inspect`、`migration-plan` 与 `render-python-policy`，支持 `native-python-v1`、`agent-bridge-node@1` 与 `agent-bridge-node@2`。目标均须是已有提交的普通 Git 工作树，首次接入尚无 `.ai`。Python profile 要求 Python 源码及 `[project].name`，根目录不能有 `package.json`；Node profile 要求根 `package.json` 的非空 name 和 check/build/test 脚本，以及显式输入的四份完整 `3.1.0`（`@1`）或 `3.2.0`（`@2`，本地 Node V2）Policy。写入支持 Windows x64（CPython 3.11、本地 NTFS）及 POSIX / Linux（CPython >= 3.11）；[Node 本地 V0/V1](node-verification.md)与[普通安装的本地 Node V2](node-verification.md#revision-2-local-v2)已提供，真实 agent-bridge 采用另行交付。
+普通 wheel 提供 `init install`、`upgrade`、`uninstall`、`preview`、`apply`、`inspect`、`migration-plan` 与 `render-python-policy`，支持 `native-python-v1`、`agent-bridge-node@1` 与 `agent-bridge-node@2`。目标均须是已有提交的普通 Git 工作树，首次接入尚无 `.ai`。Python profile 要求 Python 源码及 `[project].name`，根目录不能有 `package.json`；Node profile 要求根 `package.json` 的非空 name 和 check/build/test 脚本，以及显式输入的四份完整 `3.1.0`（`@1`）或 `3.2.0`（`@2`，本地 Node V2）Policy。写入支持 Windows x64（CPython 3.11、本地 NTFS）及 POSIX / Linux（CPython >= 3.11）；[Node 本地 V0/V1](node-verification.md)与[普通安装的本地 Node V2](node-verification.md#revision-2-local-v2)已提供，真实 agent-bridge 采用另行交付。
 
 先按[资源包说明](resource-bundle.md)构建并安装普通 wheel。可编辑安装没有内置资源，不会隐式读取源码仓 `.ai`（离线或源码环境可通过 `--bundle-root` 显式传入已校验资源包目录）。运行材料中的绝对路径只保存在本地，手工预览和审核文件放在目标仓之外。
 
@@ -38,6 +38,24 @@ python -m aiflow init uninstall --target <TARGET> --purge-history   # 经全量�
 
 - **安全边界**：`uninstall` 拒绝触碰无初始化标记的非托管 `.ai/` 仓库（如 `harness-model` 本仓），绝不删除非托管 `AGENTS.md`、非托管同名 CI 文件或 `.ai/` 内未知文件；托管文件被修改或 `init-state.json` 损坏时默认拒绝并列出路径，须显式加 `--force` 方可移除已改托管对象（损坏的 `AGENTS.md` 标记或损坏 CI 托管头在 `--force` 下仍拒绝删除，以防误伤用户文件）。
 - **预检与逆序删除**：任何删除前先完成全量只读预检（拒绝符号链接、重解析点、多硬链接及超 50,000 条目目录），执行时先撤销 `.ai/repository-id`、最后删除 `.ai/init-state.json` 再清理空目录。使用 `--keep-history` 后 `.ai/init-state.json` 已被移除，剩余历史目录不再被二次 `uninstall` 自动删除。
+
+**托管资源安全升级（`aiflow init upgrade`）：**
+
+```text
+# 先零写入查看升级计划、待更新/新增文件、保留项与拦截原因
+python -m aiflow init upgrade --target <TARGET> --dry-run
+
+# 无本地修改时安全升级已托管资源（若无需变更则零写入返回 status: "up_to_date"）
+python -m aiflow init upgrade --target <TARGET>
+
+# 存在本地修改的托管文件且确认以规范目标版本覆盖时显式传入 --force
+python -m aiflow init upgrade --target <TARGET> --force
+```
+
+- **保留不变量**：`init upgrade` 严格拒绝非托管 `.ai/`（如 `harness-model` 本仓）及半完成或元数据损坏的安装；无论是否传入 `--force`，绝不修改 `.ai/repository-id`（UUID 保持原字节），绝不触碰 `.ai/tasks/**`、`.ai/mutations/**`、未知用户文件及非托管 `AGENTS.md`/CI，也不会自动创建原先未安装的 `AGENTS.md` 或 CI 工作流。
+- **保守默认拦截与硬边界**：若已安装的托管 `.ai/` 资源、`init-state.json`/`policy-review.json`/`init-complete.json`、托管 `AGENTS.md` 区块或托管 CI 工作流正文偏离记录 SHA-256，默认模式零写入拦截（`--dry-run` 返回 `status: "blocked"`，非 `--dry-run` 抛出 `INITIALIZATION_UPGRADE_BLOCKED` 并列出 `modified_managed_files`），须显式传 `--force` 方可覆盖已改托管对象（`AGENTS.md` 仍保留标记外的全部用户内容）。损坏的 `AGENTS.md` 标记、损坏的 CI 托管头以及占据新托管目标路径的未知文件在 `--force` 下仍硬拦截，绝不覆盖或删除。
+- **布局与 Profile 提示**：未传 `--profile` 时沿用已安装 `init-state.json` 的 profile（禁止 Python 与 Node 跨生态原地切换；Node profile 须显式传入 `--policy-candidate-root`）。对 `native-python-v1`，未传 `--policy-candidate-root` 时复用 `init install` 相同的布局自动探测在仓外临时目录渲染便携 Policy；若目标仓当初以自定义 `--cov-target`/`--source` 或 `--policy-candidate-root` 初始化，升级时应传入相同参数并先用 `--dry-run` 核对差异。
+- **治理边界与写入顺序**：与 `init install` 对称，默认以 `--reviewer self-upgrade` 生成规范化 `.ai/policy-review.json` 并同步更新 `.ai/init-state.json` 与 `.ai/init-complete.json`（输出明确标示 `self_generated: true`、`independent_approval: false`）；全程采用全量只读预检（拒绝符号链接、重解析点、多硬链接、大小写冲突与超限目录）和非跟随链接原子替换，最后更新 `.ai/init-complete.json` 以保证中途失败可安全恢复。
 
 ## 底层手动流程：预览与审核
 

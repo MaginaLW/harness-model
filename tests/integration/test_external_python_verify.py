@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -1237,3 +1238,375 @@ def test_built_wheel_one_step_install_governed_task_and_staged_uninstall(
     assert not (repo_b / "AGENTS.md").exists()
     assert not (repo_b / ".github").exists()
     assert set(_snapshot_tree(repo_b)) == pre_install_paths
+
+
+def test_built_wheel_init_upgrade_preserves_history_uuid_and_restores_governance(
+    tmp_path: Path, built_wheel_python: tuple[str, Path]
+) -> None:
+    """Real wheel E2E: older managed install + task history -> dry-run -> upgrade -> idempotent."""
+    python_exe, _ = built_wheel_python
+    env = _clean_env()
+
+    repo = tmp_path / "external-upgrade-e2e"
+    _init_external_repo(repo, with_ai=False, branch=None)
+    (repo / "AGENTS.md").write_text("# Owner Repo Instructions\n", encoding="utf-8")
+    _run(["git", "add", "AGENTS.md"], cwd=repo, env=env)
+    _run(
+        [
+            "git",
+            "-c",
+            "user.name=External Repo",
+            "-c",
+            "user.email=external@example.invalid",
+            "commit",
+            "-m",
+            "add owner AGENTS.md",
+        ],
+        cwd=repo,
+        env=env,
+    )
+
+    installed = json.loads(
+        _run(
+            [
+                python_exe,
+                "-m",
+                "aiflow",
+                "init",
+                "install",
+                "--target",
+                ".",
+                "--with-agents",
+                "--with-ci",
+            ],
+            cwd=repo,
+            env=env,
+        ).stdout
+    )
+    original_uuid = installed["repository_id"]
+    _run(["git", "add", ".ai", "AGENTS.md", ".github"], cwd=repo, env=env)
+    _run(
+        [
+            "git",
+            "-c",
+            "user.name=External Repo",
+            "-c",
+            "user.email=external@example.invalid",
+            "commit",
+            "-m",
+            "adopt aiflow governance",
+        ],
+        cwd=repo,
+        env=env,
+    )
+    _run(["git", "switch", "-c", "feat/upgrade-history"], cwd=repo, env=env)
+
+    # Create real task history with passing V1 evidence & Gate before simulating an older install
+    task_id = _run(
+        [
+            python_exe,
+            "-m",
+            "aiflow",
+            "start",
+            "--objective",
+            "Create preserved task history before init upgrade",
+            "--allow",
+            "src/sample_pkg/__init__.py",
+            "--allow",
+            "tests/test_sample.py",
+        ],
+        cwd=repo,
+        env=env,
+    ).stdout.splitlines()[0]
+    facts_file = tmp_path / "upgrade-facts.json"
+    facts_file.write_text(json.dumps(_facts_payload(review=False)), encoding="utf-8")
+    _run(
+        [
+            python_exe,
+            "-m",
+            "aiflow",
+            "facts",
+            task_id,
+            "--decision-unit",
+            "DU-001",
+            "--input",
+            str(facts_file),
+            "--actor",
+            "implementer",
+        ],
+        cwd=repo,
+        env=env,
+    )
+    _write_spec(repo, task_id)
+    _run(
+        [python_exe, "-m", "aiflow", "classify", task_id, "--actor", "implementer"],
+        cwd=repo,
+        env=env,
+    )
+    _run(
+        [python_exe, "-m", "aiflow", "freeze", task_id, "--actor", "implementer"], cwd=repo, env=env
+    )
+    _run(
+        [python_exe, "-m", "aiflow", "begin", task_id, "--actor", "implementer"], cwd=repo, env=env
+    )
+
+    pkg_file = repo / "src" / "sample_pkg" / "__init__.py"
+    pkg_file.write_text(
+        pkg_file.read_text(encoding="utf-8")
+        + '\n\ndef double(value: int) -> int:\n    """Return doubled value."""\n'
+        + "    return value * 2\n",
+        encoding="utf-8",
+    )
+    test_file = repo / "tests" / "test_sample.py"
+    test_file.write_text(
+        test_file.read_text(encoding="utf-8")
+        + "\n\ndef test_double() -> None:\n"
+        + "    from sample_pkg import double\n\n"
+        + "    assert double(3) == 6\n",
+        encoding="utf-8",
+    )
+    _run(
+        ["git", "add", "src/sample_pkg/__init__.py", "tests/test_sample.py", ".ai/tasks"],
+        cwd=repo,
+        env=env,
+    )
+    _run(
+        [
+            "git",
+            "-c",
+            "user.name=External Repo",
+            "-c",
+            "user.email=external@example.invalid",
+            "commit",
+            "-m",
+            "add double helper",
+        ],
+        cwd=repo,
+        env=env,
+    )
+    _run([python_exe, "-m", "aiflow", "sync", task_id, "--actor", "implementer"], cwd=repo, env=env)
+    _run(
+        [python_exe, "-m", "aiflow", "verify", task_id, "--actor", "implementer"], cwd=repo, env=env
+    )
+    gate_before = json.loads(
+        _run(
+            [python_exe, "-m", "aiflow", "gate", task_id, "--format", "json"],
+            cwd=repo,
+            env=env,
+        ).stdout
+    )
+    assert gate_before["passed"] is True
+
+    # Commit task artifacts and merge into main so real MERGED task history exists before upgrade
+    _run(["git", "add", ".ai/tasks"], cwd=repo, env=env)
+    _run(
+        [
+            "git",
+            "-c",
+            "user.name=External Repo",
+            "-c",
+            "user.email=external@example.invalid",
+            "commit",
+            "-m",
+            "record TASK-0001 verification ledger",
+        ],
+        cwd=repo,
+        env=env,
+    )
+    _run(["git", "switch", "main"], cwd=repo, env=env)
+    _run(
+        [
+            "git",
+            "-c",
+            "user.name=External Repo",
+            "-c",
+            "user.email=external@example.invalid",
+            "merge",
+            "--no-ff",
+            "feat/upgrade-history",
+            "-m",
+            "merge feat/upgrade-history",
+        ],
+        cwd=repo,
+        env=env,
+    )
+    merge_sha = _run(["git", "rev-parse", "HEAD"], cwd=repo, env=env).stdout.strip()
+    _run(
+        [
+            python_exe,
+            "-m",
+            "aiflow",
+            "close",
+            task_id,
+            "--result",
+            "merged",
+            "--merge-commit",
+            merge_sha,
+            "--actor",
+            "project-owner",
+        ],
+        cwd=repo,
+        env=env,
+    )
+    _run(["git", "add", ".ai/tasks"], cwd=repo, env=env)
+    _run(
+        [
+            "git",
+            "-c",
+            "user.name=External Repo",
+            "-c",
+            "user.email=external@example.invalid",
+            "commit",
+            "-m",
+            "close TASK-0001",
+        ],
+        cwd=repo,
+        env=env,
+    )
+    pre_upgrade_task_snapshot = _snapshot_tree(repo / ".ai" / "tasks")
+
+    # Simulate an older self-consistent 0.3.3 managed installation (old spec.md, AGENTS block, CI)
+    def canonical(value: object) -> bytes:
+        return json.dumps(
+            value, sort_keys=True, separators=(",", ":"), allow_nan=False, ensure_ascii=False
+        ).encode("utf-8")
+
+    def sha256(data: bytes) -> str:
+        return hashlib.sha256(data).hexdigest()
+
+    (repo / ".ai" / "templates" / "spec.md").write_text("# Old v0.3.3 Spec\n", encoding="utf-8")
+    state = json.loads((repo / ".ai" / "init-state.json").read_text(encoding="utf-8"))
+    review = json.loads((repo / ".ai" / "policy-review.json").read_text(encoding="utf-8"))
+    state["bundle"]["cli_version"] = "0.3.3"
+    resource_hashes: dict[str, str] = {}
+    for row in state["objects"]:
+        rel = row["path"]
+        if rel.startswith((".ai/policy/", ".ai/schemas/", ".ai/templates/")):
+            raw = (repo / rel).read_bytes()
+            digest = sha256(raw)
+            row["size"] = len(raw)
+            row["sha256"] = digest
+            resource_hashes[rel.removeprefix(".ai/")] = digest
+    review_bytes = canonical(review)
+    state["policy_review_sha256"] = sha256(review_bytes)
+    state_bytes = canonical(state)
+    complete_bytes = canonical(
+        {
+            "schema_version": "1.0",
+            "kind": "aiflow-init-complete",
+            "repository_id": original_uuid,
+            "preview_sha256": state["preview_sha256"],
+            "state_sha256": sha256(state_bytes),
+            "policy_review_sha256": sha256(review_bytes),
+            "resources_sha256": sha256(canonical(resource_hashes)),
+        }
+    )
+    (repo / ".ai" / "policy-review.json").write_bytes(review_bytes)
+    (repo / ".ai" / "init-state.json").write_bytes(state_bytes)
+    (repo / ".ai" / "init-complete.json").write_bytes(complete_bytes)
+
+    old_agents_body = "## Old Governance Block\n"
+    old_agents_sha = sha256(old_agents_body.encode("utf-8"))
+    (repo / "AGENTS.md").write_text(
+        "# Owner Repo Instructions\n\n"
+        f"<!-- BEGIN AIFLOW:MANAGED-RULES v1 sha256={old_agents_sha} -->\n"
+        f"{old_agents_body}"
+        "<!-- END AIFLOW:MANAGED-RULES -->\n",
+        encoding="utf-8",
+    )
+    old_ci_body = "name: ai-flow-python-gate\njobs: {}\n"
+    old_ci_sha = sha256(old_ci_body.encode("utf-8"))
+    (repo / ".github" / "workflows" / "ai-flow-python-gate.yml").write_text(
+        "# Managed by aiflow init install "
+        f"(template: external-python-ci-v1, sha256: {old_ci_sha})\n"
+        f"{old_ci_body}",
+        encoding="utf-8",
+    )
+
+    # Before upgrade, ordinary CLI rejects the older cli_version installation
+    before_status = _run(
+        [python_exe, "-m", "aiflow", "status", task_id],
+        cwd=repo,
+        env=env,
+        expected=1,
+    )
+    assert "INSTALLATION_VERSION_UNSUPPORTED" in before_status.stderr
+
+    # 1. --dry-run returns complete deterministic plan with strictly zero writes
+    before_dry = _snapshot_tree(repo)
+    dry_plan = json.loads(
+        _run(
+            [python_exe, "-m", "aiflow", "init", "upgrade", "--target", ".", "--dry-run"],
+            cwd=repo,
+            env=env,
+        ).stdout
+    )
+    assert dry_plan["status"] == "ready"
+    assert dry_plan["dry_run"] is True
+    assert dry_plan["repository_id"] == original_uuid
+    assert dry_plan["self_generated"] is True
+    assert dry_plan["independent_approval"] is False
+    assert ".ai/templates/spec.md" in dry_plan["updated_files"]
+    assert "AGENTS.md" in dry_plan["updated_files"]
+    assert ".github/workflows/ai-flow-python-gate.yml" in dry_plan["updated_files"]
+    assert ".ai/repository-id" in dry_plan["preserved"]
+    assert ".ai/tasks" in dry_plan["preserved"]
+    assert _snapshot_tree(repo) == before_dry
+
+    # 2. Actual upgrade updates managed files while preserving UUID, owner AGENTS content, & tasks
+    upgraded = json.loads(
+        _run(
+            [python_exe, "-m", "aiflow", "init", "upgrade", "--target", "."],
+            cwd=repo,
+            env=env,
+        ).stdout
+    )
+    assert upgraded["status"] == "upgraded"
+    assert upgraded["repository_id"] == original_uuid
+    assert (repo / ".ai" / "repository-id").read_text(encoding="utf-8") == original_uuid + "\n"
+    assert _snapshot_tree(repo / ".ai" / "tasks") == pre_upgrade_task_snapshot
+    assert (
+        (repo / "AGENTS.md").read_text(encoding="utf-8").startswith("# Owner Repo Instructions\n")
+    )
+
+    # 3. Upgraded repo passes inspect, status (MERGED), validate, and list --all on existing task
+    inspected = json.loads(
+        _run(
+            [python_exe, "-m", "aiflow", "init", "inspect", "--target", "."],
+            cwd=repo,
+            env=env,
+        ).stdout
+    )
+    assert inspected["status"] == "complete"
+    assert inspected["repository_id"] == original_uuid
+    status_after = json.loads(
+        _run(
+            [python_exe, "-m", "aiflow", "status", task_id, "--format", "json"],
+            cwd=repo,
+            env=env,
+        ).stdout
+    )
+    assert status_after["current_state"] == "MERGED"
+    _run([python_exe, "-m", "aiflow", "validate", task_id], cwd=repo, env=env)
+    listed = json.loads(
+        _run(
+            [python_exe, "-m", "aiflow", "list", "--all", "--format", "json"],
+            cwd=repo,
+            env=env,
+        ).stdout
+    )
+    assert [entry["task_id"] for entry in listed["tasks"]] == [task_id]
+
+    # 4. Second upgrade is strictly idempotent up_to_date with zero writes
+    after_upgrade = _snapshot_tree(repo)
+    second = json.loads(
+        _run(
+            [python_exe, "-m", "aiflow", "init", "upgrade", "--target", "."],
+            cwd=repo,
+            env=env,
+        ).stdout
+    )
+    assert second["status"] == "up_to_date"
+    assert second["updated_files"] == []
+    assert second["added_files"] == []
+    assert _snapshot_tree(repo) == after_upgrade

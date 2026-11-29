@@ -265,6 +265,16 @@ def build_parser() -> ArgumentParser:
     history_mode.add_argument("--keep-history", action="store_true")
     history_mode.add_argument("--purge-history", action="store_true")
     uninstall_cmd.add_argument("--force", action="store_true")
+    upgrade_cmd = init_commands.add_parser("upgrade")
+    upgrade_cmd.add_argument("--target", required=True, type=Path)
+    upgrade_cmd.add_argument("--profile")
+    upgrade_cmd.add_argument("--bundle-root", type=Path)
+    upgrade_cmd.add_argument("--policy-candidate-root", type=Path)
+    upgrade_cmd.add_argument("--cov-target")
+    upgrade_cmd.add_argument("--source", action="append")
+    upgrade_cmd.add_argument("--reviewer", default="self-upgrade")
+    upgrade_cmd.add_argument("--dry-run", action="store_true")
+    upgrade_cmd.add_argument("--force", action="store_true")
     return parser
 
 
@@ -302,6 +312,18 @@ def _dispatch_initialization(arguments: Namespace) -> int:
             purge_history=arguments.purge_history,
             force=arguments.force,
             dry_run=arguments.dry_run,
+        )
+    elif name == "upgrade":
+        result = initialization_manage.upgrade_initialization(
+            arguments.target,
+            profile=arguments.profile,
+            bundle_root=arguments.bundle_root,
+            policy_directory=arguments.policy_candidate_root,
+            cov_target=arguments.cov_target,
+            sources=arguments.source,
+            reviewer=arguments.reviewer,
+            dry_run=arguments.dry_run,
+            force=arguments.force,
         )
     else:
         options = {

@@ -1,7 +1,8 @@
-"""Unit tests for one-step init install, layout detection, and staged safe uninstall."""
+"""Unit tests for one-step init install, safe upgrade, layout detection, and staged uninstall."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -14,8 +15,9 @@ import yaml
 
 from aiflow import cli, initialization, initialization_manage
 from aiflow.errors import AiflowError
-from aiflow.resource_bundle import build_bundle
+from aiflow.resource_bundle import CLI_VERSION, build_bundle
 from tests.unit.initialization_helpers import PortableFilesystem, fixture_git, snapshot_tree
+from tests.unit.test_node_v2_contract import node_documents
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -1022,3 +1024,788 @@ def test_external_python_ci_example_matches_managed_template_body() -> None:
     assert isinstance(parsed, dict)
     assert parsed["name"] == "ai-flow-python-gate"
     assert "ai-flow-gate" in parsed["jobs"]
+
+
+# --- upgrade_initialization ---
+
+
+def _canonical_bytes(value: object) -> bytes:
+    return json.dumps(
+        value, sort_keys=True, separators=(",", ":"), allow_nan=False, ensure_ascii=False
+    ).encode("utf-8")
+
+
+def _sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _rewrite_consistent_installed_state(
+    target: Path,
+    *,
+    cli_version: str | None = None,
+    bundle_version: str | None = None,
+    drop_resource: str | None = None,
+) -> None:
+    """Rewrite .ai/ metadata consistently to simulate an installation from an older CLI/bundle."""
+    state_path = target / ".ai" / "init-state.json"
+    review_path = target / ".ai" / "policy-review.json"
+    complete_path = target / ".ai" / "init-complete.json"
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    review = json.loads(review_path.read_text(encoding="utf-8"))
+
+    if cli_version is not None:
+        state["bundle"]["cli_version"] = cli_version
+    if bundle_version is not None:
+        state["bundle"]["bundle_version"] = bundle_version
+
+    new_objects: list[dict[str, Any]] = []
+    resource_hashes: dict[str, str] = {}
+    for row in state["objects"]:
+        rel = row["path"]
+        if drop_resource is not None and rel == drop_resource:
+            continue
+        if rel.startswith((".ai/policy/", ".ai/schemas/", ".ai/templates/")):
+            data = (target / rel).read_bytes()
+            sha = _sha256_hex(data)
+            row = {**row, "size": len(data), "sha256": sha}
+            resource_hashes[rel.removeprefix(".ai/")] = sha
+        new_objects.append(row)
+    state["objects"] = new_objects
+    state["policy"]["files"] = [
+        {
+            "path": row["path"].removeprefix(".ai/"),
+            "size": row["size"],
+            "sha256": row["sha256"],
+        }
+        for row in new_objects
+        if row["path"].startswith(".ai/policy/")
+    ]
+    review["policies"] = [
+        {"path": item["path"], "sha256": item["sha256"]} for item in state["policy"]["files"]
+    ]
+    review_bytes = _canonical_bytes(review)
+    state["policy_review_sha256"] = _sha256_hex(review_bytes)
+    state_bytes = _canonical_bytes(state)
+    complete_bytes = _canonical_bytes(
+        {
+            "schema_version": "1.0",
+            "kind": "aiflow-init-complete",
+            "repository_id": state["repository_id"],
+            "preview_sha256": state["preview_sha256"],
+            "state_sha256": _sha256_hex(state_bytes),
+            "policy_review_sha256": _sha256_hex(review_bytes),
+            "resources_sha256": _sha256_hex(_canonical_bytes(resource_hashes)),
+        }
+    )
+    review_path.write_bytes(review_bytes)
+    state_path.write_bytes(state_bytes)
+    complete_path.write_bytes(complete_bytes)
+
+
+def _write_node_policy_dir(directory: Path, revision: int) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    for filename, document in node_documents(revision).items():
+        (directory / filename).write_text(
+            yaml.safe_dump(document, sort_keys=False), encoding="utf-8", newline="\n"
+        )
+    return directory
+
+
+def test_upgrade_rejects_missing_unmanaged_partial_corrupted_and_invalid_options(
+    repo: Path, seed_bundle: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Missing .ai/ -> NOT_INSTALLED with zero writes
+    before = snapshot_tree(repo)
+    with pytest.raises(AiflowError) as not_installed:
+        initialization_manage.upgrade_initialization(repo, bundle_root=seed_bundle)
+    assert not_installed.value.code == "INITIALIZATION_NOT_INSTALLED"
+    assert snapshot_tree(repo) == before
+
+    # Unmanaged .ai/ (including a harness-model-style .ai/ layout without init markers)
+    # is rejected even with --force / --dry-run
+    (repo / ".ai" / "policy").mkdir(parents=True)
+    (repo / ".ai" / "schemas").mkdir(parents=True)
+    (repo / ".ai" / "templates").mkdir(parents=True)
+    (repo / ".ai" / "repository-id").write_text("legacy\n", encoding="utf-8")
+    for kwargs in ({"dry_run": True}, {"force": True}):
+        with pytest.raises(AiflowError) as unmanaged:
+            initialization_manage.upgrade_initialization(repo, bundle_root=seed_bundle, **kwargs)
+        assert unmanaged.value.code == "INITIALIZATION_UNMANAGED_INSTALLATION"
+        # Source checkout ROOT is also rejected fail-closed (either unmanaged .ai/ locally
+        # or INIT_GIT_CONFIG_UNSUPPORTED when CI actions/checkout writes extra git config headers)
+        with pytest.raises(AiflowError) as self_repo:
+            initialization_manage.upgrade_initialization(ROOT, bundle_root=seed_bundle, **kwargs)
+        assert self_repo.value.code in {
+            "INITIALIZATION_UNMANAGED_INSTALLATION",
+            "INIT_GIT_CONFIG_UNSUPPORTED",
+        }
+    shutil.rmtree(repo / ".ai")
+
+    # Option validation errors
+    with pytest.raises(AiflowError) as bad_rev:
+        initialization_manage.upgrade_initialization(
+            repo, bundle_root=seed_bundle, reviewer="bad:rev"
+        )
+    assert bad_rev.value.code == "INITIALIZATION_POLICY_REVIEW_INVALID"
+    with pytest.raises(AiflowError) as bad_prof:
+        initialization_manage.upgrade_initialization(
+            repo, bundle_root=seed_bundle, profile="unknown-v1"
+        )
+    assert bad_prof.value.code == "INITIALIZATION_PROFILE_UNSUPPORTED"
+    with pytest.raises(AiflowError) as opt_conflict:
+        initialization_manage.upgrade_initialization(
+            repo,
+            bundle_root=seed_bundle,
+            policy_directory=seed_bundle / "policy",
+            cov_target="demo_pkg",
+        )
+    assert opt_conflict.value.code == "INITIALIZATION_OPTIONS_CONFLICT"
+
+    # Install cleanly, then test partial & corrupted rejections (never bypassed by --force)
+    initialization_manage.install_initialization(repo, bundle_root=seed_bundle)
+    original_uuid = (repo / ".ai" / "repository-id").read_text(encoding="utf-8").strip()
+
+    # Cross-ecosystem profile switch rejected
+    with pytest.raises(AiflowError) as mismatch:
+        initialization_manage.upgrade_initialization(
+            repo,
+            bundle_root=seed_bundle,
+            profile="agent-bridge-node@1",
+            policy_directory=seed_bundle / "policy",
+        )
+    assert mismatch.value.code == "INITIALIZATION_PROFILE_MISMATCH"
+
+    # Pending marker present -> INSTALLATION_INCOMPLETE even with --force
+    pending_path = repo / ".ai" / ".repository-id.pending"
+    pending_path.write_text(original_uuid + "\n", encoding="utf-8")
+    with pytest.raises(AiflowError) as pending_err:
+        initialization_manage.upgrade_initialization(repo, bundle_root=seed_bundle, force=True)
+    assert pending_err.value.code == "INITIALIZATION_INSTALLATION_INCOMPLETE"
+    pending_path.unlink()
+
+    # Missing init-complete.json -> INSTALLATION_INCOMPLETE
+    complete_path = repo / ".ai" / "init-complete.json"
+    saved_complete = complete_path.read_bytes()
+    complete_path.unlink()
+    with pytest.raises(AiflowError) as missing_complete:
+        initialization_manage.upgrade_initialization(repo, bundle_root=seed_bundle, force=True)
+    assert missing_complete.value.code == "INITIALIZATION_INSTALLATION_INCOMPLETE"
+    complete_path.write_bytes(saved_complete)
+
+    # Missing recorded resource file -> INSTALLATION_INCOMPLETE
+    spec_path = repo / ".ai" / "templates" / "spec.md"
+    saved_spec = spec_path.read_bytes()
+    spec_path.unlink()
+    with pytest.raises(AiflowError) as missing_res:
+        initialization_manage.upgrade_initialization(repo, bundle_root=seed_bundle, force=True)
+    assert missing_res.value.code == "INITIALIZATION_INSTALLATION_INCOMPLETE"
+    spec_path.write_bytes(saved_spec)
+
+    # Identity mismatch -> IDENTITY_INVALID
+    id_path = repo / ".ai" / "repository-id"
+    saved_id = id_path.read_bytes()
+    id_path.write_text("00000000-0000-4000-8000-000000000000\n", encoding="utf-8")
+    with pytest.raises(AiflowError) as id_err:
+        initialization_manage.upgrade_initialization(repo, bundle_root=seed_bundle, force=True)
+    assert id_err.value.code == "INITIALIZATION_IDENTITY_INVALID"
+    id_path.write_bytes(saved_id)
+
+    # Corrupt init-complete.json JSON & schema variants -> INSTALLATION_STATE_INVALID
+    complete_path.write_text("{corrupt", encoding="utf-8")
+    with pytest.raises(AiflowError) as bad_comp_json:
+        initialization_manage.upgrade_initialization(repo, bundle_root=seed_bundle, force=True)
+    assert bad_comp_json.value.code == "INITIALIZATION_INSTALLATION_STATE_INVALID"
+    complete_obj = json.loads(saved_complete.decode("utf-8"))
+    complete_path.write_bytes(
+        _canonical_bytes({**complete_obj, "repository_id": "00000000-0000-4000-8000-000000000000"})
+    )
+    with pytest.raises(AiflowError) as bad_comp_id:
+        initialization_manage.upgrade_initialization(repo, bundle_root=seed_bundle, force=True)
+    assert bad_comp_id.value.code == "INITIALIZATION_INSTALLATION_STATE_INVALID"
+    complete_path.write_bytes(saved_complete)
+
+    # Corrupt init-state.json variants -> INSTALLATION_STATE_INVALID
+    state_path = repo / ".ai" / "init-state.json"
+    saved_state = state_path.read_bytes()
+    orig_state = json.loads(saved_state.decode("utf-8"))
+    state_path.write_text("{corrupt", encoding="utf-8")
+    with pytest.raises(AiflowError) as bad_state_json:
+        initialization_manage.upgrade_initialization(repo, bundle_root=seed_bundle, force=True)
+    assert bad_state_json.value.code == "INITIALIZATION_INSTALLATION_STATE_INVALID"
+
+    for mutated in (
+        {**orig_state, "kind": "wrong"},
+        {**orig_state, "repository_id": "not-a-uuid"},
+        {**orig_state, "repository_id": "00000000-0000-1000-8000-000000000000"},
+        {**orig_state, "bundle": {"cli_version": ""}},
+        {**orig_state, "policy": {"policy_version": ""}},
+        {**orig_state, "objects": ["bad"]},
+        {**orig_state, "objects": [{"path": "pyproject.toml", "type": "file"}]},
+        {**orig_state, "objects": [{"path": ".ai", "type": "file"}]},
+        {**orig_state, "objects": [{"path": ".ai/policy/routing.yaml", "type": "file"}]},
+        {**orig_state, "objects": [{"path": ".ai/init-state.json", "type": "directory"}]},
+        {**orig_state, "objects": []},
+        {**orig_state, "policy": {**orig_state["policy"], "files": []}},
+    ):
+        state_path.write_bytes(_canonical_bytes(mutated))
+        with pytest.raises(AiflowError) as state_err:
+            initialization_manage.upgrade_initialization(repo, bundle_root=seed_bundle, force=True)
+        assert state_err.value.code == "INITIALIZATION_INSTALLATION_STATE_INVALID"
+    state_path.write_bytes(saved_state)
+
+    # Temp directory resolving inside target repository is rejected
+    inside_tmp = repo / ".tmp_upgrade"
+    inside_tmp.mkdir()
+    real_tempdir = tempfile.TemporaryDirectory
+
+    def fake_tempdir(*_args: Any, **_kwargs: Any) -> tempfile.TemporaryDirectory[str]:
+        return real_tempdir(dir=inside_tmp)
+
+    monkeypatch.setattr(initialization_manage.tempfile, "TemporaryDirectory", fake_tempdir)
+    with pytest.raises(AiflowError) as tmp_inside:
+        initialization_manage.upgrade_initialization(repo, bundle_root=seed_bundle)
+    assert tmp_inside.value.code == "INITIALIZATION_TEMP_DIR_INSIDE_TARGET"
+
+
+def test_upgrade_idempotent_up_to_date_and_older_version_preserves_uuid_history_unknown_and_crlf(
+    repo: Path, seed_bundle: Path
+) -> None:
+    installed = initialization_manage.install_initialization(
+        repo, bundle_root=seed_bundle, with_agents=True, with_ci=True
+    )
+    original_uuid = installed["repository_id"]
+
+    # Create task history, mutation history, and unknown files/dirs inside .ai/
+    task_file = repo / ".ai" / "tasks" / "TASK-0001" / "task.yaml"
+    task_file.parent.mkdir(parents=True)
+    task_file.write_text("task_id: TASK-0001\n", encoding="utf-8")
+    mut_file = repo / ".ai" / "mutations" / "MUT-0001" / "meta.json"
+    mut_file.parent.mkdir(parents=True)
+    mut_file.write_text('{"id":"MUT-0001"}\n', encoding="utf-8")
+    unknown_file = repo / ".ai" / "custom-note.txt"
+    unknown_file.write_text("keep me\n", encoding="utf-8")
+    unknown_dir = repo / ".ai" / "custom_dir"
+    unknown_dir.mkdir()
+    (unknown_dir / "data.txt").write_text("preserve dir\n", encoding="utf-8")
+
+    # Already current -> up_to_date with zero writes for both dry_run and real run
+    before_current = snapshot_tree(repo)
+    for dry in (True, False):
+        up_to_date = initialization_manage.upgrade_initialization(
+            repo, bundle_root=seed_bundle, dry_run=dry
+        )
+        assert up_to_date["status"] == "up_to_date"
+        assert up_to_date["dry_run"] is dry
+        assert up_to_date["repository_id"] == original_uuid
+        assert up_to_date["updated_files"] == []
+        assert up_to_date["added_files"] == []
+        assert up_to_date["modified_managed_files"] == []
+        assert up_to_date["blocked_reasons"] == []
+        assert up_to_date["self_generated"] is True
+        assert up_to_date["independent_approval"] is False
+        assert ".ai/repository-id" in up_to_date["preserved"]
+        assert ".ai/tasks" in up_to_date["preserved"]
+        assert ".ai/mutations" in up_to_date["preserved"]
+        assert ".ai/custom-note.txt" in up_to_date["preserved"]
+        assert ".ai/custom_dir" in up_to_date["preserved"]
+        assert snapshot_tree(repo) == before_current
+
+    # Simulate an older self-consistent installation (old CLI/bundle, old spec.md,
+    # old managed AGENTS.md block with CRLF + owner header/footer, old managed CI with CRLF)
+    (repo / ".ai" / "templates" / "spec.md").write_text("# Old Spec Template\n", encoding="utf-8")
+    _rewrite_consistent_installed_state(repo, cli_version="0.3.3", bundle_version="0.9.0")
+
+    old_agents_body = "## Old AI Flow Rules\n- Old bullet.\n"
+    old_agents_sha = _sha256_hex(old_agents_body.encode("utf-8"))
+    (repo / "AGENTS.md").write_bytes(
+        (
+            "# Owner Header\r\n\r\n"
+            f"<!-- BEGIN AIFLOW:MANAGED-RULES v1 sha256={old_agents_sha} -->\r\n"
+            "## Old AI Flow Rules\r\n- Old bullet.\r\n"
+            "<!-- END AIFLOW:MANAGED-RULES -->\r\n\r\n"
+            "# Owner Footer\r\n"
+        ).encode("utf-8")
+    )
+    old_ci_body = "name: ai-flow-python-gate\njobs: {}\n"
+    old_ci_sha = _sha256_hex(old_ci_body.encode("utf-8"))
+    (repo / ".github" / "workflows" / "ai-flow-python-gate.yml").write_bytes(
+        (
+            f"# Managed by aiflow init install "
+            f"(template: external-python-ci-v1, sha256: {old_ci_sha})\r\n"
+            "name: ai-flow-python-gate\r\njobs: {}\r\n"
+        ).encode("utf-8")
+    )
+
+    before_upgrade = snapshot_tree(repo)
+    plan = initialization_manage.upgrade_initialization(repo, bundle_root=seed_bundle, dry_run=True)
+    assert snapshot_tree(repo) == before_upgrade
+    assert plan["status"] == "ready"
+    assert plan["dry_run"] is True
+    assert plan["repository_id"] == original_uuid
+    assert plan["previous_bundle"]["cli_version"] == "0.3.3"
+    assert plan["target_bundle"]["cli_version"] == CLI_VERSION
+    assert plan["added_files"] == []
+    assert plan["modified_managed_files"] == []
+    assert set(plan["updated_files"]) == {
+        ".ai/init-complete.json",
+        ".ai/init-state.json",
+        ".ai/policy-review.json",
+        ".ai/templates/spec.md",
+        "AGENTS.md",
+        ".github/workflows/ai-flow-python-gate.yml",
+    }
+
+    upgraded = initialization_manage.upgrade_initialization(repo, bundle_root=seed_bundle)
+    assert upgraded["status"] == "upgraded"
+    assert upgraded["dry_run"] is False
+    assert upgraded["repository_id"] == original_uuid
+    assert upgraded["updated_files"] == plan["updated_files"]
+    assert (repo / ".ai" / "repository-id").read_text(encoding="utf-8") == original_uuid + "\n"
+    assert task_file.read_text(encoding="utf-8") == "task_id: TASK-0001\n"
+    assert mut_file.read_text(encoding="utf-8") == '{"id":"MUT-0001"}\n'
+    assert unknown_file.read_text(encoding="utf-8") == "keep me\n"
+    assert (unknown_dir / "data.txt").read_text(encoding="utf-8") == "preserve dir\n"
+
+    # AGENTS.md preserves CRLF and owner header/footer verbatim while updating managed block
+    upgraded_agents = (repo / "AGENTS.md").read_bytes()
+    assert upgraded_agents.startswith(b"# Owner Header\r\n\r\n<!-- BEGIN AIFLOW:MANAGED-RULES v1 ")
+    assert upgraded_agents.endswith(b"<!-- END AIFLOW:MANAGED-RULES -->\r\n\r\n# Owner Footer\r\n")
+    assert b"## AI Flow Governance\r\n" in upgraded_agents
+    assert (
+        repo / ".github" / "workflows" / "ai-flow-python-gate.yml"
+    ).read_bytes() == initialization_manage.render_managed_ci_workflow()
+
+    # Second run is strictly idempotent up_to_date with zero writes
+    after_first = snapshot_tree(repo)
+    second = initialization_manage.upgrade_initialization(repo, bundle_root=seed_bundle)
+    assert second["status"] == "up_to_date"
+    assert snapshot_tree(repo) == after_first
+
+    # Removing the extra unknown objects leaves an installation that passes inspect_initialization
+    unknown_file.unlink()
+    shutil.rmtree(unknown_dir)
+    inspected = initialization.inspect_initialization(repo)
+    assert inspected["status"] == "complete"
+    assert inspected["repository_id"] == original_uuid
+    initialization.require_initialization_ready(repo)
+
+
+def test_upgrade_only_extras_changed_skips_ai_metadata_churn_and_preserves_unmanaged_extras(
+    repo: Path, seed_bundle: Path
+) -> None:
+    initialization_manage.install_initialization(repo, bundle_root=seed_bundle)
+
+    # Unmanaged AGENTS.md & CI workflow are preserved untouched and do not block upgrade
+    (repo / "AGENTS.md").write_text("# Custom Owner Agents\n", encoding="utf-8")
+    ci_path = repo / ".github" / "workflows" / "ai-flow-python-gate.yml"
+    ci_path.parent.mkdir(parents=True)
+    ci_path.write_text("name: custom-ci\n", encoding="utf-8")
+    before = snapshot_tree(repo)
+    res = initialization_manage.upgrade_initialization(repo, bundle_root=seed_bundle)
+    assert res["status"] == "up_to_date"
+    assert "AGENTS.md" in res["preserved"]
+    assert ".github/workflows/ai-flow-python-gate.yml" in res["preserved"]
+    assert snapshot_tree(repo) == before
+
+    # Replace AGENTS.md with an older valid managed block while .ai/ is already current
+    old_body = "## Legacy Managed Block\n"
+    old_sha = _sha256_hex(old_body.encode("utf-8"))
+    (repo / "AGENTS.md").write_text(
+        f"<!-- BEGIN AIFLOW:MANAGED-RULES v1 sha256={old_sha} -->\n"
+        f"{old_body}"
+        "<!-- END AIFLOW:MANAGED-RULES -->\n",
+        encoding="utf-8",
+    )
+    meta_before = {
+        rel: (repo / rel).read_bytes()
+        for rel in (".ai/init-state.json", ".ai/policy-review.json", ".ai/init-complete.json")
+    }
+    upgraded = initialization_manage.upgrade_initialization(repo, bundle_root=seed_bundle)
+    assert upgraded["status"] == "upgraded"
+    assert upgraded["updated_files"] == ["AGENTS.md"]
+    for rel, expected_bytes in meta_before.items():
+        assert (repo / rel).read_bytes() == expected_bytes
+        assert rel in upgraded["unchanged_files"]
+
+
+def test_upgrade_subset_older_install_adds_new_schema_and_blocks_unknown_target_conflict(
+    repo: Path, seed_bundle: Path
+) -> None:
+    initialization_manage.install_initialization(repo, bundle_root=seed_bundle)
+    target_schema = ".ai/schemas/observation.schema.json"
+    schema_path = repo / target_schema
+    expected_schema_bytes = schema_path.read_bytes()
+
+    # Simulate an older installation that never had observation.schema.json
+    schema_path.unlink()
+    _rewrite_consistent_installed_state(repo, cli_version="0.3.3", drop_resource=target_schema)
+
+    # Unknown user file occupying the new managed target path blocks EVEN under --force
+    schema_path.write_text('{"owner":"custom"}\n', encoding="utf-8")
+    before_conflict = snapshot_tree(repo)
+    dry_conflict = initialization_manage.upgrade_initialization(
+        repo, bundle_root=seed_bundle, dry_run=True, force=True
+    )
+    assert dry_conflict["status"] == "blocked"
+    assert dry_conflict["blocked_reasons"][0]["code"] == "unknown_target_conflict"
+    assert target_schema in dry_conflict["preserved"]
+    assert snapshot_tree(repo) == before_conflict
+
+    with pytest.raises(AiflowError) as hard_conflict:
+        initialization_manage.upgrade_initialization(repo, bundle_root=seed_bundle, force=True)
+    assert hard_conflict.value.code == "INITIALIZATION_UPGRADE_BLOCKED"
+    assert snapshot_tree(repo) == before_conflict
+
+    # Removing the colliding user file allows clean upgrade adding the new schema
+    schema_path.unlink()
+    upgraded = initialization_manage.upgrade_initialization(repo, bundle_root=seed_bundle)
+    assert upgraded["status"] == "upgraded"
+    assert upgraded["added_files"] == [target_schema]
+    assert upgraded["modified_managed_files"] == []
+    assert schema_path.read_bytes() == expected_schema_bytes
+    assert initialization.inspect_initialization(repo)["status"] == "complete"
+
+
+def test_upgrade_blocks_local_modifications_allows_force_and_hard_blocks_corrupted_markers(
+    repo: Path, seed_bundle: Path
+) -> None:
+    installed = initialization_manage.install_initialization(
+        repo, bundle_root=seed_bundle, with_agents=True, with_ci=True
+    )
+    original_uuid = installed["repository_id"]
+
+    # Locally modify a policy file, all 3 metadata files (valid schema, modified bytes/hashes),
+    # managed AGENTS.md block body, and managed CI body
+    policy_path = repo / ".ai" / "policy" / "hard-rules.yaml"
+    policy_path.write_text(policy_path.read_text(encoding="utf-8") + "# local\n", encoding="utf-8")
+    state_path = repo / ".ai" / "init-state.json"
+    state_path.write_text(
+        json.dumps(json.loads(state_path.read_text(encoding="utf-8")), indent=2), encoding="utf-8"
+    )
+    review_path = repo / ".ai" / "policy-review.json"
+    review_obj = json.loads(review_path.read_text(encoding="utf-8"))
+    review_obj["reviewer"] = "local-edit"
+    review_path.write_bytes(_canonical_bytes(review_obj))
+    complete_path = repo / ".ai" / "init-complete.json"
+    complete_path.write_text(
+        json.dumps(json.loads(complete_path.read_text(encoding="utf-8")), indent=2),
+        encoding="utf-8",
+    )
+    agents_path = repo / "AGENTS.md"
+    agents_path.write_text(
+        agents_path.read_text(encoding="utf-8").replace("AI Flow Governance", "Local Edit"),
+        encoding="utf-8",
+    )
+    ci_path = repo / ".github" / "workflows" / "ai-flow-python-gate.yml"
+    ci_path.write_text(ci_path.read_text(encoding="utf-8") + "# tweak\n", encoding="utf-8")
+
+    expected_modified = {
+        ".ai/init-complete.json",
+        ".ai/init-state.json",
+        ".ai/policy-review.json",
+        ".ai/policy/hard-rules.yaml",
+        "AGENTS.md",
+        ".github/workflows/ai-flow-python-gate.yml",
+    }
+    before = snapshot_tree(repo)
+    dry_blocked = initialization_manage.upgrade_initialization(
+        repo, bundle_root=seed_bundle, dry_run=True
+    )
+    assert dry_blocked["status"] == "blocked"
+    assert set(dry_blocked["modified_managed_files"]) == expected_modified
+    assert dry_blocked["blocked_reasons"][0]["code"] == "modified_managed_files"
+    assert snapshot_tree(repo) == before
+
+    with pytest.raises(AiflowError) as blocked:
+        initialization_manage.upgrade_initialization(repo, bundle_root=seed_bundle)
+    assert blocked.value.code == "INITIALIZATION_UPGRADE_BLOCKED"
+    assert set(blocked.value.details["modified_managed_files"]) == expected_modified
+    assert snapshot_tree(repo) == before
+
+    # --force overwrites locally modified managed files cleanly and preserves UUID
+    forced = initialization_manage.upgrade_initialization(repo, bundle_root=seed_bundle, force=True)
+    assert forced["status"] == "upgraded"
+    assert forced["force"] is True
+    assert forced["repository_id"] == original_uuid
+    assert initialization.inspect_initialization(repo)["status"] == "complete"
+    assert agents_path.read_text(encoding="utf-8") == (
+        initialization_manage.render_managed_agents_block()
+    )
+    assert ci_path.read_bytes() == initialization_manage.render_managed_ci_workflow()
+
+    # Corrupted AGENTS markers & corrupted CI header block EVEN with --force (zero writes)
+    agents_path.write_text(
+        "<!-- BEGIN AIFLOW:MANAGED-RULES v1 sha256=bad -->\nbroken\n", encoding="utf-8"
+    )
+    ci_path.write_text("# Managed by aiflow init install (corrupted)\nname: x\n", encoding="utf-8")
+    before_corrupt = snapshot_tree(repo)
+
+    dry_corrupt = initialization_manage.upgrade_initialization(
+        repo, bundle_root=seed_bundle, dry_run=True, force=True
+    )
+    assert dry_corrupt["status"] == "blocked"
+    assert {item["code"] for item in dry_corrupt["blocked_reasons"]} == {
+        "agents_markers_corrupted",
+        "ci_header_corrupted",
+    }
+    assert snapshot_tree(repo) == before_corrupt
+
+    with pytest.raises(AiflowError) as corrupt_err:
+        initialization_manage.upgrade_initialization(repo, bundle_root=seed_bundle, force=True)
+    assert corrupt_err.value.code == "INITIALIZATION_UPGRADE_BLOCKED"
+    assert snapshot_tree(repo) == before_corrupt
+
+
+def test_upgrade_preflight_links_case_conflicts_scan_limits_and_concurrent_races(
+    repo: Path, seed_bundle: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    initialization_manage.install_initialization(repo, bundle_root=seed_bundle, with_agents=True)
+    (repo / ".ai" / "templates" / "spec.md").write_text("# Old\n", encoding="utf-8")
+    _rewrite_consistent_installed_state(repo, cli_version="0.3.3")
+
+    # Hardlink inside .ai/ rejected before any write even with --force
+    outside = repo / "outside.txt"
+    outside.write_text("hardlink\n", encoding="utf-8")
+    linked = repo / ".ai" / "hardlinked.txt"
+    os.link(outside, linked)
+    before = snapshot_tree(repo)
+    with pytest.raises(AiflowError) as hl_err:
+        initialization_manage.upgrade_initialization(repo, bundle_root=seed_bundle, force=True)
+    assert hl_err.value.code == "INITIALIZATION_PATH_TYPE"
+    assert snapshot_tree(repo) == before
+    linked.unlink()
+    outside.unlink()
+
+    # Runtime directory case-variant (.ai/TASKS) triggers INSTALLATION_CASE_CONFLICT
+    tasks_upper = repo / ".ai" / "TASKS"
+    tasks_upper.mkdir()
+    with pytest.raises(AiflowError) as case_err:
+        initialization_manage.upgrade_initialization(repo, bundle_root=seed_bundle)
+    assert case_err.value.code == "INITIALIZATION_INSTALLATION_CASE_CONFLICT"
+    tasks_upper.rmdir()
+
+    # Managed file replaced by directory -> PATH_TYPE
+    spec_path = repo / ".ai" / "templates" / "spec.md"
+    saved_spec = spec_path.read_bytes()
+    spec_path.unlink()
+    spec_path.mkdir()
+    with pytest.raises(AiflowError) as dir_as_file:
+        initialization_manage.upgrade_initialization(repo, bundle_root=seed_bundle, force=True)
+    assert dir_as_file.value.code == "INITIALIZATION_PATH_TYPE"
+    spec_path.rmdir()
+    spec_path.write_bytes(saved_spec)
+
+    # Managed directory replaced by regular file -> PATH_TYPE
+    templates_dir = repo / ".ai" / "templates"
+    shutil.rmtree(templates_dir)
+    templates_dir.write_text("not a dir\n", encoding="utf-8")
+    with pytest.raises(AiflowError) as file_as_dir:
+        initialization_manage.upgrade_initialization(repo, bundle_root=seed_bundle, force=True)
+    assert file_as_dir.value.code == "INITIALIZATION_PATH_TYPE"
+    templates_dir.unlink()
+    templates_dir.mkdir()
+    spec_path.write_bytes(saved_spec)
+
+    # Scan limit guard -> INITIALIZATION_INVENTORY_TOO_LARGE
+    monkeypatch.setattr(initialization_manage, "MAX_PURGE_ENTRIES", 5)
+    with pytest.raises(AiflowError) as limit_err:
+        initialization_manage.upgrade_initialization(repo, bundle_root=seed_bundle, dry_run=True)
+    assert limit_err.value.code == "INITIALIZATION_INVENTORY_TOO_LARGE"
+    monkeypatch.setattr(initialization_manage, "MAX_PURGE_ENTRIES", 50_000)
+
+    # Symlink/reparse point preflight failure leaves zero writes
+    real_validate = initialization_manage.validate_plain_path
+
+    def fake_link_on_routing(path: Path, *, directory: bool | None = None) -> os.stat_result:
+        if path.name == "routing.yaml":
+            raise AiflowError("link", code="INITIALIZATION_PATH_LINK")
+        return real_validate(path, directory=directory)
+
+    monkeypatch.setattr(initialization_manage, "validate_plain_path", fake_link_on_routing)
+    with pytest.raises(AiflowError) as link_err:
+        initialization_manage.upgrade_initialization(repo, bundle_root=seed_bundle, force=True)
+    assert link_err.value.code == "INITIALIZATION_PATH_LINK"
+    monkeypatch.setattr(initialization_manage, "validate_plain_path", real_validate)
+
+    # Race failure in _atomic_replace_file pre-replace validate_plain_path cleans up .aiflow-tmp-*
+    validate_calls = {"spec": 0}
+
+    def fail_on_replace_recheck(path: Path, *, directory: bool | None = None) -> os.stat_result:
+        if path.name == "spec.md":
+            validate_calls["spec"] += 1
+            if validate_calls["spec"] == 2:
+                raise AiflowError("swapped to link", code="INITIALIZATION_PATH_LINK")
+        return real_validate(path, directory=directory)
+
+    monkeypatch.setattr(initialization_manage, "validate_plain_path", fail_on_replace_recheck)
+    with pytest.raises(AiflowError) as replace_race:
+        initialization_manage._atomic_replace_file(spec_path, b"new\n")
+    assert replace_race.value.code == "INITIALIZATION_PATH_LINK"
+    assert not list((repo / ".ai" / "templates").glob(".aiflow-tmp-*"))
+    monkeypatch.setattr(initialization_manage, "validate_plain_path", real_validate)
+
+    # Concurrent edit detected before write-back -> INITIALIZATION_READ_CHANGED
+    real_replace = initialization_manage._atomic_replace_file
+    mutated = {"done": False}
+
+    def mutate_state_during_upgrade(path: Path, data: bytes) -> None:
+        real_replace(path, data)
+        if not mutated["done"] and path.name == "spec.md":
+            mutated["done"] = True
+            (repo / ".ai" / "policy-review.json").write_text(
+                '{"concurrent":true}', encoding="utf-8"
+            )
+
+    monkeypatch.setattr(initialization_manage, "_atomic_replace_file", mutate_state_during_upgrade)
+    with pytest.raises(AiflowError) as conc_err:
+        initialization_manage.upgrade_initialization(repo, bundle_root=seed_bundle)
+    assert conc_err.value.code == "INITIALIZATION_READ_CHANGED"
+    monkeypatch.setattr(initialization_manage, "_atomic_replace_file", real_replace)
+
+
+def test_upgrade_node_profiles_and_cli_dispatch(
+    tmp_path: Path,
+    repo: Path,
+    seed_bundle: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(initialization, "WindowsFilesystem", PortableFilesystem)
+
+    # Build a plain Node repository and install agent-bridge-node@1
+    node_repo = tmp_path / "node-repo"
+    node_repo.mkdir()
+    fixture_git(node_repo, "init", "-b", "main")
+    fixture_git(node_repo, "config", "user.name", "Tester")
+    fixture_git(node_repo, "config", "user.email", "tester@example.invalid")
+    (node_repo / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "demo-node",
+                "version": "1.0.0",
+                "scripts": {"check": "echo ok", "build": "echo ok", "test": "echo ok"},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    fixture_git(node_repo, "add", ".")
+    fixture_git(node_repo, "commit", "-m", "initial node commit")
+
+    node_v1_policy = _write_node_policy_dir(tmp_path / "node-v1-policy", revision=1)
+    node_v2_policy = _write_node_policy_dir(tmp_path / "node-v2-policy", revision=2)
+
+    installed_node = initialization_manage.install_initialization(
+        node_repo,
+        profile="agent-bridge-node@1",
+        bundle_root=seed_bundle,
+        policy_directory=node_v1_policy,
+    )
+    node_uuid = installed_node["repository_id"]
+
+    # Node requires explicit --policy-candidate-root and rejects --cov-target / Python switch
+    with pytest.raises(AiflowError) as no_pol:
+        initialization_manage.upgrade_initialization(node_repo, bundle_root=seed_bundle)
+    assert no_pol.value.code == "INITIALIZATION_NODE_POLICY_REQUIRED"
+
+    with pytest.raises(AiflowError) as node_cov:
+        initialization_manage.upgrade_initialization(
+            node_repo, bundle_root=seed_bundle, cov_target="pkg"
+        )
+    assert node_cov.value.code == "INITIALIZATION_OPTIONS_CONFLICT"
+
+    with pytest.raises(AiflowError) as cross_eco:
+        initialization_manage.upgrade_initialization(
+            node_repo,
+            bundle_root=seed_bundle,
+            profile="native-python-v1",
+            policy_directory=node_v1_policy,
+        )
+    assert cross_eco.value.code == "INITIALIZATION_PROFILE_MISMATCH"
+
+    # Omitting --profile inherits agent-bridge-node@1; managed Python CI on Node is preserved
+    ci_path = node_repo / ".github" / "workflows" / "ai-flow-python-gate.yml"
+    ci_path.parent.mkdir(parents=True)
+    ci_path.write_bytes(initialization_manage.render_managed_ci_workflow())
+    same_node = initialization_manage.upgrade_initialization(
+        node_repo, bundle_root=seed_bundle, policy_directory=node_v1_policy
+    )
+    assert same_node["status"] == "up_to_date"
+    assert same_node["profile"] == "agent-bridge-node@1"
+    assert ".github/workflows/ai-flow-python-gate.yml" in same_node["preserved"]
+
+    # Explicit Node @1 -> @2 profile upgrade preserves UUID and passes inspect
+    upgraded_node = initialization_manage.upgrade_initialization(
+        node_repo,
+        profile="agent-bridge-node@2",
+        bundle_root=seed_bundle,
+        policy_directory=node_v2_policy,
+    )
+    assert upgraded_node["status"] == "upgraded"
+    assert upgraded_node["previous_profile"] == "agent-bridge-node@1"
+    assert upgraded_node["profile"] == "agent-bridge-node@2"
+    assert upgraded_node["policy_version"] == "3.2.0"
+    assert upgraded_node["repository_id"] == node_uuid
+    assert initialization.inspect_initialization(node_repo)["status"] == "complete"
+
+    # CLI dispatch: dry-run, upgrade, up_to_date, and blocked exit code 1
+    initialization_manage.install_initialization(repo, bundle_root=seed_bundle, with_agents=True)
+    (repo / ".ai" / "templates" / "spec.md").write_text("# Older\n", encoding="utf-8")
+    _rewrite_consistent_installed_state(repo, cli_version="0.3.3")
+
+    assert (
+        cli.main(
+            [
+                "init",
+                "upgrade",
+                "--target",
+                str(repo),
+                "--bundle-root",
+                str(seed_bundle),
+                "--dry-run",
+            ]
+        )
+        == 0
+    )
+    cli_plan = json.loads(capsys.readouterr().out)
+    assert cli_plan["kind"] == "aiflow-init-upgrade"
+    assert cli_plan["status"] == "ready"
+    assert cli_plan["dry_run"] is True
+
+    assert (
+        cli.main(["init", "upgrade", "--target", str(repo), "--bundle-root", str(seed_bundle)]) == 0
+    )
+    cli_upgraded = json.loads(capsys.readouterr().out)
+    assert cli_upgraded["status"] == "upgraded"
+
+    assert (
+        cli.main(["init", "upgrade", "--target", str(repo), "--bundle-root", str(seed_bundle)]) == 0
+    )
+    cli_noop = json.loads(capsys.readouterr().out)
+    assert cli_noop["status"] == "up_to_date"
+
+    # Modified file causes CLI non-dry-run to exit 1 with UPGRADE_BLOCKED on stderr
+    (repo / ".ai" / "templates" / "spec.md").write_text("# Local Edit\n", encoding="utf-8")
+    assert (
+        cli.main(["init", "upgrade", "--target", str(repo), "--bundle-root", str(seed_bundle)]) == 1
+    )
+    captured = capsys.readouterr()
+    assert "INITIALIZATION_UPGRADE_BLOCKED" in captured.err or "UPGRADE_BLOCKED" in captured.err
+
+    assert (
+        cli.main(
+            [
+                "init",
+                "upgrade",
+                "--target",
+                str(repo),
+                "--bundle-root",
+                str(seed_bundle),
+                "--force",
+            ]
+        )
+        == 0
+    )
+    cli_forced = json.loads(capsys.readouterr().out)
+    assert cli_forced["status"] == "upgraded"
+    assert cli_forced["force"] is True

@@ -5,6 +5,10 @@ package 已发布到外部 registry。
 
 ## Unreleased
 
+### Added
+
+- 新增已初始化外部仓库的安全非破坏性升级命令 `aiflow init upgrade`（`upgrade_initialization` 与底层公共原语 `load_initialization_materials`、`build_initialization_payloads`），严格拒绝非托管 `.ai/`（含 `harness-model` 本仓）及半完成/损坏安装，全程执行全量只读安全预检（拒绝符号链接、重解析点、多硬链接、大小写冲突与超限目录）与非跟随链接原子替换（最后更新 `.ai/init-complete.json`）；默认拦截本地修改的托管资源/元数据/托管 `AGENTS.md` 区块/托管 CI 文件并支持 `--dry-run`、幂等 `up_to_date` 与 `--force`（损坏标记/损坏 CI 头/新托管路径未知文件占位在 `--force` 下仍硬拦截），同时严格保持 `.ai/repository-id`、`.ai/tasks/**`、`.ai/mutations/**` 及未知用户文件零修改（TASK-0207）。
+
 ## 0.4.0 - 2026-11-29
 
 ### Changed

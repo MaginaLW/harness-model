@@ -1,4 +1,4 @@
-"""One-step repository initialization and staged safe uninstall orchestration.
+"""One-step repository initialization, safe upgrade, and staged uninstall orchestration.
 
 This module composes the reviewed, non-overwriting initialization primitives
 without modifying .ai/init-state.json contracts or relaxing link/overwrite guards.
@@ -34,6 +34,8 @@ from aiflow.initialization import (
     RUNTIME_DIRECTORIES,
     STATE,
     apply_initialization,
+    build_initialization_payloads,
+    load_initialization_materials,
     preview_initialization,
     read_bounded_file,
     read_initialization_json,
@@ -41,10 +43,12 @@ from aiflow.initialization import (
     validate_plain_path,
 )
 from aiflow.initialization_git import resolve_initialization_root
-from aiflow.resource_bundle import RESOURCE_KINDS
+from aiflow.policy import POLICY_FILES
+from aiflow.resource_bundle import MAX_BUNDLE_BYTES, MAX_RESOURCE_BYTES, RESOURCE_KINDS
 from aiflow.verification import validate_coverage_target
 
 DEFAULT_INSTALL_REVIEWER = "self-install"
+DEFAULT_UPGRADE_REVIEWER = "self-upgrade"
 AGENTS_FILENAME = "AGENTS.md"
 AGENTS_BEGIN_PREFIX = "<!-- BEGIN AIFLOW:MANAGED-RULES "
 AGENTS_BEGIN_PATTERN = re.compile(r"^<!-- BEGIN AIFLOW:MANAGED-RULES v1 sha256=([0-9a-f]{64}) -->$")
@@ -650,11 +654,17 @@ def _inspect_agents_file(root: Path) -> dict[str, Any]:
             joined += newline
         remaining_bytes = joined.encode("utf-8")
 
+    new_block_lines = render_managed_agents_block().rstrip("\n").split("\n")
+    upgraded_joined = newline.join([*lines[:begin_idx], *new_block_lines, *lines[end_idx + 1 :]])
+    if had_trailing_newline:
+        upgraded_joined += newline
+
     return {
         "status": status,
         "path": AGENTS_FILENAME,
         "raw": raw,
         "remaining_bytes": remaining_bytes,
+        "upgraded_bytes": upgraded_joined.encode("utf-8"),
     }
 
 
@@ -688,6 +698,8 @@ def _inspect_ci_file(root: Path) -> dict[str, Any]:
     return {
         "status": "unmodified" if actual_sha == expected_sha else "modified",
         "path": CI_WORKFLOW_RELATIVE_PATH,
+        "raw": raw,
+        "normalized_bytes": normalized.encode("utf-8"),
     }
 
 
@@ -717,14 +729,44 @@ def _atomic_replace_file(path: Path, data: bytes) -> None:
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
+        validate_plain_path(path, directory=False)
         os.replace(tmp_path, path)
-    except OSError as error:
+    except Exception as error:
         if os.path.lexists(tmp_path):
             try:
                 os.unlink(tmp_path)
             except OSError:
                 pass
+        if isinstance(error, AiflowError):
+            raise
         raise _error("WRITE_FAILED", f"failed to update '{path.name}'") from error
+
+
+def _stage_python_policy(
+    stack: ExitStack,
+    root: Path,
+    *,
+    bundle_root: Path | None,
+    cov_target: str | None,
+    sources: Sequence[str] | None,
+) -> tuple[dict[str, Any], Path]:
+    python_layout = detect_python_layout(root, cov_target=cov_target, sources=sources)
+    temp_root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="aiflow-init-")))
+    if temp_root.resolve().is_relative_to(root.resolve()):
+        raise _error(
+            "TEMP_DIR_INSIDE_TARGET",
+            "temporary policy staging directory resolved inside the target "
+            "repository; set TMPDIR outside the repository",
+            details={"reason": "temp_dir_inside_target"},
+        )
+    rendered_dir = temp_root / "policy"
+    render_python_policy(
+        rendered_dir,
+        cov_target=python_layout["cov_target"],
+        sources=python_layout["sources"],
+        bundle_root=bundle_root,
+    )
+    return python_layout, rendered_dir
 
 
 def _apply_managed_agents(root: Path, precheck: Mapping[str, Any]) -> dict[str, str]:
@@ -853,25 +895,13 @@ def install_initialization(
     with ExitStack() as stack:
         effective_policy_dir = policy_directory
         if profile == PROFILE and policy_directory is None:
-            python_layout = detect_python_layout(root, cov_target=cov_target, sources=sources)
-            temp_root = Path(
-                stack.enter_context(tempfile.TemporaryDirectory(prefix="aiflow-init-"))
-            )
-            if temp_root.resolve().is_relative_to(root.resolve()):
-                raise _error(
-                    "TEMP_DIR_INSIDE_TARGET",
-                    "temporary policy staging directory resolved inside the target "
-                    "repository; set TMPDIR outside the repository",
-                    details={"reason": "temp_dir_inside_target"},
-                )
-            rendered_dir = temp_root / "policy"
-            render_python_policy(
-                rendered_dir,
-                cov_target=python_layout["cov_target"],
-                sources=python_layout["sources"],
+            python_layout, effective_policy_dir = _stage_python_policy(
+                stack,
+                root,
                 bundle_root=bundle_root,
+                cov_target=cov_target,
+                sources=sources,
             )
-            effective_policy_dir = rendered_dir
 
         preview = preview_initialization(
             root,
@@ -1389,3 +1419,707 @@ def uninstall_initialization(
         "preserved": preserved_sorted,
         "blocked_reasons": [],
     }
+
+
+def _build_expected_ai_names_by_dir() -> dict[str, dict[str, str]]:
+    mapping: dict[str, dict[str, str]] = {directory: {} for directory in DIRECTORIES}
+    for subdir in ("policy", "schemas", "templates", *RUNTIME_DIRECTORIES):
+        mapping[".ai"][subdir.casefold()] = subdir
+    for rel in MANAGED_AI_FILES:
+        parent = Path(rel).parent.as_posix()
+        name = Path(rel).name
+        mapping[parent][name.casefold()] = name
+    return mapping
+
+
+_EXPECTED_AI_NAMES_BY_DIR = _build_expected_ai_names_by_dir()
+
+
+def _scan_ai_for_upgrade(
+    root: Path, ai_dir: Path
+) -> tuple[set[str], dict[str, Path], list[str], list[str]]:
+    """Read-only preflight over .ai/ enforcing plain paths, case integrity, and scan limits."""
+    managed_dirs_found: set[str] = {".ai"}
+    managed_files_on_disk: dict[str, Path] = {}
+    history_directories: list[str] = []
+    unknown_objects: list[str] = []
+
+    scan_queue: list[tuple[str, Path]] = [(".ai", ai_dir)]
+    total_scanned = 0
+    while scan_queue:
+        dir_rel, current_dir = scan_queue.pop()
+        expected_names = _EXPECTED_AI_NAMES_BY_DIR.get(dir_rel, {})
+        seen_casefold: dict[str, str] = {}
+        for entry in sorted(_scandir_names(current_dir, limit=1024), key=lambda p: p.name):
+            total_scanned += 1
+            _check_scan_limit(total_scanned, ".ai/ scan")
+            folded = entry.name.casefold()
+            if folded in seen_casefold:
+                raise _error(
+                    "INSTALLATION_CASE_CONFLICT",
+                    f"case-conflicting entries found inside '{dir_rel}'",
+                    details={
+                        "directory": dir_rel,
+                        "found": sorted([seen_casefold[folded], entry.name]),
+                    },
+                )
+            seen_casefold[folded] = entry.name
+            if folded in expected_names and entry.name != expected_names[folded]:
+                raise _error(
+                    "INSTALLATION_CASE_CONFLICT",
+                    f"case-conflicting entry '{entry.name}' found for '{expected_names[folded]}'",
+                    details={"expected": expected_names[folded], "found": [entry.name]},
+                )
+
+            info = validate_plain_path(entry)
+            rel = entry.relative_to(root).as_posix()
+            if stat.S_ISDIR(info.st_mode):
+                if rel in MANAGED_AI_FILES:
+                    raise _error(
+                        "PATH_TYPE",
+                        f"managed file path '{rel}' is a directory",
+                        details={"path": rel},
+                    )
+                if dir_rel == ".ai" and entry.name in RUNTIME_DIRECTORIES:
+                    history_directories.append(rel)
+                elif rel in DIRECTORIES:
+                    managed_dirs_found.add(rel)
+                    scan_queue.append((rel, entry))
+                else:
+                    unknown_objects.append(rel)
+            else:
+                if rel in DIRECTORIES:
+                    raise _error(
+                        "PATH_TYPE",
+                        f"managed directory path '{rel}' is not a directory",
+                        details={"path": rel},
+                    )
+                if rel in MANAGED_AI_FILES:
+                    managed_files_on_disk[rel] = entry
+                else:
+                    unknown_objects.append(rel)
+
+    return managed_dirs_found, managed_files_on_disk, history_directories, unknown_objects
+
+
+def _read_upgrade_json(path: Path, label: str) -> tuple[bytes, dict[str, Any]]:
+    raw = read_bounded_file(path, MAX_JSON_BYTES)
+    try:
+        parsed = read_initialization_json(path)
+    except AiflowError as error:
+        if error.code in {"INITIALIZATION_PATH_LINK", "INITIALIZATION_PATH_TYPE"}:
+            raise
+        raise _error(
+            "INSTALLATION_STATE_INVALID",
+            f"'{label}' is not valid initialization JSON",
+            details={"path": label, "reason": "invalid_json"},
+        ) from error
+    return raw, parsed
+
+
+def _parse_installed_state_for_upgrade(
+    root: Path,
+) -> tuple[dict[str, Any], dict[str, tuple[int, str]], dict[str, bytes], list[str]]:
+    """Strictly parse installed metadata for upgrade without requiring current CLI_VERSION."""
+    raw_state, state = _read_upgrade_json(root / STATE, STATE)
+    required_state_keys = {
+        "schema_version",
+        "kind",
+        "repository_id",
+        "profile",
+        "preview_sha256",
+        "bundle",
+        "policy",
+        "objects",
+        "policy_review_sha256",
+    }
+    if (
+        set(state) != required_state_keys
+        or state["schema_version"] != "1.0"
+        or state["kind"] != "aiflow-init-state"
+        or state["profile"] not in (PROFILE, *NODE_PROFILES)
+        or not isinstance(state["repository_id"], str)
+        or not isinstance(state["preview_sha256"], str)
+        or _HEX64.fullmatch(state["preview_sha256"]) is None
+        or not isinstance(state["policy_review_sha256"], str)
+        or _HEX64.fullmatch(state["policy_review_sha256"]) is None
+        or not isinstance(state["bundle"], Mapping)
+        or not isinstance(state["policy"], Mapping)
+        or not isinstance(state["objects"], list)
+    ):
+        raise _error(
+            "INSTALLATION_STATE_INVALID",
+            "'.ai/init-state.json' has invalid schema or required fields",
+            details={"path": STATE, "reason": "state_schema_invalid"},
+        )
+
+    try:
+        parsed_uuid = UUID(state["repository_id"])
+    except ValueError as error:
+        raise _error(
+            "INSTALLATION_STATE_INVALID",
+            "'.ai/init-state.json' contains an invalid repository_id",
+            details={"path": STATE, "reason": "invalid_repository_id"},
+        ) from error
+    if parsed_uuid.version != 4 or str(parsed_uuid) != state["repository_id"]:
+        raise _error(
+            "INSTALLATION_STATE_INVALID",
+            "'.ai/init-state.json' repository_id must be a canonical UUIDv4",
+            details={"path": STATE, "reason": "invalid_repository_id"},
+        )
+    repository_id: str = state["repository_id"]
+
+    bundle = state["bundle"]
+    if (
+        set(bundle) != {"cli_version", "bundle_version", "manifest_sha256"}
+        or not isinstance(bundle["cli_version"], str)
+        or not bundle["cli_version"].strip()
+        or not isinstance(bundle["bundle_version"], str)
+        or not bundle["bundle_version"].strip()
+        or not isinstance(bundle["manifest_sha256"], str)
+        or _HEX64.fullmatch(bundle["manifest_sha256"]) is None
+    ):
+        raise _error(
+            "INSTALLATION_STATE_INVALID",
+            "'.ai/init-state.json' bundle metadata is invalid",
+            details={"path": STATE, "reason": "bundle_metadata_invalid"},
+        )
+
+    policy = state["policy"]
+    if (
+        set(policy) != {"policy_version", "semantic_sha256", "files"}
+        or not isinstance(policy["policy_version"], str)
+        or not policy["policy_version"].strip()
+        or not isinstance(policy["semantic_sha256"], str)
+        or _HEX64.fullmatch(policy["semantic_sha256"]) is None
+        or not isinstance(policy["files"], list)
+    ):
+        raise _error(
+            "INSTALLATION_STATE_INVALID",
+            "'.ai/init-state.json' policy metadata is invalid",
+            details={"path": STATE, "reason": "policy_metadata_invalid"},
+        )
+
+    recorded_resources: dict[str, tuple[int, str]] = {}
+    seen_paths: set[str] = set()
+    allowed_paths = MANAGED_AI_FILES | set(DIRECTORIES)
+    for row in state["objects"]:
+        if not isinstance(row, Mapping):
+            raise _error(
+                "INSTALLATION_STATE_INVALID",
+                "'.ai/init-state.json' objects entry must be an object",
+                details={"path": STATE, "reason": "objects_invalid"},
+            )
+        rel = row.get("path")
+        obj_type = row.get("type")
+        if not isinstance(rel, str) or rel not in allowed_paths or rel in seen_paths:
+            raise _error(
+                "INSTALLATION_STATE_INVALID",
+                "'.ai/init-state.json' contains duplicate or non-managed object path",
+                details={"path": STATE, "reason": "objects_invalid"},
+            )
+        seen_paths.add(rel)
+        if rel in DIRECTORIES:
+            if obj_type != "directory":
+                raise _error(
+                    "INSTALLATION_STATE_INVALID",
+                    f"directory entry '{rel}' has invalid type in init-state.json",
+                    details={"path": STATE, "reason": "objects_invalid"},
+                )
+        elif rel.removeprefix(".ai/") in RESOURCE_KINDS:
+            size = row.get("size")
+            sha = row.get("sha256")
+            if (
+                set(row) != {"path", "type", "size", "sha256"}
+                or obj_type != "file"
+                or type(size) is not int
+                or not 0 <= size <= MAX_RESOURCE_BYTES
+                or not isinstance(sha, str)
+                or _HEX64.fullmatch(sha) is None
+            ):
+                raise _error(
+                    "INSTALLATION_STATE_INVALID",
+                    f"resource entry '{rel}' is invalid in init-state.json",
+                    details={"path": STATE, "reason": "objects_invalid"},
+                )
+            recorded_resources[rel] = (size, sha)
+        elif obj_type != "file":
+            raise _error(
+                "INSTALLATION_STATE_INVALID",
+                f"metadata entry '{rel}' has invalid type in init-state.json",
+                details={"path": STATE, "reason": "objects_invalid"},
+            )
+
+    required_non_resource = set(DIRECTORIES) | {STATE, REVIEW, COMPLETE, IDENTITY}
+    required_policy_paths = {".ai/policy/" + name for name in POLICY_FILES}
+    if (
+        not required_non_resource.issubset(seen_paths)
+        or not required_policy_paths.issubset(recorded_resources)
+        or sum(size for size, _ in recorded_resources.values()) > MAX_BUNDLE_BYTES
+    ):
+        raise _error(
+            "INSTALLATION_STATE_INVALID",
+            "'.ai/init-state.json' is missing required managed entries or exceeds bundle limit",
+            details={"path": STATE, "reason": "objects_incomplete"},
+        )
+
+    expected_policy_files = [
+        {
+            "path": "policy/" + name,
+            "size": recorded_resources[".ai/policy/" + name][0],
+            "sha256": recorded_resources[".ai/policy/" + name][1],
+        }
+        for name in sorted(POLICY_FILES)
+    ]
+    if policy["files"] != expected_policy_files:
+        raise _error(
+            "INSTALLATION_STATE_INVALID",
+            "'.ai/init-state.json' policy.files does not match recorded policy objects",
+            details={"path": STATE, "reason": "policy_objects_mismatch"},
+        )
+
+    expected_identity = (repository_id + "\n").encode("utf-8")
+    if read_bounded_file(root / IDENTITY, 64) != expected_identity:
+        raise _error(
+            "IDENTITY_INVALID",
+            "'.ai/repository-id' does not match '.ai/init-state.json' repository_id",
+            details={"path": IDENTITY, "reason": "identity_mismatch"},
+        )
+
+    raw_complete, complete = _read_upgrade_json(root / COMPLETE, COMPLETE)
+    required_complete_keys = {
+        "schema_version",
+        "kind",
+        "repository_id",
+        "preview_sha256",
+        "state_sha256",
+        "policy_review_sha256",
+        "resources_sha256",
+    }
+    if (
+        set(complete) != required_complete_keys
+        or complete["schema_version"] != "1.0"
+        or complete["kind"] != "aiflow-init-complete"
+        or complete["repository_id"] != repository_id
+        or any(
+            not isinstance(complete[key], str) or _HEX64.fullmatch(complete[key]) is None
+            for key in (
+                "preview_sha256",
+                "state_sha256",
+                "policy_review_sha256",
+                "resources_sha256",
+            )
+        )
+    ):
+        raise _error(
+            "INSTALLATION_STATE_INVALID",
+            "'.ai/init-complete.json' has invalid schema or mismatched repository_id",
+            details={"path": COMPLETE, "reason": "complete_schema_invalid"},
+        )
+
+    raw_review = read_bounded_file(root / REVIEW, MAX_JSON_BYTES)
+    recorded_resource_hashes = {
+        rel.removeprefix(".ai/"): sha for rel, (_, sha) in recorded_resources.items()
+    }
+    actual_state_sha = _sha256(raw_state)
+    actual_review_sha = _sha256(raw_review)
+    expected_resources_sha = _sha256(_canonical_json(recorded_resource_hashes))
+
+    modified_meta: list[str] = []
+    if raw_state != _canonical_json(state) or complete["state_sha256"] != actual_state_sha:
+        modified_meta.append(STATE)
+    if (
+        actual_review_sha != state["policy_review_sha256"]
+        or actual_review_sha != complete["policy_review_sha256"]
+    ):
+        modified_meta.append(REVIEW)
+    if (
+        raw_complete != _canonical_json(complete)
+        or complete["resources_sha256"] != expected_resources_sha
+        or complete["preview_sha256"] != state["preview_sha256"]
+    ):
+        modified_meta.append(COMPLETE)
+
+    current_meta_bytes = {STATE: raw_state, REVIEW: raw_review, COMPLETE: raw_complete}
+    return state, recorded_resources, current_meta_bytes, modified_meta
+
+
+def _safe_replace_verified(
+    root: Path, relative: str, expected_before: bytes, new_bytes: bytes, *, max_bytes: int
+) -> None:
+    path = root / relative
+    if not path.resolve().is_relative_to(root.resolve()):
+        raise _error("PATH_TYPE", f"refusing to write path outside repository: '{relative}'")
+    if read_bounded_file(path, max_bytes) != expected_before:
+        raise _error(
+            "READ_CHANGED",
+            f"'{relative}' changed during upgrade; refusing to overwrite concurrent edits",
+            details={"path": relative},
+        )
+    _atomic_replace_file(path, new_bytes)
+
+
+def _safe_create_new(root: Path, relative: str, new_bytes: bytes) -> None:
+    path = root / relative
+    if not path.resolve().is_relative_to(root.resolve()):
+        raise _error("PATH_TYPE", f"refusing to write path outside repository: '{relative}'")
+    _write_new_exclusive(path, new_bytes)
+
+
+def upgrade_initialization(
+    target: Path,
+    *,
+    profile: str | None = None,
+    bundle_root: Path | None = None,
+    policy_directory: Path | None = None,
+    cov_target: str | None = None,
+    sources: Sequence[str] | None = None,
+    reviewer: str = DEFAULT_UPGRADE_REVIEWER,
+    dry_run: bool = False,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Safely upgrade managed AI Flow initialization files while preserving UUID and history."""
+    validated_reviewer = _validate_reviewer(reviewer)
+    if profile is not None and profile not in (PROFILE, *NODE_PROFILES):
+        supported = ", ".join((PROFILE, *NODE_PROFILES))
+        raise _error(
+            "PROFILE_UNSUPPORTED",
+            f"unsupported profile {profile!r}; expected one of: {supported}",
+            details={"supported_profiles": [PROFILE, *NODE_PROFILES]},
+        )
+    has_python_overrides = cov_target is not None or bool(sources)
+    if has_python_overrides and policy_directory is not None:
+        raise _error(
+            "OPTIONS_CONFLICT",
+            "--cov-target and --source cannot be combined with --policy-candidate-root",
+            details={"reason": "conflicting_policy_options"},
+        )
+
+    root = resolve_initialization_root(Path(target))
+    ai_dir = _find_case_entry(root, ".ai")
+    if ai_dir is None:
+        raise _error(
+            "NOT_INSTALLED",
+            "target repository does not have .ai/; run 'aiflow init install' first",
+            details={"path": ".ai", "reason": "not_installed"},
+        )
+    validate_plain_path(ai_dir, directory=True)
+
+    top_entries = _scandir_names(ai_dir, limit=1024)
+    if not any(entry.name.casefold() in _MANAGED_INIT_MARKERS for entry in top_entries):
+        raise _error(
+            "UNMANAGED_INSTALLATION",
+            ".ai/ has no aiflow init metadata markers (init-state.json/init-complete.json); "
+            "refusing to upgrade an unmanaged installation",
+            details={"path": ".ai", "reason": "unmanaged_ai_directory"},
+        )
+
+    managed_dirs_found, managed_files_on_disk, history_directories, unknown_objects = (
+        _scan_ai_for_upgrade(root, ai_dir)
+    )
+    if PENDING in managed_files_on_disk:
+        raise _error(
+            "INSTALLATION_INCOMPLETE",
+            "pending identity marker '.ai/.repository-id.pending' exists; "
+            "resume or uninstall the partial installation before upgrading",
+            details={"path": PENDING, "reason": "pending_identity"},
+        )
+
+    missing_dirs = sorted(set(DIRECTORIES) - managed_dirs_found)
+    missing_core = sorted(
+        path for path in (STATE, REVIEW, COMPLETE, IDENTITY) if path not in managed_files_on_disk
+    )
+    if missing_dirs or missing_core:
+        raise _error(
+            "INSTALLATION_INCOMPLETE",
+            "installation is partial or missing required metadata files/directories: "
+            + ", ".join([*missing_dirs, *missing_core]),
+            details={"missing_paths": [*missing_dirs, *missing_core]},
+        )
+
+    state, recorded_resources, current_meta_bytes, modified_meta = (
+        _parse_installed_state_for_upgrade(root)
+    )
+    missing_recorded = sorted(rel for rel in recorded_resources if rel not in managed_files_on_disk)
+    if missing_recorded:
+        raise _error(
+            "INSTALLATION_INCOMPLETE",
+            "installed managed resource files are missing: " + ", ".join(missing_recorded),
+            details={"missing_paths": missing_recorded},
+        )
+
+    repository_id: str = state["repository_id"]
+    installed_profile: str = state["profile"]
+    target_profile = installed_profile if profile is None else profile
+    if (installed_profile in NODE_PROFILES) != (target_profile in NODE_PROFILES):
+        raise _error(
+            "PROFILE_MISMATCH",
+            f"cannot upgrade in-place across incompatible profiles "
+            f"'{installed_profile}' -> '{target_profile}'",
+            details={
+                "installed_profile": installed_profile,
+                "target_profile": target_profile,
+            },
+        )
+    if has_python_overrides and target_profile != PROFILE:
+        raise _error(
+            "OPTIONS_CONFLICT",
+            "--cov-target and --source cannot be combined with non-Python profiles",
+            details={"profile": target_profile},
+        )
+    if target_profile in NODE_PROFILES and policy_directory is None:
+        raise _error(
+            "NODE_POLICY_REQUIRED",
+            "Node profiles require explicit --policy-candidate-root "
+            "with all 4 matching Policy files",
+            details={"profile": target_profile},
+        )
+
+    installed_disk_bytes: dict[str, bytes] = {}
+    modified_managed_files: list[str] = [*modified_meta]
+    for rel, (_, recorded_sha) in sorted(recorded_resources.items()):
+        disk_bytes = read_bounded_file(managed_files_on_disk[rel], 4 * 1024 * 1024)
+        installed_disk_bytes[rel] = disk_bytes
+        if _sha256(disk_bytes) != recorded_sha:
+            modified_managed_files.append(rel)
+
+    agents_info = _inspect_agents_file(root)
+    ci_info = _inspect_ci_file(root)
+
+    python_layout: dict[str, Any] | None = None
+    with ExitStack() as stack:
+        effective_policy_dir = policy_directory
+        if target_profile == PROFILE and policy_directory is None:
+            python_layout, effective_policy_dir = _stage_python_policy(
+                stack,
+                root,
+                bundle_root=bundle_root,
+                cov_target=cov_target,
+                sources=sources,
+            )
+        target_bundle, target_policy, target_resources = load_initialization_materials(
+            root,
+            bundle_root=bundle_root,
+            policy_directory=effective_policy_dir,
+            profile=target_profile,
+        )
+
+    target_proposal, target_payloads = build_initialization_payloads(
+        repository_id=repository_id,
+        profile=target_profile,
+        bundle=target_bundle,
+        policy=target_policy,
+        resources=target_resources,
+        reviewer=validated_reviewer,
+    )
+
+    added_files: list[str] = []
+    updated_ai_resources: list[str] = []
+    unchanged_files: list[str] = []
+    colliding_unknown_files: list[str] = []
+
+    for rel in sorted(".ai/" + name for name in target_resources):
+        target_bytes = target_payloads[rel]
+        if rel in recorded_resources:
+            if installed_disk_bytes[rel] == target_bytes:
+                unchanged_files.append(rel)
+            else:
+                updated_ai_resources.append(rel)
+        elif rel in managed_files_on_disk:
+            colliding_unknown_files.append(rel)
+        else:
+            added_files.append(rel)
+
+    updated_files: list[str] = [*updated_ai_resources]
+    preserved: list[str] = [IDENTITY, *sorted(history_directories), *sorted(unknown_objects)]
+    preserved.extend(colliding_unknown_files)
+
+    if agents_info["status"] == "unmodified":
+        if agents_info["upgraded_bytes"] == agents_info["raw"]:
+            unchanged_files.append(AGENTS_FILENAME)
+        else:
+            updated_files.append(AGENTS_FILENAME)
+    elif agents_info["status"] == "modified":
+        modified_managed_files.append(AGENTS_FILENAME)
+        updated_files.append(AGENTS_FILENAME)
+    elif agents_info["status"] in {"unmanaged", "corrupted"}:
+        preserved.append(AGENTS_FILENAME)
+
+    target_ci_bytes = render_managed_ci_workflow()
+    if ci_info["status"] == "unmodified":
+        if target_profile != PROFILE:
+            preserved.append(CI_WORKFLOW_RELATIVE_PATH)
+        elif ci_info["normalized_bytes"] == target_ci_bytes:
+            unchanged_files.append(CI_WORKFLOW_RELATIVE_PATH)
+        else:
+            updated_files.append(CI_WORKFLOW_RELATIVE_PATH)
+    elif ci_info["status"] == "modified":
+        if target_profile != PROFILE:
+            preserved.append(CI_WORKFLOW_RELATIVE_PATH)
+        else:
+            modified_managed_files.append(CI_WORKFLOW_RELATIVE_PATH)
+            updated_files.append(CI_WORKFLOW_RELATIVE_PATH)
+    elif ci_info["status"] in {"unmanaged", "corrupted"}:
+        preserved.append(CI_WORKFLOW_RELATIVE_PATH)
+
+    metadata_needs_update = (
+        bool(added_files)
+        or bool(updated_ai_resources)
+        or installed_profile != target_profile
+        or state["bundle"] != target_bundle
+        or state["policy"] != target_policy
+        or state["objects"] != target_proposal["objects"]
+        or bool(modified_meta)
+    )
+    if metadata_needs_update:
+        for meta_rel in (REVIEW, STATE, COMPLETE):
+            if current_meta_bytes[meta_rel] != target_payloads[meta_rel]:
+                updated_files.append(meta_rel)
+            else:
+                unchanged_files.append(meta_rel)
+    else:
+        unchanged_files.extend([COMPLETE, REVIEW, STATE])
+
+    all_modified = sorted(dict.fromkeys(modified_managed_files))
+    updated_sorted = sorted(dict.fromkeys(updated_files))
+    added_sorted = sorted(dict.fromkeys(added_files))
+    unchanged_sorted = sorted(dict.fromkeys(unchanged_files))
+    preserved_sorted = sorted(dict.fromkeys(preserved))
+
+    blocked_reasons: list[dict[str, Any]] = []
+    if agents_info["status"] == "corrupted":
+        blocked_reasons.append(
+            {
+                "code": "agents_markers_corrupted",
+                "message": (
+                    "AGENTS.md has malformed or mismatched AI Flow markers; resolve manually"
+                ),
+                "paths": [AGENTS_FILENAME],
+            }
+        )
+    if ci_info["status"] == "corrupted":
+        blocked_reasons.append(
+            {
+                "code": "ci_header_corrupted",
+                "message": (
+                    f"{CI_WORKFLOW_RELATIVE_PATH} has a corrupted aiflow managed header; "
+                    "resolve manually"
+                ),
+                "paths": [CI_WORKFLOW_RELATIVE_PATH],
+            }
+        )
+    if colliding_unknown_files:
+        blocked_reasons.append(
+            {
+                "code": "unknown_target_conflict",
+                "message": (
+                    "unknown unmanaged files already exist at new managed target paths; "
+                    "move or remove them manually"
+                ),
+                "paths": sorted(colliding_unknown_files),
+            }
+        )
+    if all_modified and not force:
+        blocked_reasons.append(
+            {
+                "code": "modified_managed_files",
+                "message": (
+                    "managed initialization files were modified locally; "
+                    "pass --force to overwrite managed files"
+                ),
+                "paths": all_modified,
+            }
+        )
+
+    review_attestation = {
+        "reviewer": validated_reviewer,
+        "self_generated": True,
+        "independent_approval": False,
+    }
+    base_result: dict[str, Any] = {
+        "schema_version": "1.0",
+        "kind": "aiflow-init-upgrade",
+        "dry_run": dry_run,
+        "force": force,
+        "repository_id": repository_id,
+        "profile": target_profile,
+        "previous_profile": installed_profile,
+        "previous_bundle": dict(state["bundle"]),
+        "target_bundle": target_bundle,
+        "previous_policy_version": state["policy"]["policy_version"],
+        "policy_version": target_policy["policy_version"],
+        "python_layout": python_layout,
+        "updated_files": updated_sorted,
+        "added_files": added_sorted,
+        "unchanged_files": unchanged_sorted,
+        "modified_managed_files": all_modified,
+        "preserved": preserved_sorted,
+        "blocked_reasons": blocked_reasons,
+        "self_generated": True,
+        "independent_approval": False,
+        "review_attestation": review_attestation,
+    }
+
+    if blocked_reasons:
+        if dry_run:
+            return {**base_result, "status": "blocked"}
+        summary = "; ".join(item["message"] for item in blocked_reasons)
+        raise _error(
+            "UPGRADE_BLOCKED",
+            summary,
+            details={
+                "status": "blocked",
+                "blocked_reasons": blocked_reasons,
+                "modified_managed_files": all_modified,
+                "preserved": preserved_sorted,
+            },
+        )
+
+    if not updated_sorted and not added_sorted:
+        return {**base_result, "status": "up_to_date"}
+
+    if dry_run:
+        return {**base_result, "status": "ready"}
+
+    updated_set = set(updated_sorted)
+    for rel in added_sorted:
+        _safe_create_new(root, rel, target_payloads[rel])
+    for rel in sorted(updated_ai_resources):
+        _safe_replace_verified(
+            root, rel, installed_disk_bytes[rel], target_payloads[rel], max_bytes=4 * 1024 * 1024
+        )
+    if metadata_needs_update:
+        for meta_rel in (REVIEW, STATE, COMPLETE):
+            if meta_rel in updated_set:
+                _safe_replace_verified(
+                    root,
+                    meta_rel,
+                    current_meta_bytes[meta_rel],
+                    target_payloads[meta_rel],
+                    max_bytes=MAX_JSON_BYTES,
+                )
+    if AGENTS_FILENAME in updated_set:
+        _safe_replace_verified(
+            root,
+            AGENTS_FILENAME,
+            agents_info["raw"],
+            agents_info["upgraded_bytes"],
+            max_bytes=MAX_JSON_BYTES,
+        )
+    if CI_WORKFLOW_RELATIVE_PATH in updated_set:
+        _safe_replace_verified(
+            root,
+            CI_WORKFLOW_RELATIVE_PATH,
+            ci_info["raw"],
+            target_ci_bytes,
+            max_bytes=MAX_JSON_BYTES,
+        )
+
+    if read_bounded_file(root / IDENTITY, 64) != (repository_id + "\n").encode("utf-8"):
+        raise _error(
+            "IDENTITY_INVALID",
+            "'.ai/repository-id' changed unexpectedly during upgrade",
+            details={"path": IDENTITY},
+        )
+
+    return {**base_result, "status": "upgraded"}
