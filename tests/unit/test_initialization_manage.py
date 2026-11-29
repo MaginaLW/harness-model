@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
 from aiflow import cli, initialization, initialization_manage
 from aiflow.errors import AiflowError
@@ -994,3 +995,30 @@ def test_force_alone_still_blocks_history_and_symlink_or_concurrent_agents_edits
     with pytest.raises(AiflowError) as mkdir_err:
         initialization_manage._apply_managed_ci(repo)
     assert mkdir_err.value.code == "INITIALIZATION_WRITE_FAILED"
+
+
+@pytest.mark.contract
+def test_external_python_ci_example_matches_managed_template_body() -> None:
+    example_path = ROOT / "examples" / "adoption" / "external-python-ci.yml"
+    normalized = example_path.read_bytes().decode("utf-8").replace("\r\n", "\n")
+    lines = normalized.splitlines(keepends=True)
+
+    body_start = 0
+    while body_start < len(lines) and (
+        lines[body_start].startswith("#") or lines[body_start].strip() == ""
+    ):
+        body_start += 1
+    assert body_start > 0
+
+    example_body = "".join(lines[body_start:])
+    assert example_body == initialization_manage.EXTERNAL_PYTHON_CI_BODY
+
+    rendered = initialization_manage.render_managed_ci_workflow().decode("utf-8")
+    header, rendered_body = rendered.split("\n", 1)
+    assert header.startswith("# Managed by aiflow init install (template: external-python-ci-v1,")
+    assert rendered_body == example_body
+
+    parsed = yaml.safe_load(example_body)
+    assert isinstance(parsed, dict)
+    assert parsed["name"] == "ai-flow-python-gate"
+    assert "ai-flow-gate" in parsed["jobs"]
