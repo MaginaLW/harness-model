@@ -1,13 +1,19 @@
 # Changelog
 
-本项目使用语义化版本。`0.1.0`、`0.2.0`、`0.3.0`、`0.3.1`、`0.3.2`、`0.3.3` 与 `0.4.0` 均固定本地可安装、可审计的源码基线；不代表
+本项目使用语义化版本。`0.1.0`、`0.2.0`、`0.3.0`、`0.3.1`、`0.3.2`、`0.3.3`、`0.4.0` 与 `0.5.0` 均固定本地可安装、可审计的源码基线；不代表
 package 已发布到外部 registry。
 
 ## Unreleased
 
+## 0.5.0 - 2026-11-29
+
+### Changed
+
+- 将源码包版本、运行期 `__version__`、`CLI_VERSION`、`uv.lock` 元数据、版本断言与发布文档从 `0.4.0` 提升至 `0.5.0`（TASK-0208，仅完成仓库内发布准备，尚未创建 `v0.5.0` Git tag 或 GitHub Release）。
+
 ### Added
 
-- 新增已初始化外部仓库的安全非破坏性升级命令 `aiflow init upgrade`（`upgrade_initialization` 与底层公共原语 `load_initialization_materials`、`build_initialization_payloads`），严格拒绝非托管 `.ai/`（含 `harness-model` 本仓）及半完成/损坏安装，全程执行全量只读安全预检（拒绝符号链接、重解析点、多硬链接、大小写冲突与超限目录）与非跟随链接原子替换（最后更新 `.ai/init-complete.json`）；默认拦截本地修改的托管资源/元数据/托管 `AGENTS.md` 区块/托管 CI 文件并支持 `--dry-run`、幂等 `up_to_date` 与 `--force`（损坏标记/损坏 CI 头/新托管路径未知文件占位在 `--force` 下仍硬拦截），同时严格保持 `.ai/repository-id`、`.ai/tasks/**`、`.ai/mutations/**` 及未知用户文件零修改（TASK-0207）。
+- 新增已初始化外部仓库的安全非破坏性升级命令 `aiflow init upgrade`（`upgrade_initialization` 与底层公共原语 `load_initialization_materials`、`build_initialization_payloads`），严格拒绝非托管 `.ai/`（含 `harness-model` 本仓）及半完成/损坏安装，全程执行全量只读安全预检（拒绝符号链接、重解析点、多硬链接、大小写冲突与超限目录）与非跟随链接原子替换（最后更新 `.ai/init-complete.json`）；默认拦截本地修改的托管资源/元数据/托管 `AGENTS.md` 区块/托管 CI 文件并支持 `--dry-run`、幂等 `up_to_date` 与 `--force`（损坏标记/损坏 CI 头/新托管路径未知文件占位在 `--force` 下仍硬拦截），同时严格保持 `.ai/repository-id`、`.ai/tasks/**`、`.ai/mutations/**` 及未知用户文件零修改（TASK-0207，PR #263 / #264）。
 
 ## 0.4.0 - 2026-11-29
 
