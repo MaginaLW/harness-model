@@ -794,3 +794,39 @@ def test_git_program_aliases_are_rejected_before_process_creation(
     with pytest.raises(AiflowError) as error:
         helper.resolve_initialization_root(repository)
     assert error.value.code == "INIT_GIT_UNAVAILABLE"
+
+
+def test_git_diagnostics_report_clear_causes_without_leaking_config_lines(
+    tmp_path: Path, repository: Path
+) -> None:
+    # Non-git directory explains git init requirement
+    plain_dir = tmp_path / "not-a-repo"
+    plain_dir.mkdir()
+    with pytest.raises(AiflowError) as no_git:
+        helper.resolve_initialization_root(plain_dir)
+    assert no_git.value.code == "INIT_GIT_INVALID"
+    assert "git init" in no_git.value.message
+
+    # Empty git repo without HEAD commit explains commit requirement
+    empty_repo = tmp_path / "empty-repo"
+    empty_repo.mkdir()
+    git(empty_repo, "init")
+    with pytest.raises(AiflowError) as no_head:
+        helper.observe_initialization_target(empty_repo)
+    assert no_head.value.code == "INIT_GIT_INVALID"
+    assert "HEAD" in no_head.value.message
+
+    # .git/config [include] reports relative path and directive WITHOUT echoing raw secret lines
+    secret_marker = "https://user:super-secret-token@example.invalid/private.gitconfig"
+    config_path = repository / ".git" / "config"
+    config_path.write_text(
+        config_path.read_text(encoding="utf-8") + f'\n[include]\n\tpath = "{secret_marker}"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(AiflowError) as cfg_err:
+        helper.resolve_initialization_root(repository)
+    assert cfg_err.value.code == "INIT_GIT_CONFIG_UNSUPPORTED"
+    assert ".git/config" in cfg_err.value.message
+    assert "include" in cfg_err.value.message
+    assert secret_marker not in cfg_err.value.message
+    assert secret_marker not in str(cfg_err.value.details)

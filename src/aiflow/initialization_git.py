@@ -10,6 +10,7 @@ import shutil
 import stat
 import subprocess
 import threading
+from collections.abc import Mapping
 from io import BufferedReader
 from pathlib import Path
 from time import monotonic
@@ -43,8 +44,16 @@ _INITIALIZATION_PATHS = frozenset(
 )
 
 
-def _fail(code: str = "INIT_GIT_INVALID") -> AiflowError:
-    return AiflowError("Initialization Git facts are unavailable or unsafe", code=code)
+def _fail(
+    code: str = "INIT_GIT_INVALID",
+    detail: str | None = None,
+    *,
+    details: Mapping[str, Any] | None = None,
+) -> AiflowError:
+    message = "Initialization Git facts are unavailable or unsafe"
+    if detail:
+        message = f"{message}: {detail}"
+    return AiflowError(message, code=code, details=details)
 
 
 def _remaining(deadline: float) -> float:
@@ -243,9 +252,16 @@ def _marker_root(target: Path) -> Path:
         None,
     )
     if marker_root is None:
-        raise _fail()
+        raise _fail(
+            detail="no .git directory found in target or ancestors; run git init and commit first",
+            details={"reason": "missing_git_dir"},
+        )
     if not (marker_root / ".git").is_dir():
-        raise _fail("INIT_LINKED_WORKTREE_UNSUPPORTED")
+        raise _fail(
+            "INIT_LINKED_WORKTREE_UNSUPPORTED",
+            "linked worktree (.git is not a directory) is unsupported; use a plain Git worktree",
+            details={"reason": "linked_worktree"},
+        )
     _directory_identity(marker_root / ".git")
     return marker_root
 
@@ -313,8 +329,10 @@ def _file_facts(
     *,
     total_remaining: int | None = None,
     _content: bytearray | None = None,
+    display_path: str | None = None,
 ) -> tuple[str, int, int]:
     _remaining(deadline)
+    label = display_path or path.name
     try:
         before = path.lstat()
         if (
@@ -323,11 +341,23 @@ def _file_facts(
             or before.st_nlink != 1
             or before.st_ino <= 0
         ):
-            raise _fail("INIT_PATH_INVALID")
-        if before.st_size > limit or (
-            total_remaining is not None and before.st_size > total_remaining
-        ):
-            raise _fail("INIT_GIT_FILE_LIMIT")
+            raise _fail(
+                "INIT_PATH_INVALID",
+                f"'{label}' is a symlink, reparse point, or non-single-link file",
+                details={"path": label, "reason": "unsafe_file_type"},
+            )
+        if before.st_size > limit:
+            raise _fail(
+                "INIT_GIT_FILE_LIMIT",
+                f"'{label}' is {before.st_size} bytes, exceeding the {limit} byte limit",
+                details={"path": label, "size": before.st_size, "limit": limit},
+            )
+        if total_remaining is not None and before.st_size > total_remaining:
+            raise _fail(
+                "INIT_GIT_FILE_LIMIT",
+                f"worktree scan exceeded the {MAX_TOTAL_BYTES} byte total limit at '{label}'",
+                details={"path": label, "limit": MAX_TOTAL_BYTES, "reason": "total_bytes_limit"},
+            )
         digest = hashlib.sha256()
         size = 0
         flags = (
@@ -350,7 +380,11 @@ def _file_facts(
                     break
                 size += len(data)
                 if size > limit or (total_remaining is not None and size > total_remaining):
-                    raise _fail("INIT_GIT_FILE_LIMIT")
+                    raise _fail(
+                        "INIT_GIT_FILE_LIMIT",
+                        f"'{label}' exceeded the worktree byte limit during read",
+                        details={"path": label, "limit": limit},
+                    )
                 digest.update(data)
                 if _content is not None:
                     _content.extend(data)
@@ -372,17 +406,24 @@ def _configuration_facts(git_dir: Path, deadline: float) -> dict[str, str | None
     result: dict[str, str | None] = {}
     for name in ("config", "config.worktree"):
         path = git_dir / name
+        rel = f".git/{name}"
         if not os.path.lexists(path):
             result[name] = None
             continue
         content = bytearray()
-        result[name] = _file_facts(path, MAX_FILE_BYTES, deadline, _content=content)[0]
+        result[name] = _file_facts(
+            path, MAX_FILE_BYTES, deadline, _content=content, display_path=rel
+        )[0]
         normalized = bytes(content).removeprefix(b"\xef\xbb\xbf").replace(b"\r\n", b"\n")
         # This is a deliberately narrow input subset, not a Git config parser.
         # Refuse continuation/escaped section syntax rather than overlooking includes.
         if b"\\\n" in normalized or b"\r" in normalized:
-            raise _fail("INIT_GIT_CONFIG_UNSUPPORTED")
-        for line in normalized.splitlines():
+            raise _fail(
+                "INIT_GIT_CONFIG_UNSUPPORTED",
+                f"{rel} contains unsupported line continuation or bare CR syntax",
+                details={"path": rel, "reason": "continuation_or_cr"},
+            )
+        for line_number, line in enumerate(normalized.splitlines(), start=1):
             header = line.lstrip()
             if not header.startswith(b"["):
                 continue
@@ -392,17 +433,35 @@ def _configuration_facts(git_dir: Path, deadline: float) -> dict[str, str | None
                 header,
             )
             if match is None:
-                raise _fail("INIT_GIT_CONFIG_UNSUPPORTED")
+                raise _fail(
+                    "INIT_GIT_CONFIG_UNSUPPORTED",
+                    f"{rel} has an unsupported section header at line {line_number}",
+                    details={"path": rel, "line": line_number, "reason": "invalid_header"},
+                )
             section = match[1].lower().split(b".", 1)[0]
             if section in {b"include", b"includeif"}:
-                raise _fail("INIT_GIT_CONFIG_UNSUPPORTED")
+                section_name = section.decode("ascii")
+                raise _fail(
+                    "INIT_GIT_CONFIG_UNSUPPORTED",
+                    f"{rel} uses unsupported [{section_name}] directive at line {line_number}",
+                    details={"path": rel, "line": line_number, "section": section_name},
+                )
     return result
 
 
 def _head_and_branch(root: Path, program: Path, deadline: float) -> tuple[str, dict[str, str]]:
-    _, output = _run_git(
-        root, ("rev-parse", "--verify", "HEAD^{commit}"), deadline=deadline, program=program
+    code, output = _run_git(
+        root,
+        ("rev-parse", "--verify", "HEAD^{commit}"),
+        deadline=deadline,
+        allowed_returncodes=(0, 128),
+        program=program,
     )
+    if code != 0:
+        raise _fail(
+            detail="target repository has no valid HEAD commit; create at least one commit first",
+            details={"reason": "missing_head_commit"},
+        )
     head = _text(output)
     if _COMMIT.fullmatch(head) is None:
         raise _fail()
@@ -446,7 +505,7 @@ def observe_initialization_target(
     configuration = _configuration_facts(git_dir, deadline)
     head, branch = _head_and_branch(root, program, deadline)
     index = git_dir / "index"
-    index_digest, _, _ = _file_facts(index, MAX_INDEX_BYTES, deadline)
+    index_digest, _, _ = _file_facts(index, MAX_INDEX_BYTES, deadline, display_path=".git/index")
     _, listing = _run_git(
         root, ("ls-tree", "-r", "-z", "--name-only", "HEAD"), deadline=deadline, program=program
     )
@@ -469,7 +528,11 @@ def observe_initialization_target(
             raise _fail()
         tracked[relative_path] = fields[0].decode("ascii")
     if any(path.split("/", 1)[0].casefold() == ".ai" for path in (*head_paths, *tracked)):
-        raise _fail("INIT_EXISTING_IDENTITY")
+        raise _fail(
+            "INIT_EXISTING_IDENTITY",
+            "target Git index or HEAD already tracks .ai/",
+            details={"path": ".ai", "reason": "tracked_ai"},
+        )
     _, listing = _run_git(
         root,
         ("ls-files", "--others", "--exclude-standard", "-z"),
@@ -489,7 +552,11 @@ def observe_initialization_target(
             path: entry for path, entry in entries.items() if path not in _INITIALIZATION_PATHS
         }
     if len(entries) > MAX_FILES:
-        raise _fail("INIT_GIT_FILE_LIMIT")
+        raise _fail(
+            "INIT_GIT_FILE_LIMIT",
+            f"target worktree has {len(entries)} files, exceeding the {MAX_FILES} file limit",
+            details={"count": len(entries), "limit": MAX_FILES, "reason": "file_count_limit"},
+        )
     rows: list[tuple[object, ...]] = []
     total = 0
     python_sources = 0
@@ -511,14 +578,19 @@ def observe_initialization_target(
             rows.append((relative, kind, mode, "missing"))
             continue
         digest, size, file_mode = _file_facts(
-            path, MAX_FILE_BYTES, deadline, total_remaining=MAX_TOTAL_BYTES - total
+            path,
+            MAX_FILE_BYTES,
+            deadline,
+            total_remaining=MAX_TOTAL_BYTES - total,
+            display_path=relative,
         )
         total += size
         python_sources += path.suffix == ".py"
         rows.append((relative, kind, mode, digest, size, file_mode))
     if (
         _head_and_branch(root, program, deadline) != (head, branch)
-        or _file_facts(index, MAX_INDEX_BYTES, deadline)[0] != index_digest
+        or _file_facts(index, MAX_INDEX_BYTES, deadline, display_path=".git/index")[0]
+        != index_digest
         or _directory_identity(root) != root_identity
         or _directory_identity(git_dir) != git_identity
         or _configuration_facts(git_dir, deadline) != configuration

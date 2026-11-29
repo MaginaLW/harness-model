@@ -1461,3 +1461,44 @@ def test_migration_reports_unknown_files_and_preserves_task_history(
     assert planned["read_only"] is True
     assert {"path": ".ai/owner-note.txt", "code": "unknown"} in planned["issues"]
     assert tree(installed_repository) == before
+
+
+def test_initialization_diagnostics_report_actionable_reasons(
+    repository: Path, installed_repository: Path, readonly_bundle: Path
+) -> None:
+    # Existing .ai/ suggests inspect or uninstall
+    with pytest.raises(AiflowError) as existing:
+        initialization.preview_initialization(installed_repository, bundle_root=readonly_bundle)
+    assert existing.value.code == "INITIALIZATION_EXISTING_AI"
+    assert "aiflow init inspect" in existing.value.message
+    assert "aiflow init uninstall" in existing.value.message
+
+    # Root package.json explains why native-python-v1 rejected it
+    (repository / "package.json").write_text('{"name":"demo"}\n', encoding="utf-8")
+    with pytest.raises(AiflowError) as pkg_conflict:
+        initialization.preview_initialization(repository, bundle_root=readonly_bundle)
+    assert pkg_conflict.value.code == "INITIALIZATION_TARGET_PROFILE_UNSUPPORTED"
+    assert "package.json" in pkg_conflict.value.message
+    assert pkg_conflict.value.details["reason"] == "root_package_json_present"
+    (repository / "package.json").unlink()
+
+    # Node profile without package.json explains package.json requirement
+    with pytest.raises(AiflowError) as node_missing_pkg:
+        initialization.preview_initialization(
+            repository, bundle_root=readonly_bundle, profile="agent-bridge-node@1"
+        )
+    assert node_missing_pkg.value.code == "INITIALIZATION_TARGET_PROFILE_UNSUPPORTED"
+    assert "package.json" in node_missing_pkg.value.message
+
+    # Node profile with valid package.json but no policy-candidate-root explains policy requirement
+    (repository / "package.json").write_text(
+        '{"name":"demo","scripts":{"check":"c","build":"b","test":"t"}}\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(AiflowError) as node_policy:
+        initialization.preview_initialization(
+            repository, bundle_root=readonly_bundle, profile="agent-bridge-node@1"
+        )
+    assert node_policy.value.code == "INITIALIZATION_NODE_POLICY_REQUIRED"
+    assert "--policy-candidate-root" in node_policy.value.message
+    (repository / "package.json").unlink()

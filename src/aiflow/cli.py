@@ -247,11 +247,29 @@ def build_parser() -> ArgumentParser:
     render_python.add_argument("--cov-target", required=True)
     render_python.add_argument("--source", required=True, action="append")
     render_python.add_argument("--bundle-root", type=Path)
+    install_cmd = init_commands.add_parser("install")
+    install_cmd.add_argument("--target", required=True, type=Path)
+    install_cmd.add_argument("--profile", default="native-python-v1")
+    install_cmd.add_argument("--bundle-root", type=Path)
+    install_cmd.add_argument("--policy-candidate-root", type=Path)
+    install_cmd.add_argument("--cov-target")
+    install_cmd.add_argument("--source", action="append")
+    install_cmd.add_argument("--reviewer", default="self-install")
+    install_cmd.add_argument("--with-agents", action="store_true")
+    install_cmd.add_argument("--with-ci", action="store_true")
+    install_cmd.add_argument("--dry-run", action="store_true")
+    uninstall_cmd = init_commands.add_parser("uninstall")
+    uninstall_cmd.add_argument("--target", required=True, type=Path)
+    uninstall_cmd.add_argument("--dry-run", action="store_true")
+    history_mode = uninstall_cmd.add_mutually_exclusive_group()
+    history_mode.add_argument("--keep-history", action="store_true")
+    history_mode.add_argument("--purge-history", action="store_true")
+    uninstall_cmd.add_argument("--force", action="store_true")
     return parser
 
 
 def _dispatch_initialization(arguments: Namespace) -> int:
-    from aiflow import initialization
+    from aiflow import initialization, initialization_manage
     from aiflow.initialization_git import resolve_initialization_root
 
     name = arguments.init_command
@@ -263,6 +281,27 @@ def _dispatch_initialization(arguments: Namespace) -> int:
             cov_target=arguments.cov_target,
             sources=arguments.source,
             bundle_root=arguments.bundle_root,
+        )
+    elif name == "install":
+        result = initialization_manage.install_initialization(
+            arguments.target,
+            profile=arguments.profile,
+            bundle_root=arguments.bundle_root,
+            policy_directory=arguments.policy_candidate_root,
+            cov_target=arguments.cov_target,
+            sources=arguments.source,
+            reviewer=arguments.reviewer,
+            with_agents=arguments.with_agents,
+            with_ci=arguments.with_ci,
+            dry_run=arguments.dry_run,
+        )
+    elif name == "uninstall":
+        result = initialization_manage.uninstall_initialization(
+            arguments.target,
+            keep_history=arguments.keep_history,
+            purge_history=arguments.purge_history,
+            force=arguments.force,
+            dry_run=arguments.dry_run,
         )
     else:
         options = {
