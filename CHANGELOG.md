@@ -9,7 +9,7 @@ package 已发布到外部 registry。
 
 ### Changed
 
-- 将源码包版本、运行期 `__version__`、`CLI_VERSION`、`uv.lock` 元数据、版本断言与发布文档从 `0.3.3` 提升至 `0.4.0`（TASK-0206，仅完成仓库内发布准备，尚未创建 `v0.4.0` Git tag 或 GitHub Release）。
+- 将源码包版本、运行期 `__version__`、`CLI_VERSION`、`uv.lock` 元数据、版本断言与发布文档从 `0.3.3` 提升至 `0.4.0`（TASK-0206，PR #259 / #260；经项目所有者授权，于 `3b6c7325` 同步完成 `v0.4.0` annotated tag `38c25e90` 与 GitHub Release 发布）。
 
 ### Added
 
