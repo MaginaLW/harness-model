@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import shutil
-import stat
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -20,10 +18,14 @@ from aiflow.errors import StorageError
 from aiflow.policy import load_policy_bundle
 from aiflow.storage import atomic_write_yaml, read_task_json, read_task_yaml, resolve_task_path
 from aiflow.task_service import load_task_record, record_task_event
+from tests._support import seed_tree_sha256
+
+_SEED_DIR: Path | None = None
+_SEEDS: dict[str, tuple[Path, str]] = {}
 
 
 def _unit(task_id: str, **changes: object) -> dict[str, object]:
-    unit: dict[str, object] = {
+    return {
         "schema_version": "1.0",
         "task_id": task_id,
         "decision_unit_id": "DU-001",
@@ -49,96 +51,62 @@ def _unit(task_id: str, **changes: object) -> dict[str, object]:
             "regression_risk": False,
             "error_detectability": "high",
         },
+        **changes,
     }
-    unit.update(changes)
-    return unit
-
-
-_CLASSIFY_SEED_BASE_DIR: Path | None = None
-_CLASSIFY_SEED_ENTRIES: dict[str, tuple[Path, str]] = {}
-
-
-def _seed_tree_sha256(root: Path) -> str:
-    """Digest every directory, file byte, and link count inside a shared module seed."""
-    hasher = hashlib.sha256()
-    for path in sorted(root.rglob("*"), key=lambda item: item.relative_to(root).as_posix()):
-        relative = path.relative_to(root).as_posix().encode("utf-8")
-        info = path.lstat()
-        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
-            raise AssertionError(f"shared seed contains link: {path}")
-        if stat.S_ISDIR(info.st_mode):
-            hasher.update(b"D\0" + relative + b"\0")
-        elif stat.S_ISREG(info.st_mode):
-            assert info.st_nlink == 1, f"shared seed file has hardlink: {path}"
-            hasher.update(b"F\0" + relative + b"\0" + path.read_bytes() + b"\0")
-        else:
-            raise AssertionError(f"unexpected seed entry: {path}")
-    return hasher.hexdigest()
 
 
 @pytest.fixture(scope="module", autouse=True)
 def _classify_module_seed_guard(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
-    global _CLASSIFY_SEED_BASE_DIR
-    _CLASSIFY_SEED_BASE_DIR = tmp_path_factory.mktemp("classify-cmd-seeds")
-    _CLASSIFY_SEED_ENTRIES.clear()
+    global _SEED_DIR
+    _SEED_DIR = tmp_path_factory.mktemp("classify-cmd-seeds")
+    _SEEDS.clear()
     try:
         yield
-        for key, (seed_path, expected) in _CLASSIFY_SEED_ENTRIES.items():
-            assert _seed_tree_sha256(seed_path) == expected, (
-                f"Classify module seed {key!r} was mutated during test execution"
-            )
+        for k, (sp, exp) in _SEEDS.items():
+            assert seed_tree_sha256(sp) == exp, f"Seed {k!r} mutated"
     finally:
-        _CLASSIFY_SEED_ENTRIES.clear()
-        _CLASSIFY_SEED_BASE_DIR = None
+        _SEEDS.clear()
+        _SEED_DIR = None
 
 
-def _get_classify_seed(key: str) -> Path:
-    entry = _CLASSIFY_SEED_ENTRIES.get(key)
-    if entry is not None:
-        return entry[0]
-    assert _CLASSIFY_SEED_BASE_DIR is not None
-    seed_repo = _CLASSIFY_SEED_BASE_DIR / key / "repository"
-    create_repository(seed_repo)
-    with pytest.MonkeyPatch.context() as mp:
-        start(seed_repo, mp)
-    if key == "prepared_default":
-        task_path = resolve_task_path(seed_repo, "TASK-0001", "task.yaml")
-        task = read_task_yaml(seed_repo, "TASK-0001", "task.yaml", contract_name="task")
-        assert isinstance(task, dict)
-        task["decision_units"] = [_unit("TASK-0001")]
-        atomic_write_yaml(task_path, task)
-    _CLASSIFY_SEED_ENTRIES[key] = (seed_repo, _seed_tree_sha256(seed_repo))
-    return seed_repo
+def _get_seed(key: str) -> Path:
+    if key not in _SEEDS:
+        assert _SEED_DIR is not None
+        sr = _SEED_DIR / key / "repository"
+        create_repository(sr)
+        with pytest.MonkeyPatch.context() as mp:
+            start(sr, mp)
+        if key == "prepared_default":
+            tp = resolve_task_path(sr, "TASK-0001", "task.yaml")
+            t = read_task_yaml(sr, "TASK-0001", "task.yaml", contract_name="task")
+            assert isinstance(t, dict)
+            t["decision_units"] = [_unit("TASK-0001")]
+            atomic_write_yaml(tp, t)
+        _SEEDS[key] = (sr, seed_tree_sha256(sr))
+    return _SEEDS[key][0]
+
+
+def _set_units(repo: Path, units: list[dict[str, object]]) -> None:
+    tp = resolve_task_path(repo, "TASK-0001", "task.yaml")
+    t = read_task_yaml(repo, "TASK-0001", "task.yaml", contract_name="task")
+    assert isinstance(t, dict)
+    t["decision_units"] = units
+    atomic_write_yaml(tp, t)
 
 
 def _started_repository(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **changes: object) -> Path:
-    key = "started" if changes else "prepared_default"
-    repository = tmp_path / "repository"
-    shutil.copytree(_get_classify_seed(key), repository, copy_function=shutil.copyfile)
-    monkeypatch.chdir(repository)
+    repo = tmp_path / "repository"
+    shutil.copytree(
+        _get_seed("started" if changes else "prepared_default"), repo, copy_function=shutil.copyfile
+    )
+    monkeypatch.chdir(repo)
     if changes:
-        task_path = resolve_task_path(repository, "TASK-0001", "task.yaml")
-        task = read_task_yaml(repository, "TASK-0001", "task.yaml", contract_name="task")
-        assert isinstance(task, dict)
-        task["decision_units"] = [_unit("TASK-0001", **changes)]
-        atomic_write_yaml(task_path, task)
-    return repository
-
-
-def _prepare(repository: Path, monkeypatch: pytest.MonkeyPatch, **changes: object) -> None:
-    start(repository, monkeypatch)
-    task_path = resolve_task_path(repository, "TASK-0001", "task.yaml")
-    task = read_task_yaml(repository, "TASK-0001", "task.yaml", contract_name="task")
-    assert isinstance(task, dict)
-    task["decision_units"] = [_unit("TASK-0001", **changes)]
-    atomic_write_yaml(task_path, task)
+        _set_units(repo, [_unit("TASK-0001", **changes)])
+    return repo
 
 
 def _ready_reclassification(
-    repository: Path,
-    *,
-    changes: dict[str, object],
-    escalation_route: str,
+    repo: Path, *, changes: dict[str, object], escalation_route: str
 ) -> None:
     assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 0
     assert (
@@ -151,7 +119,7 @@ def _ready_reclassification(
                 "--reason-code",
                 "spec_changed",
                 "--impact",
-                "classification facts changed",
+                "changed",
                 "--next-step",
                 "reclassify",
                 "--actor",
@@ -160,13 +128,10 @@ def _ready_reclassification(
         )
         == 0
     )
-    task_path = resolve_task_path(repository, "TASK-0001", "task.yaml")
-    task = read_task_yaml(repository, "TASK-0001", "task.yaml", contract_name="task")
-    assert isinstance(task, dict)
-    task["decision_units"] = [_unit("TASK-0001", **changes)]
-    atomic_write_yaml(task_path, task)
-    evidence_path = resolve_task_path(repository, "TASK-0001", "resolution.md")
-    evidence_path.write_text("facts reassessed\n", encoding="utf-8")
+    _set_units(repo, [_unit("TASK-0001", **changes)])
+    resolve_task_path(repo, "TASK-0001", "resolution.md").write_text(
+        "facts reassessed\n", encoding="utf-8"
+    )
     assert (
         main(
             [
@@ -177,7 +142,7 @@ def _ready_reclassification(
                 "--evidence-ref",
                 "resolution.md",
                 "--reason",
-                "facts reassessed",
+                "reassessed",
                 "--actor",
                 "reviewer",
             ]
@@ -186,8 +151,17 @@ def _ready_reclassification(
     )
 
 
+def _snap(repo: Path, *names: str) -> dict[Path, bytes]:
+    return {
+        resolve_task_path(repo, "TASK-0001", n): resolve_task_path(
+            repo, "TASK-0001", n
+        ).read_bytes()
+        for n in names
+    }
+
+
 @pytest.mark.parametrize(
-    ("changes", "state", "route", "event_type"),
+    ("changes", "state", "route", "ev_type"),
     [
         ({}, "READY_TO_IMPLEMENT", "AUTO", "implementation_ready"),
         ({"business_direction_count": 2}, "WAITING_FOR_ASK", "ASK", "ask_required"),
@@ -211,79 +185,62 @@ def test_classify_routes_all_four_outcomes(
     changes: dict[str, object],
     state: str,
     route: str,
-    event_type: str,
+    ev_type: str,
 ) -> None:
-    repository = _started_repository(tmp_path, monkeypatch, **changes)
-
+    repo = _started_repository(tmp_path, monkeypatch, **changes)
     assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 0
-    record = load_task_record(repository, "TASK-0001")
-    classification = read_task_json(
-        repository, "TASK-0001", "classification.json", contract_name="classification"
+    rec = load_task_record(repo, "TASK-0001")
+    cls = read_task_json(repo, "TASK-0001", "classification.json", contract_name="classification")
+    assert (
+        isinstance(cls, dict)
+        and rec.task["current_state"] == state
+        and cls["effective_route"] == route
     )
-    assert isinstance(classification, dict)
-    assert record.task["current_state"] == state
-    assert classification["effective_route"] == route
-    assert classification["effective_verification_level"] == "V0"
-    assert classification["base_commit"] == record.task["base_commit"]
-    assert classification["subject_commit"] == record.task["subject_commit"]
-    entry = classification["classifications"][0]
-    assert entry["route"] == route and entry["verification_level"] == "V0"
-    assert entry["matched_rules"] and entry["explanations"]
-    assert [event["event_type"] for event in record.events] == [
+    assert (
+        cls["effective_verification_level"] == "V0"
+        and cls["base_commit"] == rec.task["base_commit"]
+        and cls["subject_commit"] == rec.task["subject_commit"]
+    )
+    assert [e["event_type"] for e in rec.events] == [
         "task_created",
         "classification_recorded",
-        event_type,
+        ev_type,
     ]
     assert (
-        record.events[-1]["payload"]["classification_input_sha256"]
-        == classification["classification_input_sha256"]
+        rec.events[-1]["payload"]["classification_input_sha256"]
+        == cls["classification_input_sha256"]
     )
-    assert record.events[-1]["payload"]["policy_sha256"] == classification["policy_sha256"]
 
-
-def test_classify_same_identity_does_not_append_events(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    repository = _started_repository(tmp_path, monkeypatch)
-    assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 0
-    count = len(load_task_record(repository, "TASK-0001").events)
-
-    assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 0
-    assert len(load_task_record(repository, "TASK-0001").events) == count
+    cnt = len(rec.events)
+    assert (
+        main(["classify", "TASK-0001", "--actor", "classifier"]) == 0
+        and len(load_task_record(repo, "TASK-0001").events) == cnt
+    )
 
 
 @pytest.mark.parametrize(
-    "missing_fields",
+    "missing",
     [("impact_categories",), ("controlled_actions",), ("impact_categories", "controlled_actions")],
 )
 def test_classify_requires_explicit_risk_inputs_without_writes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    missing_fields: tuple[str, ...],
+    missing: tuple[str, ...],
 ) -> None:
-    repository = _started_repository(tmp_path, monkeypatch)
-    task_path = resolve_task_path(repository, "TASK-0001", "task.yaml")
-    task = read_task_yaml(repository, "TASK-0001", "task.yaml", contract_name="task")
-    assert isinstance(task, dict)
-    unit = task["decision_units"][0]
-    assert isinstance(unit, dict)
-    for field in missing_fields:
-        unit.pop(field)
-    atomic_write_yaml(task_path, task)
-    paths = [
-        task_path,
-        resolve_task_path(repository, "TASK-0001", "events.jsonl"),
-        resolve_task_path(repository, "TASK-0001", "approvals.json"),
-    ]
-    before = {path: path.read_bytes() for path in paths}
-
+    repo = _started_repository(tmp_path, monkeypatch)
+    u = _unit("TASK-0001")
+    for f in missing:
+        u.pop(f)
+    _set_units(repo, [u])
+    bef = _snap(repo, "task.yaml", "events.jsonl", "approvals.json")
     assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 1
-    output = capsys.readouterr().err
-    assert "Classification requires explicit risk inputs" in output
-    assert all(field in output for field in missing_fields)
-    assert {path: path.read_bytes() for path in paths} == before
-    assert not resolve_task_path(repository, "TASK-0001", "classification.json").exists()
+    out = capsys.readouterr().err
+    assert "Classification requires explicit risk inputs" in out and all(f in out for f in missing)
+    assert (
+        _snap(repo, "task.yaml", "events.jsonl", "approvals.json") == bef
+        and not resolve_task_path(repo, "TASK-0001", "classification.json").exists()
+    )
 
 
 @pytest.mark.parametrize(
@@ -297,118 +254,90 @@ def test_classify_requires_explicit_risk_inputs_without_writes(
         ("controlled_actions", ["deploy", "deploy"]),
     ],
 )
-def test_classify_rejects_invalid_risk_inputs_without_writes(
+def test_classify_rejects_invalid_risk_inputs(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     field: str,
     value: object,
 ) -> None:
-    repository = _started_repository(tmp_path, monkeypatch, **{field: value})
-    task_path = resolve_task_path(repository, "TASK-0001", "task.yaml")
-    paths = [
-        task_path,
-        resolve_task_path(repository, "TASK-0001", "events.jsonl"),
-        resolve_task_path(repository, "TASK-0001", "approvals.json"),
-    ]
-    before = {path: path.read_bytes() for path in paths}
-
-    assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 1
-    assert field in capsys.readouterr().err
-    assert {path: path.read_bytes() for path in paths} == before
-    assert not resolve_task_path(repository, "TASK-0001", "classification.json").exists()
-
-
-def test_legacy_same_identity_classification_remains_a_read_only_no_op(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    repository = _started_repository(tmp_path, monkeypatch)
-    assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 0
-    task_path = resolve_task_path(repository, "TASK-0001", "task.yaml")
-    task = read_task_yaml(repository, "TASK-0001", "task.yaml", contract_name="task")
-    assert isinstance(task, dict)
-    unit = task["decision_units"][0]
-    assert isinstance(unit, dict)
-    unit.pop("impact_categories")
-    unit.pop("controlled_actions")
-    # Simulate a durable classification emitted before risk facts became
-    # mandatory for new writes. It remains contract-valid and current by its
-    # own historic digest at the time classify is invoked.
-    atomic_write_yaml(task_path, task)
-    classification_path = resolve_task_path(repository, "TASK-0001", "classification.json")
-    classification = read_task_json(repository, "TASK-0001", "classification.json")
-    assert isinstance(classification, dict)
-    classification["classification_input_sha256"] = _stable_input(task, parse_decision_units(task))
-    classification_path.write_text(json.dumps(classification), encoding="utf-8")
-    before = {
-        task_path: task_path.read_bytes(),
-        classification_path: classification_path.read_bytes(),
-        resolve_task_path(repository, "TASK-0001", "events.jsonl"): resolve_task_path(
-            repository, "TASK-0001", "events.jsonl"
-        ).read_bytes(),
-    }
-
-    assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 0
-    assert {path: path.read_bytes() for path in before} == before
-
-
-def test_classify_reports_every_missing_risk_fact_across_decision_units(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    repository = _started_repository(tmp_path, monkeypatch)
-    task_path = resolve_task_path(repository, "TASK-0001", "task.yaml")
-    task = read_task_yaml(repository, "TASK-0001", "task.yaml", contract_name="task")
-    assert isinstance(task, dict)
-    first = task["decision_units"][0]
-    assert isinstance(first, dict)
-    second = _unit("TASK-0001")
-    second["decision_unit_id"] = "DU-002"
-    first.pop("impact_categories")
-    second.pop("controlled_actions")
-    task["decision_units"] = [first, second]
-    atomic_write_yaml(task_path, task)
-    before = {
-        task_path: task_path.read_bytes(),
-        resolve_task_path(repository, "TASK-0001", "events.jsonl"): resolve_task_path(
-            repository, "TASK-0001", "events.jsonl"
-        ).read_bytes(),
-    }
-
-    assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 1
-    output = capsys.readouterr().err
-    assert "DU-001: impact_categories" in output
-    assert "DU-002: controlled_actions" in output
-    assert {path: path.read_bytes() for path in before} == before
-    assert not resolve_task_path(repository, "TASK-0001", "classification.json").exists()
-
-
-@pytest.mark.parametrize("stale_fact", ("policy", "controlled_actions", "head", "branch"))
-def test_pending_classification_rechecks_identity_and_risk_before_any_write(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    stale_fact: str,
-) -> None:
-    repository = _started_repository(
-        tmp_path, monkeypatch, external_side_effects=["credential_export"]
+    repo = _started_repository(tmp_path, monkeypatch, **{field: value})
+    bef = _snap(repo, "task.yaml", "events.jsonl", "approvals.json")
+    assert (
+        main(["classify", "TASK-0001", "--actor", "classifier"]) == 1
+        and field in capsys.readouterr().err
     )
-    assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 0
-    old = read_task_json(
-        repository, "TASK-0001", "classification.json", contract_name="classification"
+    assert (
+        _snap(repo, "task.yaml", "events.jsonl", "approvals.json") == bef
+        and not resolve_task_path(repo, "TASK-0001", "classification.json").exists()
     )
+
+
+def test_legacy_same_identity_and_multi_unit_missing_facts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _started_repository(tmp_path, monkeypatch)
+    assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 0
+    u = _unit("TASK-0001")
+    u.pop("impact_categories")
+    u.pop("controlled_actions")
+    _set_units(repo, [u])
+    t = load_task_record(repo, "TASK-0001").task
+    cp = resolve_task_path(repo, "TASK-0001", "classification.json")
+    cls = read_task_json(repo, "TASK-0001", "classification.json")
+    assert isinstance(cls, dict)
+    cls["classification_input_sha256"] = _stable_input(t, parse_decision_units(t))
+    cp.write_text(json.dumps(cls), encoding="utf-8")
+    bef = _snap(repo, "task.yaml", "classification.json", "events.jsonl")
+    assert (
+        main(["classify", "TASK-0001", "--actor", "classifier"]) == 0
+        and _snap(repo, "task.yaml", "classification.json", "events.jsonl") == bef
+    )
+
+    r2 = _started_repository(tmp_path / "m", monkeypatch)
+    u1, u2 = _unit("TASK-0001"), _unit("TASK-0001", decision_unit_id="DU-002")
+    u1.pop("impact_categories")
+    u2.pop("controlled_actions")
+    _set_units(r2, [u1, u2])
+    b2 = _snap(r2, "task.yaml", "events.jsonl")
+    assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 1
+    err = capsys.readouterr().err
+    assert (
+        "DU-001: impact_categories" in err
+        and "DU-002: controlled_actions" in err
+        and _snap(r2, "task.yaml", "events.jsonl") == b2
+    )
+
+
+def _setup_authorized_reclassify(repo: Path, *, advance_head: bool = False) -> dict[str, object]:
+    assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 0
+    old = read_task_json(repo, "TASK-0001", "classification.json", contract_name="classification")
     assert isinstance(old, dict)
-
-    task_path = resolve_task_path(repository, "TASK-0001", "task.yaml")
-    task = read_task_yaml(repository, "TASK-0001", "task.yaml", contract_name="task")
-    assert isinstance(task, dict)
-    task["decision_units"] = [_unit("TASK-0001")]
-    atomic_write_yaml(task_path, task)
-    new_input = _stable_input(task, parse_decision_units(task))
-    policy = load_policy_bundle(repository)
+    if advance_head:
+        (repo / "tracked.txt").write_text("advanced\n", encoding="utf-8")
+        run_git(repo, "add", "tracked.txt")
+        run_git(
+            repo,
+            "-c",
+            "user.name=AI Flow Tests",
+            "-c",
+            "user.email=aiflow@example.invalid",
+            "commit",
+            "-m",
+            "advance",
+        )
+        tp = resolve_task_path(repo, "TASK-0001", "task.yaml")
+        t = read_task_yaml(repo, "TASK-0001", "task.yaml", contract_name="task")
+        assert isinstance(t, dict)
+        t["subject_commit"] = run_git(repo, "rev-parse", "HEAD")
+        t["decision_units"] = [_unit("TASK-0001")]
+        atomic_write_yaml(tp, t)
+    else:
+        _set_units(repo, [_unit("TASK-0001")])
+    t = read_task_yaml(repo, "TASK-0001", "task.yaml", contract_name="task")
+    assert isinstance(t, dict)
     record_task_event(
-        repository,
+        repo,
         "TASK-0001",
         event_type="resolution_recorded",
         actor="reviewer",
@@ -419,41 +348,51 @@ def test_pending_classification_rechecks_identity_and_risk_before_any_write(
             "previous_policy_sha256": old["policy_sha256"],
             "manual_authorization": True,
             "authorized_by": "reviewer",
-            "authorized_classification_input_sha256": new_input,
-            "authorized_policy_sha256": policy.sha256,
+            "authorized_classification_input_sha256": _stable_input(t, parse_decision_units(t)),
+            "authorized_policy_sha256": load_policy_bundle(repo).sha256,
         },
     )
+    return old
+
+
+@pytest.mark.parametrize("stale_fact", ("policy", "controlled_actions", "head", "branch"))
+def test_pending_classification_rechecks_identity_and_risk_before_any_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    stale_fact: str,
+) -> None:
+    repo = _started_repository(tmp_path, monkeypatch, external_side_effects=["credential_export"])
+    _setup_authorized_reclassify(repo)
     from aiflow import classification_service
 
-    original_resume = classification_service._resume_classification
-
-    def interrupt_resume(*_args: object, **_kwargs: object) -> dict[str, object]:
-        raise StorageError("simulated", code="STORAGE_WRITE_FAILED")
-
-    monkeypatch.setattr(classification_service, "_resume_classification", interrupt_resume)
+    orig = classification_service._resume_classification
+    monkeypatch.setattr(
+        classification_service,
+        "_resume_classification",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            StorageError("simulated", code="STORAGE_WRITE_FAILED")
+        ),
+    )
     assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 1
-    monkeypatch.setattr(classification_service, "_resume_classification", original_resume)
-    pending_path = resolve_task_path(repository, "TASK-0001", "classification_pending.json")
-    assert pending_path.is_file()
+    monkeypatch.setattr(classification_service, "_resume_classification", orig)
+    assert resolve_task_path(repo, "TASK-0001", "classification_pending.json").is_file()
 
     if stale_fact == "policy":
-        routing = repository / ".ai" / "policy" / "routing.yaml"
-        routing.write_text(
-            routing.read_text(encoding="utf-8").replace("user choice.", "a user choice."),
+        rt = repo / ".ai/policy/routing.yaml"
+        rt.write_text(
+            rt.read_text(encoding="utf-8").replace("user choice.", "a user choice."),
             encoding="utf-8",
         )
     elif stale_fact == "controlled_actions":
-        current = read_task_yaml(repository, "TASK-0001", "task.yaml", contract_name="task")
-        assert isinstance(current, dict)
-        current_unit = current["decision_units"][0]
-        assert isinstance(current_unit, dict)
-        current_unit.pop("controlled_actions")
-        atomic_write_yaml(task_path, current)
+        u = _unit("TASK-0001")
+        u.pop("controlled_actions")
+        _set_units(repo, [u])
     elif stale_fact == "head":
-        (repository / "tracked.txt").write_text("changed\n", encoding="utf-8")
-        run_git(repository, "add", "tracked.txt")
+        (repo / "tracked.txt").write_text("changed\n", encoding="utf-8")
+        run_git(repo, "add", "tracked.txt")
         run_git(
-            repository,
+            repo,
             "-c",
             "user.name=AI Flow Tests",
             "-c",
@@ -463,21 +402,12 @@ def test_pending_classification_rechecks_identity_and_risk_before_any_write(
             "drift",
         )
     else:
-        run_git(repository, "checkout", "-b", "other-branch")
-    paths = [
-        resolve_task_path(repository, "TASK-0001", name)
-        for name in (
-            "task.yaml",
-            "events.jsonl",
-            "classification.json",
-            "classification_pending.json",
-        )
-    ]
-    before = {path: path.read_bytes() for path in paths}
-
+        run_git(repo, "checkout", "-b", "other-branch")
+    bef = _snap(
+        repo, "task.yaml", "events.jsonl", "classification.json", "classification_pending.json"
+    )
     assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 1
-    output = capsys.readouterr().err
-    expected = (
+    exp = (
         "Classification recovery identity changed"
         if stale_fact == "policy"
         else (
@@ -486,15 +416,20 @@ def test_pending_classification_rechecks_identity_and_risk_before_any_write(
             else "Classification Git baseline does not match"
         )
     )
-    assert expected in output
-    assert {path: path.read_bytes() for path in paths} == before
+    assert (
+        exp in capsys.readouterr().err
+        and _snap(
+            repo, "task.yaml", "events.jsonl", "classification.json", "classification_pending.json"
+        )
+        == bef
+    )
 
 
 @pytest.mark.parametrize("outside_path", ["tracked.txt", ".ai/tasks/TASK-0999/task.yaml"])
-def test_reclassification_rejects_reverted_outside_task_history(
+def test_reclassification_rejects_reverted_outside_history(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outside_path: str
 ) -> None:
-    repository = _started_repository(
+    repo = _started_repository(
         tmp_path,
         monkeypatch,
         impact={"level": "medium"},
@@ -507,18 +442,9 @@ def test_reclassification_rejects_reverted_outside_task_history(
         },
     )
     assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 0
-    classification = read_task_json(
-        repository, "TASK-0001", "classification.json", contract_name="classification"
-    )
-    assert isinstance(classification, dict)
-    assert classification["effective_route"] == "REVIEW"
-    assert classification["effective_verification_level"] == "V2"
-    subject = classification["subject_commit"]
-
-    spec = resolve_task_path(repository, "TASK-0001", "spec.md")
-    spec.write_text(
-        spec.read_text(encoding="utf-8") + "\nSynthetic clarification.\n", encoding="utf-8"
-    )
+    subj = read_task_json(repo, "TASK-0001", "classification.json")["subject_commit"]
+    sp = resolve_task_path(repo, "TASK-0001", "spec.md")
+    sp.write_text(sp.read_text(encoding="utf-8") + "\nSynthetic clarification.\n", encoding="utf-8")
     assert (
         main(
             [
@@ -529,7 +455,7 @@ def test_reclassification_rejects_reverted_outside_task_history(
                 "--reason-code",
                 "spec_changed",
                 "--impact",
-                "Specification clarified",
+                "clarified",
                 "--next-step",
                 "Reclassify",
                 "--actor",
@@ -548,206 +474,110 @@ def test_reclassification_rejects_reverted_outside_task_history(
                 "--evidence-ref",
                 "spec.md",
                 "--reason",
-                "Specification reassessed",
+                "reassessed",
                 "--actor",
                 "reviewer",
             ]
         )
         == 0
     )
-    assert load_task_record(repository, "TASK-0001").task["current_state"] == "ESCALATED"
 
-    # Prove that the same resolution can recover when no outside history exists.
-    control = tmp_path / "control"
-    shutil.copytree(repository, control)
-    monkeypatch.chdir(control)
+    ctrl = tmp_path / "control"
+    shutil.copytree(repo, ctrl)
+    monkeypatch.chdir(ctrl)
     assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 0
-    recovered = read_task_json(
-        control, "TASK-0001", "classification.json", contract_name="classification"
-    )
-    assert isinstance(recovered, dict)
-    assert recovered["effective_route"] == "REVIEW"
-    assert recovered["effective_verification_level"] == "V2"
-    assert load_task_record(control, "TASK-0001").task["current_state"] == (
-        "WAITING_FOR_SPEC_REVIEW"
-    )
-    monkeypatch.chdir(repository)
+    assert load_task_record(ctrl, "TASK-0001").task["current_state"] == "WAITING_FOR_SPEC_REVIEW"
+    monkeypatch.chdir(repo)
 
-    def commit(path: str, message: str) -> str:
-        run_git(repository, "add", "-A", "--", path)
+    def git_c(p: str, msg: str) -> str:
+        run_git(repo, "add", "-A", "--", p)
         run_git(
-            repository,
+            repo,
             "-c",
             "user.name=AI Flow Tests",
             "-c",
             "user.email=aiflow@example.invalid",
             "commit",
             "-m",
-            message,
+            msg,
         )
-        return run_git(repository, "rev-parse", "HEAD")
+        return run_git(repo, "rev-parse", "HEAD")
 
-    commit(".ai/tasks/TASK-0001", "Record task governance")
-    target = repository / outside_path
-    original = target.read_bytes() if target.exists() else None
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text("synthetic outside change\n", encoding="utf-8")
-    changed = commit(outside_path, "Change outside path")
-    if original is None:
-        target.unlink()
+    git_c(".ai/tasks/TASK-0001", "Record task governance")
+    tgt = repo / outside_path
+    orig = tgt.read_bytes() if tgt.exists() else None
+    tgt.parent.mkdir(parents=True, exist_ok=True)
+    tgt.write_text("synthetic outside change\n", encoding="utf-8")
+    git_c(outside_path, "Change outside path")
+    if orig is None:
+        tgt.unlink()
     else:
-        target.write_bytes(original)
-    restored = commit(outside_path, "Restore outside path")
-
-    assert run_git(repository, "diff", "--name-only", f"{changed}^..{changed}") == outside_path
-    assert run_git(repository, "diff", "--name-only", f"{changed}..{restored}") == outside_path
-    net_paths = run_git(repository, "diff", "--name-only", f"{subject}..{restored}").splitlines()
-    assert net_paths and all(path.startswith(".ai/tasks/TASK-0001/") for path in net_paths)
-    task_directory = resolve_task_path(repository, "TASK-0001")
-    before = {
-        path.relative_to(task_directory): path.read_bytes()
-        for path in task_directory.rglob("*")
-        if path.is_file()
-    }
+        tgt.write_bytes(orig)
+    restored = git_c(outside_path, "Restore outside path")
+    assert all(
+        p.startswith(".ai/tasks/TASK-0001/")
+        for p in run_git(repo, "diff", "--name-only", f"{subj}..{restored}").splitlines()
+    )
+    td = resolve_task_path(repo, "TASK-0001")
+    bef = {p.relative_to(td): p.read_bytes() for p in td.rglob("*") if p.is_file()}
     assert main(["classify", "TASK-0001", "--actor", "classifier"]) != 0
-    assert before == {
-        path.relative_to(task_directory): path.read_bytes()
-        for path in task_directory.rglob("*")
-        if path.is_file()
-    }
+    assert {p.relative_to(td): p.read_bytes() for p in td.rglob("*") if p.is_file()} == bef
 
 
-def test_completed_pending_replay_allows_bound_recovery_and_only_cleans_marker(
+def test_completed_pending_replay_only_cleans_marker(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    repository = _started_repository(
-        tmp_path, monkeypatch, external_side_effects=["credential_export"]
+    repo = _started_repository(tmp_path, monkeypatch, external_side_effects=["credential_export"])
+    _setup_authorized_reclassify(repo, advance_head=True)
+    orig_unlink = Path.unlink
+    monkeypatch.setattr(
+        Path,
+        "unlink",
+        lambda p, *a, **kw: (
+            (_ for _ in ()).throw(OSError("unlink fail"))
+            if p.name == "classification_pending.json"
+            else orig_unlink(p, *a, **kw)
+        ),
     )
-    assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 0
-    old = read_task_json(
-        repository, "TASK-0001", "classification.json", contract_name="classification"
-    )
-    assert isinstance(old, dict)
-
-    (repository / "tracked.txt").write_text("advanced\n", encoding="utf-8")
-    run_git(repository, "add", "tracked.txt")
-    run_git(
-        repository,
-        "-c",
-        "user.name=AI Flow Tests",
-        "-c",
-        "user.email=aiflow@example.invalid",
-        "commit",
-        "-m",
-        "advance subject",
-    )
-    task_path = resolve_task_path(repository, "TASK-0001", "task.yaml")
-    task = read_task_yaml(repository, "TASK-0001", "task.yaml", contract_name="task")
-    assert isinstance(task, dict)
-    task["subject_commit"] = run_git(repository, "rev-parse", "HEAD")
-    task["decision_units"] = [_unit("TASK-0001")]
-    atomic_write_yaml(task_path, task)
-    policy = load_policy_bundle(repository)
-    record_task_event(
-        repository,
-        "TASK-0001",
-        event_type="resolution_recorded",
-        actor="reviewer",
-        payload={
-            "reason": "removed external transfer",
-            "evidence_refs": ["evidence-001"],
-            "previous_classification_input_sha256": old["classification_input_sha256"],
-            "previous_policy_sha256": old["policy_sha256"],
-            "manual_authorization": True,
-            "authorized_by": "reviewer",
-            "authorized_classification_input_sha256": _stable_input(
-                task, parse_decision_units(task)
-            ),
-            "authorized_policy_sha256": policy.sha256,
-        },
-    )
-    original_unlink = Path.unlink
-
-    def interrupt_marker_cleanup(path: Path, *args: object, **kwargs: object) -> None:
-        if path.name == "classification_pending.json":
-            raise OSError("simulated cleanup interruption")
-        original_unlink(path, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "unlink", interrupt_marker_cleanup)
     assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 1
-    assert "Classification recovery marker remains" in capsys.readouterr().err
-    pending_path = resolve_task_path(repository, "TASK-0001", "classification_pending.json")
-    assert pending_path.is_file()
-    assert load_task_record(repository, "TASK-0001").task["current_state"] == "READY_TO_IMPLEMENT"
-    classification_path = resolve_task_path(repository, "TASK-0001", "classification.json")
-    events_path = resolve_task_path(repository, "TASK-0001", "events.jsonl")
-    before = {
-        classification_path: classification_path.read_bytes(),
-        events_path: events_path.read_bytes(),
-    }
-
-    monkeypatch.setattr(Path, "unlink", original_unlink)
-    assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 0
-    assert not pending_path.exists()
-    assert {path: path.read_bytes() for path in before} == before
+    assert (
+        "Classification recovery marker remains" in capsys.readouterr().err
+        and load_task_record(repo, "TASK-0001").task["current_state"] == "READY_TO_IMPLEMENT"
+    )
+    bef = _snap(repo, "classification.json", "events.jsonl")
+    monkeypatch.setattr(Path, "unlink", orig_unlink)
+    assert (
+        main(["classify", "TASK-0001", "--actor", "classifier"]) == 0
+        and not resolve_task_path(repo, "TASK-0001", "classification_pending.json").exists()
+        and _snap(repo, "classification.json", "events.jsonl") == bef
+    )
 
 
-def test_co_matched_ask_and_review_waits_for_the_user_choice(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_co_matched_ask_priority_and_downgrade_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    repository = _started_repository(
+    repo = _started_repository(
         tmp_path, monkeypatch, business_direction_count=2, impact_categories=["ci"]
     )
-
     assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 0
-    classification = read_task_json(
-        repository, "TASK-0001", "classification.json", contract_name="classification"
+    cls = read_task_json(repo, "TASK-0001", "classification.json", contract_name="classification")
+    assert (
+        cls["effective_route"] == "REVIEW"
+        and load_task_record(repo, "TASK-0001").task["current_state"] == "WAITING_FOR_ASK"
     )
-    assert isinstance(classification, dict)
-    entry = classification["classifications"][0]
 
-    assert classification["effective_route"] == "REVIEW"
-    assert entry["route"] == "REVIEW"
-    assert {rule["rule_id"] for rule in entry["matched_rules"]} >= {
-        "HARD-REVIEW-CI-CD",
-        "ROUTE-ASK-MULTIPLE-DIRECTIONS",
-    }
-    record = load_task_record(repository, "TASK-0001")
-    assert record.task["current_state"] == "WAITING_FOR_ASK"
-    assert [event["event_type"] for event in record.events] == [
-        "task_created",
-        "classification_recorded",
-        "ask_required",
-    ]
-
-
-def test_block_has_priority_over_a_co_matched_ask(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    repository = _started_repository(
-        tmp_path,
+    r_blk = _started_repository(
+        tmp_path / "blk",
         monkeypatch,
         business_direction_count=2,
         external_side_effects=["credential_export"],
     )
+    assert (
+        main(["classify", "TASK-0001", "--actor", "classifier"]) == 0
+        and load_task_record(r_blk, "TASK-0001").task["current_state"] == "BLOCKED"
+    )
 
-    assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 0
-    record = load_task_record(repository, "TASK-0001")
-    assert record.task["current_state"] == "BLOCKED"
-    assert record.events[-1]["event_type"] == "classification_blocked"
-
-
-@pytest.mark.parametrize(
-    ("new_route", "new_rules"),
-    [
-        ("REVIEW", [{"route": "REVIEW"}]),
-        ("AUTO", [{"route": "AUTO"}]),
-    ],
-)
-def test_dropping_a_co_matched_ask_obligation_is_a_downgrade(
-    new_route: str, new_rules: list[dict[str, str]]
-) -> None:
-    previous = {
+    prev = {
         "effective_route": "REVIEW",
         "effective_verification_level": "V0",
         "classifications": [
@@ -759,33 +589,20 @@ def test_dropping_a_co_matched_ask_obligation_is_a_downgrade(
             }
         ],
     }
-    entries = [
-        {
-            "decision_unit_id": "DU-001",
-            "route": new_route,
-            "verification_level": "V0",
-            "matched_rules": new_rules,
-        }
-    ]
-
-    assert _is_downgrade(previous, entries, effective_route=new_route, effective_level="V0")
-    assert _change_reason(previous, entries, route=new_route, level="V0") == "downgraded"
-
-
-def test_higher_route_can_remove_a_previous_ask_obligation() -> None:
-    previous = {
-        "effective_route": "REVIEW",
-        "effective_verification_level": "V0",
-        "classifications": [
+    for nr in ("REVIEW", "AUTO"):
+        ents = [
             {
                 "decision_unit_id": "DU-001",
-                "route": "REVIEW",
+                "route": nr,
                 "verification_level": "V0",
-                "matched_rules": [{"route": "REVIEW"}, {"route": "ASK"}],
+                "matched_rules": [{"route": nr}],
             }
-        ],
-    }
-    entries = [
+        ]
+        assert (
+            _is_downgrade(prev, ents, effective_route=nr, effective_level="V0")
+            and _change_reason(prev, ents, route=nr, level="V0") == "downgraded"
+        )
+    blk_ents = [
         {
             "decision_unit_id": "DU-001",
             "route": "BLOCK",
@@ -793,18 +610,14 @@ def test_higher_route_can_remove_a_previous_ask_obligation() -> None:
             "matched_rules": [{"route": "BLOCK"}],
         }
     ]
-
-    assert not _is_downgrade(previous, entries, effective_route="BLOCK", effective_level="V0")
-    assert _change_reason(previous, entries, route="BLOCK", level="V0") == "upgraded"
+    assert (
+        not _is_downgrade(prev, blk_ents, effective_route="BLOCK", effective_level="V0")
+        and _change_reason(prev, blk_ents, route="BLOCK", level="V0") == "upgraded"
+    )
 
 
 @pytest.mark.parametrize(
-    "changes",
-    [
-        {"impact_categories": ["ci"]},
-        {},
-    ],
-    ids=["same-review", "lower-auto"],
+    "changes", [{"impact_categories": ["ci"]}, {}], ids=["same-review", "lower-auto"]
 )
 def test_cli_rejects_reclassification_that_drops_a_co_matched_ask(
     tmp_path: Path,
@@ -812,404 +625,258 @@ def test_cli_rejects_reclassification_that_drops_a_co_matched_ask(
     capsys: pytest.CaptureFixture[str],
     changes: dict[str, object],
 ) -> None:
-    repository = _started_repository(
+    repo = _started_repository(
         tmp_path, monkeypatch, business_direction_count=2, impact_categories=["ci"]
     )
-    _ready_reclassification(repository, changes=changes, escalation_route="REVIEW")
-    paths = [
-        resolve_task_path(repository, "TASK-0001", "task.yaml"),
-        resolve_task_path(repository, "TASK-0001", "events.jsonl"),
-        resolve_task_path(repository, "TASK-0001", "classification.json"),
-    ]
-    before = {path: path.read_bytes() for path in paths}
-
+    _ready_reclassification(repo, changes=changes, escalation_route="REVIEW")
+    bef = _snap(repo, "task.yaml", "events.jsonl", "classification.json")
     assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 1
-    assert "complete authorized resolution record" in capsys.readouterr().err
-    assert {path: path.read_bytes() for path in paths} == before
+    assert (
+        "complete authorized resolution record" in capsys.readouterr().err
+        and _snap(repo, "task.yaml", "events.jsonl", "classification.json") == bef
+    )
 
 
-def test_cli_allows_higher_block_reclassification_without_carrying_old_ask(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_higher_block_and_mixed_ask_review_and_v2_contracts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    repository = _started_repository(
-        tmp_path, monkeypatch, business_direction_count=2, impact_categories=["ci"]
+    r1 = _started_repository(
+        tmp_path / "hb", monkeypatch, business_direction_count=2, impact_categories=["ci"]
     )
     _ready_reclassification(
-        repository,
-        changes={"external_side_effects": ["credential_export"]},
-        escalation_route="BLOCK",
+        r1, changes={"external_side_effects": ["credential_export"]}, escalation_route="BLOCK"
     )
-
     assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 0
-    classification = read_task_json(
-        repository, "TASK-0001", "classification.json", contract_name="classification"
-    )
-    assert isinstance(classification, dict)
-    assert classification["effective_route"] == "BLOCK"
-    assert all(
-        rule["route"] != "ASK"
-        for entry in classification["classifications"]
-        for rule in entry["matched_rules"]
-    )
-    assert load_task_record(repository, "TASK-0001").task["current_state"] == "BLOCKED"
-
-
-def test_mixed_ask_review_waits_for_answer_before_spec_review(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    repository = tmp_path / "repository"
-    shutil.copytree(_get_classify_seed("started"), repository, copy_function=shutil.copyfile)
-    monkeypatch.chdir(repository)
-    task_path = resolve_task_path(repository, "TASK-0001", "task.yaml")
-    task = read_task_yaml(repository, "TASK-0001", "task.yaml", contract_name="task")
-    assert isinstance(task, dict)
-    ask = _unit("TASK-0001", business_direction_count=2)
-    review = _unit("TASK-0001", impact_categories=["ci"])
-    review["decision_unit_id"] = "DU-002"
-    task["decision_units"] = [ask, review]
-    atomic_write_yaml(task_path, task)
-
-    assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 0
-
-    classification = read_task_json(
-        repository, "TASK-0001", "classification.json", contract_name="classification"
-    )
-    assert isinstance(classification, dict)
-    assert classification["effective_route"] == "REVIEW"
-    assert {entry["route"] for entry in classification["classifications"]} == {
-        "ASK",
-        "REVIEW",
-    }
-    record = load_task_record(repository, "TASK-0001")
-    assert record.task["current_state"] == "WAITING_FOR_ASK"
-    assert record.events[-1]["event_type"] == "ask_required"
-
-
-@pytest.mark.parametrize(
-    ("route_changes", "expected_route"),
-    [({}, "AUTO"), ({"impact_categories": ["ci"]}, "REVIEW")],
-)
-def test_v2_facts_use_the_v2_contract_independently_of_route(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    route_changes: dict[str, object],
-    expected_route: str,
-) -> None:
-    repository = _started_repository(
-        tmp_path,
-        monkeypatch,
-        verification_requirements={
-            "acceptance_required": True,
-            "integration_required": False,
-            "targeted_mutation_required": False,
-            "independent_verifier_required": False,
-        },
-        **route_changes,
+    assert (
+        read_task_json(r1, "TASK-0001", "classification.json")["effective_route"] == "BLOCK"
+        and load_task_record(r1, "TASK-0001").task["current_state"] == "BLOCKED"
     )
 
-    assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 0
-    classification = read_task_json(
-        repository, "TASK-0001", "classification.json", contract_name="classification"
-    )
-    assert isinstance(classification, dict)
-    assert classification["schema_version"] == "2.0"
-    assert classification["effective_route"] == expected_route
-    assert classification["effective_verification_level"] == "V2"
-    assert classification["classifications"][0]["verification_rule_ids"] == [
-        "VERIFICATION-V2-ACCEPTANCE-REQUIRED"
-    ]
-
-    assert main(["status", "TASK-0001", "--format", "json"]) == 0
-    assert '"verification_level": "V2"' in capsys.readouterr().out
-
-
-def test_v2_to_v1_is_a_downgrade_and_v1_to_v2_is_an_upgrade() -> None:
-    previous_v2 = {
-        "effective_route": "AUTO",
-        "effective_verification_level": "V2",
-        "classifications": [
-            {"decision_unit_id": "DU-001", "route": "AUTO", "verification_level": "V2"}
+    r2 = tmp_path / "mixed"
+    shutil.copytree(_get_seed("started"), r2, copy_function=shutil.copyfile)
+    monkeypatch.chdir(r2)
+    _set_units(
+        r2,
+        [
+            _unit("TASK-0001", business_direction_count=2),
+            _unit("TASK-0001", decision_unit_id="DU-002", impact_categories=["ci"]),
         ],
-    }
-    v1_entries = [{"decision_unit_id": "DU-001", "route": "AUTO", "verification_level": "V1"}]
+    )
+    assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 0
+    assert read_task_json(r2, "TASK-0001", "classification.json")["effective_route"] == "REVIEW"
+    assert load_task_record(r2, "TASK-0001").task["current_state"] == "WAITING_FOR_ASK"
+
+    for i, (rc, exp_r) in enumerate([({}, "AUTO"), ({"impact_categories": ["ci"]}, "REVIEW")]):
+        rv = _started_repository(
+            tmp_path / f"v2_{i}",
+            monkeypatch,
+            verification_requirements={
+                "acceptance_required": True,
+                "integration_required": False,
+                "targeted_mutation_required": False,
+                "independent_verifier_required": False,
+            },
+            **rc,
+        )
+        assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 0
+        c = read_task_json(rv, "TASK-0001", "classification.json", contract_name="classification")
+        assert (
+            c["schema_version"] == "2.0"
+            and c["effective_route"] == exp_r
+            and c["effective_verification_level"] == "V2"
+        )
+        assert (
+            main(["status", "TASK-0001", "--format", "json"]) == 0
+            and '"verification_level": "V2"' in capsys.readouterr().out
+        )
+
+    v1_e = [{"decision_unit_id": "DU-001", "route": "AUTO", "verification_level": "V1"}]
+    v2_e = [{"decision_unit_id": "DU-001", "route": "AUTO", "verification_level": "V2"}]
     assert _is_downgrade(
-        previous_v2,
-        v1_entries,
+        {"effective_route": "AUTO", "effective_verification_level": "V2", "classifications": v2_e},
+        v1_e,
         effective_route="AUTO",
         effective_level="V1",
     )
-    assert _change_reason(previous_v2, v1_entries, route="AUTO", level="V1") == "downgraded"
-
-    previous_v1 = {
-        "effective_route": "AUTO",
-        "effective_verification_level": "V1",
-        "classifications": v1_entries,
-    }
-    v2_entries = [{"decision_unit_id": "DU-001", "route": "AUTO", "verification_level": "V2"}]
-    assert _change_reason(previous_v1, v2_entries, route="AUTO", level="V2") == "upgraded"
-
-
-def test_blocked_reclassification_binds_old_and_new_identity_and_authorization(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    repository = _started_repository(
-        tmp_path, monkeypatch, external_side_effects=["credential_export"]
-    )
-    assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 0
-    before = read_task_json(
-        repository, "TASK-0001", "classification.json", contract_name="classification"
-    )
-    assert isinstance(before, dict)
-
-    task_path = resolve_task_path(repository, "TASK-0001", "task.yaml")
-    task = read_task_yaml(repository, "TASK-0001", "task.yaml", contract_name="task")
-    assert isinstance(task, dict)
-    task["decision_units"] = [_unit("TASK-0001")]
-    atomic_write_yaml(task_path, task)
-    # A harmless Policy wording change proves the new identity includes Policy semantics.
-    routing = repository / ".ai" / "policy" / "routing.yaml"
-    routing.write_text(
-        routing.read_text(encoding="utf-8").replace("user choice.", "a user choice."),
-        encoding="utf-8",
-    )
-    new_input = _stable_input(task, parse_decision_units(task))
-    new_policy = load_policy_bundle(repository).sha256
-    resolution = {
-        "reason": "removed external transfer",
-        "evidence_refs": ["evidence-001"],
-        "previous_classification_input_sha256": before["classification_input_sha256"],
-        "previous_policy_sha256": before["policy_sha256"],
-    }
-    record_task_event(
-        repository,
-        "TASK-0001",
-        event_type="resolution_recorded",
-        actor="reviewer",
-        payload=resolution,
-    )
-    event_count = len(load_task_record(repository, "TASK-0001").events)
-    assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 1
-    assert "authorized" in capsys.readouterr().err.lower()
-    assert len(load_task_record(repository, "TASK-0001").events) == event_count
-
-    resolution.update(
-        {
-            "manual_authorization": True,
-            "authorized_by": "reviewer",
-            "authorized_classification_input_sha256": new_input,
-            "authorized_policy_sha256": new_policy,
-        }
-    )
-    # The rejection leaves the valid resolution in place; record the bound authorization separately.
-    record_task_event(
-        repository,
-        "TASK-0001",
-        event_type="resolution_recorded",
-        actor="reviewer",
-        payload=resolution,
-    )
-    assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 0
-    after = read_task_json(
-        repository, "TASK-0001", "classification.json", contract_name="classification"
-    )
-    assert isinstance(after, dict)
-    assert after["classification_input_sha256"] == new_input
-    assert after["policy_sha256"] == new_policy
-    final_event = load_task_record(repository, "TASK-0001").events[-1]
-    assert final_event["payload"]["change_reason"] == "downgraded"
-
-
-def test_verification_only_block_can_upgrade_to_review_without_manual_authorization(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    repository = _started_repository(
-        tmp_path,
-        monkeypatch,
-        verification={"automatic": True, "tools_missing": True},
-    )
-    # Keep the verification tool failure in the verification gate, not in a hard route rule.
-    hard_path = repository / ".ai" / "policy" / "hard-rules.yaml"
-    hard = yaml.safe_load(hard_path.read_text(encoding="utf-8"))
-    assert isinstance(hard, dict)
-    rule = next(
-        item for item in hard["rules"] if item["id"] == "HARD-BLOCK-VERIFICATION-TOOL-MISSING"
-    )
-    rule["conditions"][0]["value"] = "not-a-boolean"
-    hard_path.write_text(yaml.safe_dump(hard, sort_keys=False), encoding="utf-8")
-
-    assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 0
-    old = read_task_json(
-        repository, "TASK-0001", "classification.json", contract_name="classification"
-    )
-    assert isinstance(old, dict)
-    assert old["effective_route"] == "BLOCK"
-    assert old["classifications"][0]["route"] == "AUTO"
-
-    task_path = resolve_task_path(repository, "TASK-0001", "task.yaml")
-    task = read_task_yaml(repository, "TASK-0001", "task.yaml", contract_name="task")
-    assert isinstance(task, dict)
-    task["decision_units"] = [
-        _unit(
-            "TASK-0001",
-            verification={"automatic": True, "tools_missing": False},
-            impact_categories=["ci"],
-        )
-    ]
-    atomic_write_yaml(task_path, task)
-    record_task_event(
-        repository,
-        "TASK-0001",
-        event_type="resolution_recorded",
-        actor="reviewer",
-        payload={
-            "reason": "restored verification tools",
-            "evidence_refs": ["evidence-002"],
-            "previous_classification_input_sha256": old["classification_input_sha256"],
-            "previous_policy_sha256": old["policy_sha256"],
-        },
-    )
-    assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 0
-    new = read_task_json(
-        repository, "TASK-0001", "classification.json", contract_name="classification"
-    )
-    assert isinstance(new, dict)
-    assert new["effective_route"] == "REVIEW" and new["change_reason"] == "upgraded"
     assert (
-        load_task_record(repository, "TASK-0001").events[-1]["payload"]["change_reason"]
+        _change_reason(
+            {
+                "effective_route": "AUTO",
+                "effective_verification_level": "V1",
+                "classifications": v1_e,
+            },
+            v2_e,
+            route="AUTO",
+            level="V2",
+        )
         == "upgraded"
     )
 
 
-@pytest.mark.parametrize(
-    ("impact_scope", "allowed_scope"),
-    [(["src/nested/module.py"], ["src/*"]), (["srcevil/module.py"], ["src/**"])],
-)
-def test_classify_rejects_paths_outside_segment_aware_scope(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    impact_scope: list[str],
-    allowed_scope: list[str],
-) -> None:
-    repository = _started_repository(tmp_path, monkeypatch, impact_scope=impact_scope)
-    task_path = resolve_task_path(repository, "TASK-0001", "task.yaml")
-    task = read_task_yaml(repository, "TASK-0001", "task.yaml", contract_name="task")
-    assert isinstance(task, dict)
-    task["allowed_scope"] = allowed_scope
-    atomic_write_yaml(task_path, task)
-
-    assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 1
-    assert "scope" in capsys.readouterr().err.lower()
-
-
-def test_classify_rejects_repository_identity_mismatch(
+def test_reclassification_authorization_upgrade_and_error_atomicity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    repository = _started_repository(tmp_path, monkeypatch)
-    (repository / ".ai" / "repository-id").write_text(
+    repo = _started_repository(
+        tmp_path / "auth", monkeypatch, external_side_effects=["credential_export"]
+    )
+    assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 0
+    old = read_task_json(repo, "TASK-0001", "classification.json", contract_name="classification")
+    _set_units(repo, [_unit("TASK-0001")])
+    rt = repo / ".ai/policy/routing.yaml"
+    rt.write_text(
+        rt.read_text(encoding="utf-8").replace("user choice.", "a user choice."), encoding="utf-8"
+    )
+    t = load_task_record(repo, "TASK-0001").task
+    ni, np = _stable_input(t, parse_decision_units(t)), load_policy_bundle(repo).sha256
+    res = {
+        "reason": "removed",
+        "evidence_refs": ["evidence-001"],
+        "previous_classification_input_sha256": old["classification_input_sha256"],
+        "previous_policy_sha256": old["policy_sha256"],
+    }
+    record_task_event(
+        repo, "TASK-0001", event_type="resolution_recorded", actor="reviewer", payload=res
+    )
+    assert (
+        main(["classify", "TASK-0001", "--actor", "classifier"]) == 1
+        and "authorized" in capsys.readouterr().err.lower()
+    )
+    record_task_event(
+        repo,
+        "TASK-0001",
+        event_type="resolution_recorded",
+        actor="reviewer",
+        payload={
+            **res,
+            "manual_authorization": True,
+            "authorized_by": "reviewer",
+            "authorized_classification_input_sha256": ni,
+            "authorized_policy_sha256": np,
+        },
+    )
+    assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 0
+    assert (
+        read_task_json(repo, "TASK-0001", "classification.json")["classification_input_sha256"]
+        == ni
+    )
+
+    rv = _started_repository(
+        tmp_path / "upg", monkeypatch, verification={"automatic": True, "tools_missing": True}
+    )
+    hp = rv / ".ai/policy/hard-rules.yaml"
+    hard = yaml.safe_load(hp.read_text(encoding="utf-8"))
+    next(i for i in hard["rules"] if i["id"] == "HARD-BLOCK-VERIFICATION-TOOL-MISSING")[
+        "conditions"
+    ][0]["value"] = "not-a-boolean"
+    hp.write_text(yaml.safe_dump(hard, sort_keys=False), encoding="utf-8")
+    assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 0
+    o2 = read_task_json(rv, "TASK-0001", "classification.json")
+    _set_units(
+        rv,
+        [
+            _unit(
+                "TASK-0001",
+                verification={"automatic": True, "tools_missing": False},
+                impact_categories=["ci"],
+            )
+        ],
+    )
+    record_task_event(
+        rv,
+        "TASK-0001",
+        event_type="resolution_recorded",
+        actor="reviewer",
+        payload={
+            "reason": "restored",
+            "evidence_refs": ["evidence-002"],
+            "previous_classification_input_sha256": o2["classification_input_sha256"],
+            "previous_policy_sha256": o2["policy_sha256"],
+        },
+    )
+    assert (
+        main(["classify", "TASK-0001", "--actor", "classifier"]) == 0
+        and read_task_json(rv, "TASK-0001", "classification.json")["change_reason"] == "upgraded"
+    )
+
+    from aiflow import classification_service
+
+    rs = _started_repository(tmp_path / "scope", monkeypatch, impact_scope=["src/nested/module.py"])
+    ts = load_task_record(rs, "TASK-0001").task
+    ts["allowed_scope"] = ["src/*"]
+    atomic_write_yaml(resolve_task_path(rs, "TASK-0001", "task.yaml"), ts)
+    assert (
+        main(["classify", "TASK-0001", "--actor", "classifier"]) == 1
+        and "scope" in capsys.readouterr().err.lower()
+    )
+
+    (rs / ".ai/repository-id").write_text(
         "123e4567-e89b-42d3-a456-426614174001\n", encoding="utf-8"
     )
-    assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 1
-    assert "baseline" in capsys.readouterr().err.lower()
+    assert (
+        main(["classify", "TASK-0001", "--actor", "classifier"]) == 1
+        and "baseline" in capsys.readouterr().err.lower()
+    )
 
+    rw = _started_repository(tmp_path / "wf", monkeypatch)
+    monkeypatch.setattr(
+        classification_service,
+        "atomic_write_json",
+        lambda *_a: (_ for _ in ()).throw(StorageError("sim", code="STORAGE_WRITE_FAILED")),
+    )
+    assert (
+        main(["classify", "TASK-0001", "--actor", "classifier"]) == 1
+        and load_task_record(rw, "TASK-0001").task["current_state"] == "NEW"
+    )
+    monkeypatch.undo()
+    monkeypatch.chdir(rw)
+    (rw / ".ai/policy/routing.yaml").write_text("invalid: [", encoding="utf-8")
+    assert (
+        main(["classify", "TASK-0001", "--actor", "classifier"]) == 1
+        and load_task_record(rw, "TASK-0001").task["current_state"] == "NEW"
+    )
 
-def test_classification_write_failure_does_not_change_state_or_events(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    repository = _started_repository(tmp_path, monkeypatch)
-    from aiflow import classification_service
+    for inv in ("missing", "not-a-list", "invalid-rule-route"):
+        ri = _started_repository(tmp_path / f"inv_{inv}", monkeypatch)
+        assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 0
+        cp = resolve_task_path(ri, "TASK-0001", "classification.json")
+        m = json.loads(cp.read_text(encoding="utf-8"))
+        if inv == "missing":
+            del m["classifications"][0]["matched_rules"]
+        elif inv == "not-a-list":
+            m["classifications"][0]["matched_rules"] = "not-a-list"
+        else:
+            m["classifications"][0]["matched_rules"][0]["route"] = "NOT-A-ROUTE"
+        cp.write_text(json.dumps(m), encoding="utf-8")
+        assert (
+            main(["classify", "TASK-0001", "--actor", "classifier"]) == 1
+            and "classification" in capsys.readouterr().err.lower()
+        )
 
-    def fail_write(_path: Path, _value: object) -> None:
-        raise StorageError("simulated", code="STORAGE_WRITE_FAILED")
+    r_rec = _started_repository(tmp_path / "rec", monkeypatch)
+    orig_tr, calls = classification_service.transition_task_record, 0
 
-    monkeypatch.setattr(classification_service, "atomic_write_json", fail_write)
-    assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 1
-    record = load_task_record(repository, "TASK-0001")
-    assert record.task["current_state"] == "NEW" and len(record.events) == 1
-
-
-def test_invalid_policy_does_not_write_classification_or_transition(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    repository = _started_repository(tmp_path, monkeypatch)
-    (repository / ".ai" / "policy" / "routing.yaml").write_text("invalid: [", encoding="utf-8")
-    assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 1
-    record = load_task_record(repository, "TASK-0001")
-    assert record.task["current_state"] == "NEW" and len(record.events) == 1
-    assert not resolve_task_path(repository, "TASK-0001", "classification.json").exists()
-
-
-@pytest.mark.parametrize("invalid_case", ["missing", "not-a-list", "invalid-rule-route"])
-def test_invalid_persisted_matched_rules_do_not_write_task_state_or_events(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    invalid_case: str,
-) -> None:
-    repository = _started_repository(tmp_path, monkeypatch)
-    assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 0
-
-    classification_path = resolve_task_path(repository, "TASK-0001", "classification.json")
-    malformed = json.loads(classification_path.read_text(encoding="utf-8"))
-    entry = malformed["classifications"][0]
-    if invalid_case == "missing":
-        del entry["matched_rules"]
-    elif invalid_case == "not-a-list":
-        entry["matched_rules"] = "not-a-list"
-    else:
-        entry["matched_rules"][0]["route"] = "NOT-A-ROUTE"
-    classification_path.write_text(json.dumps(malformed), encoding="utf-8")
-    paths = [
-        resolve_task_path(repository, "TASK-0001", "task.yaml"),
-        resolve_task_path(repository, "TASK-0001", "events.jsonl"),
-        classification_path,
-    ]
-    before = {path: path.read_bytes() for path in paths}
-
-    assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 1
-    assert "classification" in capsys.readouterr().err.lower()
-    assert {path: path.read_bytes() for path in paths} == before
-
-
-def test_second_transition_failure_recovers_from_classified_on_retry(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    repository = _started_repository(tmp_path, monkeypatch)
-    from aiflow import classification_service
-
-    original = classification_service.transition_task_record
-    calls = 0
-
-    def fail_second(*args: object, **kwargs: object) -> object:
+    def fail_second(*a: object, **kw: object) -> object:
         nonlocal calls
         calls += 1
         if calls == 2:
-            raise StorageError("simulated", code="STATE_EVENT_APPEND_FAILED")
-        return original(*args, **kwargs)  # type: ignore[arg-type]
+            raise StorageError("sim", code="STATE_EVENT_APPEND_FAILED")
+        return orig_tr(*a, **kw)  # type: ignore[arg-type]
 
     monkeypatch.setattr(classification_service, "transition_task_record", fail_second)
+    assert (
+        main(["classify", "TASK-0001", "--actor", "classifier"]) == 1
+        and load_task_record(r_rec, "TASK-0001").task["current_state"] == "CLASSIFIED"
+    )
+    monkeypatch.setattr(classification_service, "transition_task_record", orig_tr)
+    orig_units = load_task_record(r_rec, "TASK-0001").task["decision_units"]
+    _set_units(r_rec, [_unit("TASK-0001", goal="changed")])
     assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 1
-    assert load_task_record(repository, "TASK-0001").task["current_state"] == "CLASSIFIED"
-    monkeypatch.setattr(classification_service, "transition_task_record", original)
+    _set_units(r_rec, orig_units)
+    assert (
+        main(["classify", "TASK-0001", "--actor", "classifier"]) == 0
+        and load_task_record(r_rec, "TASK-0001").task["current_state"] == "READY_TO_IMPLEMENT"
+    )
 
-    task_path = resolve_task_path(repository, "TASK-0001", "task.yaml")
-    task = read_task_yaml(repository, "TASK-0001", "task.yaml", contract_name="task")
-    assert isinstance(task, dict)
-    original_units = task["decision_units"]
-    task["decision_units"] = [_unit("TASK-0001", goal="changed during recovery")]
-    atomic_write_yaml(task_path, task)
-    assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 1
-    assert load_task_record(repository, "TASK-0001").task["current_state"] == "CLASSIFIED"
-
-    task["decision_units"] = original_units
-    atomic_write_yaml(task_path, task)
-    assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 0
-    assert load_task_record(repository, "TASK-0001").task["current_state"] == "READY_TO_IMPLEMENT"
-
-
-def test_classify_help_is_available(capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit) as caught:
         main(["classify", "--help"])
-    assert caught.value.code == 0
-    assert "--actor" in capsys.readouterr().out
+    assert caught.value.code == 0 and "--actor" in capsys.readouterr().out

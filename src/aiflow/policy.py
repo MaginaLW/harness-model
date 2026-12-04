@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,7 +11,8 @@ import yaml
 
 from aiflow.contracts import contract_validation_batch, validate_contract
 from aiflow.document_parsing import load_yaml_text
-from aiflow.errors import PolicyError
+from aiflow.errors import ContractError, PolicyError
+from aiflow.storage import canonical_json_bytes, canonical_sha256
 
 POLICY_FILES: Mapping[str, str] = {
     "hard-rules.yaml": "hard_rules",
@@ -21,31 +20,30 @@ POLICY_FILES: Mapping[str, str] = {
     "verification-levels.yaml": "verification_levels",
     "permissions.yaml": "permissions",
 }
-NODE_POLICY_VERSION = "3.1.0"
-NODE_PROFILE_ID = "agent-bridge-node"
-NODE_PROFILE_REVISION = 1
-NODE_V2_POLICY_VERSION = "3.2.0"
-NODE_V2_PROFILE_REVISION = 2
-NODE_V0_CHECKS = (
-    {"id": "contract", "required": True, "timeout_seconds": 30},
-    {"id": "scope", "required": True, "timeout_seconds": 30},
-    {"id": "smoke", "required": True, "timeout_seconds": 30},
-    {"id": "node_build", "required": True, "timeout_seconds": 300},
-    {"id": "node_check", "required": True, "timeout_seconds": 600},
-    {"id": "diff_whitespace", "required": True, "timeout_seconds": 30},
+NODE_POLICY_VERSION, NODE_PROFILE_ID, NODE_PROFILE_REVISION = "3.1.0", "agent-bridge-node", 1
+NODE_V2_POLICY_VERSION, NODE_V2_PROFILE_REVISION = "3.2.0", 2
+_N_EXTRAS = ("acceptance", "integration", "targeted_mutation", "independent_verifier")
+NODE_V0_CHECKS = tuple(
+    {
+        "id": i,
+        "required": True,
+        "timeout_seconds": 30
+        if i in {"contract", "scope", "smoke", "diff_whitespace"}
+        else (300 if i == "node_build" else 600),
+    }
+    for i in ("contract", "scope", "smoke", "node_build", "node_check", "diff_whitespace")
 )
 NODE_V1_CHECKS = NODE_V0_CHECKS + (
     {"id": "ts_coverage", "required": True, "timeout_seconds": 600},
     {"id": "ts_total_lines", "required": True, "timeout_seconds": 30, "threshold": 85},
     {"id": "ts_diff_lines", "required": True, "timeout_seconds": 30, "threshold": 90},
 )
-NODE_V0_CHECK_IDS = tuple(str(check["id"]) for check in NODE_V0_CHECKS)
-NODE_V1_CHECK_IDS = tuple(str(check["id"]) for check in NODE_V1_CHECKS)
+NODE_V0_CHECK_IDS = tuple(str(c["id"]) for c in NODE_V0_CHECKS)
+NODE_V1_CHECK_IDS = tuple(str(c["id"]) for c in NODE_V1_CHECKS)
 NODE_V2_CHECKS = NODE_V1_CHECKS + tuple(
-    {"id": check_id, "required": True, "timeout_seconds": 30}
-    for check_id in ("acceptance", "integration", "targeted_mutation", "independent_verifier")
+    {"id": cid, "required": True, "timeout_seconds": 30} for cid in _N_EXTRAS
 )
-NODE_V2_CHECK_IDS = tuple(str(check["id"]) for check in NODE_V2_CHECKS)
+NODE_V2_CHECK_IDS = tuple(str(c["id"]) for c in NODE_V2_CHECKS)
 
 
 @dataclass(frozen=True)
@@ -76,42 +74,33 @@ class UniqueKeyLoader(yaml.SafeLoader):
         self._flattening_mappings: set[yaml.MappingNode] = set()
 
     def flatten_mapping(self, node: yaml.MappingNode) -> None:
-        if node in self._flattening_mappings:
-            raise yaml.constructor.ConstructorError(
-                "while constructing a mapping",
-                node.start_mark,
-                "found a recursive merge",
-                node.start_mark,
+        def ctor_err(msg: str, mark: Any) -> yaml.constructor.ConstructorError:
+            return yaml.constructor.ConstructorError(
+                "while constructing a mapping", node.start_mark, msg, mark
             )
+
+        if node in self._flattening_mappings:
+            raise ctor_err("found a recursive merge", node.start_mark)
         if node in self._checked_mappings:
             return
         self._checked_mappings.add(node)
         keys: set[Any] = set()
         merge_key = object()
         for key_node, _ in node.value:
-            if key_node.tag == "tag:yaml.org,2002:merge":
-                key = merge_key
-            elif key_node.tag == "tag:yaml.org,2002:value":
-                key = "="
-            else:
-                key = self.construct_object(key_node)
+            key = (
+                merge_key
+                if key_node.tag == "tag:yaml.org,2002:merge"
+                else "="
+                if key_node.tag == "tag:yaml.org,2002:value"
+                else self.construct_object(key_node)
+            )
             try:
-                duplicate = key in keys
+                dup = key in keys
                 keys.add(key)
             except TypeError as error:
-                raise yaml.constructor.ConstructorError(
-                    "while constructing a mapping",
-                    node.start_mark,
-                    "found an unhashable key",
-                    key_node.start_mark,
-                ) from error
-            if duplicate:
-                raise yaml.constructor.ConstructorError(
-                    "while constructing a mapping",
-                    node.start_mark,
-                    "found a duplicate key",
-                    key_node.start_mark,
-                )
+                raise ctor_err("found an unhashable key", key_node.start_mark) from error
+            if dup:
+                raise ctor_err("found a duplicate key", key_node.start_mark)
         self._flattening_mappings.add(node)
         try:
             super().flatten_mapping(node)
@@ -121,79 +110,57 @@ class UniqueKeyLoader(yaml.SafeLoader):
 
 def evaluate_action_permission(bundle: PolicyBundle, action: str) -> ActionPermission:
     """Evaluate one normalized action without performing it or consuming approval."""
-    normalized = action.strip().casefold()
-    if not normalized:
-        raise PolicyError("Action category is required", code="POLICY_ACTION_INVALID")
+    norm = action.strip().casefold()
+    _req(bool(norm), "Action category is required", "POLICY_ACTION_INVALID")
     rules = bundle.documents["permissions.yaml"]["rules"]
-    matching = [rule for rule in rules if str(rule["action"]).casefold() == normalized]
+    matching = [r for r in rules if str(r["action"]).casefold() == norm]
     if matching:
-        rule = matching[0]
+        r = matching[0]
         return ActionPermission(
-            normalized,
-            rule["effect"] != "deny_automatic",
-            str(rule["required_approval"]),
-            str(rule["id"]),
+            norm, r["effect"] != "deny_automatic", str(r["required_approval"]), str(r["id"])
         )
     allowed = bundle.documents["permissions.yaml"].get("allowed_automatic_actions", [])
-    if isinstance(allowed, list) and normalized in allowed:
-        return ActionPermission(normalized, True, rule_id="PERMISSION-ALLOW-AUTOMATIC")
-    return ActionPermission(normalized, False, rule_id="PERMISSION-DEFAULT-DENY")
+    if isinstance(allowed, list) and norm in allowed:
+        return ActionPermission(norm, True, rule_id="PERMISSION-ALLOW-AUTOMATIC")
+    return ActionPermission(norm, False, rule_id="PERMISSION-DEFAULT-DENY")
+
+
+def _req(cond: bool, message: str, code: str, **details: Any) -> None:
+    if not cond:
+        raise PolicyError(message, code=code, details=details or None)
 
 
 def _is_within(path: Path, root: Path) -> bool:
     try:
         path.relative_to(root)
+        return True
     except ValueError:
         return False
-    return True
 
 
 def _policy_root(repository_root: Path, policy_directory: Path | None) -> Path:
-    repository = repository_root.resolve()
-    candidate = policy_directory if policy_directory is not None else repository / ".ai" / "policy"
-    root = candidate.resolve()
-    if policy_directory is None and not _is_within(root, repository):
-        raise PolicyError("Policy root escapes the repository", code="POLICY_PATH_ESCAPE")
-    if not root.is_dir():
-        raise PolicyError("Policy root is missing", code="POLICY_ROOT_MISSING")
+    repo = repository_root.resolve()
+    root = (policy_directory if policy_directory is not None else repo / ".ai" / "policy").resolve()
+    _req(
+        policy_directory is not None or _is_within(root, repo),
+        "Policy root escapes the repository",
+        "POLICY_PATH_ESCAPE",
+    )
+    _req(root.is_dir(), "Policy root is missing", "POLICY_ROOT_MISSING")
     return root
 
 
-def _reject_conflicts(root: Path) -> None:
-    expected_stems = {Path(filename).stem.casefold() for filename in POLICY_FILES}
-    for entry in root.iterdir():
-        if (
-            entry.is_file()
-            and entry.name not in POLICY_FILES
-            and entry.stem.casefold() in expected_stems
-        ):
-            raise PolicyError(
-                "Policy directory contains a conflicting file name",
-                code="POLICY_FILE_CONFLICT",
-                details={"filename": entry.name},
-            )
-
-
 def _load_document(
-    root: Path,
-    filename: str,
-    expected_kind: str,
-    validate: Callable[[object], list[str]],
+    root: Path, filename: str, expected_kind: str, validate: Callable[[object], list[str]]
 ) -> dict[str, Any]:
     path = root / filename
-    if not path.exists():
-        raise PolicyError(
-            "Required Policy file is missing",
-            code="POLICY_FILE_MISSING",
-            details={"filename": filename},
-        )
-    resolved = path.resolve()
-    if not _is_within(resolved, root):
-        raise PolicyError(
-            "Policy file symlink escapes the Policy root",
-            code="POLICY_PATH_ESCAPE",
-            details={"filename": filename},
-        )
+    _req(path.exists(), "Required Policy file is missing", "POLICY_FILE_MISSING", filename=filename)
+    _req(
+        _is_within(path.resolve(), root),
+        "Policy file symlink escapes the Policy root",
+        "POLICY_PATH_ESCAPE",
+        filename=filename,
+    )
     try:
         text = path.read_text(encoding="utf-8")
         value = (
@@ -207,104 +174,108 @@ def _load_document(
             code="POLICY_READ_FAILED",
             details={"filename": filename},
         ) from error
-    if not isinstance(value, dict):
-        raise PolicyError(
-            "Policy document must be an object",
-            code="POLICY_SCHEMA_INVALID",
-            details={"filename": filename},
-        )
-    version = value.get("policy_version")
-    if (
-        isinstance(version, str)
-        and version.split(".", 1)[0] == "3"
-        and version not in {NODE_POLICY_VERSION, NODE_V2_POLICY_VERSION}
-    ):
-        raise PolicyError("Policy version is unsupported", code="POLICY_LEVEL_INVALID")
+    _req(
+        isinstance(value, dict),
+        "Policy document must be an object",
+        "POLICY_SCHEMA_INVALID",
+        filename=filename,
+    )
+    assert isinstance(value, dict)
+    ver = value.get("policy_version")
+    bad_v3 = (
+        isinstance(ver, str)
+        and ver.split(".", 1)[0] == "3"
+        and ver not in {NODE_POLICY_VERSION, NODE_V2_POLICY_VERSION}
+    )
+    _req(not bad_v3, "Policy version is unsupported", "POLICY_LEVEL_INVALID")
     errors = validate(value)
-    if errors:
-        raise PolicyError(
-            "Policy document does not satisfy its Schema",
-            code="POLICY_SCHEMA_INVALID",
-            details={"filename": filename, "errors": errors},
-        )
-    if value.get("policy_kind") != expected_kind:
-        raise PolicyError(
-            "Policy kind does not match its fixed file name",
-            code="POLICY_KIND_MISMATCH",
-            details={"filename": filename},
-        )
+    _req(
+        not errors,
+        "Policy document does not satisfy its Schema",
+        "POLICY_SCHEMA_INVALID",
+        filename=filename,
+        errors=errors,
+    )
+    _req(
+        value.get("policy_kind") == expected_kind,
+        "Policy kind does not match its fixed file name",
+        "POLICY_KIND_MISMATCH",
+        filename=filename,
+    )
     return value
 
 
-def _rules(documents: Mapping[str, Mapping[str, Any]]) -> list[Mapping[str, Any]]:
-    result: list[Mapping[str, Any]] = []
-    for document in documents.values():
-        rules = document.get("rules", [])
-        if isinstance(rules, list):
-            result.extend(rule for rule in rules if isinstance(rule, Mapping))
-    return result
-
-
 def _validate_cross_file(documents: dict[str, dict[str, Any]]) -> str:
-    versions = {document["policy_version"] for document in documents.values()}
-    if len(versions) != 1:
-        raise PolicyError("Policy versions do not match", code="POLICY_VERSION_MISMATCH")
-
-    rules = _rules(documents)
-    identifiers = [rule.get("id") for rule in rules]
-    priorities = [rule.get("priority") for rule in rules]
-    default = documents["routing.yaml"]["default_route"]
-    identifiers.append(default["id"])
-    priorities.append(default["priority"])
-    if len(identifiers) != len(set(identifiers)):
-        raise PolicyError(
-            "Policy rule IDs must be globally unique", code="POLICY_RULE_ID_DUPLICATE"
-        )
-    if len(priorities) != len(set(priorities)):
-        raise PolicyError(
-            "Policy priorities must be globally unique",
-            code="POLICY_RULE_PRIORITY_DUPLICATE",
-        )
-
-    explicit_safety_priorities = [
-        int(rule["priority"])
-        for filename in ("hard-rules.yaml", "routing.yaml")
-        for rule in documents[filename].get("rules", [])
+    versions = {doc["policy_version"] for doc in documents.values()}
+    _req(len(versions) == 1, "Policy versions do not match", "POLICY_VERSION_MISMATCH")
+    rules = [
+        r
+        for doc in documents.values()
+        if isinstance((rs := doc.get("rules", [])), list)
+        for r in rs
+        if isinstance(r, Mapping)
     ]
-    if default.get("id") != "ROUTE-DEFAULT-REVIEW" or default.get("route") != "REVIEW":
-        raise PolicyError("Default REVIEW rule is invalid", code="POLICY_DEFAULT_REVIEW_INVALID")
-    if explicit_safety_priorities and int(default["priority"]) >= min(explicit_safety_priorities):
-        raise PolicyError(
-            "Default REVIEW rule must follow explicit safety rules",
-            code="POLICY_DEFAULT_REVIEW_ORDER_INVALID",
-        )
-
-    permissions = documents["permissions.yaml"]
-    forbidden = set(permissions["forbidden_automatic_actions"])
-    permission_rules = permissions["rules"]
-    permission_actions = {rule["action"] for rule in permission_rules}
-    allowed = permissions.get("allowed_automatic_actions", [])
-    if (
-        not isinstance(allowed, list)
-        or forbidden != permission_actions
-        or len(permission_actions) != len(permission_rules)
-        or forbidden.intersection(allowed)
-    ):
-        raise PolicyError(
-            "Every forbidden action must have exactly one permission rule",
-            code="POLICY_PERMISSION_REFERENCE_INVALID",
-        )
-
+    default = documents["routing.yaml"]["default_route"]
+    ids = [r.get("id") for r in rules] + [default["id"]]
+    priorities = [r.get("priority") for r in rules] + [default["priority"]]
+    _req(
+        len(ids) == len(set(ids)),
+        "Policy rule IDs must be globally unique",
+        "POLICY_RULE_ID_DUPLICATE",
+    )
+    _req(
+        len(priorities) == len(set(priorities)),
+        "Policy priorities must be globally unique",
+        "POLICY_RULE_PRIORITY_DUPLICATE",
+    )
+    safety = [
+        int(r["priority"])
+        for fn in ("hard-rules.yaml", "routing.yaml")
+        for r in documents[fn].get("rules", [])
+    ]
+    _req(
+        default.get("id") == "ROUTE-DEFAULT-REVIEW" and default.get("route") == "REVIEW",
+        "Default REVIEW rule is invalid",
+        "POLICY_DEFAULT_REVIEW_INVALID",
+    )
+    _req(
+        not safety or int(default["priority"]) < min(safety),
+        "Default REVIEW rule must follow explicit safety rules",
+        "POLICY_DEFAULT_REVIEW_ORDER_INVALID",
+    )
+    perms = documents["permissions.yaml"]
+    forbidden, perm_rules = set(perms["forbidden_automatic_actions"]), perms["rules"]
+    perm_actions, allowed = (
+        {r["action"] for r in perm_rules},
+        perms.get("allowed_automatic_actions", []),
+    )
+    perm_ok = (
+        isinstance(allowed, list)
+        and forbidden == perm_actions
+        and len(perm_actions) == len(perm_rules)
+        and not forbidden.intersection(allowed)
+    )
+    _req(
+        perm_ok,
+        "Every forbidden action must have exactly one permission rule",
+        "POLICY_PERMISSION_REFERENCE_INVALID",
+    )
     levels = documents["verification-levels.yaml"]["levels"]
-    level_ids = [level["id"] for level in levels]
+    level_ids = [lvl["id"] for lvl in levels]
     version = str(next(iter(versions)))
     major = version.split(".", maxsplit=1)[0]
     if is_node_policy_candidate(documents):
-        if version not in {NODE_POLICY_VERSION, NODE_V2_POLICY_VERSION}:
-            raise PolicyError("Node Policy version is invalid", code="POLICY_LEVEL_INVALID")
+        _req(
+            version in {NODE_POLICY_VERSION, NODE_V2_POLICY_VERSION},
+            "Node Policy version is invalid",
+            "POLICY_LEVEL_INVALID",
+        )
         node_v2 = version == NODE_V2_POLICY_VERSION
-        if node_v2 and level_ids != ["V0", "V1", "V2"]:
-            raise PolicyError("Node V2 levels are invalid", code="POLICY_LEVEL_INVALID")
+        _req(
+            not node_v2 or level_ids == ["V0", "V1", "V2"],
+            "Node V2 levels are invalid",
+            "POLICY_LEVEL_INVALID",
+        )
         expected: dict[str, Any] = {
             "schema_version": "1.0",
             "policy_version": version,
@@ -318,122 +289,103 @@ def _validate_cross_file(documents: dict[str, dict[str, Any]]) -> str:
                 {"id": "V1", "checks": list(NODE_V1_CHECKS)},
             ],
         }
-        node_document = documents["verification-levels.yaml"]
+        node_doc = documents["verification-levels.yaml"]
         if node_v2:
-            # Metadata and the V0/V1 declarations remain exact. The single
-            # selected extras guard below owns V2 membership and ordering.
             expected["levels"].append({"id": "V2"})
-            node_document = {
-                **node_document,
-                "levels": [
-                    *levels[:2],
-                    {key: value for key, value in levels[2].items() if key != "checks"},
-                ],
+            node_doc = {
+                **node_doc,
+                "levels": [*levels[:2], {k: v for k, v in levels[2].items() if k != "checks"}],
             }
         # Canonical bytes preserve integer types: 1, true and 1.0 are distinct.
-        if (
-            any(type(priority) is not int for priority in priorities)
-            or any(
-                "profile" in document
-                for name, document in documents.items()
+        node_ok = (
+            all(type(p) is int for p in priorities)
+            and all(
+                "profile" not in doc
+                for name, doc in documents.items()
                 if name != "verification-levels.yaml"
             )
-            or _canonical(node_document) != _canonical(expected)
-        ):
-            raise PolicyError("Node Policy contract is invalid", code="POLICY_LEVEL_INVALID")
+            and _canonical(node_doc) == _canonical(expected)
+        )
+        _req(node_ok, "Node Policy contract is invalid", "POLICY_LEVEL_INVALID")
         if node_v2:
-            node_v2_checks = levels[2]["checks"]
-            node_v2_extras = (
-                "acceptance",
-                "integration",
-                "targeted_mutation",
-                "independent_verifier",
+            nv2_checks = levels[2]["checks"]
+            v2_pre_ok = (
+                _canonical(nv2_checks[: len(NODE_V1_CHECKS)]) == _canonical(list(NODE_V1_CHECKS))
+                and tuple(c["id"] for c in nv2_checks[len(NODE_V1_CHECKS) :]) == _N_EXTRAS
+                and all(c["required"] is True for c in nv2_checks[len(NODE_V1_CHECKS) :])
             )
-            if (
-                _canonical(node_v2_checks[: len(NODE_V1_CHECKS)])
-                != _canonical(list(NODE_V1_CHECKS))
-                or tuple(check["id"] for check in node_v2_checks[len(NODE_V1_CHECKS) :])
-                != node_v2_extras
-                or any(
-                    check["required"] is not True for check in node_v2_checks[len(NODE_V1_CHECKS) :]
-                )
-            ):
-                raise PolicyError(
-                    "Node V2 must retain V1 and its required extras",
-                    code="POLICY_CHECK_REFERENCE_INVALID",
-                )
-            declarations = {check["id"]: check for check in NODE_V2_CHECKS[len(NODE_V1_CHECKS) :]}
-            if any(
-                _canonical(check) != _canonical(declarations.get(check["id"]))
-                for check in node_v2_checks[len(NODE_V1_CHECKS) :]
-            ):
-                raise PolicyError("Node V2 declarations are invalid", code="POLICY_LEVEL_INVALID")
+            _req(
+                v2_pre_ok,
+                "Node V2 must retain V1 and its required extras",
+                "POLICY_CHECK_REFERENCE_INVALID",
+            )
+            decls = {c["id"]: c for c in NODE_V2_CHECKS[len(NODE_V1_CHECKS) :]}
+            _req(
+                all(
+                    _canonical(c) == _canonical(decls.get(c["id"]))
+                    for c in nv2_checks[len(NODE_V1_CHECKS) :]
+                ),
+                "Node V2 declarations are invalid",
+                "POLICY_LEVEL_INVALID",
+            )
         return version
-    if major == "1":
-        expected_levels = ["V0", "V1"]
-    elif major == "2":
-        expected_levels = ["V0", "V1", "V2"]
-    else:
-        raise PolicyError("Policy version is unsupported", code="POLICY_LEVEL_INVALID")
-    if level_ids != expected_levels:
-        raise PolicyError(
-            "Policy verification levels are missing, duplicated, unknown, or unordered",
-            code="POLICY_LEVEL_INVALID",
-        )
-    by_level = {level["id"]: level for level in levels}
+
+    _req(major in {"1", "2"}, "Policy version is unsupported", "POLICY_LEVEL_INVALID")
+    _req(
+        level_ids == (["V0", "V1"] if major == "1" else ["V0", "V1", "V2"]),
+        "Policy verification levels are missing, duplicated, unknown, or unordered",
+        "POLICY_LEVEL_INVALID",
+    )
+    by_level = {lvl["id"]: lvl for lvl in levels}
     check_sets: dict[str, set[str]] = {}
-    for level_id, level in by_level.items():
-        check_ids = [check["id"] for check in level["checks"]]
-        if len(check_ids) != len(set(check_ids)):
-            raise PolicyError(
-                "Verification checks must be unique within a level",
-                code="POLICY_CHECK_DUPLICATE",
-            )
-        check_sets[level_id] = set(check_ids)
-    if not check_sets["V0"].issubset(check_sets["V1"]):
-        raise PolicyError("V1 must include every V0 check", code="POLICY_CHECK_REFERENCE_INVALID")
-    v0_checks = by_level["V0"]["checks"]
-    v1_checks = by_level["V1"]["checks"]
-    if v1_checks[: len(v0_checks)] != v0_checks:
-        raise PolicyError(
-            "V1 must retain the complete V0 check prefix", code="POLICY_CHECK_REFERENCE_INVALID"
+    for lid, lvl in by_level.items():
+        cids = [c["id"] for c in lvl["checks"]]
+        _req(
+            len(cids) == len(set(cids)),
+            "Verification checks must be unique within a level",
+            "POLICY_CHECK_DUPLICATE",
         )
+        check_sets[lid] = set(cids)
+    _req(
+        check_sets["V0"].issubset(check_sets["V1"]),
+        "V1 must include every V0 check",
+        "POLICY_CHECK_REFERENCE_INVALID",
+    )
+    v0_checks, v1_checks = by_level["V0"]["checks"], by_level["V1"]["checks"]
+    _req(
+        v1_checks[: len(v0_checks)] == v0_checks,
+        "V1 must retain the complete V0 check prefix",
+        "POLICY_CHECK_REFERENCE_INVALID",
+    )
     if major == "2":
         v2_checks = by_level["V2"]["checks"]
         extras = ("acceptance", "integration", "targeted_mutation", "independent_verifier")
-        if (
-            v2_checks[: len(v1_checks)] != v1_checks
-            or tuple(check["id"] for check in v2_checks[len(v1_checks) :]) != extras
-            or any(check["required"] is not True for check in v2_checks[len(v1_checks) :])
-        ):
-            raise PolicyError(
-                "V2 must retain V1 and add the required checks in fixed order",
-                code="POLICY_CHECK_REFERENCE_INVALID",
-            )
+        v2_ok = (
+            v2_checks[: len(v1_checks)] == v1_checks
+            and tuple(c["id"] for c in v2_checks[len(v1_checks) :]) == extras
+            and all(c["required"] is True for c in v2_checks[len(v1_checks) :])
+        )
+        _req(
+            v2_ok,
+            "V2 must retain V1 and add the required checks in fixed order",
+            "POLICY_CHECK_REFERENCE_INVALID",
+        )
     return version
 
 
 def _canonical(value: object) -> bytes:
-    return json.dumps(
-        value, ensure_ascii=False, separators=(",", ":"), sort_keys=True, allow_nan=False
-    ).encode("utf-8")
+    return canonical_json_bytes(value, allow_nan=False)
 
 
 def _digest(documents: Mapping[str, Mapping[str, Any]]) -> str:
-    canonical = json.dumps(
-        {filename: documents[filename] for filename in POLICY_FILES},
-        ensure_ascii=False,
-        separators=(",", ":"),
-        sort_keys=True,
-    ).encode("utf-8")
-    return hashlib.sha256(canonical).hexdigest()
+    return canonical_sha256({fn: documents[fn] for fn in POLICY_FILES})
 
 
 def is_node_policy_candidate(documents: Mapping[str, Mapping[str, Any]]) -> bool:
     """Recognize Node-shaped inputs for rejection, without trusting their contract."""
     return any(
-        "profile" in document or str(document.get("policy_version", "")).split(".", 1)[0] == "3"
-        for document in documents.values()
+        "profile" in d or str(d.get("policy_version", "")).split(".", 1)[0] == "3"
+        for d in documents.values()
     )
 
 
@@ -444,20 +396,26 @@ def is_node_policy(bundle: PolicyBundle) -> bool:
     ) != set(POLICY_FILES):
         return False
     try:
-        if any(validate_contract("policy", document) for document in bundle.documents.values()):
-            return False
         return (
-            _validate_cross_file(bundle.documents) == bundle.policy_version
+            not any(validate_contract("policy", d) for d in bundle.documents.values())
+            and _validate_cross_file(bundle.documents) == bundle.policy_version
             and _digest(bundle.documents) == bundle.sha256
         )
     except (PolicyError, OSError, KeyError, TypeError, ValueError, RecursionError):
         return False
 
 
+def load_trusted_policy(repository_root: Path) -> tuple[PolicyBundle, bool]:
+    """Load the active Policy bundle and reject untrusted Node-shaped inputs."""
+    policy = load_policy_bundle(repository_root)
+    node_policy = is_node_policy_candidate(policy.documents)
+    if node_policy and not is_node_policy(policy):
+        raise ContractError("Node Policy cannot be trusted", code="POLICY_NODE_INVALID")
+    return policy, node_policy
+
+
 def load_policy_bundle(
-    repository_root: Path,
-    *,
-    policy_directory: Path | None = None,
+    repository_root: Path, *, policy_directory: Path | None = None
 ) -> PolicyBundle:
     """Load the four fixed Policy files and reject unsafe or contradictory input."""
     if policy_directory is None:
@@ -465,16 +423,25 @@ def load_policy_bundle(
 
         require_initialization_ready(repository_root)
     root = _policy_root(repository_root, policy_directory)
+    stems = {Path(fn).stem.casefold() for fn in POLICY_FILES}
     try:
-        _reject_conflicts(root)
+        for entry in root.iterdir():
+            conflict = (
+                entry.is_file()
+                and entry.name not in POLICY_FILES
+                and entry.stem.casefold() in stems
+            )
+            _req(
+                not conflict,
+                "Policy directory contains a conflicting file name",
+                "POLICY_FILE_CONFLICT",
+                filename=entry.name,
+            )
     except OSError as error:
         raise PolicyError(
             "Could not inspect Policy directory", code="POLICY_READ_FAILED"
         ) from error
     with contract_validation_batch("policy", len(POLICY_FILES)) as validate:
-        documents = {
-            filename: _load_document(root, filename, expected_kind, validate)
-            for filename, expected_kind in POLICY_FILES.items()
-        }
-        version = _validate_cross_file(documents)
-    return PolicyBundle(documents=documents, policy_version=version, sha256=_digest(documents))
+        docs = {fn: _load_document(root, fn, kind, validate) for fn, kind in POLICY_FILES.items()}
+        ver = _validate_cross_file(docs)
+    return PolicyBundle(documents=docs, policy_version=ver, sha256=_digest(docs))

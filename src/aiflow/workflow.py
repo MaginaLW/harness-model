@@ -6,7 +6,6 @@ from dataclasses import dataclass
 from typing import Literal
 
 ConditionStatus = Literal["pass", "fail", "not_applicable"]
-
 _SAFETY_PRIORITY = {
     "ACTION_PERMISSION_DENIED": 10,
     "SCOPE_EXPANDED": 20,
@@ -64,85 +63,64 @@ class WorkflowEvaluation:
 
     @property
     def failures(self) -> tuple[PreconditionResult, ...]:
-        return tuple(result for result in self.results if result.status == "fail")
+        return tuple(r for r in self.results if r.status == "fail")
 
     @property
     def failure_codes(self) -> tuple[str, ...]:
-        return tuple(
-            result.reason_code for result in self.failures if result.reason_code is not None
-        )
+        return tuple(r.reason_code for r in self.failures if r.reason_code is not None)
 
 
-def _result(name: str, passed: bool, code: str) -> PreconditionResult:
-    return PreconditionResult(name, "pass" if passed else "fail", None if passed else code)
-
-
-def _sort_results(results: list[PreconditionResult]) -> tuple[PreconditionResult, ...]:
-    return tuple(
-        sorted(
-            results,
-            key=lambda result: (
-                0 if result.status == "fail" else 1,
-                _SAFETY_PRIORITY.get(result.reason_code or "", 1000),
-                result.name,
-            ),
-        )
+def _res(name: str, passed: bool, code: str, enabled: bool = True) -> PreconditionResult:
+    return PreconditionResult(
+        name,
+        ("pass" if passed else "fail") if enabled else "not_applicable",
+        None if passed or not enabled else code,
     )
 
 
 def evaluate_preconditions(facts: WorkflowFacts) -> WorkflowEvaluation:
     """Evaluate shared command prerequisites without inspecting or changing storage."""
     results = [
-        _result("action_allowed", facts.action_allowed, "ACTION_PERMISSION_DENIED"),
-        _result("scope_unchanged", facts.scope_unchanged, "SCOPE_EXPANDED"),
-        _result("git_context_valid", facts.git_context_valid, "GIT_CONTEXT_INVALID"),
-        _result("policy_summary_matches", facts.policy_summary_matches, "POLICY_SUMMARY_MISMATCH"),
-        _result("classification_fresh", facts.classification_fresh, "CLASSIFICATION_STALE"),
-        _result(
-            "specification_complete",
-            facts.specification_complete,
-            "SPECIFICATION_INCOMPLETE",
+        _res("action_allowed", facts.action_allowed, "ACTION_PERMISSION_DENIED"),
+        _res("scope_unchanged", facts.scope_unchanged, "SCOPE_EXPANDED"),
+        _res("git_context_valid", facts.git_context_valid, "GIT_CONTEXT_INVALID"),
+        _res("policy_summary_matches", facts.policy_summary_matches, "POLICY_SUMMARY_MISMATCH"),
+        _res("classification_fresh", facts.classification_fresh, "CLASSIFICATION_STALE"),
+        _res("specification_complete", facts.specification_complete, "SPECIFICATION_INCOMPLETE"),
+        _res("state_allowed", facts.current_state in facts.allowed_states, "STATE_NOT_ALLOWED"),
+        _res(
+            "approvals_present",
+            facts.approvals_present,
+            "REQUIRED_APPROVAL_MISSING",
+            facts.approvals_required,
         ),
-        _result(
-            "state_allowed",
-            facts.current_state in facts.allowed_states,
-            "STATE_NOT_ALLOWED",
+        _res(
+            "specification_frozen",
+            facts.specification_frozen,
+            "SPECIFICATION_NOT_FROZEN",
+            facts.require_specification_frozen,
+        ),
+        _res(
+            "specification_summary_matches",
+            facts.specification_summary_matches,
+            "SPECIFICATION_TAMPERED",
+            facts.specification_frozen,
+        ),
+        _res(
+            "verification_configuration_complete",
+            facts.verification_configuration_complete,
+            "VERIFICATION_CONFIGURATION_INCOMPLETE",
+            facts.require_verification_configuration,
         ),
     ]
-    if facts.approvals_required:
-        results.append(
-            _result("approvals_present", facts.approvals_present, "REQUIRED_APPROVAL_MISSING")
+    ordered = tuple(
+        sorted(
+            results,
+            key=lambda r: (
+                0 if r.status == "fail" else 1,
+                _SAFETY_PRIORITY.get(r.reason_code or "", 1000),
+                r.name,
+            ),
         )
-    else:
-        results.append(PreconditionResult("approvals_present", "not_applicable"))
-    if facts.require_specification_frozen:
-        results.append(
-            _result(
-                "specification_frozen",
-                facts.specification_frozen,
-                "SPECIFICATION_NOT_FROZEN",
-            )
-        )
-    else:
-        results.append(PreconditionResult("specification_frozen", "not_applicable"))
-    if facts.specification_frozen:
-        results.append(
-            _result(
-                "specification_summary_matches",
-                facts.specification_summary_matches,
-                "SPECIFICATION_TAMPERED",
-            )
-        )
-    else:
-        results.append(PreconditionResult("specification_summary_matches", "not_applicable"))
-    if facts.require_verification_configuration:
-        results.append(
-            _result(
-                "verification_configuration_complete",
-                facts.verification_configuration_complete,
-                "VERIFICATION_CONFIGURATION_INCOMPLETE",
-            )
-        )
-    else:
-        results.append(PreconditionResult("verification_configuration_complete", "not_applicable"))
-    return WorkflowEvaluation(_sort_results(results))
+    )
+    return WorkflowEvaluation(ordered)

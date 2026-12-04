@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Mapping
 
+from aiflow.document_parsing import normalize_newlines, section_bodies, summarize_sections
 from aiflow.errors import ContractError
 
 REQUIRED_SECTIONS: Mapping[str, str] = MappingProxyType(
@@ -20,7 +21,6 @@ REQUIRED_SECTIONS: Mapping[str, str] = MappingProxyType(
         "rollback": "回滚",
     }
 )
-_HEADING_PATTERN = re.compile(r"^##[ \t]+(.+?)[ \t]*$", re.MULTILINE)
 _PLACEHOLDER_PATTERN = re.compile(r"\b(?:TODO|TBD)\b", re.IGNORECASE)
 _UNEXECUTABLE_PATTERN = re.compile(r"按需处理")
 _EMPTY_CHECKBOX_PATTERN = re.compile(r"^\s*[-*]\s*\[ \]\s*(?:$|\r?$)", re.MULTILINE)
@@ -49,8 +49,7 @@ def normalize_specification(content: str) -> str:
     """Canonicalize line endings without changing meaningful specification text."""
     if not isinstance(content, str):
         raise TypeError("Specification content must be text")
-    normalized = content.replace("\r\n", "\n").replace("\r", "\n")
-    return normalized if normalized.endswith("\n") else normalized + "\n"
+    return normalize_newlines(content, trailing_newline=True)
 
 
 def specification_digest(content: str) -> str:
@@ -58,61 +57,35 @@ def specification_digest(content: str) -> str:
     return hashlib.sha256(normalize_specification(content).encode("utf-8")).hexdigest()
 
 
-def _section_bodies(normalized: str) -> dict[str, str]:
-    headings = list(_HEADING_PATTERN.finditer(normalized))
-    result: dict[str, str] = {}
-    for index, heading in enumerate(headings):
-        title = heading.group(1).strip()
-        end = headings[index + 1].start() if index + 1 < len(headings) else len(normalized)
-        result[title] = normalized[heading.end() : end].strip()
-    return result
-
-
-def _summary(bodies: Mapping[str, str]) -> Mapping[str, str]:
-    """Return bounded section summaries, never raw arbitrary spec content."""
-    return MappingProxyType(
-        {
-            key: "present" if bodies.get(title, "").strip() else "missing"
-            for key, title in REQUIRED_SECTIONS.items()
-        }
-    )
-
-
 def assess_specification(content: str) -> SpecificationAssessment:
     """Check required sections and reject incomplete or non-executable text."""
     normalized = normalize_specification(content)
-    bodies = _section_bodies(normalized)
-    issues: list[SpecificationIssue] = []
-
-    for key, title in REQUIRED_SECTIONS.items():
-        body = bodies.get(title)
-        if body is None:
-            issues.append(SpecificationIssue("SPEC_SECTION_MISSING", key))
-        elif not body:
-            issues.append(SpecificationIssue("SPEC_SECTION_EMPTY", key))
-
+    bodies = section_bodies(normalized)
+    issues, summary = summarize_sections(
+        bodies, REQUIRED_SECTIONS, "SPEC_SECTION_MISSING", "SPEC_SECTION_EMPTY", SpecificationIssue
+    )
     if _PLACEHOLDER_PATTERN.search(normalized):
         issues.append(SpecificationIssue("SPEC_PLACEHOLDER_FORBIDDEN"))
     if _UNEXECUTABLE_PATTERN.search(normalized):
         issues.append(SpecificationIssue("SPEC_UNEXECUTABLE_LANGUAGE"))
-
-    acceptance = bodies.get(REQUIRED_SECTIONS["acceptance"], "")
-    if acceptance and _EMPTY_CHECKBOX_PATTERN.search(acceptance):
-        meaningful_lines = [
-            line.strip()
-            for line in acceptance.splitlines()
-            if line.strip() and not _EMPTY_CHECKBOX_PATTERN.fullmatch(line)
+    acc = bodies.get(REQUIRED_SECTIONS["acceptance"], "")
+    if (
+        acc
+        and _EMPTY_CHECKBOX_PATTERN.search(acc)
+        and not [
+            ln.strip()
+            for ln in acc.splitlines()
+            if ln.strip() and not _EMPTY_CHECKBOX_PATTERN.fullmatch(ln)
         ]
-        if not meaningful_lines:
-            issues.append(SpecificationIssue("SPEC_ACCEPTANCE_EMPTY_CHECKBOX"))
-
-    ordered_issues = tuple(sorted(set(issues), key=lambda item: (item.code, item.section or "")))
+    ):
+        issues.append(SpecificationIssue("SPEC_ACCEPTANCE_EMPTY_CHECKBOX"))
+    ordered = tuple(sorted(set(issues), key=lambda i: (i.code, i.section or "")))
     return SpecificationAssessment(
-        valid=not ordered_issues,
-        normalized=normalized,
-        sha256=hashlib.sha256(normalized.encode("utf-8")).hexdigest(),
-        issues=ordered_issues,
-        summary=_summary(bodies),
+        not ordered,
+        normalized,
+        hashlib.sha256(normalized.encode("utf-8")).hexdigest(),
+        ordered,
+        summary,
     )
 
 
@@ -124,9 +97,5 @@ def validate_specification(content: str) -> SpecificationAssessment:
     raise ContractError(
         "Task specification is incomplete or not executable",
         code="SPECIFICATION_INVALID",
-        details={
-            "issues": [
-                {"code": issue.code, "section": issue.section} for issue in assessment.issues
-            ]
-        },
+        details={"issues": [{"code": i.code, "section": i.section} for i in assessment.issues]},
     )

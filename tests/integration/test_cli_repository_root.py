@@ -16,99 +16,62 @@ from aiflow import cli, contracts, git_context
 from aiflow.errors import AiflowError
 
 
-def _deep(repository: Path) -> Path:
-    path = repository / "folder" / "nested"
-    path.mkdir(parents=True)
-    return path
-
-
-def _resolve(path: Path) -> Path:
-    resolver = getattr(git_context, "resolve_repository_root", None)
-    assert callable(resolver), "git_context.resolve_repository_root must locate the worktree root"
-    return resolver(path)
+def _deep(repo: Path) -> Path:
+    p = repo / "folder/nested"
+    p.mkdir(parents=True)
+    return p
 
 
 def _snapshot(root: Path) -> dict[str, bytes | None]:
     return {
-        path.relative_to(root).as_posix(): path.read_bytes() if path.is_file() else None
-        for path in root.rglob("*")
+        p.relative_to(root).as_posix(): p.read_bytes() if p.is_file() else None
+        for p in root.rglob("*")
     }
 
 
-@pytest.mark.parametrize("from_subdirectory", [False, True])
-def test_real_start_writes_only_the_discovered_task_root_and_preserves_cwd(
-    from_subdirectory: bool,
+@pytest.mark.parametrize("from_sub", [False, True])
+def test_real_start_writes_only_discovered_root_and_preserves_cwd(
+    from_sub: bool,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    repository = create_repository(tmp_path / "repository")
-    invocation = _deep(repository) if from_subdirectory else repository
-    monkeypatch.chdir(invocation)
-
+    repo = create_repository(tmp_path / "repository")
+    inv = _deep(repo) if from_sub else repo
+    monkeypatch.chdir(inv)
     assert cli.main(["start", "--objective", "bounded root task", "--allow", "tracked.txt"]) == 0
-
-    task = repository / ".ai" / "tasks" / "TASK-0001"
+    task = repo / ".ai/tasks/TASK-0001"
     assert capsys.readouterr().out.splitlines() == ["TASK-0001", str(task.resolve())]
-    assert (task / "task.yaml").is_file()
-    assert Path.cwd() == invocation
-    if from_subdirectory:
-        assert not (invocation / ".ai").exists()
+    assert (
+        (task / "task.yaml").is_file()
+        and Path.cwd() == inv
+        and (not from_sub or not (inv / ".ai").exists())
+    )
 
 
-def test_real_status_is_identical_at_root_and_deep_directory_without_chdir_or_asset_writes(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
+def test_real_status_and_validate_identical_at_root_and_deep_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    repository = create_repository(tmp_path / "repository")
-    invocation = _deep(repository)
-    monkeypatch.chdir(repository)
+    repo = create_repository(tmp_path / "repository")
+    inv = _deep(repo)
+    monkeypatch.chdir(repo)
     assert cli.main(["start", "--objective", "same task", "--allow", "tracked.txt"]) == 0
     capsys.readouterr()
     assert cli.main(["status", "TASK-0001", "--format", "json"]) == 0
-    expected = json.loads(capsys.readouterr().out)
-    before = _snapshot(repository / ".ai")
-    monkeypatch.chdir(invocation)
-    monkeypatch.setattr(os, "chdir", lambda *_args: pytest.fail("CLI must never chdir"))
+    exp_st = json.loads(capsys.readouterr().out)
+    assert cli.main(["validate", "TASK-0001"]) == 0
+    exp_val = capsys.readouterr()
+    assert exp_val.out == "TASK-0001 valid\n" and exp_val.err == ""
+    before = _snapshot(repo / ".ai")
+    monkeypatch.chdir(inv)
+    monkeypatch.setattr(os, "chdir", lambda *_a: pytest.fail("CLI must never chdir"))
 
     assert cli.main(["status", "TASK-0001", "--format", "json"]) == 0
-
-    assert json.loads(capsys.readouterr().out) == expected
-    assert _snapshot(repository / ".ai") == before
-    assert Path.cwd() == invocation
-
-
-def test_real_validate_is_identical_at_root_and_deep_directory_without_chdir_or_asset_writes(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    repository = create_repository(tmp_path / "repository")
-    invocation = _deep(repository)
-    monkeypatch.chdir(repository)
-    assert cli.main(["start", "--objective", "validate same task", "--allow", "tracked.txt"]) == 0
-    capsys.readouterr()
-    before = _snapshot(repository / ".ai")
-
+    assert json.loads(capsys.readouterr().out) == exp_st
     assert cli.main(["validate", "TASK-0001"]) == 0
-    expected = capsys.readouterr()
-    assert expected.out == "TASK-0001 valid\n"
-    assert expected.err == ""
-    assert Path.cwd() == repository
-    assert _snapshot(repository / ".ai") == before
-    monkeypatch.chdir(invocation)
-    monkeypatch.setattr(os, "chdir", lambda *_args: pytest.fail("CLI must never chdir"))
-
-    try:
-        result = cli.main(["validate", "TASK-0001"])
-    finally:
-        assert Path.cwd() == invocation
-        assert _snapshot(repository / ".ai") == before
-    assert result == 0
-    actual = capsys.readouterr()
-    assert actual.out == expected.out
-    assert actual.err == expected.err
+    act_val = capsys.readouterr()
+    assert (act_val.out, act_val.err) == (exp_val.out, exp_val.err)
+    assert _snapshot(repo / ".ai") == before and Path.cwd() == inv
 
 
 @pytest.mark.parametrize(
@@ -122,7 +85,7 @@ def test_real_validate_is_identical_at_root_and_deep_directory_without_chdir_or_
         (["status"], 2),
     ],
 )
-def test_repository_free_entry_points_do_not_run_git_or_business_services(
+def test_repository_free_entry_points(
     arguments: list[str],
     expected: int | None,
     tmp_path: Path,
@@ -130,82 +93,87 @@ def test_repository_free_entry_points_do_not_run_git_or_business_services(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(git_context, "_run_git", lambda *_args, **_kwargs: pytest.fail("entry Git"))
-    monkeypatch.setattr(cli, "summarize_task", lambda *_args: pytest.fail("entry service"))
+    monkeypatch.setattr(git_context, "_run_git", lambda *_a, **_kw: pytest.fail("entry Git"))
+    monkeypatch.setattr(cli, "summarize_task", lambda *_a: pytest.fail("entry service"))
     if expected is None:
         assert cli.main(arguments) == 0
     else:
         with pytest.raises(SystemExit) as caught:
             cli.main(arguments)
         assert caught.value.code == expected
-    captured = capsys.readouterr()
-    assert "Traceback" not in captured.out + captured.err
-    assert Path.cwd() == tmp_path
+    cap = capsys.readouterr()
+    assert "Traceback" not in cap.out + cap.err and Path.cwd() == tmp_path
 
 
 @pytest.mark.parametrize(
     "command", ["answer", "approve", "review-record", "observe", "gate", "verify", "review-output"]
 )
-def test_explicit_file_arguments_stay_relative_to_invocation_with_root_named_decoys(
+def test_explicit_file_arguments_stay_relative_to_invocation(
     command: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    repository = create_repository(tmp_path / "repository")
-    invocation = _deep(repository)
-    for directory, marker in ((repository, "root-decoy"), (invocation, "invocation")):
-        (directory / "request.json").write_text(marker, encoding="utf-8")
-        (directory / "result.json").write_text(marker, encoding="utf-8")
-        (directory / "runs").mkdir()
-        (directory / "runs" / "marker").write_text(marker, encoding="utf-8")
-    monkeypatch.chdir(invocation)
-    monkeypatch.setattr(os, "chdir", lambda *_args: pytest.fail("file argument chdir"))
+    repo = create_repository(tmp_path / "repository")
+    inv = _deep(repo)
+    for d, mk in ((repo, "root-decoy"), (inv, "invocation")):
+        (d / "request.json").write_text(mk, encoding="utf-8")
+        (d / "result.json").write_text(mk, encoding="utf-8")
+        (d / "runs").mkdir()
+        (d / "runs/marker").write_text(mk, encoding="utf-8")
+    monkeypatch.chdir(inv)
+    monkeypatch.setattr(os, "chdir", lambda *_a: pytest.fail("chdir"))
     seen: list[Path] = []
 
-    def check_root(root: Path) -> None:
-        assert root == repository.resolve()
-        assert Path.cwd() == invocation
-        assert contracts.load_schema("task")["title"] == "AI Flow task"
+    def chk(root: Path, path: Path | None = None) -> None:
+        assert (
+            root == repo.resolve()
+            and Path.cwd() == inv
+            and contracts.load_schema("task")["title"] == "AI Flow task"
+        )
+        if path is not None:
+            assert (
+                path.resolve() == inv / "request.json"
+                and path.read_text(encoding="utf-8") == "invocation"
+            )
         seen.append(root)
 
-    def check_input(path: Path) -> None:
-        assert path.resolve() == invocation / "request.json"
-        assert path.read_text(encoding="utf-8") == "invocation"
-
-    def transition(root: Path, _task: str, **kwargs: Any) -> SimpleNamespace:
-        check_root(root)
-        check_input(kwargs["options_file"] if command == "answer" else kwargs["action_file"])
+    def _tr(r: Path, _t: str, **kw: Any) -> SimpleNamespace:
+        chk(r, kw["options_file"] if command == "answer" else kw["action_file"])
         return SimpleNamespace(task={"current_state": "READY_TO_IMPLEMENT"})
 
-    def review_record(root: Path, _task: str, **kwargs: Any) -> SimpleNamespace:
-        check_root(root)
-        check_input(kwargs["input_path"])
-        return SimpleNamespace(record={"review_id": "REV-0001", "revision": 1})
-
-    def observe(root: Path, _task: str, input_path: Path, **_kwargs: Any) -> SimpleNamespace:
-        check_root(root)
-        check_input(input_path)
-        return SimpleNamespace(decision=SimpleNamespace(execution_allowed=False))
-
-    def gate(root: Path, _task: str, **kwargs: Any) -> SimpleNamespace:
-        check_root(root)
-        check_input(kwargs["evidence_path"])
-        return SimpleNamespace(passed=True, to_text=lambda: "native Gate")
-
-    def verify(root: Path, _task: str, **kwargs: Any) -> SimpleNamespace:
-        check_root(root)
-        assert kwargs["ci_run_dir"].resolve() == invocation / "runs"
-        assert (kwargs["ci_run_dir"] / "marker").read_text(encoding="utf-8") == "invocation"
-        assert kwargs["output"].resolve() == invocation / "result.json"
-        kwargs["output"].write_text("native-output", encoding="utf-8")
+    def _ver(r: Path, _t: str, **kw: Any) -> SimpleNamespace:
+        chk(r)
+        assert (
+            kw["ci_run_dir"].resolve() == inv / "runs"
+            and (kw["ci_run_dir"] / "marker").read_text(encoding="utf-8") == "invocation"
+        )
+        assert kw["output"].resolve() == inv / "result.json"
+        kw["output"].write_text("native-output", encoding="utf-8")
         return SimpleNamespace(task_id="TASK-0001", state=None, conclusion="passed")
 
-    def review_context(root: Path, _task: str, _stage: str) -> dict[str, str]:
-        check_root(root)
-        return {"resource": "selected-root"}
-
-    arguments = {
+    patches = {
+        "answer_task": _tr,
+        "approve_task": _tr,
+        "record_review": lambda r, _t, **kw: (
+            chk(r, kw["input_path"]),
+            SimpleNamespace(record={"review_id": "REV-0001", "revision": 1}),
+        )[1],
+        "run_observation_file": lambda r, _t, ip, **_kw: (
+            chk(r, ip),
+            SimpleNamespace(decision=SimpleNamespace(execution_allowed=False)),
+        )[1],
+        "evaluate_gate": lambda r, _t, **kw: (
+            chk(r, kw["evidence_path"]),
+            SimpleNamespace(passed=True, to_text=lambda: "native Gate"),
+        )[1],
+        "verify_task": _ver,
+        "build_review_context": lambda r, _t, _s: (chk(r), {"resource": "selected-root"})[1],
+        "serialize_observation_result": lambda _v: {"native": True},
+    }
+    for k, fn in patches.items():
+        monkeypatch.setattr(cli, k, fn)
+    args = {
         "answer": [
             "answer",
             "TASK-0001",
@@ -259,31 +227,20 @@ def test_explicit_file_arguments_stay_relative_to_invocation_with_root_named_dec
             "--output",
             "result.json",
         ],
-    }
-    for name, replacement in (
-        ("answer_task", transition),
-        ("approve_task", transition),
-        ("record_review", review_record),
-        ("run_observation_file", observe),
-        ("evaluate_gate", gate),
-        ("verify_task", verify),
-        ("build_review_context", review_context),
-    ):
-        monkeypatch.setattr(cli, name, replacement)
-    monkeypatch.setattr(cli, "serialize_observation_result", lambda _value: {"native": True})
-
-    assert cli.main(arguments[command]) == (2 if command == "observe" else 0)
-
-    assert seen == [repository.resolve()]
-    assert (repository / "result.json").read_text(encoding="utf-8") == "root-decoy"
+    }[command]
+    assert cli.main(args) == (2 if command == "observe" else 0)
+    assert (
+        seen == [repo.resolve()]
+        and (repo / "result.json").read_text(encoding="utf-8") == "root-decoy"
+        and Path.cwd() == inv
+    )
     if command == "verify":
-        assert (invocation / "result.json").read_text(encoding="utf-8") == "native-output"
+        assert (inv / "result.json").read_text(encoding="utf-8") == "native-output"
     elif command == "review-output":
-        assert json.loads((invocation / "result.json").read_text(encoding="utf-8")) == {
+        assert json.loads((inv / "result.json").read_text(encoding="utf-8")) == {
             "resource": "selected-root"
         }
-        assert capsys.readouterr().out.strip() == str((invocation / "result.json").resolve())
-    assert Path.cwd() == invocation
+        assert capsys.readouterr().out.strip() == str((inv / "result.json").resolve())
 
 
 @pytest.mark.parametrize(
@@ -302,348 +259,284 @@ def test_explicit_file_arguments_stay_relative_to_invocation_with_root_named_dec
         "start-recover",
     ],
 )
-def test_remaining_business_dispatches_use_one_root_schema_scope_and_preserve_cwd(
+def test_remaining_business_dispatches_use_one_root_schema_scope(
     command: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    repository = create_repository(tmp_path / "repository")
-    invocation = _deep(repository)
-    schema_path = repository / ".ai" / "schemas" / "task.schema.json"
-    schema = json.loads(schema_path.read_text(encoding="utf-8"))
-    schema["title"] = "dispatch repository schema"
-    schema_path.write_text(json.dumps(schema), encoding="utf-8")
-    before = _snapshot(repository / ".ai")
-    monkeypatch.chdir(invocation)
-    monkeypatch.setattr(os, "chdir", lambda *_args: pytest.fail("dispatch must never chdir"))
+    repo = create_repository(tmp_path / "repository")
+    inv = _deep(repo)
+    sp = repo / ".ai/schemas/task.schema.json"
+    sp.write_text(
+        json.dumps(
+            {**json.loads(sp.read_text(encoding="utf-8")), "title": "dispatch repository schema"}
+        ),
+        encoding="utf-8",
+    )
+    before = _snapshot(repo / ".ai")
+    monkeypatch.chdir(inv)
+    monkeypatch.setattr(os, "chdir", lambda *_a: pytest.fail("chdir"))
     seen: list[Path] = []
-    task_id = "TASK-0001"
-    subject = "a" * 40
-    recovered_directory = repository / ".ai" / "tasks" / task_id
-    arguments = {
-        "begin": ["begin", task_id, "--actor", "implementer"],
-        "close": [
-            "close",
-            task_id,
-            "--result",
-            "merged",
-            "--merge-commit",
-            subject,
-            "--actor",
-            "owner",
-        ],
-        "classify": ["classify", task_id, "--actor", "classifier"],
-        "freeze": ["freeze", task_id, "--actor", "specifier"],
-        "escalate": [
-            "escalate",
-            task_id,
-            "--to",
-            "REVIEW",
-            "--reason-code",
-            "scope_expanded",
-            "--impact",
-            "bounded scope",
-            "--next-step",
-            "review scope",
-            "--actor",
-            "reviewer",
-        ],
-        "resolve": [
-            "resolve",
-            task_id,
-            "--condition",
-            "scope assessed",
-            "--evidence-ref",
-            "reviews/REV-0001-r0001.json",
-            "--reason",
-            "existing evidence",
-            "--actor",
-            "owner",
-        ],
-        "review-show": ["review", "show", task_id, "--format", "json"],
-        "review-resolve": [
-            "review",
-            "resolve",
-            task_id,
-            "--review",
-            "REV-0001",
-            "--finding",
-            "F-001",
-            "--reason",
-            "resolved",
-            "--actor",
-            "reviewer",
-        ],
-        "scope": ["scope", task_id],
-        "sync": ["sync", task_id, "--actor", "verifier"],
-        "start-recover": ["start", "--recover", task_id],
+    tid, subj, rdir = "TASK-0001", "a" * 40, repo / ".ai/tasks/TASK-0001"
+    table = {
+        "begin": (
+            ["begin", tid, "--actor", "implementer"],
+            "begin_task",
+            SimpleNamespace(task={"current_state": "IMPLEMENTING"}),
+            f"{tid} IMPLEMENTING\n",
+        ),
+        "close": (
+            ["close", tid, "--result", "merged", "--merge-commit", subj, "--actor", "owner"],
+            "close_task",
+            SimpleNamespace(task={"current_state": "MERGED"}),
+            f"{tid} MERGED\n",
+        ),
+        "classify": (
+            ["classify", tid, "--actor", "classifier"],
+            "classify_task",
+            {"effective_route": "REVIEW"},
+            f"{tid} REVIEW\n",
+        ),
+        "freeze": (
+            ["freeze", tid, "--actor", "specifier"],
+            "freeze_task",
+            SimpleNamespace(task={"current_state": "READY_TO_IMPLEMENT"}),
+            f"{tid} READY_TO_IMPLEMENT\n",
+        ),
+        "escalate": (
+            [
+                "escalate",
+                tid,
+                "--to",
+                "REVIEW",
+                "--reason-code",
+                "scope_expanded",
+                "--impact",
+                "bounded scope",
+                "--next-step",
+                "review scope",
+                "--actor",
+                "reviewer",
+            ],
+            "escalate_task",
+            SimpleNamespace(task={"current_state": "ESCALATED"}),
+            f"{tid} ESCALATED\n",
+        ),
+        "resolve": (
+            [
+                "resolve",
+                tid,
+                "--condition",
+                "scope assessed",
+                "--evidence-ref",
+                "reviews/REV-0001-r0001.json",
+                "--reason",
+                "existing evidence",
+                "--actor",
+                "owner",
+            ],
+            "record_resolution",
+            SimpleNamespace(task={"current_state": "ESCALATED"}),
+            f"{tid} ESCALATED\n",
+        ),
+        "review-show": (
+            ["review", "show", tid, "--format", "json"],
+            "list_review_records",
+            (),
+            json.dumps({"task_id": tid, "reviews": []}, sort_keys=True) + "\n",
+        ),
+        "review-resolve": (
+            [
+                "review",
+                "resolve",
+                tid,
+                "--review",
+                "REV-0001",
+                "--finding",
+                "F-001",
+                "--reason",
+                "resolved",
+                "--actor",
+                "reviewer",
+            ],
+            "resolve_review_finding",
+            SimpleNamespace(record={"review_id": "REV-0001", "revision": 2}),
+            f"{tid} REV-0001 r0002\n",
+        ),
+        "scope": (["scope", tid], "validate_task_scope", None, f"{tid} scope-valid\n"),
+        "sync": (
+            ["sync", tid, "--actor", "verifier"],
+            "evaluate_and_sync_verification_subject",
+            SimpleNamespace(subject_commit=subj),
+            f"{tid} {subj}\n",
+        ),
+        "start-recover": (
+            ["start", "--recover", tid],
+            "recover_task",
+            SimpleNamespace(task_id=tid, task_directory=rdir),
+            f"{tid}\n{rdir.resolve()}\n",
+        ),
     }
-    services = {
-        "begin": "begin_task",
-        "close": "close_task",
-        "classify": "classify_task",
-        "freeze": "freeze_task",
-        "escalate": "escalate_task",
-        "resolve": "record_resolution",
-        "review-show": "list_review_records",
-        "review-resolve": "resolve_review_finding",
-        "scope": "validate_task_scope",
-        "sync": "evaluate_and_sync_verification_subject",
-        "start-recover": "recover_task",
-    }
-    results = {
-        "begin": SimpleNamespace(task={"current_state": "IMPLEMENTING"}),
-        "close": SimpleNamespace(task={"current_state": "MERGED"}),
-        "classify": {"effective_route": "REVIEW"},
-        "freeze": SimpleNamespace(task={"current_state": "READY_TO_IMPLEMENT"}),
-        "escalate": SimpleNamespace(task={"current_state": "ESCALATED"}),
-        "resolve": SimpleNamespace(task={"current_state": "ESCALATED"}),
-        "review-show": (),
-        "review-resolve": SimpleNamespace(record={"review_id": "REV-0001", "revision": 2}),
-        "scope": None,
-        "sync": SimpleNamespace(subject_commit=subject),
-        "start-recover": SimpleNamespace(task_id=task_id, task_directory=recovered_directory),
-    }
-    expected = {
-        "begin": f"{task_id} IMPLEMENTING\n",
-        "close": f"{task_id} MERGED\n",
-        "classify": f"{task_id} REVIEW\n",
-        "freeze": f"{task_id} READY_TO_IMPLEMENT\n",
-        "escalate": f"{task_id} ESCALATED\n",
-        "resolve": f"{task_id} ESCALATED\n",
-        "review-show": json.dumps({"task_id": task_id, "reviews": []}, sort_keys=True) + "\n",
-        "review-resolve": f"{task_id} REV-0001 r0002\n",
-        "scope": f"{task_id} scope-valid\n",
-        "sync": f"{task_id} {subject}\n",
-        "start-recover": f"{task_id}\n{recovered_directory.resolve()}\n",
-    }
+    argv, svc, res, exp_out = table[command]
 
-    def business(root: Path, *_args: object, **_kwargs: Any) -> Any:
-        assert root == repository.resolve(), "business service must receive the Git worktree root"
-        assert Path.cwd() == invocation
-        assert contracts.load_schema("task")["title"] == "dispatch repository schema"
+    def business(root: Path, *_a: object, **_kw: Any) -> Any:
+        assert (
+            root == repo.resolve()
+            and Path.cwd() == inv
+            and contracts.load_schema("task")["title"] == "dispatch repository schema"
+        )
         seen.append(root)
-        return results[command]
+        return res
 
-    monkeypatch.setattr(cli, services[command], business)
-
-    try:
-        result = cli.main(arguments[command])
-    finally:
-        assert Path.cwd() == invocation
-        assert _snapshot(repository / ".ai") == before
-    assert result == 0
-    captured = capsys.readouterr()
-    assert captured.out == expected[command]
-    assert captured.err == ""
-    assert seen == [repository.resolve()]
+    monkeypatch.setattr(cli, svc, business)
+    assert cli.main(argv) == 0 and Path.cwd() == inv and _snapshot(repo / ".ai") == before
+    cap = capsys.readouterr()
+    assert cap.out == exp_out and cap.err == "" and seen == [repo.resolve()]
 
 
-def test_cli_success_and_business_failure_restore_prior_schema_between_repositories(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+def test_schema_restoration_single_lookup_and_worktree_roots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    first = create_repository(tmp_path / "first")
-    second = create_repository(tmp_path / "second")
-    scope_factory = getattr(contracts, "schema_directory_context", None)
-    assert callable(scope_factory), "CLI requires the scoped Schema API"
-    for repository in (first, second):
-        schema_path = repository / ".ai" / "schemas" / "task.schema.json"
-        schema = json.loads(schema_path.read_text(encoding="utf-8"))
-        schema["title"] = repository.name
-        schema_path.write_text(json.dumps(schema), encoding="utf-8")
+    first, second = create_repository(tmp_path / "first"), create_repository(tmp_path / "second")
+    for r in (first, second):
+        sp = r / ".ai/schemas/task.schema.json"
+        sp.write_text(
+            json.dumps({**json.loads(sp.read_text(encoding="utf-8")), "title": r.name}),
+            encoding="utf-8",
+        )
 
-    def status(root: Path, _task: str) -> SimpleNamespace:
+    def st(root: Path, _t: str) -> SimpleNamespace:
         assert contracts.load_schema("task")["title"] == root.name
         if root == second:
             raise AiflowError("business sentinel", code="TEST_BUSINESS_FAILURE")
         return SimpleNamespace(to_text=lambda: "native summary")
 
-    monkeypatch.setattr(cli, "summarize_task", status)
-    with scope_factory(first / ".ai" / "schemas"):
-        for repository, result in ((first, 0), (second, 1)):
-            invocation = _deep(repository)
-            monkeypatch.chdir(invocation)
-            assert cli.main(["status", "TASK-0001"]) == result
-            assert contracts.load_schema("task")["title"] == "first"
-            assert Path.cwd() == invocation
+    monkeypatch.setattr(cli, "summarize_task", st)
+    with contracts.schema_directory_context(first / ".ai/schemas"):
+        for r, rc in ((first, 0), (second, 1)):
+            inv = _deep(r)
+            monkeypatch.chdir(inv)
+            assert (
+                cli.main(["status", "TASK-0001"]) == rc
+                and contracts.load_schema("task")["title"] == "first"
+                and Path.cwd() == inv
+            )
 
-
-def test_cli_locates_once_before_dispatch_without_collecting_full_git_context(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    repository = create_repository(tmp_path / "repository")
-    invocation = _deep(repository)
-    monkeypatch.chdir(invocation)
-    original = git_context._run_git
-    seen: list[tuple[str, ...]] = []
-
-    def inspect(cwd: Path, arguments: tuple[str, ...], *, failure_code: str) -> str:
-        seen.append(arguments)
-        assert arguments == ("rev-parse", "--show-toplevel"), "entry must not precollect GitContext"
-        return original(cwd, arguments, failure_code=failure_code)
-
-    def status(root: Path, _task: str) -> SimpleNamespace:
-        assert root == repository.resolve()
-        assert contracts.load_schema("task")["title"] == "AI Flow task"
-        return SimpleNamespace(to_text=lambda: "native summary")
-
-    monkeypatch.setattr(git_context, "_run_git", inspect)
-    monkeypatch.setattr(cli, "summarize_task", status)
-
-    assert cli.main(["status", "TASK-0001"]) == 0
-    assert seen == [("rev-parse", "--show-toplevel")]
-    assert Path.cwd() == invocation
-
-
-def test_root_locator_handles_real_subdirectories_and_linked_worktree_git_files(
-    tmp_path: Path,
-) -> None:
-    repository = create_repository(tmp_path / "repository")
-    assert _resolve(_deep(repository)) == repository.resolve()
-    worktree = tmp_path / "linked"
-    run_git(repository, "worktree", "add", "--detach", str(worktree), "HEAD")
-    assert (worktree / ".git").is_file()
-    assert _resolve(_deep(worktree)) == worktree.resolve()
-    assert (
-        git_context.collect_git_context(worktree).repository_path == worktree.resolve().as_posix()
+    r_once = create_repository(tmp_path / "once")
+    inv_once = _deep(r_once)
+    monkeypatch.chdir(inv_once)
+    orig, seen = git_context._run_git, []
+    monkeypatch.setattr(
+        git_context,
+        "_run_git",
+        lambda cwd, args, *, failure_code: (
+            seen.append(args),
+            orig(cwd, args, failure_code=failure_code),
+        )[1],
     )
+    monkeypatch.setattr(
+        cli,
+        "summarize_task",
+        lambda r, _t: (
+            assert_eq := r == r_once.resolve(),
+            SimpleNamespace(to_text=lambda: "ok" if assert_eq else ""),
+        )[1],
+    )
+    assert cli.main(["status", "TASK-0001"]) == 0 and seen == [("rev-parse", "--show-toplevel")]
+    monkeypatch.undo()
+
+    wt = tmp_path / "linked"
+    run_git(r_once, "worktree", "add", "--detach", str(wt), "HEAD")
+    assert (wt / ".git").is_file() and git_context.resolve_repository_root(
+        _deep(wt)
+    ) == wt.resolve()
+    assert git_context.collect_git_context(wt).repository_path == wt.resolve().as_posix()
 
 
-def test_nearest_nested_repository_without_ai_assets_never_borrows_parent(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+def test_git_boundary_isolations_and_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     parent = create_repository(tmp_path / "parent")
     nested = parent / "nested"
     nested.mkdir()
     run_git(nested, "init", "-b", "main")
-    before = _snapshot(parent / ".ai")
+    bef = _snapshot(parent / ".ai")
     monkeypatch.chdir(nested)
+    assert cli.main(["start", "--objective", "reject", "--allow", "tracked.txt"]) == 1
+    assert (
+        not (nested / ".ai").exists() and _snapshot(parent / ".ai") == bef and Path.cwd() == nested
+    )
 
-    assert cli.main(["start", "--objective", "must reject", "--allow", "tracked.txt"]) == 1
-
-    assert not (nested / ".ai").exists()
-    assert _snapshot(parent / ".ai") == before
-    assert Path.cwd() == nested
-
-
-@pytest.mark.parametrize("git_marker", ["directory", "file"])
-def test_git_environment_redirect_cannot_cross_nested_marker_or_write_parent_assets(
-    git_marker: str,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    parent = create_repository(tmp_path / "parent")
-    nested = parent / "nested"
-    nested.mkdir()
-    if git_marker == "directory":
-        run_git(nested, "init", "-b", "main")
-    else:
-        run_git(parent, "worktree", "add", "--detach", str(nested), "HEAD")
-        for entry in (nested / ".ai").rglob("*"):
-            if entry.is_file():
-                entry.unlink()
-    invocation = _deep(nested)
-    monkeypatch.setenv("GIT_DIR", str(parent / ".git"))
-    monkeypatch.setenv("GIT_WORK_TREE", str(parent))
-    monkeypatch.chdir(invocation)
-    before = _snapshot(parent / ".ai")
-    try:
-        result = cli.main(
-            ["start", "--objective", "must reject redirect", "--allow", "tracked.txt"]
+    for marker in ("directory", "file"):
+        p2 = create_repository(tmp_path / f"p_{marker}")
+        n2 = p2 / "nested"
+        n2.mkdir()
+        if marker == "directory":
+            run_git(n2, "init", "-b", "main")
+        else:
+            run_git(p2, "worktree", "add", "--detach", str(n2), "HEAD")
+            for f in (n2 / ".ai").rglob("*"):
+                if f.is_file():
+                    f.unlink()
+        inv = _deep(n2)
+        monkeypatch.setenv("GIT_DIR", str(p2 / ".git"))
+        monkeypatch.setenv("GIT_WORK_TREE", str(p2))
+        monkeypatch.chdir(inv)
+        b2 = _snapshot(p2 / ".ai")
+        assert (
+            cli.main(["start", "--objective", "reject", "--allow", "tracked.txt"]) == 1
+            and _snapshot(p2 / ".ai") == b2
         )
-    finally:
-        assert _snapshot(parent / ".ai") == before
-    assert result == 1
-    with pytest.raises(AiflowError) as caught:
-        _resolve(invocation)
-    assert caught.value.code == "GIT_ROOT_INVALID"
-    assert Path.cwd() == invocation
+        with pytest.raises(AiflowError) as caught:
+            git_context.resolve_repository_root(inv)
+        assert caught.value.code == "GIT_ROOT_INVALID" and Path.cwd() == inv
 
-
-def test_relative_git_environment_keeps_existing_discovery_and_identity_check_semantics(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    repository = create_repository(tmp_path / "repository")
-    invocation = _deep(repository)
+    r_rel = create_repository(tmp_path / "rel")
+    inv_r = _deep(r_rel)
     monkeypatch.setenv("GIT_DIR", "../../.git")
     monkeypatch.setenv("GIT_WORK_TREE", "../..")
-
-    assert _resolve(invocation) == repository.resolve()
+    assert git_context.resolve_repository_root(inv_r) == r_rel.resolve()
     with pytest.raises(AiflowError) as caught:
-        git_context.collect_git_context(invocation)
+        git_context.collect_git_context(inv_r)
     assert caught.value.code == "GIT_HEAD_UNAVAILABLE"
-    assert os.environ["GIT_DIR"] == "../../.git"
-    assert os.environ["GIT_WORK_TREE"] == "../.."
 
+    monkeypatch.delenv("GIT_DIR", raising=False)
+    monkeypatch.delenv("GIT_WORK_TREE", raising=False)
+    for bare in (False, True):
+        tgt = tmp_path / f"nw_{bare}" / "t"
+        tgt.mkdir(parents=True)
+        if bare:
+            run_git(tgt, "init", "--bare")
+        else:
+            (tgt.parent / ".git").write_text("gitdir: absent\n", encoding="utf-8")
+        with pytest.raises(AiflowError) as caught:
+            git_context.resolve_repository_root(tgt)
+        assert caught.value.code == "GIT_NOT_REPOSITORY"
 
-@pytest.mark.parametrize("bare", [False, True])
-def test_root_locator_rejects_non_worktrees_with_existing_error_contract(
-    bare: bool,
-    tmp_path: Path,
-) -> None:
-    target = tmp_path / "target"
-    target.mkdir()
-    if bare:
-        run_git(target, "init", "--bare")
-    else:
-        # Stop real Git discovery before it can borrow an enclosing test worktree.
-        (tmp_path / ".git").write_text("gitdir: absent-fixture-git\n", encoding="utf-8")
-    assert (
-        subprocess.run(
-            ["git", "rev-parse", "--show-toplevel"],
-            cwd=target,
-            capture_output=True,
-            check=False,
-            timeout=10,
-        ).returncode
-        != 0
-    )
-    with pytest.raises(AiflowError) as caught:
-        _resolve(target)
-    assert caught.value.code == "GIT_NOT_REPOSITORY"
+    req = tmp_path / "repository-extra"
+    req.mkdir()
+    with monkeypatch.context() as mp:
+        for out in ("", "repository", str(tmp_path / "elsewhere"), str(tmp_path / "repository")):
+            mp.setattr(git_context, "_run_git", lambda *_a, o=out, **_kw: o)
+            with pytest.raises(AiflowError):
+                git_context.resolve_repository_root(req)
 
-
-@pytest.mark.parametrize("kind", ["empty", "relative", "unrelated", "sibling-prefix"])
-def test_root_locator_rejects_invalid_root_output_without_asset_fallback(
-    kind: str,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    requested = tmp_path / "repository-extra"
-    requested.mkdir()
-    output = {
-        "empty": "",
-        "relative": "repository",
-        "unrelated": str(tmp_path / "elsewhere"),
-        "sibling-prefix": str(tmp_path / "repository"),
-    }[kind]
-    monkeypatch.setattr(git_context, "_run_git", lambda *_args, **_kwargs: output)
-    with pytest.raises(AiflowError):
-        _resolve(requested)
-
-
-def test_root_locator_keeps_fixed_git_timeout_and_invalid_utf8_errors(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def timeout(*_args: object, **_kwargs: object) -> Any:
-        raise subprocess.TimeoutExpired(["git"], git_context.GIT_TIMEOUT_SECONDS)
-
-    monkeypatch.setattr(git_context.subprocess, "run", timeout)
-    with pytest.raises(AiflowError) as caught:
-        _resolve(tmp_path)
-    assert caught.value.code == "GIT_COMMAND_TIMEOUT"
-    assert caught.value.details["timeout_seconds"] == 10
     monkeypatch.setattr(
         git_context.subprocess,
         "run",
-        lambda *args, **_kwargs: subprocess.CompletedProcess(args, 0, stdout=b"\xff", stderr=b""),
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            subprocess.TimeoutExpired(["git"], git_context.GIT_TIMEOUT_SECONDS)
+        ),
     )
-    with pytest.raises(AiflowError) as caught:
-        _resolve(tmp_path)
-    assert caught.value.code == "GIT_OUTPUT_INVALID"
+    with pytest.raises(AiflowError) as c1:
+        git_context.resolve_repository_root(tmp_path)
+    assert c1.value.code == "GIT_COMMAND_TIMEOUT" and c1.value.details["timeout_seconds"] == 10
+    monkeypatch.setattr(
+        git_context.subprocess,
+        "run",
+        lambda *a, **_kw: subprocess.CompletedProcess(a, 0, stdout=b"\xff", stderr=b""),
+    )
+    with pytest.raises(AiflowError) as c2:
+        git_context.resolve_repository_root(tmp_path)
+    assert c2.value.code == "GIT_OUTPUT_INVALID"

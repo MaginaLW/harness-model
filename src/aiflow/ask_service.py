@@ -3,23 +3,23 @@
 from __future__ import annotations
 
 import copy
-import hashlib
-import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
 
-from aiflow.contracts import require_valid_contract
-from aiflow.decision_units import classification_input_digest, parse_decision_units
-from aiflow.errors import ContractError, StateTransitionError, StorageError
-from aiflow.policy import load_policy_bundle
-from aiflow.routing import entry_requires_ask
-from aiflow.specification import SpecificationAssessment, validate_specification
-from aiflow.state import create_transition_event, utc_timestamp
-from aiflow.storage import atomic_write_json, atomic_write_text, read_task_json, resolve_task_path
-from aiflow.task_service import TransitionResult, load_task_record
+from aiflow import (
+    contracts,
+    decision_units,
+    errors,
+    policy,
+    routing,
+    specification,
+    state,
+    storage,
+    task_service,
+)
+from aiflow.task_service import TransitionResult
 from aiflow.task_service import persist_event_and_task as _persist_event_and_task
 
 FROZEN_DECISIONS_HEADING = "已冻结决策"
@@ -33,79 +33,59 @@ class AskAnswerPreparation:
     event_payload: Mapping[str, object]
     decisions_markdown: str
     frozen_specification: str
-    specification: SpecificationAssessment
+    specification: specification.SpecificationAssessment
     target_state: str
 
 
-def _invalid(message: str, code: str, **details: object) -> ContractError:
-    return ContractError(message, code=code, details=details)
+def _need(
+    cond: bool, msg: str, code: str, cls: type[errors.AiflowError] = errors.ContractError
+) -> None:
+    if not cond:
+        raise cls(msg, code=code)
 
 
 def validate_ask_options(
     options_document: Mapping[str, object], *, task_id: str
 ) -> dict[str, object]:
     """Validate the machine contract plus ASK's stable cross-field constraints."""
-    value = copy.deepcopy(dict(options_document))
-    raw_options = value.get("options")
-    if isinstance(raw_options, list) and all(isinstance(item, Mapping) for item in raw_options):
-        option_ids = [item.get("option_id") for item in raw_options]
-        if all(isinstance(option_id, str) for option_id in option_ids) and len(option_ids) != len(
-            set(option_ids)
-        ):
-            raise _invalid("ASK option IDs must be unique", "ASK_OPTION_IDS_DUPLICATE")
-        recommended = sum(1 for item in raw_options if item.get("recommended") is True)
-        if recommended > 1:
-            raise _invalid(
-                "ASK options allow at most one recommendation", "ASK_RECOMMENDATION_MULTIPLE"
-            )
+    val = copy.deepcopy(dict(options_document))
+    raw = val.get("options")
+    if isinstance(raw, list) and all(isinstance(i, Mapping) for i in raw):
+        ids = [i.get("option_id") for i in raw]
+        _need(
+            not all(isinstance(x, str) for x in ids) or len(ids) == len(set(ids)),
+            "Duplicate option IDs",
+            "ASK_OPTION_IDS_DUPLICATE",
+        )
+        _need(
+            sum(1 for i in raw if i.get("recommended") is True) <= 1,
+            "Multiple recommended",
+            "ASK_RECOMMENDATION_MULTIPLE",
+        )
     try:
-        require_valid_contract("ask-options", value)
-    except ContractError as error:
-        raise _invalid("ASK options are invalid", "ASK_OPTIONS_INVALID") from error
-    if value["task_id"] != task_id:
-        raise _invalid("ASK options belong to a different task", "ASK_TASK_MISMATCH")
-
-    options = value["options"]
-    assert isinstance(options, list)
-    return value
+        contracts.require_valid_contract("ask-options", val)
+    except errors.ContractError as error:
+        raise errors.ContractError("ASK options are invalid", code="ASK_OPTIONS_INVALID") from error
+    _need(val["task_id"] == task_id, "ASK options task mismatch", "ASK_TASK_MISMATCH")
+    assert isinstance(val["options"], list)
+    return val
 
 
 def target_state_after_answer(classification: Mapping[str, object]) -> str:
     """Keep mixed ASK/REVIEW tasks behind the specification-review gate."""
     entries = classification.get("classifications")
-    if not isinstance(entries, list):
-        raise _invalid("Classification is invalid for an ASK answer", "ASK_CLASSIFICATION_INVALID")
-    units = [entry for entry in entries if isinstance(entry, Mapping)]
-    if not any(entry_requires_ask(entry) for entry in units):
-        raise _invalid("Classification does not contain an ASK decision", "ASK_ROUTE_MISSING")
-    routes = {entry.get("route") for entry in units if isinstance(entry.get("route"), str)}
+    _need(isinstance(entries, list), "Invalid classification for ASK", "ASK_CLASSIFICATION_INVALID")
+    assert isinstance(entries, list)
+    units = [e for e in entries if isinstance(e, Mapping)]
+    _need(any(routing.entry_requires_ask(e) for e in units), "No ASK decision", "ASK_ROUTE_MISSING")
+    routes = {e.get("route") for e in units if isinstance(e.get("route"), str)}
     return "WAITING_FOR_SPEC_REVIEW" if "REVIEW" in routes else "READY_TO_IMPLEMENT"
 
 
-def _require_answer_identity(
-    actor: str, reason: str, selected_option_id: str
-) -> tuple[str, str, str]:
-    normalized_actor = " ".join(actor.split())
-    normalized_reason = " ".join(reason.split())
-    normalized_selection = selected_option_id.strip()
-    if not normalized_actor:
-        raise _invalid("ASK answer actor is required", "ASK_ACTOR_INVALID")
-    if not normalized_reason:
-        raise _invalid("ASK answer reason is required", "ASK_REASON_REQUIRED")
-    if not normalized_selection:
-        raise _invalid("ASK answer selection is required", "ASK_SELECTION_INVALID")
-    return normalized_actor, normalized_reason, normalized_selection
-
-
-def _option_by_id(options: list[object], selected_option_id: str) -> dict[str, object]:
-    matches = [
-        dict(option)
-        for option in options
-        if isinstance(option, Mapping) and option.get("option_id") == selected_option_id
-    ]
-    if len(matches) != 1:
-        raise _invalid("ASK selection is not one of the supplied options", "ASK_SELECTION_INVALID")
-    return matches[0]
+def _req_ne(value: str, msg: str, code: str) -> str:
+    norm = value.strip()
+    _need(bool(norm), msg, code)
+    return norm
 
 
 def render_decisions_markdown(
@@ -117,25 +97,11 @@ def render_decisions_markdown(
     answered_at: str,
 ) -> str:
     """Render a stable, concise human summary without inferring semantic exclusivity."""
-    option_id = selected_option["option_id"]
     return (
-        "# Frozen Decisions\n\n"
-        f"## {decision_unit_id}\n\n"
-        f"- Selected option: `{option_id}`\n"
-        f"- Actor: {actor}\n"
-        f"- Answered at: {answered_at}\n"
-        f"- Reason: {reason}\n"
+        f"# Frozen Decisions\n\n## {decision_unit_id}\n\n"
+        f"- Selected option: `{selected_option['option_id']}`\n"
+        f"- Actor: {actor}\n- Answered at: {answered_at}\n- Reason: {reason}\n"
     )
-
-
-def _replace_frozen_decisions_section(specification: str, section: str) -> str:
-    heading = f"## {FROZEN_DECISIONS_HEADING}"
-    start = specification.find(heading)
-    if start < 0:
-        return specification.rstrip("\n") + "\n\n" + section
-    next_heading = specification.find("\n## ", start + len(heading))
-    end = len(specification) if next_heading < 0 else next_heading + 1
-    return specification[:start] + section + specification[end:]
 
 
 def render_frozen_decision_section(
@@ -148,12 +114,9 @@ def render_frozen_decision_section(
 ) -> str:
     """Render the deterministic specification section for the selected option."""
     return (
-        f"## {FROZEN_DECISIONS_HEADING}\n\n"
-        f"### {decision_unit_id}\n\n"
+        f"## {FROZEN_DECISIONS_HEADING}\n\n### {decision_unit_id}\n\n"
         f"- 已选择：`{selected_option['option_id']}`\n"
-        f"- 操作者：{actor}\n"
-        f"- 回答时间：{answered_at}\n"
-        f"- 理由：{reason}\n"
+        f"- 操作者：{actor}\n- 回答时间：{answered_at}\n- 理由：{reason}\n"
     )
 
 
@@ -169,149 +132,121 @@ def prepare_answer(
     answered_at: str,
 ) -> AskAnswerPreparation:
     """Validate and prepare an ASK answer, without reading or changing task storage."""
-    if task_state != "WAITING_FOR_ASK":
-        raise StateTransitionError(
-            "ASK answer requires a task waiting for an answer", code="ASK_STATE_INVALID"
-        )
-    normalized_actor, normalized_reason, selection = _require_answer_identity(
-        actor, reason, selected_option_id
+    from aiflow import specification as spec_mod
+
+    _need(
+        task_state == "WAITING_FOR_ASK",
+        "Not waiting for ASK",
+        "ASK_STATE_INVALID",
+        errors.StateTransitionError,
     )
-    options = validate_ask_options(options_document, task_id=str(classification.get("task_id", "")))
+    n_act = _req_ne(" ".join(actor.split()), "Actor required", "ASK_ACTOR_INVALID")
+    n_rsn = _req_ne(" ".join(reason.split()), "Reason required", "ASK_REASON_REQUIRED")
+    sel = _req_ne(selected_option_id, "Selection required", "ASK_SELECTION_INVALID")
+    opts = validate_ask_options(options_document, task_id=str(classification.get("task_id", "")))
     entries = classification.get("classifications")
     assert isinstance(entries, list)
-    ask_entries = [
-        entry for entry in entries if isinstance(entry, Mapping) and entry_requires_ask(entry)
-    ]
-    if len(ask_entries) != 1:
-        raise _invalid(
-            "Stage-one answer requires exactly one ASK decision unit",
-            "ASK_DECISION_UNIT_COUNT_UNSUPPORTED",
-        )
-    if ask_entries[0].get("decision_unit_id") != options.get("decision_unit_id"):
-        raise _invalid(
-            "ASK options do not match the pending decision unit",
-            "ASK_DECISION_UNIT_MISMATCH",
-        )
-    target_state = target_state_after_answer(classification)
-    items = options["options"]
+    ask_u = [e for e in entries if isinstance(e, Mapping) and routing.entry_requires_ask(e)]
+    _need(len(ask_u) == 1, "Single ASK unit required", "ASK_DECISION_UNIT_COUNT_UNSUPPORTED")
+    _need(
+        ask_u[0].get("decision_unit_id") == opts.get("decision_unit_id"),
+        "Unit mismatch",
+        "ASK_DECISION_UNIT_MISMATCH",
+    )
+    target = target_state_after_answer(classification)
+    items = opts["options"]
     assert isinstance(items, list)
-    selected = _option_by_id(items, selection)
+    matches = [dict(o) for o in items if isinstance(o, Mapping) and o.get("option_id") == sel]
+    _need(len(matches) == 1, "Selection not in options", "ASK_SELECTION_INVALID")
+    selected, du_id = matches[0], str(opts["decision_unit_id"])
     section = render_frozen_decision_section(
-        decision_unit_id=str(options["decision_unit_id"]),
+        decision_unit_id=du_id,
         selected_option=selected,
-        actor=normalized_actor,
-        reason=normalized_reason,
+        actor=n_act,
+        reason=n_rsn,
         answered_at=answered_at,
     )
-    frozen_specification = _replace_frozen_decisions_section(specification, section)
-    assessed = validate_specification(frozen_specification)
-    options_sha256 = hashlib.sha256(
-        json.dumps(options, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode(
-            "utf-8"
+    heading = f"## {FROZEN_DECISIONS_HEADING}"
+    start = specification.find(heading)
+    if start < 0:
+        frozen_spec = specification.rstrip("\n") + "\n\n" + section
+    else:
+        nxt = specification.find("\n## ", start + len(heading))
+        frozen_spec = (
+            specification[:start] + section + ("" if nxt < 0 else specification[nxt + 1 :])
         )
-    ).hexdigest()
-    payload = MappingProxyType(
+    assessed = spec_mod.validate_specification(frozen_spec)
+    pl = MappingProxyType(
         {
-            "options": options,
-            "selected_option_id": selection,
-            "actor": normalized_actor,
-            "reason": normalized_reason,
+            "options": opts,
+            "selected_option_id": sel,
+            "actor": n_act,
+            "reason": n_rsn,
             "answered_at": answered_at,
             "specification_sha256": assessed.sha256,
-            "options_sha256": options_sha256,
+            "options_sha256": storage.canonical_sha256(opts),
             "classification_input_sha256": classification.get("classification_input_sha256"),
             "policy_sha256": classification.get("policy_sha256"),
             "semantic_distinctness_verified": False,
         }
     )
-    return AskAnswerPreparation(
-        event_payload=payload,
-        decisions_markdown=render_decisions_markdown(
-            decision_unit_id=str(options["decision_unit_id"]),
-            selected_option=selected,
-            actor=normalized_actor,
-            reason=normalized_reason,
-            answered_at=answered_at,
-        ),
-        frozen_specification=assessed.normalized,
-        specification=assessed,
-        target_state=target_state,
+    dec_md = render_decisions_markdown(
+        decision_unit_id=du_id,
+        selected_option=selected,
+        actor=n_act,
+        reason=n_rsn,
+        answered_at=answered_at,
     )
+    return AskAnswerPreparation(pl, dec_md, assessed.normalized, assessed, target)
 
 
-def _load_options_file(path: Path) -> Mapping[str, object]:
-    try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as error:
-        raise StorageError(
-            "Could not read ASK options file",
-            code="ASK_OPTIONS_READ_FAILED",
-            details={"filename": path.name},
-        ) from error
-    if not isinstance(value, Mapping):
-        raise ContractError("ASK options must be an object", code="ASK_OPTIONS_INVALID")
-    return value
-
-
-def _validate_marker(value: object, task_id: str) -> dict[str, Any]:
-    if not isinstance(value, dict) or value.get("task_id") != task_id:
-        raise StorageError("ASK answer recovery marker is invalid", code="ASK_RECOVERY_INVALID")
-    task = value.get("task")
-    event = value.get("event")
-    specification = value.get("specification")
-    decisions = value.get("decisions")
-    if (
-        not isinstance(task, dict)
-        or not isinstance(event, dict)
-        or not isinstance(specification, str)
-        or not isinstance(decisions, str)
-    ):
-        raise StorageError("ASK answer recovery marker is incomplete", code="ASK_RECOVERY_INVALID")
-    require_valid_contract("task", task)
-    require_valid_contract("event", event)
-    return value
-
-
-def _remove_marker(marker: Path) -> None:
-    try:
-        marker.unlink(missing_ok=True)
-    except OSError as error:
-        raise StorageError(
-            "ASK answer completed but its recovery marker remains",
-            code="ASK_MARKER_REMOVE_FAILED",
-        ) from error
-
-
-def _complete_answer_marker(repository_root: Path, task_id: str) -> TransitionResult:
-    marker = resolve_task_path(repository_root, task_id, ANSWER_MARKER)
-    value = _validate_marker(read_task_json(repository_root, task_id, ANSWER_MARKER), task_id)
-    event = value["event"]
-    task = value["task"]
-    assert isinstance(event, dict) and isinstance(task, dict)
-    specification = value["specification"]
-    decisions = value["decisions"]
-    assert isinstance(specification, str) and isinstance(decisions, str)
-
-    atomic_write_text(resolve_task_path(repository_root, task_id, "spec.md"), specification)
-    atomic_write_text(resolve_task_path(repository_root, task_id, "decisions.md"), decisions)
-    record = load_task_record(repository_root, task_id)
-    recorded = next(
-        (item for item in record.events if item.get("sequence") == event.get("sequence")), None
+def _complete_answer_marker(root: Path, tid: str) -> TransitionResult:
+    marker = storage.resolve_task_path(root, tid, ANSWER_MARKER)
+    val = storage.read_task_json(root, tid, ANSWER_MARKER)
+    _need(
+        isinstance(val, dict) and val.get("task_id") == tid,
+        "Invalid ASK marker",
+        "ASK_RECOVERY_INVALID",
+        errors.StorageError,
     )
-    if recorded is not None:
-        if recorded != event or record.task.get("current_state") != task.get("current_state"):
-            raise StorageError(
-                "ASK answer recovery conflicts with task history", code="ASK_RECOVERY_CONFLICT"
-            )
-        _remove_marker(marker)
-        return TransitionResult(task=record.task, event=event)
-    if len(record.events) + 1 != event.get("sequence"):
-        raise StorageError(
-            "ASK answer recovery conflicts with task history", code="ASK_RECOVERY_CONFLICT"
-        )
-    _persist_event_and_task(resolve_task_path(repository_root, task_id), task, event)
-    _remove_marker(marker)
-    return TransitionResult(task=task, event=event)
+    assert isinstance(val, dict)
+    task, event, spec_t, dec = (
+        val.get("task"),
+        val.get("event"),
+        val.get("specification"),
+        val.get("decisions"),
+    )
+    ok = (
+        isinstance(task, dict)
+        and isinstance(event, dict)
+        and isinstance(spec_t, str)
+        and isinstance(dec, str)
+    )
+    _need(ok, "Incomplete ASK marker", "ASK_RECOVERY_INVALID", errors.StorageError)
+    assert (
+        isinstance(task, dict)
+        and isinstance(event, dict)
+        and isinstance(spec_t, str)
+        and isinstance(dec, str)
+    )
+    contracts.require_valid_contract("task", task)
+    contracts.require_valid_contract("event", event)
+    storage.atomic_write_text(storage.resolve_task_path(root, tid, "spec.md"), spec_t)
+    storage.atomic_write_text(storage.resolve_task_path(root, tid, "decisions.md"), dec)
+    res_task = task_service.complete_pending_marker_commit(
+        root,
+        tid,
+        marker,
+        task,
+        event,
+        record=task_service.load_task_record(root, tid),
+        persist_fn=_persist_event_and_task,
+        conflict_msg="ASK answer recovery conflicts with task history",
+        conflict_code="ASK_RECOVERY_CONFLICT",
+        unlink_msg="ASK answer completed but recovery marker remains",
+        unlink_code="ASK_MARKER_REMOVE_FAILED",
+    )
+    return TransitionResult(task=dict(res_task), event=event)
 
 
 def answer_task(
@@ -324,70 +259,75 @@ def answer_task(
     reason: str,
 ) -> TransitionResult:
     """Record one ASK answer and atomically bind its decision and frozen specification."""
-    marker = resolve_task_path(repository_root, task_id, ANSWER_MARKER)
+    root, tid = repository_root, task_id
+    marker = storage.resolve_task_path(root, tid, ANSWER_MARKER)
     if marker.is_file():
-        return _complete_answer_marker(repository_root, task_id)
-
-    record = load_task_record(repository_root, task_id)
-    classification = read_task_json(
-        repository_root, task_id, "classification.json", contract_name="classification"
+        return _complete_answer_marker(root, tid)
+    rec = task_service.load_task_record(root, tid)
+    cls = storage.read_task_dict(
+        root,
+        tid,
+        "classification.json",
+        contract_name="classification",
+        code="ASK_CLASSIFICATION_INVALID",
     )
-    if not isinstance(classification, dict) or classification.get("task_id") != task_id:
-        raise ContractError("ASK classification is invalid", code="ASK_CLASSIFICATION_INVALID")
-    policy = load_policy_bundle(repository_root)
-    expected_input = classification_input_digest(record.task, parse_decision_units(record.task))
-    if (
-        classification.get("classification_input_sha256") != expected_input
-        or classification.get("policy_sha256") != policy.sha256
-        or classification.get("base_commit") != record.task.get("base_commit")
-        or classification.get("subject_commit") != record.task.get("subject_commit")
-    ):
-        raise ContractError("ASK classification is stale", code="ASK_CLASSIFICATION_STALE")
-    spec_path = resolve_task_path(repository_root, task_id, "spec.md")
-    try:
-        specification = spec_path.read_bytes().decode("utf-8")
-    except (OSError, UnicodeError) as error:
-        raise StorageError(
-            "Could not read task specification", code="SPECIFICATION_READ_FAILED"
-        ) from error
-    answered_at = utc_timestamp()
-    prepared = prepare_answer(
-        task_state=str(record.task.get("current_state")),
-        classification=classification,
-        specification=specification,
-        options_document=_load_options_file(options_file),
+    _need(cls.get("task_id") == tid, "Invalid ASK classification", "ASK_CLASSIFICATION_INVALID")
+    pol = policy.load_policy_bundle(root)
+    exp_in = decision_units.classification_input_digest(
+        rec.task, decision_units.parse_decision_units(rec.task)
+    )
+    stale_ok = (
+        cls.get("classification_input_sha256") == exp_in
+        and cls.get("policy_sha256") == pol.sha256
+        and cls.get("base_commit") == rec.task.get("base_commit")
+        and cls.get("subject_commit") == rec.task.get("subject_commit")
+    )
+    _need(stale_ok, "ASK classification is stale", "ASK_CLASSIFICATION_STALE")
+    spec_t = storage.read_spec_text(root, tid)
+    opts_doc = storage.read_json_object(
+        options_file,
+        message="Unreadable options",
+        code="ASK_OPTIONS_READ_FAILED",
+        error_cls=errors.StorageError,
+    )
+    at = state.utc_timestamp()
+    prep = prepare_answer(
+        task_state=str(rec.task.get("current_state")),
+        classification=cls,
+        specification=spec_t,
+        options_document=opts_doc,
         selected_option_id=selected_option_id,
         actor=actor,
         reason=reason,
-        answered_at=answered_at,
+        answered_at=at,
     )
-    event = create_transition_event(
-        record.task,
-        target_state=prepared.target_state,
+    ev = state.create_transition_event(
+        rec.task,
+        target_state=prep.target_state,
         event_type="ask_answered",
-        actor=str(prepared.event_payload["actor"]),
-        payload=prepared.event_payload,
-        sequence=len(record.events) + 1,
+        actor=str(prep.event_payload["actor"]),
+        payload=prep.event_payload,
+        sequence=len(rec.events) + 1,
         satisfied_preconditions={"answer_recorded", "spec_frozen"},
-        occurred_at=answered_at,
+        occurred_at=at,
     )
     task = {
-        **record.task,
-        "current_state": prepared.target_state,
-        "frozen_spec_sha256": prepared.specification.sha256,
-        "spec_frozen_at": event["occurred_at"],
-        "updated_at": event["occurred_at"],
+        **rec.task,
+        "current_state": prep.target_state,
+        "frozen_spec_sha256": prep.specification.sha256,
+        "spec_frozen_at": ev["occurred_at"],
+        "updated_at": ev["occurred_at"],
     }
-    require_valid_contract("task", task)
-    atomic_write_json(
+    contracts.require_valid_contract("task", task)
+    storage.atomic_write_json(
         marker,
         {
             "schema_version": "1.0",
-            "task_id": task_id,
+            "task_id": tid,
             "task": task,
-            "event": event,
-            "specification": prepared.frozen_specification,
-            "decisions": prepared.decisions_markdown,
+            "event": ev,
+            "specification": prep.frozen_specification,
+            "decisions": prep.decisions_markdown,
         },
     )
-    return _complete_answer_marker(repository_root, task_id)
+    return _complete_answer_marker(root, tid)

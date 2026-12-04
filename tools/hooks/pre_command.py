@@ -31,43 +31,40 @@ def check_pre_command(
     root = resolve_repository_root(root)
     with schema_directory_context(root / SCHEMA_RELATIVE_DIRECTORY):
         policy = load_policy_bundle(root)
-        permission = evaluate_action_permission(policy, action)
-        if not permission.allowed_automatically and permission.rule_id != "PERMISSION-DEFAULT-DENY":
+        perm = evaluate_action_permission(policy, action)
+        if not perm.allowed_automatically and perm.rule_id != "PERMISSION-DEFAULT-DENY":
             resolved = resolve_hook_task_id(root, task_id)
-            record = read_task_record_strict(root, resolved)
-            observation = parse_observation(
+            rec = read_task_record_strict(root, resolved)
+            obs = parse_observation(
                 {
                     "schema_version": "1.0",
                     "task_id": resolved,
-                    "base_commit": str(record.task["base_commit"]),
+                    "base_commit": str(rec.task["base_commit"]),
                     "subject_commit": str(
-                        record.task.get("subject_commit") or record.task["base_commit"]
+                        rec.task.get("subject_commit") or rec.task["base_commit"]
                     ),
                     "policy_sha256": policy.sha256,
                     "source": "hook_pre_command",
                     "kind": "high_risk_command",
-                    "summary": {
-                        "action": permission.action,
-                        "target_ref": target,
-                    },
+                    "summary": {"action": perm.action, "target_ref": target},
                 }
             )
-            apply_observation(root, resolved, observation, actor="hook_pre_command")
-        evaluation = evaluate_preconditions(
+            apply_observation(root, resolved, obs, actor="hook_pre_command")
+        ev = evaluate_preconditions(
             WorkflowFacts(
                 current_state="ACTION_CHECK",
                 allowed_states=frozenset({"ACTION_CHECK"}),
-                action_allowed=permission.allowed_automatically,
+                action_allowed=perm.allowed_automatically,
             )
         )
-        return evaluation.passed, evaluation.failure_codes
+        return ev.passed, ev.failure_codes
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    arguments = build_parser().parse_args(argv)
+    args = build_parser().parse_args(argv)
     try:
         passed, reasons = check_pre_command(
-            Path.cwd().resolve(), arguments.action, arguments.target, arguments.task
+            Path.cwd().resolve(), args.action, args.target, args.task
         )
     except AiflowError as error:
         print(error.message, file=sys.stderr)

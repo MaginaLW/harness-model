@@ -16,39 +16,32 @@ from aiflow.storage import atomic_write_json, resolve_task_path
 from aiflow.task_service import load_task_record
 
 
-def _context(repository: Path, task_id: str, stage: str, output: Path) -> dict[str, object]:
-    assert main(["review", "context", task_id, "--stage", stage, "--output", str(output)]) == 0
-    value = json.loads(output.read_text(encoding="utf-8"))
-    assert isinstance(value, dict)
-    return value
+def _context(repo: Path, stage: str, output: Path) -> dict[str, object]:
+    assert main(["review", "context", "TASK-0001", "--stage", stage, "--output", str(output)]) == 0
+    val = json.loads(output.read_text(encoding="utf-8"))
+    assert isinstance(val, dict)
+    return val
 
 
-def _record_input(
+def _rec_input(
     path: Path,
-    context: dict[str, object],
+    ctx: dict[str, object],
     *,
     stage: str,
-    review_id: str,
-    conclusion: str = "APPROVE",
+    rid: str,
+    outcome: str = "APPROVE",
     findings: list[dict[str, object]] | None = None,
 ) -> Path:
-    """Write the public record input accepted by ``aiflow review record``.
-
-    The CLI owns reviewer identity and persists the immutable record.  The test
-    deliberately supplies only the review decision, the generated context hash,
-    and structured findings so it verifies the command rather than duplicating
-    task/Git/evidence binding logic in a fixture.
-    """
     atomic_write_json(
         path,
         {
             "schema_version": "1.0",
-            "review_id": review_id,
+            "review_id": rid,
             "review_stage": stage,
             "recorded_at": "2026-08-22T01:00:00Z",
-            "context_sha256": context["context_sha256"],
-            "outcome": conclusion,
-            "summary": "structured review completed",
+            "context_sha256": ctx["context_sha256"],
+            "outcome": outcome,
+            "summary": "structured review",
             "findings": findings or [],
         },
     )
@@ -56,141 +49,93 @@ def _record_input(
 
 
 def _record(
-    repository: Path,
-    task_id: str,
-    context: dict[str, object],
+    ctx: dict[str, object],
     tmp_path: Path,
     *,
     stage: str,
-    review_id: str,
-    conclusion: str = "APPROVE",
+    rid: str,
+    outcome: str = "APPROVE",
     findings: list[dict[str, object]] | None = None,
 ) -> None:
-    source = _record_input(
-        tmp_path / f"{review_id}.json",
-        context,
-        stage=stage,
-        review_id=review_id,
-        conclusion=conclusion,
-        findings=findings,
+    src = _rec_input(
+        tmp_path / f"{rid}.json", ctx, stage=stage, rid=rid, outcome=outcome, findings=findings
     )
-    assert (
-        main(
-            [
-                "review",
-                "record",
-                task_id,
-                "--input",
-                str(source),
-                "--actor",
-                "reviewer",
-            ]
-        )
-        == 0
-    )
+    assert main(["review", "record", "TASK-0001", "--input", str(src), "--actor", "reviewer"]) == 0
 
 
-def test_review_context_is_stage_specific_and_record_replay_is_idempotent(
+def test_review_context_replay_retry_and_rejections(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    repository = _prepare(tmp_path, monkeypatch, state="WAITING_FOR_SPEC_REVIEW")
-    design = _context(repository, "TASK-0001", "design", tmp_path / "design-context.json")
-    assert design["review_stage"] == "design"
-    assert "subject_commit" not in design and "evidence_sha256" not in design
+    repo = _prepare(tmp_path, monkeypatch, state="WAITING_FOR_SPEC_REVIEW")
+    design = _context(repo, "design", tmp_path / "design-context.json")
+    assert (
+        design["review_stage"] == "design"
+        and "subject_commit" not in design
+        and "evidence_sha256" not in design
+    )
 
-    _record(repository, "TASK-0001", design, tmp_path, stage="design", review_id="REV-0001")
-    before = load_task_record(repository, "TASK-0001")
-    _record(repository, "TASK-0001", design, tmp_path, stage="design", review_id="REV-0001")
-    assert load_task_record(repository, "TASK-0001").events == before.events
-    validate_review_artifacts(repository, "TASK-0001")
-    assert [value["review_id"] for value in list_review_records(repository, "TASK-0001")] == [
-        "REV-0001"
-    ]
-    assert list_review_records(repository, "TASK-0001", stage="implementation") == ()
-
+    _record(design, tmp_path, stage="design", rid="REV-0001")
+    before = load_task_record(repo, "TASK-0001")
+    _record(design, tmp_path, stage="design", rid="REV-0001")
+    assert load_task_record(repo, "TASK-0001").events == before.events
+    validate_review_artifacts(repo, "TASK-0001")
+    assert [v["review_id"] for v in list_review_records(repo, "TASK-0001")] == ["REV-0001"]
+    assert list_review_records(repo, "TASK-0001", stage="implementation") == ()
     assert main(["review", "show", "TASK-0001", "--stage", "design", "--format", "json"]) == 0
 
-
-def test_review_record_retry_completes_a_missing_event(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    repository = _prepare(tmp_path, monkeypatch, state="WAITING_FOR_SPEC_REVIEW")
-    design = _context(repository, "TASK-0001", "design", tmp_path / "design-context.json")
-    source = _record_input(
-        tmp_path / "recovery.json",
-        design,
-        stage="design",
-        review_id="REV-0009",
-    )
-    original = review_service.record_task_event
-
-    def fail_once(*args: object, **kwargs: object) -> None:
-        raise StorageError("injected", code="STORAGE_WRITE_FAILED")
-
-    monkeypatch.setattr(review_service, "record_task_event", fail_once)
-    arguments = [
-        "review",
-        "record",
-        "TASK-0001",
-        "--input",
-        str(source),
-        "--actor",
-        "reviewer",
-    ]
-    assert main(arguments) == 1
-    monkeypatch.setattr(review_service, "record_task_event", original)
-    assert main(arguments) == 0
-    events = load_task_record(repository, "TASK-0001").events
-    assert [event["event_type"] for event in events].count("review_recorded") == 1
-
-
-def test_review_command_rejects_phase_swap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    repository = _prepare(tmp_path, monkeypatch, state="WAITING_FOR_SPEC_REVIEW")
-    design = _context(repository, "TASK-0001", "design", tmp_path / "design-context.json")
-    swapped = _record_input(
-        tmp_path / "swapped.json",
-        design,
-        stage="implementation",
-        review_id="REV-0002",
-    )
+    swapped = _rec_input(tmp_path / "swapped.json", design, stage="implementation", rid="REV-0002")
     assert (
         main(["review", "record", "TASK-0001", "--input", str(swapped), "--actor", "reviewer"]) == 1
     )
 
-
-def test_review_record_rejects_a_context_hash_not_shown_to_the_reviewer(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    repository = _prepare(tmp_path, monkeypatch, state="WAITING_FOR_SPEC_REVIEW")
-    design = _context(repository, "TASK-0001", "design", tmp_path / "design-context.json")
-    source = _record_input(
-        tmp_path / "wrong-context.json",
-        design,
-        stage="design",
-        review_id="REV-0003",
-    )
-    value = json.loads(source.read_text(encoding="utf-8"))
-    value["context_sha256"] = "0" * 64
-    atomic_write_json(source, value)
+    wrong_h = _rec_input(tmp_path / "wrong.json", design, stage="design", rid="REV-0003")
+    val = json.loads(wrong_h.read_text(encoding="utf-8"))
+    val["context_sha256"] = "0" * 64
+    atomic_write_json(wrong_h, val)
     assert (
-        main(["review", "record", "TASK-0001", "--input", str(source), "--actor", "reviewer"]) == 1
+        main(["review", "record", "TASK-0001", "--input", str(wrong_h), "--actor", "reviewer"]) == 1
     )
 
+    finding = [
+        {
+            "finding_id": "RF-001",
+            "severity": "high",
+            "title": "Incomplete",
+            "location": {"path": "spec.md", "line": 1},
+            "evidence_refs": ["spec.md:1"],
+            "status": "open",
+        }
+    ]
+    open_high = _rec_input(
+        tmp_path / "open-high.json", design, stage="design", rid="REV-0004", findings=finding
+    )
+    assert (
+        main(["review", "record", "TASK-0001", "--input", str(open_high), "--actor", "reviewer"])
+        == 1
+    )
 
-def test_latest_non_approving_review_cannot_fall_back_to_an_older_approval(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    repository = _prepare(tmp_path, monkeypatch, state="WAITING_FOR_SPEC_REVIEW")
-    design = _context(repository, "TASK-0001", "design", tmp_path / "design-context.json")
-    _record(repository, "TASK-0001", design, tmp_path, stage="design", review_id="REV-0007")
+    rec_src = _rec_input(tmp_path / "rec.json", design, stage="design", rid="REV-0009")
+    orig = review_service.record_task_event
+    monkeypatch.setattr(
+        review_service,
+        "record_task_event",
+        lambda *_a, **_k: (_ for _ in ()).throw(StorageError("inj", code="STORAGE_WRITE_FAILED")),
+    )
+    argv = ["review", "record", "TASK-0001", "--input", str(rec_src), "--actor", "reviewer"]
+    assert main(argv) == 1
+    monkeypatch.setattr(review_service, "record_task_event", orig)
+    assert main(argv) == 0
+    assert [e["event_type"] for e in load_task_record(repo, "TASK-0001").events].count(
+        "review_recorded"
+    ) == 2
+
     _record(
-        repository,
-        "TASK-0001",
         design,
         tmp_path,
         stage="design",
-        review_id="REV-0008",
-        conclusion="REQUEST_CHANGES",
+        rid="REV-0008",
+        outcome="REQUEST_CHANGES",
+        findings=finding,
     )
     assert (
         main(
@@ -202,143 +147,61 @@ def test_latest_non_approving_review_cannot_fall_back_to_an_older_approval(
                 "--actor",
                 "reviewer",
                 "--reason",
-                "must honor latest review",
+                "honor latest",
             ]
         )
         == 1
     )
 
-
-def test_review_rejects_open_high_finding_for_approving_outcome(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    repository = _prepare(tmp_path, monkeypatch, state="WAITING_FOR_SPEC_REVIEW")
-    design = _context(repository, "TASK-0001", "design", tmp_path / "design-context.json")
-    source = _record_input(
-        tmp_path / "open-high.json",
-        design,
-        stage="design",
-        review_id="REV-0004",
-        findings=[
-            {
-                "finding_id": "RF-001",
-                "severity": "high",
-                "title": "Acceptance boundary is incomplete",
-                "location": {"path": "spec.md", "line": 1},
-                "evidence_refs": ["spec.md:1"],
-                "status": "open",
-            }
-        ],
-    )
-    assert (
-        main(["review", "record", "TASK-0001", "--input", str(source), "--actor", "reviewer"]) == 1
-    )
-
-
-def test_review_resolution_appends_revision_without_overwriting_history(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    repository = _prepare(tmp_path, monkeypatch, state="WAITING_FOR_SPEC_REVIEW")
-    design = _context(repository, "TASK-0001", "design", tmp_path / "design-context.json")
-    _record(
-        repository,
+    res_args = [
+        "review",
+        "resolve",
         "TASK-0001",
-        design,
-        tmp_path,
-        stage="design",
-        review_id="REV-0005",
-        conclusion="REQUEST_CHANGES",
-        findings=[
-            {
-                "finding_id": "RF-001",
-                "severity": "high",
-                "title": "Acceptance boundary is incomplete",
-                "location": {"path": "spec.md", "line": 1},
-                "evidence_refs": ["spec.md:1"],
-                "status": "open",
-            }
-        ],
-    )
-    assert (
-        main(
-            [
-                "review",
-                "resolve",
-                "TASK-0001",
-                "--review",
-                "REV-0005",
-                "--finding",
-                "RF-001",
-                "--reason",
-                "boundary added to specification",
-                "--actor",
-                "reviewer",
-            ]
-        )
-        == 0
-    )
-    assert (
-        main(
-            [
-                "review",
-                "resolve",
-                "TASK-0001",
-                "--review",
-                "REV-0005",
-                "--finding",
-                "RF-001",
-                "--reason",
-                "boundary added to specification",
-                "--actor",
-                "reviewer",
-            ]
-        )
-        == 0
-    )
-    records_dir = resolve_task_path(repository, "TASK-0001", "reviews")
-    assert len(list(records_dir.glob("REV-0005-r*.json"))) == 2
+        "--review",
+        "REV-0008",
+        "--finding",
+        "RF-001",
+        "--reason",
+        "added",
+        "--actor",
+        "reviewer",
+    ]
+    assert main(res_args) == 0 and main(res_args) == 0
+    assert len(list(resolve_task_path(repo, "TASK-0001", "reviews").glob("REV-0008-r*.json"))) == 2
 
 
 def test_implementation_context_rejects_stale_evidence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    repository = _prepare(tmp_path, monkeypatch, state="WAITING_FOR_FINAL_REVIEW")
-    atomic_write_json(
-        resolve_task_path(repository, "TASK-0001", "evidence.json"), _evidence(repository)
+    repo = _prepare(tmp_path, monkeypatch, state="WAITING_FOR_FINAL_REVIEW")
+    atomic_write_json(resolve_task_path(repo, "TASK-0001", "evidence.json"), _evidence(repo))
+    impl = _context(repo, "implementation", tmp_path / "implementation-context.json")
+    assert (
+        impl["review_stage"] == "implementation"
+        and "subject_commit" in impl
+        and "evidence_sha256" in impl
     )
-    implementation = _context(
-        repository, "TASK-0001", "implementation", tmp_path / "implementation-context.json"
-    )
-    assert implementation["review_stage"] == "implementation"
-    assert "subject_commit" in implementation and "evidence_sha256" in implementation
-    assert implementation["content"]["diff_summary"] == {
+    assert impl["content"]["diff_summary"] == {
         "changed_paths": [],
         "files": [],
         "totals": {"files": 0, "additions": 0, "deletions": 0},
     }
-    assert implementation["content"]["verification_summary"] == {
+    assert impl["content"]["verification_summary"] == {
         "verification_level": "V1",
         "required_checks": [{"check_id": "pytest", "status": "passed"}],
         "unverified_scenarios": [],
         "reproduce_command": ["python", "-m", "pytest"],
     }
-    _record(
-        repository,
-        "TASK-0001",
-        implementation,
-        tmp_path,
-        stage="implementation",
-        review_id="REV-0006",
-    )
+    _record(impl, tmp_path, stage="implementation", rid="REV-0006")
 
-    evidence = _evidence(repository)
-    evidence["generated_at"] = "2026-08-22T01:00:00Z"
-    atomic_write_json(resolve_task_path(repository, "TASK-0001", "evidence.json"), evidence)
-    refreshed = _context(
-        repository, "TASK-0001", "implementation", tmp_path / "refreshed-context.json"
+    ev = _evidence(repo)
+    ev["generated_at"] = "2026-08-22T01:00:00Z"
+    atomic_write_json(resolve_task_path(repo, "TASK-0001", "evidence.json"), ev)
+    assert (
+        _context(repo, "implementation", tmp_path / "refreshed.json")["context_sha256"]
+        != impl["context_sha256"]
     )
-    assert refreshed["context_sha256"] != implementation["context_sha256"]
-    resolve_task_path(repository, "TASK-0001", "review-package.md").write_text(
+    resolve_task_path(repo, "TASK-0001", "review-package.md").write_text(
         review_package(), encoding="utf-8"
     )
     assert (

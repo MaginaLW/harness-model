@@ -17,93 +17,7 @@ from aiflow.scope import matches_scope, normalize_repository_path
 from aiflow.state import replay_events
 from aiflow.storage import read_task_json, resolve_task_path
 from aiflow.task_service import read_task_record_strict
-
-
-@dataclass(frozen=True)
-class ScenarioOperation:
-    """One declared CLI operation and its observable expectations."""
-
-    argv: tuple[str, ...]
-    actor: str | None
-    allowed_changes: tuple[str, ...]
-    expected_state: str | None
-    expected_gate_reason_codes: tuple[str, ...] = ()
-
-
-@dataclass(frozen=True)
-class ScenarioDefinition:
-    """A complete ordered scenario definition."""
-
-    scenario_id: str
-    operations: tuple[ScenarioOperation, ...]
-
-
-@dataclass(frozen=True)
-class ScenarioRepository:
-    """Fresh repository prepared for one scenario run."""
-
-    root: Path
-    initial_commit: str
-    scenario_id: str
-
-
-@dataclass(frozen=True)
-class ScenarioCommandResult:
-    """One captured CLI invocation."""
-
-    argv: tuple[str, ...]
-    exit_code: int
-    stdout: str
-    stderr: str
-    observed_state: str | None
-    gate_reason_codes: tuple[str, ...]
-
-
-@dataclass(frozen=True)
-class ScenarioResult:
-    """Replayable governed artifacts produced by one isolated run."""
-
-    scenario_id: str
-    task_id: str
-    commands: tuple[ScenarioCommandResult, ...]
-    event_states: tuple[str, ...]
-    materialized_state: str
-    replayed_state: str
-    task: dict[str, Any]
-    classification: dict[str, Any] | None
-    approvals: tuple[dict[str, Any], ...]
-    evidence: dict[str, Any] | None
-    gate: dict[str, Any] | None
-
-    def semantic_view(self) -> dict[str, Any]:
-        """Remove runtime-only values while retaining decisions and ordering."""
-        value = _semantic_value(
-            {
-                "scenario_id": self.scenario_id,
-                "task_id": self.task_id,
-                "commands": [
-                    {
-                        "argv": result.argv,
-                        "exit_code": result.exit_code,
-                        "observed_state": result.observed_state,
-                        "gate_reason_codes": result.gate_reason_codes,
-                    }
-                    for result in self.commands
-                ],
-                "event_states": self.event_states,
-                "materialized_state": self.materialized_state,
-                "replayed_state": self.replayed_state,
-                "task": self.task,
-                "classification": self.classification,
-                "approvals": self.approvals,
-                "evidence": self.evidence,
-                "gate": self.gate,
-            }
-        )
-        if not isinstance(value, dict):
-            raise AssertionError("scenario semantic view must be an object")
-        return value
-
+from tests._support import run_git
 
 _RUNTIME_KEYS = frozenset(
     {
@@ -126,46 +40,103 @@ _RUNTIME_KEYS = frozenset(
 )
 
 
+@dataclass(frozen=True)
+class ScenarioOperation:
+    argv: tuple[str, ...]
+    actor: str | None
+    allowed_changes: tuple[str, ...]
+    expected_state: str | None
+    expected_gate_reason_codes: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ScenarioDefinition:
+    scenario_id: str
+    operations: tuple[ScenarioOperation, ...]
+
+
+@dataclass(frozen=True)
+class ScenarioRepository:
+    root: Path
+    initial_commit: str
+    scenario_id: str
+
+
+@dataclass(frozen=True)
+class ScenarioCommandResult:
+    argv: tuple[str, ...]
+    exit_code: int
+    stdout: str
+    stderr: str
+    observed_state: str | None
+    gate_reason_codes: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ScenarioResult:
+    scenario_id: str
+    task_id: str
+    commands: tuple[ScenarioCommandResult, ...]
+    event_states: tuple[str, ...]
+    materialized_state: str
+    replayed_state: str
+    task: dict[str, Any]
+    classification: dict[str, Any] | None
+    approvals: tuple[dict[str, Any], ...]
+    evidence: dict[str, Any] | None
+    gate: dict[str, Any] | None
+
+    def semantic_view(self) -> dict[str, Any]:
+        val = _semantic_value(
+            {
+                "scenario_id": self.scenario_id,
+                "task_id": self.task_id,
+                "commands": [
+                    {
+                        "argv": r.argv,
+                        "exit_code": r.exit_code,
+                        "observed_state": r.observed_state,
+                        "gate_reason_codes": r.gate_reason_codes,
+                    }
+                    for r in self.commands
+                ],
+                "event_states": self.event_states,
+                "materialized_state": self.materialized_state,
+                "replayed_state": self.replayed_state,
+                "task": self.task,
+                "classification": self.classification,
+                "approvals": self.approvals,
+                "evidence": self.evidence,
+                "gate": self.gate,
+            }
+        )
+        assert isinstance(val, dict)
+        return val
+
+
 def _semantic_value(value: Any) -> Any:
     if isinstance(value, dict):
-        return {
-            key: _semantic_value(item)
-            for key, item in sorted(value.items())
-            if key not in _RUNTIME_KEYS
-        }
+        return {k: _semantic_value(v) for k, v in sorted(value.items()) if k not in _RUNTIME_KEYS}
     if isinstance(value, (list, tuple)):
-        return [_semantic_value(item) for item in value]
-    if isinstance(value, Path):
-        return value.name
-    return value
+        return [_semantic_value(i) for i in value]
+    return value.name if isinstance(value, Path) else value
 
 
-def _run_git(root: Path, *arguments: str) -> str:
-    result = subprocess.run(
-        ["git", *arguments],
-        cwd=root,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=20,
-    )
-    if result.returncode != 0:
+def _run_git(root: Path, *args: str) -> str:
+    try:
+        return run_git(root, *args)
+    except subprocess.CalledProcessError as err:
         raise ContractError(
             "Could not prepare isolated scenario repository",
             code="SCENARIO_GIT_FAILED",
-            details={"stderr": result.stderr.strip()},
-        )
-    return result.stdout.strip()
+            details={"stderr": (err.stderr or "").strip()},
+        ) from err
 
 
 def prepare_scenario_repository(
-    source_repository: Path,
-    destination: Path,
-    scenario_id: str,
+    source_repository: Path, destination: Path, scenario_id: str
 ) -> ScenarioRepository:
-    """Copy governed inputs into a new Git repository without touching source tasks."""
-    source = source_repository.resolve()
-    target = destination.resolve()
+    source, target = source_repository.resolve(), destination.resolve()
     if target.exists():
         raise ContractError(
             "Scenario destination already exists", code="SCENARIO_DESTINATION_EXISTS"
@@ -187,162 +158,140 @@ def prepare_scenario_repository(
 
 
 def _changed_paths(root: Path) -> frozenset[str]:
-    result = subprocess.run(
+    res = subprocess.run(
         ["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
         cwd=root,
         capture_output=True,
         check=False,
         timeout=20,
     )
-    if result.returncode != 0:
+    if res.returncode != 0:
         raise ContractError("Could not inspect scenario changes", code="SCENARIO_GIT_FAILED")
-    records = [item for item in result.stdout.decode("utf-8").split("\0") if item]
+    records = [i for i in res.stdout.decode("utf-8").split("\0") if i]
     paths: set[str] = set()
-    index = 0
-    while index < len(records):
-        record = records[index]
-        status = record[:2]
-        paths.add(record[3:])
-        if "R" in status or "C" in status:
-            index += 1
-            if index >= len(records):
+    idx = 0
+    while idx < len(records):
+        rec = records[idx]
+        paths.add(rec[3:])
+        if "R" in rec[:2] or "C" in rec[:2]:
+            idx += 1
+            if idx >= len(records):
                 raise ContractError(
                     "Could not inspect scenario changes", code="SCENARIO_GIT_FAILED"
                 )
-            paths.add(records[index])
-        index += 1
-    return frozenset(normalize_repository_path(path) for path in paths)
+            paths.add(records[idx])
+        idx += 1
+    return frozenset(normalize_repository_path(p) for p in paths)
 
 
-def _expanded_argv(operation: ScenarioOperation, task_id: str | None) -> tuple[str, ...]:
-    if not operation.argv:
+def _expanded_argv(op: ScenarioOperation, task_id: str | None) -> tuple[str, ...]:
+    if not op.argv:
         raise ContractError("Scenario command is empty", code="SCENARIO_OPERATION_INVALID")
-    expanded: list[str] = []
-    for value in operation.argv:
-        if "{task_id}" in value:
+    out: list[str] = []
+    for v in op.argv:
+        if "{task_id}" in v:
             if task_id is None:
                 raise ContractError(
                     "Scenario task ID is not available", code="SCENARIO_TASK_ID_MISSING"
                 )
-            value = value.replace("{task_id}", task_id)
-        expanded.append(value)
-    if operation.actor and "--actor" not in expanded:
-        expanded.extend(("--actor", operation.actor))
-    return tuple(expanded)
-
-
-def _require_allowed_changes(
-    paths: frozenset[str], operation: ScenarioOperation, task_id: str | None
-) -> None:
-    allowed = operation.allowed_changes
-    unexpected = sorted(
-        path
-        for path in paths
-        if not (
-            (task_id is not None and matches_scope(path, f".ai/tasks/{task_id}/**"))
-            or any(matches_scope(path, pattern) for pattern in allowed)
-        )
-    )
-    if unexpected:
-        raise ContractError(
-            "Scenario command changed paths outside its declaration",
-            code="SCENARIO_SCOPE_EXPANDED",
-            details={"paths": unexpected},
-        )
+            v = v.replace("{task_id}", task_id)
+        out.append(v)
+    if op.actor and "--actor" not in out:
+        out.extend(("--actor", op.actor))
+    return tuple(out)
 
 
 def _optional_json(root: Path, task_id: str, filename: str) -> dict[str, Any] | None:
-    path = resolve_task_path(root, task_id, filename)
-    if not path.is_file():
+    if not resolve_task_path(root, task_id, filename).is_file():
         return None
-    value = read_task_json(root, task_id, filename)
-    if not isinstance(value, dict):
+    val = read_task_json(root, task_id, filename)
+    if not isinstance(val, dict):
         raise ContractError("Scenario artifact is invalid", code="SCENARIO_ARTIFACT_INVALID")
-    return value
+    return val
 
 
 def run_scenario(repository: ScenarioRepository, definition: ScenarioDefinition) -> ScenarioResult:
-    """Execute declared CLI operations and return a strict, replayable result."""
     if definition.scenario_id != repository.scenario_id or not definition.operations:
         raise ContractError("Scenario definition is invalid", code="SCENARIO_DEFINITION_INVALID")
-    task_id: str | None = None
-    previous_paths = _changed_paths(repository.root)
-    if previous_paths:
+    prev = _changed_paths(repository.root)
+    if prev:
         raise ContractError(
             "Scenario repository must start clean",
             code="SCENARIO_REPOSITORY_DIRTY",
-            details={"paths": sorted(previous_paths)},
+            details={"paths": sorted(prev)},
         )
-    commands: list[ScenarioCommandResult] = []
+    task_id: str | None = None
+    cmds: list[ScenarioCommandResult] = []
     gate: dict[str, Any] | None = None
     with chdir(repository.root):
-        for operation in definition.operations:
-            argv = _expanded_argv(operation, task_id)
-            stdout = StringIO()
-            stderr = StringIO()
-            with redirect_stdout(stdout), redirect_stderr(stderr):
-                exit_code = cli_main(argv)
-            output = stdout.getvalue().strip()
-            if task_id is None and argv[0] == "start" and exit_code == 0:
-                task_id = output.splitlines()[0]
-            current_paths = _changed_paths(repository.root)
-            _require_allowed_changes(current_paths - previous_paths, operation, task_id)
-            previous_paths = current_paths
-            observed_state = None
-            if task_id is not None:
-                observed_state = str(
-                    read_task_record_strict(repository.root, task_id).task["current_state"]
+        for op in definition.operations:
+            argv = _expanded_argv(op, task_id)
+            out_io, err_io = StringIO(), StringIO()
+            with redirect_stdout(out_io), redirect_stderr(err_io):
+                rc = cli_main(argv)
+            out = out_io.getvalue().strip()
+            if task_id is None and argv[0] == "start" and rc == 0:
+                task_id = out.splitlines()[0]
+            curr = _changed_paths(repository.root)
+            unexp = sorted(
+                p
+                for p in curr - prev
+                if not (
+                    (task_id and matches_scope(p, f".ai/tasks/{task_id}/**"))
+                    or any(matches_scope(p, pat) for pat in op.allowed_changes)
                 )
-            if operation.expected_state is not None and observed_state != operation.expected_state:
+            )
+            if unexp:
+                raise ContractError(
+                    "Scenario command changed paths outside its declaration",
+                    code="SCENARIO_SCOPE_EXPANDED",
+                    details={"paths": unexp},
+                )
+            prev = curr
+            obs_state = (
+                str(read_task_record_strict(repository.root, task_id).task["current_state"])
+                if task_id
+                else None
+            )
+            if op.expected_state is not None and obs_state != op.expected_state:
                 raise ContractError(
                     "Scenario state did not match its declaration",
                     code="SCENARIO_STATE_MISMATCH",
-                    details={"expected": operation.expected_state, "observed": observed_state},
+                    details={"expected": op.expected_state, "observed": obs_state},
                 )
-            reason_codes: tuple[str, ...] = ()
-            if argv[0] == "gate" and output:
-                parsed = json.loads(output)
+            rcodes: tuple[str, ...] = ()
+            if argv[0] == "gate" and out:
+                parsed = json.loads(out)
                 if not isinstance(parsed, dict):
                     raise ContractError(
                         "Scenario Gate output is invalid", code="SCENARIO_GATE_INVALID"
                     )
                 gate = parsed
-                reasons = parsed.get("reason_codes", [])
-                reason_codes = tuple(str(item) for item in reasons)
-            if reason_codes != operation.expected_gate_reason_codes:
+                rcodes = tuple(str(i) for i in parsed.get("reason_codes", []))
+            if rcodes != op.expected_gate_reason_codes:
                 raise ContractError(
                     "Scenario Gate reasons did not match its declaration",
                     code="SCENARIO_GATE_MISMATCH",
                 )
-            commands.append(
-                ScenarioCommandResult(
-                    argv,
-                    exit_code,
-                    output,
-                    stderr.getvalue().strip(),
-                    observed_state,
-                    reason_codes,
-                )
+            cmds.append(
+                ScenarioCommandResult(argv, rc, out, err_io.getvalue().strip(), obs_state, rcodes)
             )
     if task_id is None:
         raise ContractError("Scenario did not create a task", code="SCENARIO_TASK_ID_MISSING")
-    record = read_task_record_strict(repository.root, task_id)
-    replayed_state = replay_events(record.events, task_id=task_id)
-    approvals_value = read_task_json(repository.root, task_id, "approvals.json")
-    if not isinstance(approvals_value, list) or not all(
-        isinstance(item, dict) for item in approvals_value
-    ):
+    rec = read_task_record_strict(repository.root, task_id)
+    apps = read_task_json(repository.root, task_id, "approvals.json")
+    if not isinstance(apps, list) or not all(isinstance(i, dict) for i in apps):
         raise ContractError("Scenario approvals are invalid", code="SCENARIO_ARTIFACT_INVALID")
     return ScenarioResult(
         definition.scenario_id,
         task_id,
-        tuple(commands),
-        tuple(str(event["to_state"]) for event in record.events),
-        str(record.task["current_state"]),
-        replayed_state,
-        dict(record.task),
+        tuple(cmds),
+        tuple(str(e["to_state"]) for e in rec.events),
+        str(rec.task["current_state"]),
+        replay_events(rec.events, task_id=task_id),
+        dict(rec.task),
         _optional_json(repository.root, task_id, "classification.json"),
-        tuple(dict(item) for item in approvals_value),
+        tuple(dict(i) for i in apps),
         _optional_json(repository.root, task_id, "evidence.json"),
         gate,
     )

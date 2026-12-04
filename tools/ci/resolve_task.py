@@ -17,7 +17,7 @@ TASK_PATTERN = re.compile(r"^\.ai/tasks/(TASK-[A-Z0-9][A-Z0-9-]*)/")
 
 
 def git_bytes(root: Path, *args: str) -> bytes:
-    result = subprocess.run(
+    res = subprocess.run(
         ["git", *args],
         cwd=root,
         capture_output=True,
@@ -25,40 +25,43 @@ def git_bytes(root: Path, *args: str) -> bytes:
         timeout=20,
         env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
     )
-    if result.returncode:
-        raise ValueError(
-            result.stderr.decode("utf-8", errors="replace").strip() or "Git check failed"
-        )
-    return result.stdout
+    if res.returncode:
+        raise ValueError(res.stderr.decode("utf-8", errors="replace").strip() or "Git check failed")
+    return res.stdout
 
 
 def _git_paths(root: Path, base: str, head: str) -> tuple[str, ...]:
     # Count both paths of a rename. The three-dot range excludes target-only changes.
-    raw = git_bytes(root, "diff", "--no-renames", "--name-only", "-z", f"{base}...{head}", "--")
-    return tuple(p for p in raw.decode("utf-8").split("\0") if p)
+    return tuple(
+        p
+        for p in git_bytes(
+            root, "diff", "--no-renames", "--name-only", "-z", f"{base}...{head}", "--"
+        )
+        .decode("utf-8")
+        .split("\0")
+        if p
+    )
 
 
 def resolve_task_id(root: Path, base: str, head: str, explicit: str | None = None) -> str:
     if not (root / ".ai" / "repository-id").is_file():
         raise ValueError(".ai/repository-id is missing")
-    requested = (explicit or os.environ.get("AI_FLOW_TASK_ID", "")).strip()
-    if requested:
-        if not re.fullmatch(r"TASK-[A-Z0-9][A-Z0-9-]*", requested):
+    req = (explicit or os.environ.get("AI_FLOW_TASK_ID", "")).strip()
+    if req:
+        if not re.fullmatch(r"TASK-[A-Z0-9][A-Z0-9-]*", req):
             raise ValueError("explicit task ID is invalid")
-        if not (root / ".ai" / "tasks" / requested).is_dir():
+        if not (root / ".ai" / "tasks" / req).is_dir():
             raise ValueError("explicit task directory is missing")
-        return requested
-    candidates = {
-        match.group(1)
-        for path in _git_paths(root, base, head)
-        if (match := TASK_PATTERN.match(path)) is not None
+        return req
+    cands = {
+        m.group(1) for p in _git_paths(root, base, head) if (m := TASK_PATTERN.match(p)) is not None
     }
-    if len(candidates) != 1:
+    if len(cands) != 1:
         raise ValueError(
             "base-to-head diff must identify exactly one .ai/tasks/TASK-* directory; "
             "set AI_FLOW_TASK_ID when the task is intentionally explicit"
         )
-    return next(iter(candidates))
+    return next(iter(cands))
 
 
 class PullRequestRoute(NamedTuple):
@@ -80,68 +83,49 @@ def _governed_paths(root: Path, base: str, paths: Sequence[str]) -> set[str]:
     policy = yaml.safe_load(git_bytes(root, "show", f"{base}:.ai/policy/hard-rules.yaml"))
     for rule in policy["rules"]:
         if rule["id"] == "HARD-REVIEW-GOVERNANCE-SURFACE":
-            for condition in rule["conditions"]:
-                if (
-                    condition["field"] == "impact_scope"
-                    and condition["operator"] == "overlaps_paths"
-                ):
-                    return {
-                        path
-                        for path in paths
-                        if any(matches_scope(path, pat) for pat in condition["value"])
-                    }
+            for cond in rule["conditions"]:
+                if cond["field"] == "impact_scope" and cond["operator"] == "overlaps_paths":
+                    return {p for p in paths if any(matches_scope(p, pat) for pat in cond["value"])}
     raise ValueError("base policy is missing the governance scope rule")
 
 
 def _task_at_commit(root: Path, head: str, task_id: str) -> dict[str, Any]:
-    record = yaml.safe_load(git_bytes(root, "show", f"{head}:.ai/tasks/{task_id}/task.yaml"))
-    if not isinstance(record, dict) or record.get("task_id") != task_id:
+    rec = yaml.safe_load(git_bytes(root, "show", f"{head}:.ai/tasks/{task_id}/task.yaml"))
+    if not isinstance(rec, dict) or rec.get("task_id") != task_id:
         raise ValueError(f"task identity mismatch: {task_id}")
-    return record
+    return rec
 
 
 def classify_pr(root: Path, base: str, head: str, explicit: str | None = None) -> PullRequestRoute:
     paths = _git_paths(root, base, head)
     active = _bootstrap_active(root, base)
-    outside_tasks = [p for p in paths if not TASK_PATTERN.match(p)]
-    task_ids = sorted({match[1] for p in paths if (match := TASK_PATTERN.match(p))})
+    outside = [p for p in paths if not TASK_PATTERN.match(p)]
+    task_ids = sorted({m[1] for p in paths if (m := TASK_PATTERN.match(p))})
     closeouts: list[str] = []
     retained: list[str] = []
-    candidates: list[str] = []
-    for task_id in task_ids:
-        state = _task_at_commit(root, head, task_id)["current_state"]
-        if state == "MERGED":
-            closeouts.append(task_id)
-        elif state in {"FAILED", "BLOCKED"}:
-            retained.append(task_id)
-        else:
-            candidates.append(task_id)
-
-    # A closeout records a merge that already occurred. Ordinary maintenance
-    # docs may accompany it. In formal mode those docs require their own task.
-    needs_task = bool(candidates or retained)
-    if active:
-        needs_task |= bool(_governed_paths(root, base, outside_tasks))
-    else:
-        needs_task |= bool(outside_tasks) or not closeouts
+    cands: list[str] = []
+    for tid in task_ids:
+        st = _task_at_commit(root, head, tid)["current_state"]
+        (
+            closeouts if st == "MERGED" else retained if st in {"FAILED", "BLOCKED"} else cands
+        ).append(tid)
+    needs_task = bool(cands or retained) or (
+        bool(_governed_paths(root, base, outside)) if active else bool(outside) or not closeouts
+    )
     selected = None
     if needs_task:
-        requested = (explicit or os.environ.get("AI_FLOW_TASK_ID", "")).strip()
-        if requested:
-            selected = resolve_task_id(root, base, head, requested)
+        req = (explicit or os.environ.get("AI_FLOW_TASK_ID", "")).strip()
+        if req:
+            selected = resolve_task_id(root, base, head, req)
             if (
                 selected not in task_ids
                 and _task_at_commit(root, head, selected)["current_state"] != "APPROVED_FOR_MERGE"
             ):
                 raise ValueError("explicit task is not approved at the PR head")
-            if (
-                selected in closeouts
-                or selected in retained
-                or (candidates and selected not in candidates)
-            ):
+            if selected in closeouts or selected in retained or (cands and selected not in cands):
                 raise ValueError("explicit task is not an implementation candidate for this PR")
-        elif len(candidates) == 1:
-            selected = candidates[0]
+        elif len(cands) == 1:
+            selected = cands[0]
         else:
             raise ValueError(
                 "PR requires exactly one implementation task; set AI_FLOW_TASK_ID if ambiguous"
@@ -153,17 +137,14 @@ def verify_implementation_range(root: Path, base: str, head: str, route: PullReq
     """Require the PR's governed implementation to begin within the reviewed task range."""
     if route.task_id is None:
         return
-    task_base = _task_at_commit(root, head, route.task_id).get("base_commit")
-    if not isinstance(task_base, str) or not COMMIT_PATTERN.fullmatch(task_base):
+    tbase = _task_at_commit(root, head, route.task_id).get("base_commit")
+    if not isinstance(tbase, str) or not COMMIT_PATTERN.fullmatch(tbase):
         raise ValueError(f"{route.task_id}: invalid recorded base commit")
-    # Use the PR-side contribution present at task creation, including paths
-    # renamed later. Three-dot excludes changes already on the target branch.
-    preceding = _git_paths(root, base, task_base)
     companions = set(route.closeouts + route.retained)
     outside = sorted(
-        path
-        for path in preceding
-        if not (match := TASK_PATTERN.match(path)) or match[1] not in companions
+        p
+        for p in _git_paths(root, base, tbase)
+        if not (m := TASK_PATTERN.match(p)) or m[1] not in companions
     )
     if route.bootstrap_active and outside:
         outside = sorted(_governed_paths(root, base, outside))
@@ -172,15 +153,13 @@ def verify_implementation_range(root: Path, base: str, head: str, route: PullReq
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Resolve task governance for CI")
-    parser.add_argument("--base", required=True)
-    parser.add_argument("--head", required=True)
-    parser.add_argument("--task")
-    parser.add_argument("--output", type=Path)
-    parser.add_argument(
-        "--route", action="store_true", help="include maintenance and closeout routing"
-    )
-    return parser
+    p = argparse.ArgumentParser(description="Resolve task governance for CI")
+    p.add_argument("--base", required=True)
+    p.add_argument("--head", required=True)
+    p.add_argument("--task")
+    p.add_argument("--output", type=Path)
+    p.add_argument("--route", action="store_true", help="include maintenance and closeout routing")
+    return p
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -188,13 +167,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     root = Path.cwd().resolve()
     try:
         if args.route:
-            route = classify_pr(root, args.base, args.head, args.task)
-            verify_implementation_range(root, args.base, args.head, route)
+            r = classify_pr(root, args.base, args.head, args.task)
+            verify_implementation_range(root, args.base, args.head, r)
             lines = (
-                f"bootstrap_active={str(route.bootstrap_active).lower()}\n"
-                f"task_id={route.task_id or ''}\n"
-                f"closeouts={' '.join(route.closeouts)}\n"
-                f"retained={' '.join(route.retained)}\n"
+                f"bootstrap_active={str(r.bootstrap_active).lower()}\n"
+                f"task_id={r.task_id or ''}\n"
+                f"closeouts={' '.join(r.closeouts)}\n"
+                f"retained={' '.join(r.retained)}\n"
             )
         else:
             lines = f"task_id={resolve_task_id(root, args.base, args.head, args.task)}\n"

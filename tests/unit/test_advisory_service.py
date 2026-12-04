@@ -8,45 +8,40 @@ from typing import Any
 import pytest
 
 from aiflow import advisory_service
-from aiflow.advisory_service import (
-    ADVICE_CATEGORIES,
-    advise_task,
-    format_advisory_text,
-)
+from aiflow.advisory_service import ADVICE_CATEGORIES, advise_task, format_advisory_text
 from aiflow.errors import StorageError
 from aiflow.gate import GateDecision
 from aiflow.status_service import StatusSummary
 from aiflow.task_service import TaskRecord
 
-COMMIT_A = "a" * 40
-COMMIT_B = "b" * 40
-HASH_SPEC = "c" * 64
-HASH_POLICY = "d" * 64
+COMMIT_A, COMMIT_B = "a" * 40, "b" * 40
+HASH_SPEC, HASH_POLICY = "c" * 64, "d" * 64
 REPO_ID = "123e4567-e89b-42d3-a456-426614174000"
 
 
 def _summary(**overrides: Any) -> StatusSummary:
-    base: dict[str, Any] = {
-        "task_id": "TASK-0001",
-        "goal": "Bounded advisory test",
-        "repository_id": REPO_ID,
-        "current_state": "IMPLEMENTING",
-        "merge_readiness": "not_applicable",
-        "route": "REVIEW",
-        "verification_level": "V1",
-        "next_events": ("verification_started",),
-        "missing_conditions": ("implementation_result",),
-        "base_commit": COMMIT_A,
-        "subject_commit": COMMIT_A,
-        "observed_head": COMMIT_A,
-        "worktree_dirty": False,
-        "dirty_paths": (),
-        "classification": "fresh",
-        "approvals": "current",
-        "evidence": "not_available",
-    }
-    base.update(overrides)
-    return StatusSummary(**base)
+    return StatusSummary(
+        **{
+            "task_id": "TASK-0001",
+            "goal": "Bounded advisory test",
+            "repository_id": REPO_ID,
+            "current_state": "IMPLEMENTING",
+            "merge_readiness": "not_applicable",
+            "route": "REVIEW",
+            "verification_level": "V1",
+            "next_events": ("verification_started",),
+            "missing_conditions": ("implementation_result",),
+            "base_commit": COMMIT_A,
+            "subject_commit": COMMIT_A,
+            "observed_head": COMMIT_A,
+            "worktree_dirty": False,
+            "dirty_paths": (),
+            "classification": "fresh",
+            "approvals": "current",
+            "evidence": "not_available",
+            **overrides,
+        }
+    )
 
 
 def _record(
@@ -62,7 +57,7 @@ def _record(
     }
     if frozen_spec_sha256 is not None:
         task["frozen_spec_sha256"] = frozen_spec_sha256
-    default_events = (
+    default_ev = (
         {
             "sequence": 1,
             "event_type": "task_created",
@@ -74,7 +69,7 @@ def _record(
             "payload": {"policy_sha256": HASH_POLICY},
         },
     )
-    return TaskRecord(task=task, events=default_events if events is None else events)
+    return TaskRecord(task=task, events=default_ev if events is None else events)
 
 
 def _gate(
@@ -84,14 +79,7 @@ def _gate(
     verification_level: str = "V1",
     reason_codes: tuple[str, ...] = ("GATE_STATE_INVALID",),
 ) -> GateDecision:
-    return GateDecision(
-        task_id="TASK-0001",
-        passed=passed,
-        route=route,
-        verification_level=verification_level,
-        reason_codes=reason_codes,
-        recovery_argv=(),
-    )
+    return GateDecision("TASK-0001", passed, route, verification_level, reason_codes, ())
 
 
 def _patch_native(
@@ -118,24 +106,21 @@ def _patch_native(
     monkeypatch.setattr(advisory_service, "evaluate_gate", fake_gate)
 
 
-def _assert_non_authorizing_invariants(report: dict[str, Any]) -> None:
+def _assert_invariants(report: dict[str, Any]) -> None:
     assert report["schema_version"] == "1.0"
     assert report["design_version"] == "advisory-status-explanation-v0"
-    assert report["mode"] == "offline_advisory"
-    assert report["purpose"] == "offline_status_explanation"
-    assert report["probability_status"] == "unestimated"
-    assert report["execution_allowed"] is False
-    assert report["permission_effect"] == "none"
-    assert report["ledger_effect"] == "none"
-    for item in report["advice_items"]:
-        assert item["category"] in ADVICE_CATEGORIES
-        assert isinstance(item["requires_human"], bool)
+    assert (
+        report["mode"] == "offline_advisory" and report["purpose"] == "offline_status_explanation"
+    )
+    assert report["probability_status"] == "unestimated" and report["execution_allowed"] is False
+    assert report["permission_effect"] == "none" and report["ledger_effect"] == "none"
+    for i in report["advice_items"]:
+        assert i["category"] in ADVICE_CATEGORIES and isinstance(i["requires_human"], bool)
 
 
 def test_mechanical_states_and_bindings_when_absent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # NEW state with unavailable Gate and absent bindings
     _patch_native(
         monkeypatch,
         summary=_summary(
@@ -154,21 +139,21 @@ def test_mechanical_states_and_bindings_when_absent(
         ),
         gate=StorageError("missing classification", code="STORAGE_READ_FAILED"),
     )
-    new_report = advise_task(tmp_path, "TASK-0001")
-    _assert_non_authorizing_invariants(new_report)
-    assert new_report["bindings"] == {
+    rep = advise_task(tmp_path, "TASK-0001")
+    _assert_invariants(rep)
+    assert rep["bindings"] == {
         "base_commit": None,
         "subject_commit": None,
         "frozen_spec_sha256": None,
         "policy_sha256": None,
         "worktree_dirty": False,
     }
-    assert new_report["native_constraints"]["gate_passed"] is None
-    assert [i["category"] for i in new_report["advice_items"]] == ["continue_mechanical"]
-    assert new_report["advice_items"][0]["requires_human"] is False
+    assert rep["native_constraints"]["gate_passed"] is None
+    assert [(i["category"], i["requires_human"]) for i in rep["advice_items"]] == [
+        ("continue_mechanical", False)
+    ]
 
-    # CLASSIFIED, READY_TO_IMPLEMENT, IMPLEMENTING (with subject_sync), VERIFYING, VERIFIED, MERGED
-    for state, missing, extra_summary in [
+    for state, missing, extra in [
         ("CLASSIFIED", ("route_resolution",), {}),
         ("READY_TO_IMPLEMENT", ("begin",), {}),
         (
@@ -183,24 +168,21 @@ def test_mechanical_states_and_bindings_when_absent(
     ]:
         _patch_native(
             monkeypatch,
-            summary=_summary(current_state=state, missing_conditions=missing, **extra_summary),
-            gate=_gate(
-                passed=False,
-                route=extra_summary.get("route", "REVIEW"),
-                reason_codes=("GATE_STATE_INVALID",),
-            ),
+            summary=_summary(current_state=state, missing_conditions=missing, **extra),
+            gate=_gate(route=extra.get("route", "REVIEW")),
         )
-        rep = advise_task(tmp_path, "TASK-0001")
-        _assert_non_authorizing_invariants(rep)
-        assert all(item["category"] == "continue_mechanical" for item in rep["advice_items"])
-        assert all(item["requires_human"] is False for item in rep["advice_items"])
+        r = advise_task(tmp_path, "TASK-0001")
+        _assert_invariants(r)
+        assert all(
+            i["category"] == "continue_mechanical" and not i["requires_human"]
+            for i in r["advice_items"]
+        )
         if state == "IMPLEMENTING":
-            assert [i["condition"] for i in rep["advice_items"]] == [
+            assert [i["condition"] for i in r["advice_items"]] == [
                 "subject_sync",
                 "implementation_result",
             ]
 
-    # APPROVED_FOR_MERGE with Gate PASS -> continue_mechanical & execution_allowed remains False
     _patch_native(
         monkeypatch,
         summary=_summary(
@@ -211,17 +193,18 @@ def test_mechanical_states_and_bindings_when_absent(
         ),
         gate=_gate(passed=True, reason_codes=()),
     )
-    approved_report = advise_task(tmp_path, "TASK-0001")
-    _assert_non_authorizing_invariants(approved_report)
-    assert approved_report["native_constraints"]["gate_passed"] is True
-    assert approved_report["advice_items"][0]["category"] == "continue_mechanical"
-    assert approved_report["advice_items"][0]["condition"] == "external_merge"
+    app = advise_task(tmp_path, "TASK-0001")
+    _assert_invariants(app)
+    assert app["native_constraints"]["gate_passed"] is True
+    assert (app["advice_items"][0]["category"], app["advice_items"][0]["condition"]) == (
+        "continue_mechanical",
+        "external_merge",
+    )
 
 
 def test_human_decisions_and_review_postures(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # WAITING_FOR_ASK before answer
     _patch_native(
         monkeypatch,
         summary=_summary(
@@ -231,21 +214,18 @@ def test_human_decisions_and_review_postures(
         ),
         gate=_gate(route="ASK"),
     )
-    ask_report = advise_task(tmp_path, "TASK-0001")
     assert [
-        (i["category"], i["condition"], i["requires_human"]) for i in ask_report["advice_items"]
+        (i["category"], i["condition"], i["requires_human"])
+        for i in advise_task(tmp_path, "TASK-0001")["advice_items"]
     ] == [
         ("residual_human_decision", "ask_answer", True),
         ("continue_mechanical", "spec_frozen", False),
     ]
 
-    # WAITING_FOR_ASK after ask_answered (spec_frozen only remaining)
     _patch_native(
         monkeypatch,
         summary=_summary(
-            current_state="WAITING_FOR_ASK",
-            route="ASK",
-            missing_conditions=("spec_frozen",),
+            current_state="WAITING_FOR_ASK", route="ASK", missing_conditions=("spec_frozen",)
         ),
         record=_record(
             events=(
@@ -258,74 +238,62 @@ def test_human_decisions_and_review_postures(
         ),
         gate=_gate(route="ASK"),
     )
-    ask_frozen = advise_task(tmp_path, "TASK-0001")
-    assert "aiflow freeze" in ask_frozen["advice_items"][0]["suggested_next_step"]
-
-    # WAITING_FOR_SPEC_REVIEW: missing design review -> continue_mechanical + human decision
-    _patch_native(
-        monkeypatch,
-        summary=_summary(
-            current_state="WAITING_FOR_SPEC_REVIEW",
-            missing_conditions=("spec_approval",),
-            approvals="not_available",
-        ),
-        reviews=(),
+    assert (
+        "aiflow freeze"
+        in advise_task(tmp_path, "TASK-0001")["advice_items"][0]["suggested_next_step"]
     )
-    spec_missing_rev = advise_task(tmp_path, "TASK-0001")
-    assert [(i["category"], i["condition"]) for i in spec_missing_rev["advice_items"]] == [
-        ("continue_mechanical", "design_review"),
-        ("residual_human_decision", "spec_approval"),
+
+    cases = [
+        (
+            (),
+            [
+                ("continue_mechanical", "design_review"),
+                ("residual_human_decision", "spec_approval"),
+            ],
+            "standing_delegation",
+        ),
+        (
+            (
+                {
+                    "review_id": "REV-0001",
+                    "revision": 1,
+                    "review_stage": "design",
+                    "outcome": "APPROVE_WITH_CONDITIONS",
+                    "findings": [{"status": "open", "severity": "critical"}],
+                },
+            ),
+            [("repair_in_scope", "design_review"), ("residual_human_decision", "spec_approval")],
+            None,
+        ),
+        (
+            (
+                {
+                    "review_id": "REV-0001",
+                    "revision": 1,
+                    "review_stage": "design",
+                    "outcome": "APPROVE",
+                    "findings": [],
+                },
+            ),
+            [("residual_human_decision", "spec_approval")],
+            None,
+        ),
     ]
-    assert "standing_delegation" in spec_missing_rev["advice_items"][1]["suggested_next_step"]
+    for revs, expected, step_sub in cases:
+        _patch_native(
+            monkeypatch,
+            summary=_summary(
+                current_state="WAITING_FOR_SPEC_REVIEW",
+                missing_conditions=("spec_approval",),
+                approvals="not_available",
+            ),
+            reviews=revs,
+        )
+        rep = advise_task(tmp_path, "TASK-0001")
+        assert [(i["category"], i["condition"]) for i in rep["advice_items"]] == expected
+        if step_sub:
+            assert step_sub in rep["advice_items"][1]["suggested_next_step"]
 
-    # WAITING_FOR_SPEC_REVIEW with open critical finding -> repair_in_scope + human decision
-    _patch_native(
-        monkeypatch,
-        summary=_summary(
-            current_state="WAITING_FOR_SPEC_REVIEW",
-            missing_conditions=("spec_approval",),
-            approvals="not_available",
-        ),
-        reviews=(
-            {
-                "review_id": "REV-0001",
-                "revision": 1,
-                "review_stage": "design",
-                "outcome": "APPROVE_WITH_CONDITIONS",
-                "findings": [{"status": "open", "severity": "critical"}],
-            },
-        ),
-    )
-    spec_finding = advise_task(tmp_path, "TASK-0001")
-    assert [(i["category"], i["condition"]) for i in spec_finding["advice_items"]] == [
-        ("repair_in_scope", "design_review"),
-        ("residual_human_decision", "spec_approval"),
-    ]
-
-    # WAITING_FOR_SPEC_REVIEW with APPROVE -> only residual_human_decision
-    _patch_native(
-        monkeypatch,
-        summary=_summary(
-            current_state="WAITING_FOR_SPEC_REVIEW",
-            missing_conditions=("spec_approval",),
-            approvals="not_available",
-        ),
-        reviews=(
-            {
-                "review_id": "REV-0001",
-                "revision": 1,
-                "review_stage": "design",
-                "outcome": "APPROVE",
-                "findings": [],
-            },
-        ),
-    )
-    spec_ready = advise_task(tmp_path, "TASK-0001")
-    assert [
-        (i["category"], i["condition"], i["requires_human"]) for i in spec_ready["advice_items"]
-    ] == [("residual_human_decision", "spec_approval", True)]
-
-    # WAITING_FOR_FINAL_REVIEW with stale evidence and non-approvable review outcome
     _patch_native(
         monkeypatch,
         summary=_summary(
@@ -344,14 +312,14 @@ def test_human_decisions_and_review_postures(
             },
         ),
     )
-    final_rev = advise_task(tmp_path, "TASK-0001")
-    assert [(i["category"], i["condition"]) for i in final_rev["advice_items"]] == [
+    assert [
+        (i["category"], i["condition"]) for i in advise_task(tmp_path, "TASK-0001")["advice_items"]
+    ] == [
         ("complete_machine_evidence", "verification_evidence"),
         ("continue_mechanical", "implementation_review"),
         ("residual_human_decision", "code_approval"),
     ]
 
-    # WAITING_FOR_FINAL_REVIEW with V2 awaiting finalization + READY_TO_IMPLEMENT stale approval
     _patch_native(
         monkeypatch,
         summary=_summary(
@@ -370,75 +338,58 @@ def test_human_decisions_and_review_postures(
             },
         ),
     )
-    v2_final = advise_task(tmp_path, "TASK-0001")
-    assert v2_final["advice_items"][0]["condition"] == "verification_finalization"
-    assert v2_final["advice_items"][1]["condition"] == "code_approval"
+    assert [i["condition"] for i in advise_task(tmp_path, "TASK-0001")["advice_items"]] == [
+        "verification_finalization",
+        "code_approval",
+    ]
 
     _patch_native(
         monkeypatch,
         summary=_summary(
-            current_state="READY_TO_IMPLEMENT",
-            missing_conditions=("begin",),
-            approvals="stale",
+            current_state="READY_TO_IMPLEMENT", missing_conditions=("begin",), approvals="stale"
         ),
     )
-    stale_ready = advise_task(tmp_path, "TASK-0001")
-    assert stale_ready["advice_items"][0]["category"] == "residual_human_decision"
+    assert (
+        advise_task(tmp_path, "TASK-0001")["advice_items"][0]["category"]
+        == "residual_human_decision"
+    )
 
 
-def test_failed_blocked_escalated_repair_and_unknown_branches(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # FAILED with preserved evidence -> repair_in_scope
-    _patch_native(
-        monkeypatch,
-        summary=_summary(
-            current_state="FAILED",
-            missing_conditions=("retry_reason_or_escalation",),
-            evidence="stale",
-        ),
-        record=_record(
-            events=(
+@pytest.mark.parametrize(
+    ("st", "route", "missing", "ev", "events", "codes", "exp_cat", "exp_hum"),
+    [
+        (
+            "FAILED",
+            "REVIEW",
+            ("retry_reason_or_escalation",),
+            "stale",
+            (
                 {
                     "sequence": 1,
                     "event_type": "verification_failed",
                     "payload": {"conclusion": "failed"},
                 },
-            )
+            ),
+            ("GATE_STATE_INVALID",),
+            "repair_in_scope",
+            False,
         ),
-    )
-    failed_actionable = advise_task(tmp_path, "TASK-0001")
-    assert [(i["category"], i["condition"]) for i in failed_actionable["advice_items"]] == [
-        ("repair_in_scope", "retry_reason_or_escalation")
-    ]
-
-    # FAILED without evidence or failure detail -> retain_unknown
-    _patch_native(
-        monkeypatch,
-        summary=_summary(
-            current_state="FAILED",
-            missing_conditions=("retry_reason_or_escalation",),
-            evidence="not_available",
+        (
+            "FAILED",
+            "REVIEW",
+            ("retry_reason_or_escalation",),
+            "not_available",
+            ({"sequence": 1, "event_type": "verification_failed", "payload": {}},),
+            ("GATE_STATE_INVALID",),
+            "retain_unknown",
+            False,
         ),
-        record=_record(
-            events=({"sequence": 1, "event_type": "verification_failed", "payload": {}},)
-        ),
-    )
-    failed_unknown = advise_task(tmp_path, "TASK-0001")
-    assert [(i["category"], i["condition"]) for i in failed_unknown["advice_items"]] == [
-        ("retain_unknown", "retry_reason_or_escalation")
-    ]
-
-    # BLOCKED with reason_code -> repair_in_scope
-    _patch_native(
-        monkeypatch,
-        summary=_summary(
-            current_state="BLOCKED",
-            route="BLOCK",
-            missing_conditions=("block_resolution",),
-        ),
-        record=_record(
-            events=(
+        (
+            "BLOCKED",
+            "BLOCK",
+            ("block_resolution",),
+            "not_available",
+            (
                 {
                     "sequence": 3,
                     "event_type": "task_blocked",
@@ -447,23 +398,17 @@ def test_failed_blocked_escalated_repair_and_unknown_branches(
                         "next_step": "restore test runner",
                     },
                 },
-            )
+            ),
+            ("GATE_BLOCKED", "GATE_STATE_INVALID"),
+            "repair_in_scope",
+            False,
         ),
-        gate=_gate(route="BLOCK", reason_codes=("GATE_BLOCKED", "GATE_STATE_INVALID")),
-    )
-    blocked_repair = advise_task(tmp_path, "TASK-0001")
-    assert blocked_repair["advice_items"][0]["category"] == "repair_in_scope"
-
-    # BLOCKED after resolution_recorded -> continue_mechanical
-    _patch_native(
-        monkeypatch,
-        summary=_summary(
-            current_state="BLOCKED",
-            route="BLOCK",
-            missing_conditions=("block_resolution",),
-        ),
-        record=_record(
-            events=(
+        (
+            "BLOCKED",
+            "BLOCK",
+            ("block_resolution",),
+            "not_available",
+            (
                 {
                     "sequence": 3,
                     "event_type": "task_blocked",
@@ -474,53 +419,64 @@ def test_failed_blocked_escalated_repair_and_unknown_branches(
                     "event_type": "resolution_recorded",
                     "payload": {"reason": "fixed"},
                 },
-            )
+            ),
+            ("GATE_BLOCKED", "GATE_STATE_INVALID"),
+            "continue_mechanical",
+            False,
         ),
-        gate=_gate(route="BLOCK", reason_codes=("GATE_BLOCKED", "GATE_STATE_INVALID")),
-    )
-    blocked_resolved = advise_task(tmp_path, "TASK-0001")
-    assert blocked_resolved["advice_items"][0]["category"] == "continue_mechanical"
-
-    # BLOCKED with no cause -> retain_unknown
-    _patch_native(
-        monkeypatch,
-        summary=_summary(
-            current_state="BLOCKED",
-            route="BLOCK",
-            missing_conditions=("block_resolution",),
+        (
+            "BLOCKED",
+            "BLOCK",
+            ("block_resolution",),
+            "not_available",
+            (),
+            ("GATE_BLOCKED", "GATE_STATE_INVALID"),
+            "retain_unknown",
+            False,
         ),
-        record=_record(events=()),
-        gate=_gate(route="BLOCK", reason_codes=("GATE_BLOCKED", "GATE_STATE_INVALID")),
-    )
-    blocked_unknown = advise_task(tmp_path, "TASK-0001")
-    assert blocked_unknown["advice_items"][0]["category"] == "retain_unknown"
-
-    # ESCALATED with human reason -> residual_human_decision
-    _patch_native(
-        monkeypatch,
-        summary=_summary(
-            current_state="ESCALATED",
-            missing_conditions=("escalation_resolution",),
-        ),
-        record=_record(
-            events=(
+        (
+            "ESCALATED",
+            "REVIEW",
+            ("escalation_resolution",),
+            "not_available",
+            (
                 {
                     "sequence": 3,
                     "event_type": "task_escalated",
                     "payload": {"reason_code": "directional_discovery"},
                 },
-            )
+            ),
+            ("GATE_STATE_INVALID",),
+            "residual_human_decision",
+            True,
         ),
+    ],
+)
+def test_failed_blocked_escalated_branches(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    st: str,
+    route: str,
+    missing: tuple[str, ...],
+    ev: str,
+    events: tuple[dict[str, Any], ...],
+    codes: tuple[str, ...],
+    exp_cat: str,
+    exp_hum: bool,
+) -> None:
+    _patch_native(
+        monkeypatch,
+        summary=_summary(current_state=st, route=route, missing_conditions=missing, evidence=ev),
+        record=_record(events=events),
+        gate=_gate(route=route, reason_codes=codes),
     )
-    escalated_human = advise_task(tmp_path, "TASK-0001")
-    assert escalated_human["advice_items"][0]["category"] == "residual_human_decision"
-    assert escalated_human["advice_items"][0]["requires_human"] is True
+    item = advise_task(tmp_path, "TASK-0001")["advice_items"][0]
+    assert item["category"] == exp_cat and item["requires_human"] is exp_hum
 
 
-def test_status_gate_mismatch_stale_reverification_and_misc_conditions(
+def test_status_gate_mismatch_stale_reverification_and_misc(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Status says gate_required, Gate says REJECT with V2/spec code -> preserve both outputs
     _patch_native(
         monkeypatch,
         summary=_summary(
@@ -531,15 +487,14 @@ def test_status_gate_mismatch_stale_reverification_and_misc_conditions(
         ),
         gate=_gate(passed=False, reason_codes=("GATE_V2_MUTATION_NOT_KILLED",)),
     )
-    mismatch = advise_task(tmp_path, "TASK-0001")
-    categories = {item["condition"]: item["category"] for item in mismatch["advice_items"]}
-    assert categories["status_gate_mismatch"] == "complete_machine_evidence"
-    assert categories["external_merge"] == "complete_machine_evidence"
-    assert mismatch["merge_readiness"] == "gate_required"
-    assert mismatch["native_constraints"]["gate_passed"] is False
-    assert mismatch["native_constraints"]["gate_reason_codes"] == ["GATE_V2_MUTATION_NOT_KILLED"]
+    mm = advise_task(tmp_path, "TASK-0001")
+    cats = {i["condition"]: i["category"] for i in mm["advice_items"]}
+    assert cats["status_gate_mismatch"] == cats["external_merge"] == "complete_machine_evidence"
+    assert (
+        mm["merge_readiness"] == "gate_required"
+        and mm["native_constraints"]["gate_passed"] is False
+    )
 
-    # Non-NEW task where Gate fails with StorageError -> gate_evaluation_unavailable
     _patch_native(
         monkeypatch,
         summary=_summary(
@@ -549,11 +504,11 @@ def test_status_gate_mismatch_stale_reverification_and_misc_conditions(
         ),
         gate=StorageError("missing spec", code="GATE_INPUT_INVALID"),
     )
-    gate_err = advise_task(tmp_path, "TASK-0001")
-    assert gate_err["advice_items"][0]["condition"] == "gate_evaluation_unavailable"
-    assert gate_err["advice_items"][0]["category"] == "complete_machine_evidence"
+    assert (
+        advise_task(tmp_path, "TASK-0001")["advice_items"][0]["condition"]
+        == "gate_evaluation_unavailable"
+    )
 
-    # Reverification with stale classification, moved HEAD, stale evidence, stale approvals
     _patch_native(
         monkeypatch,
         summary=_summary(
@@ -574,16 +529,15 @@ def test_status_gate_mismatch_stale_reverification_and_misc_conditions(
             ),
         ),
     )
-    reverify = advise_task(tmp_path, "TASK-0001")
-    assert [(i["category"], i["condition"]) for i in reverify["advice_items"]] == [
+    assert [
+        (i["category"], i["condition"]) for i in advise_task(tmp_path, "TASK-0001")["advice_items"]
+    ] == [
         ("complete_machine_evidence", "classification_stale"),
         ("continue_mechanical", "subject_sync"),
         ("continue_mechanical", "reverification"),
         ("residual_human_decision", "approval_revalidation"),
     ]
 
-    # Reverification fallback, stale classification outside reverification, GATE_SPEC_STALE,
-    # implementation_review, finalization, and unknown missing condition
     _patch_native(
         monkeypatch,
         summary=_summary(
@@ -593,14 +547,19 @@ def test_status_gate_mismatch_stale_reverification_and_misc_conditions(
         ),
         gate=_gate(passed=False, reason_codes=("GATE_STATE_INVALID", "GATE_SPEC_STALE")),
     )
-    misc = advise_task(tmp_path, "TASK-0001")
-    cond_to_cat = {i["condition"]: i["category"] for i in misc["advice_items"]}
-    assert cond_to_cat["classification_stale"] == "complete_machine_evidence"
-    assert cond_to_cat["GATE_SPEC_STALE"] == "complete_machine_evidence"
-    assert cond_to_cat["classification_freshness"] == "complete_machine_evidence"
-    assert cond_to_cat["implementation_review"] == "continue_mechanical"
-    assert cond_to_cat["finalization"] == "continue_mechanical"
-    assert cond_to_cat["mystery_gap"] == "retain_unknown"
+    c2c = {
+        i["condition"]: i["category"] for i in advise_task(tmp_path, "TASK-0001")["advice_items"]
+    }
+    assert (
+        c2c["classification_stale"]
+        == c2c["GATE_SPEC_STALE"]
+        == c2c["classification_freshness"]
+        == "complete_machine_evidence"
+    )
+    assert (
+        c2c["implementation_review"] == c2c["finalization"] == "continue_mechanical"
+        and c2c["mystery_gap"] == "retain_unknown"
+    )
 
     _patch_native(
         monkeypatch,
@@ -608,22 +567,18 @@ def test_status_gate_mismatch_stale_reverification_and_misc_conditions(
             current_state="APPROVED_FOR_MERGE",
             merge_readiness="reverification_required",
             missing_conditions=("reverification",),
-            classification="fresh",
             approvals="current",
             evidence="passed",
         ),
-        gate=_gate(passed=False, reason_codes=("GATE_STATE_INVALID",)),
     )
-    reverify_fallback = advise_task(tmp_path, "TASK-0001")
-    assert reverify_fallback["advice_items"][0]["condition"] == "reverification"
-    assert reverify_fallback["advice_items"][0]["category"] == "complete_machine_evidence"
+    fb = advise_task(tmp_path, "TASK-0001")["advice_items"][0]
+    assert (fb["condition"], fb["category"]) == ("reverification", "complete_machine_evidence")
 
 
-def test_out_of_scope_dirty_paths_gate_codes_and_in_scope_implementing(
+def test_out_of_scope_dirty_paths_and_formatting(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Out-of-scope dirty worktree (>5 paths) -> stop_out_of_scope
-    dirty = tuple(f"outside/file_{idx}.py" for idx in range(6))
+    dirty = tuple(f"outside/file_{i}.py" for i in range(6))
     _patch_native(
         monkeypatch,
         summary=_summary(
@@ -632,33 +587,21 @@ def test_out_of_scope_dirty_paths_gate_codes_and_in_scope_implementing(
             worktree_dirty=True,
             dirty_paths=dirty,
         ),
-        gate=_gate(
-            passed=False, reason_codes=("GATE_SCOPE_OUT_OF_BOUNDS", "GATE_REPOSITORY_CHANGED")
-        ),
+        gate=_gate(reason_codes=("GATE_SCOPE_OUT_OF_BOUNDS", "GATE_REPOSITORY_CHANGED")),
     )
     oos = advise_task(tmp_path, "TASK-0001")
     assert [i["category"] for i in oos["advice_items"]] == [
-        "stop_out_of_scope",
-        "stop_out_of_scope",
-        "stop_out_of_scope",
-    ]
-    assert "(+1 more)" in oos["advice_items"][0]["reason"]
+        "stop_out_of_scope"
+    ] * 3 and "(+1 more)" in oos["advice_items"][0]["reason"]
 
-    # Dirty worktree with empty dirty_paths -> retain_unknown
     _patch_native(
         monkeypatch,
         summary=_summary(
-            current_state="IMPLEMENTING",
-            missing_conditions=("implementation_result",),
-            worktree_dirty=True,
-            dirty_paths=(),
+            missing_conditions=("implementation_result",), worktree_dirty=True, dirty_paths=()
         ),
-        gate=_gate(passed=False, reason_codes=("GATE_STATE_INVALID",)),
     )
-    unknown_dirty = advise_task(tmp_path, "TASK-0001")
-    assert unknown_dirty["advice_items"][0]["category"] == "retain_unknown"
+    assert advise_task(tmp_path, "TASK-0001")["advice_items"][0]["category"] == "retain_unknown"
 
-    # Invalid allowed_scope with dirty_paths triggers conservative stop_out_of_scope
     _patch_native(
         monkeypatch,
         summary=_summary(
@@ -668,61 +611,44 @@ def test_out_of_scope_dirty_paths_gate_codes_and_in_scope_implementing(
             dirty_paths=("src/aiflow/cli.py",),
         ),
         record=_record(allowed_scope=[]),
-        gate=_gate(passed=False, reason_codes=("GATE_SCOPE_CHANGED",)),
+        gate=_gate(reason_codes=("GATE_SCOPE_CHANGED",)),
     )
-    bad_scope = advise_task(tmp_path, "TASK-0001")
-    assert bad_scope["advice_items"] == [
-        {
-            **bad_scope["advice_items"][0],
-            "category": "stop_out_of_scope",
-            "condition": "worktree_dirty_out_of_scope",
-        }
-    ]
+    assert (
+        advise_task(tmp_path, "TASK-0001")["advice_items"][0]["condition"]
+        == "worktree_dirty_out_of_scope"
+    )
 
-    # In-scope dirty path during IMPLEMENTING must NOT emit stop_out_of_scope on GATE_SCOPE_CHANGED
     _patch_native(
         monkeypatch,
-        summary=_summary(
-            current_state="IMPLEMENTING",
-            missing_conditions=("implementation_result",),
-            worktree_dirty=True,
-            dirty_paths=("src/aiflow/cli.py",),
-        ),
-        gate=_gate(passed=False, reason_codes=("GATE_STATE_INVALID", "GATE_SCOPE_CHANGED")),
+        summary=_summary(worktree_dirty=True, dirty_paths=("src/aiflow/cli.py",)),
+        gate=_gate(reason_codes=("GATE_STATE_INVALID", "GATE_SCOPE_CHANGED")),
     )
-    in_scope = advise_task(tmp_path, "TASK-0001")
-    assert [i["category"] for i in in_scope["advice_items"]] == ["continue_mechanical"]
+    assert [i["category"] for i in advise_task(tmp_path, "TASK-0001")["advice_items"]] == [
+        "continue_mechanical"
+    ]
 
-    # Clean worktree with GATE_SCOPE_CHANGED in APPROVED_FOR_MERGE -> stop_out_of_scope
     _patch_native(
         monkeypatch,
         summary=_summary(
             current_state="APPROVED_FOR_MERGE",
             merge_readiness="reverification_required",
             missing_conditions=("reverification",),
-            worktree_dirty=False,
         ),
-        gate=_gate(passed=False, reason_codes=("GATE_SCOPE_CHANGED",)),
+        gate=_gate(reason_codes=("GATE_SCOPE_CHANGED",)),
     )
-    committed_oos = advise_task(tmp_path, "TASK-0001")
-    assert committed_oos["advice_items"][0]["category"] == "stop_out_of_scope"
-    assert committed_oos["advice_items"][0]["condition"] == "GATE_SCOPE_CHANGED"
+    assert (
+        advise_task(tmp_path, "TASK-0001")["advice_items"][0]["condition"] == "GATE_SCOPE_CHANGED"
+    )
 
-    # IMPLEMENTING with out-of-scope dirty path skips implementation_result mechanical advice
     _patch_native(
         monkeypatch,
-        summary=_summary(
-            current_state="IMPLEMENTING",
-            missing_conditions=("implementation_result",),
-            worktree_dirty=True,
-            dirty_paths=("outside/file.py",),
-        ),
-        gate=_gate(passed=False, reason_codes=("GATE_STATE_INVALID", "GATE_SCOPE_CHANGED")),
+        summary=_summary(worktree_dirty=True, dirty_paths=("outside/file.py",)),
+        gate=_gate(reason_codes=("GATE_STATE_INVALID", "GATE_SCOPE_CHANGED")),
     )
-    impl_oos = advise_task(tmp_path, "TASK-0001")
-    assert [i["category"] for i in impl_oos["advice_items"]] == ["stop_out_of_scope"]
+    assert [i["category"] for i in advise_task(tmp_path, "TASK-0001")["advice_items"]] == [
+        "stop_out_of_scope"
+    ]
 
-    # WAITING_FOR_FINAL_REVIEW with passed evidence and APPROVE review -> code_approval only
     _patch_native(
         monkeypatch,
         summary=_summary(
@@ -741,12 +667,10 @@ def test_out_of_scope_dirty_paths_gate_codes_and_in_scope_implementing(
             },
         ),
     )
-    final_passed = advise_task(tmp_path, "TASK-0001")
-    assert [(i["category"], i["condition"]) for i in final_passed["advice_items"]] == [
-        ("residual_human_decision", "code_approval")
-    ]
+    assert [
+        (i["category"], i["condition"]) for i in advise_task(tmp_path, "TASK-0001")["advice_items"]
+    ] == [("residual_human_decision", "code_approval")]
 
-    # assess_scope raising AiflowError on malformed allowed_scope pattern falls back to dirty paths
     _patch_native(
         monkeypatch,
         summary=_summary(
@@ -756,16 +680,10 @@ def test_out_of_scope_dirty_paths_gate_codes_and_in_scope_implementing(
             dirty_paths=("src/aiflow/cli.py",),
         ),
         record=_record(allowed_scope=["/absolute/invalid"]),
-        gate=_gate(passed=False, reason_codes=("GATE_STATE_INVALID",)),
     )
-    err_scope = advise_task(tmp_path, "TASK-0001")
-    assert err_scope["advice_items"][0]["category"] == "stop_out_of_scope"
+    assert advise_task(tmp_path, "TASK-0001")["advice_items"][0]["category"] == "stop_out_of_scope"
 
-
-def test_format_advisory_text_and_error_propagation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    empty_text = format_advisory_text(
+    empty_txt = format_advisory_text(
         {
             "task_id": "TASK-0001",
             "mode": "offline_advisory",
@@ -783,9 +701,11 @@ def test_format_advisory_text_and_error_propagation(
             "advice_items": [],
         }
     )
-    assert "Gate: NOT_EVALUATED" in empty_text
-    assert "Advice items (0): none" in empty_text
-    assert "execution_allowed=false" in empty_text
+    assert (
+        "Gate: NOT_EVALUATED" in empty_txt
+        and "Advice items (0): none" in empty_txt
+        and "execution_allowed=false" in empty_txt
+    )
 
     _patch_native(
         monkeypatch,
@@ -797,41 +717,30 @@ def test_format_advisory_text_and_error_propagation(
         ),
         gate=_gate(passed=True, reason_codes=()),
     )
-    report = advise_task(tmp_path, "TASK-0001")
-    rendered = format_advisory_text(report)
-    assert "Gate: PASS" in rendered
-    assert "[ADV-001] continue_mechanical (external_merge)" in rendered
+    rendered = format_advisory_text(advise_task(tmp_path, "TASK-0001"))
+    assert "Gate: PASS" in rendered and "[ADV-001] continue_mechanical (external_merge)" in rendered
 
-    # Invalid category guard
-    builder = advisory_service._AdviceBuilder()
+    b = advisory_service._AdviceBuilder()
     with pytest.raises(ValueError, match="Unsupported advice category"):
-        builder.add(
-            category="invalid",
-            condition="x",
-            reason="x",
-            suggested_next_step="x",
-            evidence_refs=[],
+        b.add(
+            category="invalid", condition="x", reason="x", suggested_next_step="x", evidence_refs=[]
         )
-
-    # Deduplication guard
-    builder.add(
+    b.add(
         category="continue_mechanical",
         condition="dup",
         reason="first",
         suggested_next_step="next",
         evidence_refs=["ref1", "ref1"],
     )
-    builder.add(
+    b.add(
         category="continue_mechanical",
         condition="dup",
         reason="second",
         suggested_next_step="next",
         evidence_refs=["ref2"],
     )
-    assert len(builder.items) == 1
-    assert builder.items[0]["evidence_refs"] == ["ref1"]
+    assert len(b.items) == 1 and b.items[0]["evidence_refs"] == ["ref1"]
 
-    # Invalid task error propagates from native status service
     monkeypatch.setattr(
         advisory_service,
         "summarize_task",

@@ -12,17 +12,10 @@ from aiflow.errors import ContractError, PolicyError
 from aiflow.scope import normalize_repository_path
 
 SUPPORTED_OPERATORS = frozenset(
-    {
-        "equals",
-        "not_equals",
-        "in",
-        "contains_any",
-        "contains_all",
-        "exists",
-        "is_empty",
-        "greater_than_or_equal",
-        "overlaps_paths",
-    }
+    (
+        "equals not_equals in contains_any contains_all exists is_empty "
+        "greater_than_or_equal overlaps_paths"
+    ).split()
 )
 MISSING_STRATEGIES = frozenset({"error", "match", "no_match"})
 _PATH = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)*$")
@@ -37,140 +30,137 @@ class PredicateResult:
     explanation: str
 
 
-def _policy_error(message: str, code: str, **details: object) -> PolicyError:
-    return PolicyError(message, code=code, details=details)
+def _need(cond: bool, msg: str, code: str, **details: object) -> None:
+    if not cond:
+        raise PolicyError(msg, code=code, details=details)
 
 
-def _field_value(facts: Mapping[str, object], field: str) -> object:
-    value: object = facts
-    for part in field.split("."):
-        if not isinstance(value, Mapping) or part not in value:
-            return _MISSING
-        value = value[part]
+def _req_seq(value: object, *, operator: str) -> Sequence[object]:
+    _need(
+        isinstance(value, Sequence) and not isinstance(value, (str, bytes)),
+        "Predicate requires a list value",
+        "PREDICATE_TYPE_INVALID",
+        operator=operator,
+    )
+    assert isinstance(value, Sequence)
     return value
-
-
-def _require_sequence(value: object, *, operator: str) -> Sequence[object]:
-    if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
-        raise _policy_error(
-            "Predicate requires a list value", "PREDICATE_TYPE_INVALID", operator=operator
-        )
-    return value
-
-
-def _is_number(value: object) -> bool:
-    return isinstance(value, Real) and not isinstance(value, bool)
 
 
 def _literal_prefix(pattern: object, *, operator: str) -> tuple[str, ...]:
-    """Return the casefolded path segments before the first wildcard segment."""
-    if not isinstance(pattern, str):
-        raise _policy_error(
-            "Predicate requires path strings", "PREDICATE_TYPE_INVALID", operator=operator
-        )
+    _need(
+        isinstance(pattern, str),
+        "Predicate requires path strings",
+        "PREDICATE_TYPE_INVALID",
+        operator=operator,
+    )
+    assert isinstance(pattern, str)
     try:
-        normalized = normalize_repository_path(pattern)
+        norm = normalize_repository_path(pattern)
     except ContractError as error:
-        raise _policy_error(
-            "Predicate path is invalid", "PREDICATE_TYPE_INVALID", operator=operator
+        raise PolicyError(
+            "Predicate path is invalid",
+            code="PREDICATE_TYPE_INVALID",
+            details={"operator": operator},
         ) from error
     prefix: list[str] = []
-    for segment in normalized.casefold().split("/"):
-        if any(character in segment for character in "*?["):
+    for seg in norm.casefold().split("/"):
+        if any(c in seg for c in "*?["):
             break
-        prefix.append(segment)
+        prefix.append(seg)
     return tuple(prefix)
 
 
 def _paths_overlap(actual: object, expected: object, *, operator: str) -> bool:
-    """Conservatively decide whether any two path patterns can name a common path."""
-    actual_prefixes = [
-        _literal_prefix(item, operator=operator)
-        for item in _require_sequence(actual, operator=operator)
-    ]
-    expected_prefixes = [
-        _literal_prefix(item, operator=operator)
-        for item in _require_sequence(expected, operator=operator)
-    ]
-    if not actual_prefixes:
-        return True
-    return any(
-        left[: len(right)] == right or right[: len(left)] == left
-        for left in actual_prefixes
-        for right in expected_prefixes
+    act = [_literal_prefix(i, operator=operator) for i in _req_seq(actual, operator=operator)]
+    exp = [_literal_prefix(i, operator=operator) for i in _req_seq(expected, operator=operator)]
+    return not act or any(
+        left[: len(right)] == right or right[: len(left)] == left for left in act for right in exp
     )
-
-
-def _validate_condition(condition: Mapping[str, object]) -> tuple[str, str, object, str]:
-    allowed = {"field", "operator", "value", "missing"}
-    unknown = sorted(str(key) for key in condition if key not in allowed)
-    if unknown:
-        raise _policy_error("Predicate has unknown fields", "PREDICATE_INVALID", fields=unknown)
-    field = condition.get("field")
-    operator = condition.get("operator")
-    if not isinstance(field, str) or not _PATH.fullmatch(field):
-        raise _policy_error("Predicate field path is invalid", "PREDICATE_PATH_INVALID")
-    if not isinstance(operator, str) or operator not in SUPPORTED_OPERATORS:
-        raise _policy_error("Predicate operator is not supported", "PREDICATE_OPERATOR_UNKNOWN")
-    if operator not in {"exists", "is_empty"} and "value" not in condition:
-        raise _policy_error(
-            "Predicate value is required", "PREDICATE_VALUE_MISSING", operator=operator
-        )
-    missing = condition.get("missing", "no_match")
-    if not isinstance(missing, str) or missing not in MISSING_STRATEGIES:
-        raise _policy_error("Predicate missing strategy is invalid", "PREDICATE_MISSING_INVALID")
-    return field, operator, condition.get("value"), missing
 
 
 def evaluate_predicate(
     condition: Mapping[str, object], facts: Mapping[str, object]
 ) -> PredicateResult:
-    """Evaluate a fixed predicate vocabulary without exposing supplied values.
-
-    A missing ``error`` field is intentionally an error rather than a false
-    result.  Routing can then conservatively classify the incomplete input.
-    """
-    field, operator, expected, missing = _validate_condition(condition)
-    actual = _field_value(facts, field)
+    """Evaluate a fixed predicate vocabulary without exposing supplied values."""
+    unknown = sorted(
+        str(k) for k in condition if k not in {"field", "operator", "value", "missing"}
+    )
+    _need(not unknown, "Predicate has unknown fields", "PREDICATE_INVALID", fields=unknown)
+    field, op = condition.get("field"), condition.get("operator")
+    _need(
+        isinstance(field, str) and _PATH.fullmatch(field) is not None,
+        "Predicate field path is invalid",
+        "PREDICATE_PATH_INVALID",
+    )
+    assert isinstance(field, str)
+    _need(
+        isinstance(op, str) and op in SUPPORTED_OPERATORS,
+        "Predicate operator is not supported",
+        "PREDICATE_OPERATOR_UNKNOWN",
+    )
+    assert isinstance(op, str)
+    _need(
+        op in {"exists", "is_empty"} or "value" in condition,
+        "Predicate value is required",
+        "PREDICATE_VALUE_MISSING",
+        operator=op,
+    )
+    missing = condition.get("missing", "no_match")
+    _need(
+        isinstance(missing, str) and missing in MISSING_STRATEGIES,
+        "Predicate missing strategy is invalid",
+        "PREDICATE_MISSING_INVALID",
+    )
+    expected = condition.get("value")
+    actual: object = facts
+    for part in field.split("."):
+        if not isinstance(actual, Mapping) or part not in actual:
+            actual = _MISSING
+            break
+        actual = actual[part]
     if actual is _MISSING:
-        if missing == "error":
-            raise _policy_error(
-                "Required predicate field is missing", "PREDICATE_FIELD_MISSING", field=field
-            )
+        _need(
+            missing != "error",
+            "Required predicate field is missing",
+            "PREDICATE_FIELD_MISSING",
+            field=field,
+        )
         return PredicateResult(
             matched=missing == "match", explanation=f"{field}: missing ({missing})"
         )
-
-    if operator == "equals":
+    if op == "equals":
         matched = actual == expected
-    elif operator == "not_equals":
+    elif op == "not_equals":
         matched = actual != expected
-    elif operator == "in":
-        matched = actual in _require_sequence(expected, operator=operator)
-    elif operator == "contains_any":
-        values = _require_sequence(actual, operator=operator)
-        expected_values = _require_sequence(expected, operator=operator)
-        matched = any(value in values for value in expected_values)
-    elif operator == "contains_all":
-        values = _require_sequence(actual, operator=operator)
-        expected_values = _require_sequence(expected, operator=operator)
-        matched = all(value in values for value in expected_values)
-    elif operator == "exists":
+    elif op == "in":
+        matched = actual in _req_seq(expected, operator=op)
+    elif op in {"contains_any", "contains_all"}:
+        vals, exp_vals = _req_seq(actual, operator=op), _req_seq(expected, operator=op)
+        matched = (
+            any(v in vals for v in exp_vals)
+            if op == "contains_any"
+            else all(v in vals for v in exp_vals)
+        )
+    elif op == "exists":
         matched = True
-    elif operator == "is_empty":
-        if not isinstance(actual, (str, bytes, Sequence, Mapping)):
-            raise _policy_error(
-                "Predicate requires a collection value", "PREDICATE_TYPE_INVALID", operator=operator
-            )
+    elif op == "is_empty":
+        _need(
+            isinstance(actual, (str, bytes, Sequence, Mapping)),
+            "Predicate requires a collection value",
+            "PREDICATE_TYPE_INVALID",
+            operator=op,
+        )
+        assert isinstance(actual, (str, bytes, Sequence, Mapping))
         matched = len(actual) == 0
-    elif operator == "overlaps_paths":
-        matched = _paths_overlap(actual, expected, operator=operator)
+    elif op == "overlaps_paths":
+        matched = _paths_overlap(actual, expected, operator=op)
     else:
-        if not _is_number(actual) or not _is_number(expected):
-            raise _policy_error(
-                "Predicate requires numeric values", "PREDICATE_TYPE_INVALID", operator=operator
-            )
+        num_ok = (
+            isinstance(actual, Real)
+            and not isinstance(actual, bool)
+            and isinstance(expected, Real)
+            and not isinstance(expected, bool)
+        )
+        _need(num_ok, "Predicate requires numeric values", "PREDICATE_TYPE_INVALID", operator=op)
         matched = cast(Real, actual) >= cast(Real, expected)
-    return PredicateResult(
-        matched=matched, explanation=f"{field}: {operator} -> {str(matched).lower()}"
-    )
+    return PredicateResult(matched=matched, explanation=f"{field}: {op} -> {str(matched).lower()}")

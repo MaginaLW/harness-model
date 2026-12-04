@@ -16,51 +16,20 @@ from aiflow.approval import (
 from aiflow.errors import ContractError, StateTransitionError
 from aiflow.review import assess_review_package, validate_review_package
 
-NOW = "2026-08-21T01:00:00Z"
-LATER = "2026-08-22T01:00:00Z"
-HASH = "a" * 64
-COMMIT = "b" * 40
+NOW, LATER, HASH, COMMIT = "2026-08-21T01:00:00Z", "2026-08-22T01:00:00Z", "a" * 64, "b" * 40
 
 
-def package(recommendation: str = "APPROVE") -> str:
-    return f"""# Review Package
-
-## 审核目标
-
-决定是否接受变更。
-
-## 背景
-
-最小任务背景。
-
-## 代码地图
-
-`src/aiflow/module.py`。
-
-## 语义变更
-
-增加一个确定性检查。
-
-## 风险
-
-输入无效时拒绝。
-
-## 证据
-
-- 已验证：`pytest` 通过。
-- 未验证：生产环境行为。
-
-## 审核问题
-
-- 是否满足规格？
-
-## 推荐结论
-
-{recommendation}\n"""
+def package(rec: str = "APPROVE") -> str:
+    return (
+        f"# Review Package\n\n## 审核目标\n\n决定。\n\n## 背景\n\n最小。\n\n"
+        f"## 代码地图\n\n`src/aiflow/module.py`。\n\n## 语义变更\n\n检查。\n\n"
+        f"## 风险\n\n输入无效时拒绝。\n\n## 证据\n\n- 已验证：`pytest`。\n- 未验证：生产。\n\n"
+        f"## 审核问题\n\n- 是否满足规格？\n\n## 推荐结论\n\n{rec}\n"
+    )
 
 
-def context(state: str = "WAITING_FOR_SPEC_REVIEW", **changes: object) -> ApprovalContext:
-    values: dict[str, object] = {
+def context(state: str = "WAITING_FOR_SPEC_REVIEW", **ch: object) -> ApprovalContext:
+    vals: dict[str, object] = {
         "task_id": "TASK-0001",
         "decision_unit_id": "DU-001",
         "task_state": state,
@@ -68,13 +37,13 @@ def context(state: str = "WAITING_FOR_SPEC_REVIEW", **changes: object) -> Approv
         "policy_sha256": HASH,
         "base_commit": COMMIT,
         "subject_commit": COMMIT,
+        **ch,
     }
-    values.update(changes)
-    return ApprovalContext(**values)  # type: ignore[arg-type]
+    return ApprovalContext(**vals)  # type: ignore[arg-type]
 
 
-def action_file(**changes: object) -> dict[str, object]:
-    value: dict[str, object] = {
+def action_file(**ch: object) -> dict[str, object]:
+    return {
         "action_type": "notify",
         "target": "issue-123",
         "parameter_summary": "one notification",
@@ -82,15 +51,13 @@ def action_file(**changes: object) -> dict[str, object]:
         "conditions": ["review approved"],
         "expires_at": LATER,
         "single_use": True,
+        **ch,
     }
-    value.update(changes)
-    return value
 
 
 def test_complete_review_package_has_valid_recommendation() -> None:
-    assessment = assess_review_package(package("APPROVE_WITH_CONDITIONS"))
-    assert assessment.valid is True
-    assert assessment.recommendation == "APPROVE_WITH_CONDITIONS"
+    a = assess_review_package(package("APPROVE_WITH_CONDITIONS"))
+    assert a.valid is True and a.recommendation == "APPROVE_WITH_CONDITIONS"
 
 
 @pytest.mark.parametrize(
@@ -100,143 +67,106 @@ def test_complete_review_package_has_valid_recommendation() -> None:
         (package().replace("已验证", "已经检查"), "REVIEW_EVIDENCE_VERIFIED_MISSING"),
         (package().replace("未验证", "待检查"), "REVIEW_EVIDENCE_UNVERIFIED_MISSING"),
         (package("MAYBE"), "REVIEW_RECOMMENDATION_INVALID"),
+        (package().replace("- 是否满足规格？", "请审核上述内容"), "REVIEW_QUESTION_MISSING"),
     ],
 )
 def test_review_package_reports_stable_issues(content: str, code: str) -> None:
-    assessment = assess_review_package(content)
-    assert code in {issue.code for issue in assessment.issues}
-    with pytest.raises(ContractError) as caught:
+    assert code in {i.code for i in assess_review_package(content).issues}
+    with pytest.raises(ContractError) as err:
         validate_review_package(content)
-    assert caught.value.code == "REVIEW_PACKAGE_INVALID"
+    assert err.value.code == "REVIEW_PACKAGE_INVALID"
 
 
-def test_spec_approval_is_bound_to_current_versions() -> None:
-    prepared = prepare_approval(
+def test_spec_code_and_action_approvals(tmp_path: object, monkeypatch: pytest.MonkeyPatch) -> None:
+    prep = prepare_approval(
         approval_type="spec",
         context=context(),
         actor="reviewer",
         reason="meets direction",
         approved_at=NOW,
     )
-    assert approval_is_current(prepared.record, context()) is True
-    assert approval_is_current(prepared.record, context(spec_sha256="c" * 64)) is False
+    assert approval_is_current(prep.record, context()) and not approval_is_current(
+        prep.record, context(spec_sha256="c" * 64)
+    )
 
+    for atype, ctx, kwargs, exc_t, code in [
+        (
+            "spec",
+            context("WAITING_FOR_SPEC_REVIEW"),
+            {"authorization_mode": "unknown"},
+            ContractError,
+            "APPROVAL_AUTHORIZATION_MODE_INVALID",
+        ),
+        (
+            "code",
+            context("WAITING_FOR_FINAL_REVIEW"),
+            {"review_package": package()},
+            ContractError,
+            "CODE_EVIDENCE_STALE",
+        ),
+        ("spec", context("READY_TO_IMPLEMENT"), {}, StateTransitionError, "APPROVAL_STATE_INVALID"),
+    ]:
+        with pytest.raises(exc_t) as err:
+            prepare_approval(
+                approval_type=atype,
+                context=ctx,
+                actor="reviewer",
+                reason="ok",
+                approved_at=NOW,
+                **kwargs,
+            )  # type: ignore[arg-type]
+        assert err.value.code == code
 
-def test_prepare_approval_rejects_invalid_authorization_mode() -> None:
-    with pytest.raises(ContractError) as caught:
-        prepare_approval(
-            approval_type="spec",
-            context=context(task_state="WAITING_FOR_SPEC_REVIEW"),
-            actor="reviewer",
-            reason="reviewed",
-            approved_at=NOW,
-            authorization_mode="unknown",
-        )
-    assert caught.value.code == "APPROVAL_AUTHORIZATION_MODE_INVALID"
-
-
-def test_code_approval_requires_review_evidence_and_clean_governance_context() -> None:
-    with pytest.raises(ContractError) as caught:
+    assert (
         prepare_approval(
             approval_type="code",
             context=context("WAITING_FOR_FINAL_REVIEW"),
             actor="reviewer",
-            reason="approved",
+            reason="ok",
             approved_at=NOW,
             review_package=package(),
-        )
-    assert caught.value.code == "CODE_EVIDENCE_STALE"
-
-    approved = prepare_approval(
-        approval_type="code",
-        context=context("WAITING_FOR_FINAL_REVIEW"),
-        actor="reviewer",
-        reason="approved",
-        approved_at=NOW,
-        review_package=package(),
-        evidence_current=True,
-        worktree_governance_only=True,
+            evidence_current=True,
+            worktree_governance_only=True,
+        ).record["approval_type"]
+        == "code"
     )
-    assert approved.record["approval_type"] == "code"
 
+    act = validate_action_file(action_file(), subject_commit=COMMIT, now=NOW)
+    assert act["parameter_summary"] == "one notification"
+    for bad, code in [
+        (action_file(single_use=False), "ACTION_SINGLE_USE_REQUIRED"),
+        (action_file(expires_at=NOW), "ACTION_APPROVAL_EXPIRED"),
+        (action_file(decision_unit_id="invalid"), "ACTION_FILE_INVALID"),
+        (action_file(classification_input_sha256="not-a-digest"), "ACTION_FILE_INVALID"),
+    ]:
+        with pytest.raises(ContractError) as err:
+            validate_action_file(bad, subject_commit=COMMIT, now=NOW)
+        assert err.value.code == code
 
-def test_approval_type_state_is_not_interchangeable() -> None:
-    with pytest.raises(StateTransitionError) as caught:
-        prepare_approval(
-            approval_type="spec",
-            context=context("READY_TO_IMPLEMENT"),
-            actor="reviewer",
-            reason="approved",
-            approved_at=NOW,
-        )
-    assert caught.value.code == "APPROVAL_STATE_INVALID"
-
-
-def test_action_file_is_exact_single_use_and_expiry_bound() -> None:
-    action = validate_action_file(action_file(), subject_commit=COMMIT, now=NOW)
-    assert action["parameter_summary"] == "one notification"
-    with pytest.raises(ContractError) as caught:
-        validate_action_file(action_file(single_use=False), subject_commit=COMMIT, now=NOW)
-    assert caught.value.code == "ACTION_SINGLE_USE_REQUIRED"
-    with pytest.raises(ContractError) as caught:
-        validate_action_file(action_file(expires_at=NOW), subject_commit=COMMIT, now=NOW)
-    assert caught.value.code == "ACTION_APPROVAL_EXPIRED"
-
-
-@pytest.mark.parametrize(
-    "changes",
-    [
-        {"decision_unit_id": "invalid"},
-        {"classification_input_sha256": "not-a-digest"},
-    ],
-)
-def test_action_file_rejects_invalid_optional_bindings(changes: dict[str, object]) -> None:
-    with pytest.raises(ContractError) as caught:
-        validate_action_file(action_file(**changes), subject_commit=COMMIT, now=NOW)
-
-    assert caught.value.code == "ACTION_FILE_INVALID"
-
-
-def test_action_digest_rejects_non_json_values() -> None:
-    with pytest.raises(ContractError) as caught:
+    with pytest.raises(ContractError) as cerr:
         canonical_action_sha256({"invalid": object()})
+    assert cerr.value.code == "ACTION_FILE_INVALID"
 
-    assert caught.value.code == "ACTION_FILE_INVALID"
+    sent = object()
+    monkeypatch.setattr(mutation_evidence, "consume_targeted_mutation_evidence", lambda *_a: sent)
+    assert approval.consume_targeted_mutation_evidence(tmp_path, "TASK-0001", {}) is sent  # type: ignore[arg-type]
 
-
-def test_approval_lazy_mutation_consumer_delegates(
-    tmp_path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    sentinel = object()
-    monkeypatch.setattr(
-        mutation_evidence,
-        "consume_targeted_mutation_evidence",
-        lambda *_args: sentinel,
-    )
-
-    assert approval.consume_targeted_mutation_evidence(tmp_path, "TASK-0001", {}) is sentinel
-
-
-def test_action_approval_does_not_execute_and_keeps_metadata_separate() -> None:
-    prepared = prepare_approval(
+    ap_act = prepare_approval(
         approval_type="action",
         context=context(),
         actor="reviewer",
-        reason="one permitted notification",
+        reason="ok",
         approved_at=NOW,
         action_file=action_file(),
     )
-    assert prepared.record["approval_type"] == "action"
-    assert prepared.action is not None
-    assert prepared.action["target"] == "issue-123"
-    action_sha256 = prepared.record["action_sha256"]
-    assert isinstance(action_sha256, str)
-    current_context = context(action_sha256=action_sha256)
-    assert approval_is_current(prepared.record, current_context, now=NOW) is True
-    assert approval_is_current(prepared.record, current_context, now=LATER) is False
-
-
-def test_review_package_requires_an_explicit_question() -> None:
-    content = package().replace("- 是否满足规格？", "请审核上述内容")
-    assessment = assess_review_package(content)
-    assert "REVIEW_QUESTION_MISSING" in {issue.code for issue in assessment.issues}
+    assert (
+        ap_act.record["approval_type"] == "action"
+        and ap_act.action
+        and ap_act.action["target"] == "issue-123"
+    )
+    sha = ap_act.record["action_sha256"]
+    assert (
+        isinstance(sha, str)
+        and approval_is_current(ap_act.record, context(action_sha256=sha), now=NOW)
+        and not approval_is_current(ap_act.record, context(action_sha256=sha), now=LATER)
+    )

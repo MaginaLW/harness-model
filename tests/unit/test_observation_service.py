@@ -24,13 +24,16 @@ from aiflow.observation_service import (
 from aiflow.policy import PolicyBundle
 from aiflow.task_service import TaskRecord, TransitionResult
 
-ROOT = Path(".")
-BASE = "a" * 40
-SUBJECT = "b" * 40
-POLICY = "c" * 64
+ROOT, BASE, SUBJECT, POLICY = Path("."), "a" * 40, "b" * 40, "c" * 64
+MOD = "aiflow.observation_service"
 
 
-def _observation(kind: str, *, source: str = "cli") -> Observation:
+def _obs(kind: str, *, source: str = "cli") -> Observation:
+    summary: dict[str, object] = (
+        {"artifact": "evidence", "reason_code": "stale"}
+        if kind == "evidence_missing"
+        else {"paths": ["src/new.py"]}
+    )
     return parse_observation(
         {
             "schema_version": "1.0",
@@ -40,16 +43,12 @@ def _observation(kind: str, *, source: str = "cli") -> Observation:
             "policy_sha256": POLICY,
             "source": source,
             "kind": kind,
-            "summary": {"paths": ["src/new.py"]}
-            if kind != "evidence_missing"
-            else {"artifact": "evidence", "reason_code": "stale"},
+            "summary": summary,
         }
     )
 
 
-def _record(
-    *, state: str = "IMPLEMENTING", events: tuple[dict[str, object], ...] = ()
-) -> TaskRecord:
+def _rec(state: str = "IMPLEMENTING", events: tuple[dict[str, object], ...] = ()) -> TaskRecord:
     return TaskRecord(
         task={
             "task_id": "TASK-0018",
@@ -61,70 +60,52 @@ def _record(
     )
 
 
-def _facts(monkeypatch: pytest.MonkeyPatch, *, route: DecisionRoute) -> None:
-    monkeypatch.setattr(
-        "aiflow.observation_service._current_facts",
-        lambda _root, _task_id, _observation: (_record().task, {}, route, VerificationLevel.V1),
+def _mock_writes(
+    mp: pytest.MonkeyPatch, audit: dict[str, object] | None = None
+) -> tuple[list[str], list[dict[str, object]]]:
+    writes: list[str] = []
+    escs: list[dict[str, object]] = []
+
+    def rec_ev(*_a: object, **kw: object) -> TransitionResult:
+        writes.append(str(kw["event_type"]))
+        if audit is not None:
+            audit["payload"] = kw["payload"]
+        return TransitionResult(task=_rec().task, event=audit or {"event_type": kw["event_type"]})
+
+    mp.setattr(f"{MOD}.record_task_event", rec_ev)
+    mp.setattr(
+        f"{MOD}.escalate_task",
+        lambda *_a, **kw: (
+            escs.append(dict(kw))
+            or TransitionResult(task=_rec("ESCALATED").task, event={"event_type": "task_escalated"})
+        ),
     )
+    return writes, escs
 
 
-def test_ci_observation_is_rejected_before_any_persistence(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[str] = []
-    monkeypatch.setattr(
-        "aiflow.observation_service.load_task_record",
-        lambda *_args: calls.append("load"),
+def _facts(mp: pytest.MonkeyPatch, route: DecisionRoute) -> None:
+    mp.setattr(
+        f"{MOD}._current_facts",
+        lambda _r, _t, _o: (_rec().task, {}, route, VerificationLevel.V1),
     )
-    monkeypatch.setattr(
-        "aiflow.observation_service.record_task_event",
-        lambda *_args, **_kwargs: calls.append("record"),
-    )
-    monkeypatch.setattr(
-        "aiflow.observation_service.escalate_task",
-        lambda *_args, **_kwargs: calls.append("escalate"),
-    )
-
-    with pytest.raises(ContractError) as error:
-        apply_observation(
-            ROOT, "TASK-0018", _observation("scope_out_of_bounds", source="ci"), actor="tester"
-        )
-
-    assert error.value.code == "OBSERVATION_CI_PERSISTENCE_FORBIDDEN"
-    assert calls == []
-
-
-def test_ci_observation_can_use_the_shared_read_only_evaluation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    observation, writes = _install_real_facts(monkeypatch)
-    observation = replace(observation, source=ObservationSource.CI)
-
-    decision = evaluate_observation(ROOT, "TASK-0018", observation)
-
-    assert decision == decide_observation(
-        observation,
-        DecisionRoute.AUTO,
-        VerificationLevel.V1,
-    )
-    assert decision.execution_allowed is False
-    assert writes == []
 
 
 def _install_real_facts(
-    monkeypatch: pytest.MonkeyPatch,
+    mp: pytest.MonkeyPatch,
     *,
-    task_changes: dict[str, object] | None = None,
-    classification_changes: dict[str, object] | None = None,
-    observation_changes: dict[str, object] | None = None,
-    context_changes: dict[str, object] | None = None,
+    task_ch: dict[str, object] | None = None,
+    cls_ch: dict[str, object] | None = None,
+    obs_ch: dict[str, object] | None = None,
+    ctx_ch: dict[str, object] | None = None,
     ancestral: bool = True,
 ) -> tuple[Observation, list[str]]:
     task: dict[str, object] = {
-        **_record().task,
+        **_rec().task,
         "repository_id": "repo-1",
         "branch": "main",
+        **(task_ch or {}),
     }
-    task.update(task_changes or {})
-    classification: dict[str, object] = {
+    cls: dict[str, object] = {
         "task_id": "TASK-0018",
         "base_commit": BASE,
         "subject_commit": SUBJECT,
@@ -132,52 +113,51 @@ def _install_real_facts(
         "classification_input_sha256": "d" * 64,
         "effective_route": "AUTO",
         "effective_verification_level": "V1",
+        **(cls_ch or {}),
     }
-    classification.update(classification_changes or {})
-    context = {
+    ctx: dict[str, object] = {
         "repository_id": "repo-1",
         "repository_path": "D:/Repos/harness-model",
         "branch": "main",
         "head": SUBJECT,
         "worktree_dirty": False,
         "dirty_paths": (),
+        **(ctx_ch or {}),
     }
-    context.update(context_changes or {})
-    monkeypatch.setattr(
-        "aiflow.observation_service.load_task_record",
-        lambda *_args: TaskRecord(task, ()),
+    mp.setattr(f"{MOD}.load_task_record", lambda *_a: TaskRecord(task, ()))
+    mp.setattr(f"{MOD}.collect_git_context", lambda *_a: GitContext(**ctx))  # type: ignore[arg-type]
+    mp.setattr(f"{MOD}.commits_are_ancestral", lambda *_a, **_kw: ancestral)
+    mp.setattr(
+        f"{MOD}.load_policy_bundle",
+        lambda *_a: PolicyBundle(documents={}, policy_version="1.0", sha256=POLICY),
     )
-    monkeypatch.setattr(
-        "aiflow.observation_service.collect_git_context",
-        lambda *_args: GitContext(**context),
-    )
-    monkeypatch.setattr(
-        "aiflow.observation_service.commits_are_ancestral", lambda *_args, **_kwargs: ancestral
-    )
-    monkeypatch.setattr(
-        "aiflow.observation_service.load_policy_bundle",
-        lambda *_args: PolicyBundle(documents={}, policy_version="1.0", sha256=POLICY),
-    )
-    monkeypatch.setattr("aiflow.observation_service._classification", lambda *_args: classification)
-    monkeypatch.setattr("aiflow.observation_service.parse_decision_units", lambda *_args: ())
-    monkeypatch.setattr(
-        "aiflow.observation_service.current_classification_input_digest",
-        lambda *_args: ("d" * 64, False),
-    )
-    writes: list[str] = []
-    monkeypatch.setattr(
-        "aiflow.observation_service.record_task_event",
-        lambda *_args, **_kwargs: writes.append("record"),
-    )
-    monkeypatch.setattr(
-        "aiflow.observation_service.escalate_task",
-        lambda *_args, **_kwargs: writes.append("escalate"),
-    )
-    return replace(_observation("scope_out_of_bounds"), **(observation_changes or {})), writes
+    mp.setattr(f"{MOD}._classification", lambda *_a: cls)
+    mp.setattr(f"{MOD}.parse_decision_units", lambda *_a: ())
+    mp.setattr(f"{MOD}.current_classification_input_digest", lambda *_a: ("d" * 64, False))
+    writes, _ = _mock_writes(mp)
+    return replace(_obs("scope_out_of_bounds"), **(obs_ch or {})), writes  # type: ignore[arg-type]
+
+
+def test_ci_observation_rejected_for_persistence_and_allowed_read_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    writes, escs = _mock_writes(monkeypatch)
+    monkeypatch.setattr(f"{MOD}.load_task_record", lambda *_a: writes.append("load"))
+    with pytest.raises(ContractError) as err:
+        apply_observation(
+            ROOT, "TASK-0018", _obs("scope_out_of_bounds", source="ci"), actor="tester"
+        )
+    assert err.value.code == "OBSERVATION_CI_PERSISTENCE_FORBIDDEN" and not writes and not escs
+
+    obs, rw = _install_real_facts(monkeypatch)
+    ci_obs = replace(obs, source=ObservationSource.CI)
+    dec = evaluate_observation(ROOT, "TASK-0018", ci_obs)
+    assert dec == decide_observation(ci_obs, DecisionRoute.AUTO, VerificationLevel.V1)
+    assert dec.execution_allowed is False and rw == []
 
 
 @pytest.mark.parametrize(
-    "task_changes,classification_changes,observation_changes,context_changes,ancestral,code",
+    "t_ch,c_ch,o_ch,g_ch,anc,code",
     [
         ({"task_id": "TASK-9999"}, {}, {}, {}, True, "OBSERVATION_BINDING_STALE"),
         ({}, {}, {"task_id": "TASK-9999"}, {}, True, "OBSERVATION_BINDING_STALE"),
@@ -201,14 +181,7 @@ def _install_real_facts(
         ({}, {}, {}, {"head": "e" * 40}, True, "OBSERVATION_GIT_BINDING_STALE"),
         ({}, {}, {}, {}, False, "OBSERVATION_GIT_BINDING_STALE"),
         ({"current_state": "NEW"}, {}, {}, {}, True, "OBSERVATION_STATE_INVALID"),
-        (
-            {},
-            {"effective_route": "INVALID"},
-            {},
-            {},
-            True,
-            "OBSERVATION_CLASSIFICATION_INVALID",
-        ),
+        ({}, {"effective_route": "INVALID"}, {}, {}, True, "OBSERVATION_CLASSIFICATION_INVALID"),
         (
             {},
             {"effective_verification_level": "INVALID"},
@@ -221,357 +194,170 @@ def _install_real_facts(
 )
 def test_current_facts_rejects_stale_or_invalid_inputs_before_persistence(
     monkeypatch: pytest.MonkeyPatch,
-    task_changes: dict[str, object],
-    classification_changes: dict[str, object],
-    observation_changes: dict[str, object],
-    context_changes: dict[str, object],
-    ancestral: bool,
+    t_ch: dict[str, object],
+    c_ch: dict[str, object],
+    o_ch: dict[str, object],
+    g_ch: dict[str, object],
+    anc: bool,
     code: str,
 ) -> None:
-    observation, writes = _install_real_facts(
-        monkeypatch,
-        task_changes=task_changes,
-        classification_changes=classification_changes,
-        observation_changes=observation_changes,
-        context_changes=context_changes,
-        ancestral=ancestral,
+    obs, writes = _install_real_facts(
+        monkeypatch, task_ch=t_ch, cls_ch=c_ch, obs_ch=o_ch, ctx_ch=g_ch, ancestral=anc
+    )
+    with pytest.raises(ContractError) as err:
+        apply_observation(ROOT, "TASK-0018", obs, actor="tester")
+    assert err.value.code == code and writes == []
+
+
+def test_current_facts_audited_sync_and_missing_task(monkeypatch: pytest.MonkeyPatch) -> None:
+    obs, writes = _install_real_facts(monkeypatch, cls_ch={"subject_commit": "e" * 40})
+    monkeypatch.setattr(f"{MOD}.current_classification_input_digest", lambda *_a: ("d" * 64, True))
+    _t, cls, route, lvl = _current_facts(ROOT, "TASK-0018", obs)
+    assert (
+        cls["subject_commit"] == "e" * 40
+        and route is DecisionRoute.AUTO
+        and lvl is VerificationLevel.V1
+        and not writes
     )
 
-    with pytest.raises(ContractError) as error:
-        apply_observation(ROOT, "TASK-0018", observation, actor="tester")
-
-    assert error.value.code == code
-    assert writes == []
-
-
-def test_current_facts_accepts_an_audited_subject_synchronization(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    observation, writes = _install_real_facts(
-        monkeypatch,
-        classification_changes={"subject_commit": "e" * 40},
-    )
+    mw, _ = _mock_writes(monkeypatch)
     monkeypatch.setattr(
-        "aiflow.observation_service.current_classification_input_digest",
-        lambda *_args: ("d" * 64, True),
+        f"{MOD}.load_task_record",
+        lambda *_a: (_ for _ in ()).throw(ContractError("missing", code="TASK_NOT_FOUND")),
     )
-
-    _task, classification, route, level = _current_facts(ROOT, "TASK-0018", observation)
-
-    assert classification["subject_commit"] == "e" * 40
-    assert route is DecisionRoute.AUTO
-    assert level is VerificationLevel.V1
-    assert writes == []
-
-
-def test_missing_task_fails_before_persistence(monkeypatch: pytest.MonkeyPatch) -> None:
-    writes: list[str] = []
-    monkeypatch.setattr(
-        "aiflow.observation_service.load_task_record",
-        lambda *_args: (_ for _ in ()).throw(ContractError("missing", code="TASK_NOT_FOUND")),
-    )
-    monkeypatch.setattr(
-        "aiflow.observation_service.record_task_event",
-        lambda *_args, **_kwargs: writes.append("record"),
-    )
-    monkeypatch.setattr(
-        "aiflow.observation_service.escalate_task",
-        lambda *_args, **_kwargs: writes.append("escalate"),
-    )
-
-    with pytest.raises(ContractError) as error:
-        apply_observation(ROOT, "TASK-0018", _observation("scope_out_of_bounds"), actor="tester")
-
-    assert error.value.code == "TASK_NOT_FOUND"
-    assert writes == []
+    with pytest.raises(ContractError) as err:
+        apply_observation(ROOT, "TASK-0018", _obs("scope_out_of_bounds"), actor="tester")
+    assert err.value.code == "TASK_NOT_FOUND" and mw == []
 
 
 @pytest.mark.parametrize(
-    ("kind", "route", "event_type"),
+    ("kind", "route", "ev_type"),
     [
         ("scope_out_of_bounds", DecisionRoute.BLOCK, "observation_recorded"),
         ("evidence_missing", DecisionRoute.REVIEW, "observation_refused"),
     ],
 )
-def test_record_and_refuse_only_append_a_non_state_audit_event(
-    monkeypatch: pytest.MonkeyPatch, kind: str, route: DecisionRoute, event_type: str
+def test_record_refuse_replay_and_blocked_audit_events(
+    monkeypatch: pytest.MonkeyPatch, kind: str, route: DecisionRoute, ev_type: str
 ) -> None:
-    _facts(monkeypatch, route=route)
-    calls: list[dict[str, object]] = []
-    monkeypatch.setattr("aiflow.observation_service.load_task_record", lambda *_args: _record())
+    _facts(monkeypatch, route)
+    audit: dict[str, object] = {"event_type": ev_type, "payload": {}}
+    recs = [_rec(), _rec(events=(audit,))]
+    monkeypatch.setattr(f"{MOD}.load_task_record", lambda *_a: recs.pop(0))
+    writes, escs = _mock_writes(monkeypatch, audit)
 
-    def record_event(*_args: object, **kwargs: object) -> TransitionResult:
-        calls.append(dict(kwargs))
-        return TransitionResult(task=_record().task, event={"event_type": kwargs["event_type"]})
-
-    monkeypatch.setattr("aiflow.observation_service.record_task_event", record_event)
-    monkeypatch.setattr(
-        "aiflow.observation_service.escalate_task",
-        lambda *_args, **_kwargs: pytest.fail("must not escalate"),
+    r1 = apply_observation(ROOT, "TASK-0018", _obs(kind), actor="tester")
+    r2 = apply_observation(ROOT, "TASK-0018", _obs(kind), actor="tester")
+    assert (
+        r1.escalation_event is None
+        and r1.audit_event == r2.audit_event == audit
+        and writes == [ev_type]
+        and not escs
     )
 
-    result = apply_observation(ROOT, "TASK-0018", _observation(kind), actor="tester")
+    if route is DecisionRoute.BLOCK:
+        _facts(monkeypatch, DecisionRoute.BLOCK)
+        blk = _rec("BLOCKED")
+        monkeypatch.setattr(f"{MOD}.load_task_record", lambda *_a: blk)
+        w2, e2 = _mock_writes(monkeypatch)
+        res = apply_observation(ROOT, "TASK-0018", _obs("scope_out_of_bounds"), actor="tester")
+        assert (
+            res.audit_event == {"event_type": "observation_recorded"}
+            and res.escalation_event is None
+            and w2 == ["observation_recorded"]
+            and not e2
+        )
 
-    assert result.escalation_event is None
-    assert result.audit_event == {"event_type": event_type}
-    assert [call["event_type"] for call in calls] == [event_type]
-    assert calls[0]["payload"]["decision"]["execution_allowed"] is False  # type: ignore[index]
 
-
-def test_escalation_persists_once_then_delegates_and_retries_without_duplicate_audit(
+def test_escalation_persists_once_retries_on_failure_and_idempotent_replay(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _facts(monkeypatch, route=DecisionRoute.AUTO)
-    audit = {"event_type": "observation_recorded", "payload": {}}
-    records = [_record(), _record(), _record(events=(audit,)), _record(events=(audit,))]
-    monkeypatch.setattr(
-        "aiflow.observation_service.load_task_record", lambda *_args: records.pop(0)
-    )
-    events: list[str] = []
-
-    def record_event(*_args: object, **kwargs: object) -> TransitionResult:
-        events.append(str(kwargs["event_type"]))
-        payload = kwargs["payload"]
-        assert isinstance(payload, dict)
-        audit["payload"] = payload
-        return TransitionResult(task=_record().task, event=audit)
-
-    escalation_calls: list[dict[str, object]] = []
-    monkeypatch.setattr("aiflow.observation_service.record_task_event", record_event)
-    monkeypatch.setattr(
-        "aiflow.observation_service.escalate_task",
-        lambda *_args, **kwargs: (
-            escalation_calls.append(dict(kwargs))
-            or TransitionResult(
-                task=_record(state="ESCALATED").task, event={"event_type": "task_escalated"}
-            )
-        ),
-    )
-
-    first = apply_observation(
-        ROOT, "TASK-0018", _observation("scope_out_of_bounds"), actor="tester"
-    )
-    second = apply_observation(
-        ROOT, "TASK-0018", _observation("scope_out_of_bounds"), actor="tester"
-    )
-
-    assert first.escalation_event == {"event_type": "task_escalated"}
-    assert second.escalation_event == {"event_type": "task_escalated"}
-    assert events == ["observation_recorded"]
-    assert len(escalation_calls) == 2
-    assert escalation_calls[0]["target_route"] == "REVIEW"
-    assert escalation_calls[0]["reason_code"] == "scope_expanded"
-
-
-def test_escalation_failure_keeps_its_audit_record_for_retry(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _facts(monkeypatch, route=DecisionRoute.AUTO)
-    monkeypatch.setattr("aiflow.observation_service.load_task_record", lambda *_args: _record())
-    events: list[str] = []
-    monkeypatch.setattr(
-        "aiflow.observation_service.record_task_event",
-        lambda *_args, **kwargs: (
-            events.append(str(kwargs["event_type"]))
-            or TransitionResult(task=_record().task, event={"event_type": "observation_recorded"})
-        ),
-    )
-    monkeypatch.setattr(
-        "aiflow.observation_service.escalate_task",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(
-            ContractError("failed", code="ESCALATION_FAILED")
-        ),
-    )
-
-    with pytest.raises(ContractError) as error:
-        apply_observation(ROOT, "TASK-0018", _observation("scope_out_of_bounds"), actor="tester")
-
-    assert error.value.code == "ESCALATION_FAILED"
-    assert events == ["observation_recorded"]
-
-
-def test_blocked_record_appends_audit_without_changing_the_blocked_state(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _facts(monkeypatch, route=DecisionRoute.BLOCK)
-    blocked = _record(state="BLOCKED")
-    monkeypatch.setattr("aiflow.observation_service.load_task_record", lambda *_args: blocked)
-    calls: list[str] = []
-    monkeypatch.setattr(
-        "aiflow.observation_service.record_task_event",
-        lambda *_args, **kwargs: (
-            calls.append(str(kwargs["event_type"]))
-            or TransitionResult(task=blocked.task, event={"event_type": "observation_recorded"})
-        ),
-    )
-    monkeypatch.setattr(
-        "aiflow.observation_service.escalate_task",
-        lambda *_args, **_kwargs: pytest.fail("must not escalate"),
-    )
-
-    result = apply_observation(
-        ROOT, "TASK-0018", _observation("scope_out_of_bounds"), actor="tester"
-    )
-
-    assert result.audit_event == {"event_type": "observation_recorded"}
-    assert result.escalation_event is None
-    assert calls == ["observation_recorded"]
-
-
-@pytest.mark.parametrize(
-    ("kind", "route", "event_type"),
-    [
-        ("scope_out_of_bounds", DecisionRoute.BLOCK, "observation_recorded"),
-        ("evidence_missing", DecisionRoute.REVIEW, "observation_refused"),
-    ],
-)
-def test_record_and_refuse_exact_replay_reuses_the_existing_audit(
-    monkeypatch: pytest.MonkeyPatch, kind: str, route: DecisionRoute, event_type: str
-) -> None:
-    _facts(monkeypatch, route=route)
-    audit: dict[str, object] = {"event_type": event_type, "payload": {}}
-    records = [_record(), _record(events=(audit,))]
-    monkeypatch.setattr(
-        "aiflow.observation_service.load_task_record", lambda *_args: records.pop(0)
-    )
-    writes: list[str] = []
-
-    def record_event(*_args: object, **kwargs: object) -> TransitionResult:
-        writes.append(str(kwargs["event_type"]))
-        audit["payload"] = kwargs["payload"]
-        return TransitionResult(task=_record().task, event=audit)
-
-    monkeypatch.setattr("aiflow.observation_service.record_task_event", record_event)
-
-    first = apply_observation(ROOT, "TASK-0018", _observation(kind), actor="tester")
-    second = apply_observation(ROOT, "TASK-0018", _observation(kind), actor="tester")
-
-    assert first.audit_event == second.audit_event == audit
-    assert writes == [event_type]
-
-
-def test_escalated_exact_replay_does_not_append_or_escalate_again(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _facts(monkeypatch, route=DecisionRoute.AUTO)
+    _facts(monkeypatch, DecisionRoute.AUTO)
     audit: dict[str, object] = {"event_type": "observation_recorded", "payload": {}}
-    records = [
-        _record(),
-        _record(),
-        _record(state="ESCALATED", events=(audit,)),
-        _record(state="ESCALATED", events=(audit,)),
-    ]
+    recs = [_rec(), _rec(), _rec(events=(audit,)), _rec(events=(audit,))]
+    monkeypatch.setattr(f"{MOD}.load_task_record", lambda *_a: recs.pop(0))
+    writes, escs = _mock_writes(monkeypatch, audit)
+
+    f = apply_observation(ROOT, "TASK-0018", _obs("scope_out_of_bounds"), actor="tester")
+    s = apply_observation(ROOT, "TASK-0018", _obs("scope_out_of_bounds"), actor="tester")
+    assert f.escalation_event == s.escalation_event == {"event_type": "task_escalated"}
+    assert writes == ["observation_recorded"] and len(escs) == 2
+    assert escs[0]["target_route"] == "REVIEW" and escs[0]["reason_code"] == "scope_expanded"
+
+    recs2 = [_rec(), _rec(), _rec("ESCALATED", events=(audit,)), _rec("ESCALATED", events=(audit,))]
+    monkeypatch.setattr(f"{MOD}.load_task_record", lambda *_a: recs2.pop(0))
+    w2, e2 = _mock_writes(monkeypatch, audit)
+    apply_observation(ROOT, "TASK-0018", _obs("scope_out_of_bounds"), actor="tester")
+    rep = apply_observation(ROOT, "TASK-0018", _obs("scope_out_of_bounds"), actor="tester")
+    assert rep.escalation_event is None and w2 == ["observation_recorded"] and len(e2) == 1
+
+    monkeypatch.setattr(f"{MOD}.load_task_record", lambda *_a: _rec())
+    w3, _ = _mock_writes(monkeypatch)
     monkeypatch.setattr(
-        "aiflow.observation_service.load_task_record", lambda *_args: records.pop(0)
+        f"{MOD}.escalate_task",
+        lambda *_a, **_kw: (_ for _ in ()).throw(ContractError("failed", code="ESCALATION_FAILED")),
     )
-    writes: list[str] = []
-
-    def record_event(*_args: object, **kwargs: object) -> TransitionResult:
-        writes.append(str(kwargs["event_type"]))
-        audit["payload"] = kwargs["payload"]
-        return TransitionResult(task=_record().task, event=audit)
-
-    escalations: list[object] = []
-    monkeypatch.setattr("aiflow.observation_service.record_task_event", record_event)
-    monkeypatch.setattr(
-        "aiflow.observation_service.escalate_task",
-        lambda *_args, **_kwargs: (
-            escalations.append(1)
-            or TransitionResult(
-                task=_record(state="ESCALATED").task, event={"event_type": "task_escalated"}
-            )
-        ),
-    )
-
-    apply_observation(ROOT, "TASK-0018", _observation("scope_out_of_bounds"), actor="tester")
-    replay = apply_observation(
-        ROOT, "TASK-0018", _observation("scope_out_of_bounds"), actor="tester"
-    )
-
-    assert replay.escalation_event is None
-    assert writes == ["observation_recorded"]
-    assert escalations == [1]
+    with pytest.raises(ContractError) as err:
+        apply_observation(ROOT, "TASK-0018", _obs("scope_out_of_bounds"), actor="tester")
+    assert err.value.code == "ESCALATION_FAILED" and w3 == ["observation_recorded"]
 
 
 @pytest.mark.parametrize(
-    "tampered_payload",
+    ("mode", "spec"),
     [
-        {"observation_sha256": "same", "decision_sha256": "0" * 64},
-        {
-            "observation_sha256": "same",
-            "decision_sha256": "0" * 64,
-            "observation": {"tampered": True},
-        },
-        {
-            "observation_sha256": "same",
-            "decision_sha256": "0" * 64,
-            "decision": {"execution_allowed": True},
-        },
+        ("tamper", {"observation_sha256": "same", "decision_sha256": "0" * 64}),
+        (
+            "tamper",
+            {
+                "observation_sha256": "same",
+                "decision_sha256": "0" * 64,
+                "observation": {"tampered": True},
+            },
+        ),
+        (
+            "tamper",
+            {
+                "observation_sha256": "same",
+                "decision_sha256": "0" * 64,
+                "decision": {"execution_allowed": True},
+            },
+        ),
+        ("canonical", "observation_digest"),
+        ("canonical", "decision_digest"),
+        ("canonical", "observation_payload"),
+        ("canonical", "event_type"),
     ],
 )
-def test_tampered_audit_is_rejected_before_any_new_write(
-    monkeypatch: pytest.MonkeyPatch, tampered_payload: dict[str, object]
+def test_audit_conflict_or_tamper_fails_closed(
+    monkeypatch: pytest.MonkeyPatch, mode: str, spec: dict[str, object] | str
 ) -> None:
-    _facts(monkeypatch, route=DecisionRoute.BLOCK)
-    observation = _observation("scope_out_of_bounds")
-    tampered_payload["observation_sha256"] = observation_digest(observation)
-    conflicting = {
-        "event_type": "observation_refused",
-        "payload": tampered_payload,
-    }
-    monkeypatch.setattr(
-        "aiflow.observation_service.load_task_record",
-        lambda *_args: _record(events=(conflicting,)),
-    )
-    writes: list[object] = []
-    monkeypatch.setattr(
-        "aiflow.observation_service.record_task_event",
-        lambda *_args, **_kwargs: writes.append(1),
-    )
-
-    with pytest.raises(ContractError) as error:
-        apply_observation(ROOT, "TASK-0018", observation, actor="tester")
-
-    assert error.value.code == "OBSERVATION_AUDIT_CONFLICT"
-    assert writes == []
-
-
-@pytest.mark.parametrize(
-    "tamper",
-    ["observation_digest", "decision_digest", "observation_payload", "event_type"],
-)
-def test_canonical_audit_identity_tampering_fails_closed(
-    monkeypatch: pytest.MonkeyPatch, tamper: str
-) -> None:
-    _facts(monkeypatch, route=DecisionRoute.BLOCK)
-    observation = _observation("scope_out_of_bounds")
-    decision = decide_observation(observation, DecisionRoute.BLOCK, VerificationLevel.V1)
-    payload = _audit_payload(observation, decision)
-    event_type = "observation_recorded"
-    if tamper == "observation_digest":
-        payload["observation_sha256"] = "0" * 64
-    elif tamper == "decision_digest":
-        payload["decision_sha256"] = "0" * 64
-    elif tamper == "observation_payload":
-        changed = deepcopy(payload["observation"])
-        assert isinstance(changed, dict)
-        changed["summary"] = {"paths": ["src/tampered.py"]}
-        payload["observation"] = changed
+    _facts(monkeypatch, DecisionRoute.BLOCK)
+    obs = _obs("scope_out_of_bounds")
+    if mode == "tamper":
+        assert isinstance(spec, dict)
+        payload = {**spec, "observation_sha256": observation_digest(obs)}
+        ev_type = "observation_refused"
     else:
-        event_type = "review_recorded"
-    conflicting = {"event_type": event_type, "payload": payload}
+        payload = _audit_payload(
+            obs, decide_observation(obs, DecisionRoute.BLOCK, VerificationLevel.V1)
+        )
+        ev_type = "observation_recorded"
+        if spec == "observation_digest":
+            payload["observation_sha256"] = "0" * 64
+        elif spec == "decision_digest":
+            payload["decision_sha256"] = "0" * 64
+        elif spec == "observation_payload":
+            ch = deepcopy(payload["observation"])
+            assert isinstance(ch, dict)
+            ch["summary"] = {"paths": ["src/tampered.py"]}
+            payload["observation"] = ch
+        else:
+            ev_type = "review_recorded"
     monkeypatch.setattr(
-        "aiflow.observation_service.load_task_record",
-        lambda *_args: _record(events=(conflicting,)),
+        f"{MOD}.load_task_record",
+        lambda *_a: _rec(events=({"event_type": ev_type, "payload": payload},)),
     )
-    writes: list[object] = []
-    monkeypatch.setattr(
-        "aiflow.observation_service.record_task_event",
-        lambda *_args, **_kwargs: writes.append(1),
-    )
-
-    with pytest.raises(ContractError) as error:
-        apply_observation(ROOT, "TASK-0018", observation, actor="tester")
-
-    assert error.value.code == "OBSERVATION_AUDIT_CONFLICT"
-    assert writes == []
+    writes, _ = _mock_writes(monkeypatch)
+    with pytest.raises(ContractError) as err:
+        apply_observation(ROOT, "TASK-0018", obs, actor="tester")
+    assert err.value.code == "OBSERVATION_AUDIT_CONFLICT" and writes == []

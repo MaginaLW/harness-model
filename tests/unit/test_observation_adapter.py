@@ -20,14 +20,10 @@ from aiflow.observation_adapter import (
 from aiflow.observation_decision import DecisionRoute, VerificationLevel, decide_observation
 from aiflow.observation_service import ObservationApplication
 
-ROOT = Path(".")
-TASK_ID = "TASK-0022"
-BASE = "a" * 40
-SUBJECT = "b" * 40
-POLICY = "c" * 64
+ROOT, TASK_ID, BASE, SUBJECT, POLICY = Path("."), "TASK-0022", "a" * 40, "b" * 40, "c" * 64
 
 
-def _observation(*, source: str = "cli", path: str = "src/outside.py") -> Observation:
+def _obs(source: str = "cli", path: str = "src/outside.py") -> Observation:
     return parse_observation(
         {
             "schema_version": "1.0",
@@ -42,37 +38,8 @@ def _observation(*, source: str = "cli", path: str = "src/outside.py") -> Observ
     )
 
 
-def _decision(observation: Observation):
-    return decide_observation(observation, DecisionRoute.REVIEW, VerificationLevel.V1)
-
-
-def _application(observation: Observation) -> ObservationApplication:
-    return ObservationApplication(
-        decision=_decision(observation),
-        audit_event={"event_type": "observation_refused", "sequence": 7, "payload": {}},
-        escalation_event=None,
-    )
-
-
-def test_load_observation_file_accepts_one_utf8_object(tmp_path: Path) -> None:
-    path = tmp_path / "observation.json"
-    path.write_text(
-        json.dumps(
-            {
-                "schema_version": "1.0",
-                "task_id": TASK_ID,
-                "base_commit": BASE,
-                "subject_commit": SUBJECT,
-                "policy_sha256": POLICY,
-                "source": "cli",
-                "kind": "scope_out_of_bounds",
-                "summary": {"paths": ["src/outside.py"]},
-            }
-        ),
-        encoding="utf-8",
-    )
-
-    assert load_observation_file(path) == _observation()
+def _dec(obs: Observation):
+    return decide_observation(obs, DecisionRoute.REVIEW, VerificationLevel.V1)
 
 
 @pytest.mark.parametrize(
@@ -108,27 +75,35 @@ def test_load_observation_file_accepts_one_utf8_object(tmp_path: Path) -> None:
         ),
     ],
 )
-def test_load_observation_file_rejects_malformed_closed_or_escaping_input_without_echo(
-    tmp_path: Path,
-    content: str,
-) -> None:
-    path = tmp_path / "observation.json"
-    path.write_text(content, encoding="utf-8")
-
-    with pytest.raises(ContractError) as caught:
-        load_observation_file(path)
-
-    assert "SECRET_VALUE" not in str(caught.value)
+def test_load_observation_file_rejects_bad_input_without_echo(tmp_path: Path, content: str) -> None:
+    p = tmp_path / "observation.json"
+    p.write_text(content, encoding="utf-8")
+    with pytest.raises(ContractError) as err:
+        load_observation_file(p)
+    assert "SECRET_VALUE" not in str(err.value)
 
 
-def test_load_observation_file_rejects_unreadable_input_without_echo(tmp_path: Path) -> None:
-    path = tmp_path / "SECRET_VALUE.json"
-
-    with pytest.raises(ContractError) as caught:
-        load_observation_file(path)
-
-    assert caught.value.code == "OBSERVATION_INPUT_INVALID"
-    assert "SECRET_VALUE" not in str(caught.value)
+def test_load_observation_valid_and_unreadable(tmp_path: Path) -> None:
+    ok = tmp_path / "ok.json"
+    ok.write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "task_id": TASK_ID,
+                "base_commit": BASE,
+                "subject_commit": SUBJECT,
+                "policy_sha256": POLICY,
+                "source": "cli",
+                "kind": "scope_out_of_bounds",
+                "summary": {"paths": ["src/outside.py"]},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert load_observation_file(ok) == _obs()
+    with pytest.raises(ContractError) as err:
+        load_observation_file(tmp_path / "SECRET_VALUE.json")
+    assert err.value.code == "OBSERVATION_INPUT_INVALID" and "SECRET_VALUE" not in str(err.value)
 
 
 @pytest.mark.parametrize(
@@ -139,7 +114,7 @@ def test_load_observation_file_rejects_unreadable_input_without_echo(tmp_path: P
         (ObservationMode.CI, "ci", None, "none", "evaluate"),
     ],
 )
-def test_closed_modes_delegate_to_exactly_one_expected_service(
+def test_closed_modes_delegate_to_expected_service(
     monkeypatch: pytest.MonkeyPatch,
     mode: ObservationMode,
     source: str,
@@ -147,38 +122,38 @@ def test_closed_modes_delegate_to_exactly_one_expected_service(
     ledger_effect: str,
     service: str,
 ) -> None:
-    observation = _observation(source=source)
-    calls: list[tuple[str, object]] = []
-
-    def apply(*_args: object, **kwargs: object) -> ObservationApplication:
-        calls.append(("apply", kwargs["actor"]))
-        return _application(observation)
-
-    def evaluate(*_args: object, **_kwargs: object):
-        calls.append(("evaluate", None))
-        return _decision(observation)
-
-    monkeypatch.setattr("aiflow.observation_adapter.apply_observation", apply)
-    monkeypatch.setattr("aiflow.observation_adapter.evaluate_observation", evaluate)
-
-    result = run_observation(ROOT, TASK_ID, observation, mode=mode, actor=actor)
-    serialized = serialize_observation_result(result)
-
-    assert calls == [(service, actor if service == "apply" else None)]
-    assert result.ledger_effect == ledger_effect
-    assert serialized["mode"] == mode.value
-    assert serialized["ledger_effect"] == ledger_effect
-    assert serialized["decision"]["execution_allowed"] is False
-    assert "observation" not in serialized
-    assert "summary" not in json.dumps(serialized)
-    if mode is ObservationMode.APPLY:
-        assert serialized["audit_event"] == {
-            "event_type": "observation_refused",
-            "sequence": 7,
-        }
-    else:
-        assert serialized["audit_event"] is None
-    assert serialized["escalation_event"] is None
+    obs, calls = _obs(source), []
+    monkeypatch.setattr(
+        "aiflow.observation_adapter.apply_observation",
+        lambda *_a, **kw: (
+            calls.append(("apply", kw["actor"])),
+            ObservationApplication(
+                _dec(obs), {"event_type": "observation_refused", "sequence": 7, "payload": {}}, None
+            ),
+        )[1],
+    )
+    monkeypatch.setattr(
+        "aiflow.observation_adapter.evaluate_observation",
+        lambda *_a, **_k: (calls.append(("evaluate", None)), _dec(obs))[1],
+    )
+    res = run_observation(ROOT, TASK_ID, obs, mode=mode, actor=actor)
+    ser = serialize_observation_result(res)
+    assert (
+        calls == [(service, actor if service == "apply" else None)]
+        and res.ledger_effect == ser["ledger_effect"] == ledger_effect
+    )
+    assert (
+        ser["mode"] == mode.value
+        and ser["decision"]["execution_allowed"] is False
+        and "observation" not in ser
+        and "summary" not in json.dumps(ser)
+    )
+    assert ser["audit_event"] == (
+        {"event_type": "observation_refused", "sequence": 7}
+        if mode is ObservationMode.APPLY
+        else None
+    )
+    assert ser["escalation_event"] is None
 
 
 @pytest.mark.parametrize(
@@ -194,7 +169,7 @@ def test_closed_modes_delegate_to_exactly_one_expected_service(
         (ObservationMode.CI, "ci", None, "TASK-9999", "OBSERVATION_TASK_MISMATCH"),
     ],
 )
-def test_invalid_mode_source_actor_or_task_combinations_fail_before_services(
+def test_invalid_combinations_fail_before_services(
     monkeypatch: pytest.MonkeyPatch,
     mode: ObservationMode,
     source: str,
@@ -203,130 +178,92 @@ def test_invalid_mode_source_actor_or_task_combinations_fail_before_services(
     code: str,
 ) -> None:
     monkeypatch.setattr(
-        "aiflow.observation_adapter.apply_observation",
-        lambda *_args, **_kwargs: pytest.fail("invalid input must not apply"),
+        "aiflow.observation_adapter.apply_observation", lambda *_a, **_k: pytest.fail("apply")
     )
     monkeypatch.setattr(
-        "aiflow.observation_adapter.evaluate_observation",
-        lambda *_args, **_kwargs: pytest.fail("invalid input must not evaluate"),
+        "aiflow.observation_adapter.evaluate_observation", lambda *_a, **_k: pytest.fail("evaluate")
     )
-
-    with pytest.raises(ContractError) as caught:
-        run_observation(
-            ROOT,
-            task_id,
-            _observation(source=source),
-            mode=mode,
-            actor=actor,
-        )
-
-    assert caught.value.code == code
+    with pytest.raises(ContractError) as err:
+        run_observation(ROOT, task_id, _obs(source), mode=mode, actor=actor)
+    assert err.value.code == code
 
 
-def test_invalid_mode_parser_is_non_reflective() -> None:
-    with pytest.raises(ContractError) as caught:
+def test_serializer_mode_parser_and_help(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(ContractError) as err:
         parse_observation_mode("SECRET_VALUE")
-    assert caught.value.code == "OBSERVATION_MODE_INVALID"
-    assert "SECRET_VALUE" not in str(caught.value)
+    assert err.value.code == "OBSERVATION_MODE_INVALID" and "SECRET_VALUE" not in str(err.value)
 
-
-@pytest.mark.parametrize(
-    "changes",
-    [
+    res = ObservationAdapterResult(
+        TASK_ID,
+        ObservationMode.APPLY,
+        "task_local",
+        _dec(_obs()),
+        {"event_type": "observation_refused", "sequence": 7},
+    )
+    for ch in (
         {"ledger_effect": "none"},
         {"audit_event": {"event_type": "observation_refused", "sequence": True}},
-    ],
-)
-def test_serializer_rejects_inconsistent_apply_result(changes: dict[str, object]) -> None:
-    observation = _observation()
-    result = ObservationAdapterResult(
-        task_id=TASK_ID,
-        mode=ObservationMode.APPLY,
-        ledger_effect="task_local",
-        decision=_decision(observation),
-        audit_event={"event_type": "observation_refused", "sequence": 7},
+    ):
+        with pytest.raises(ContractError) as serr:
+            serialize_observation_result(replace(res, **ch))  # type: ignore[arg-type]
+        assert serr.value.code == "OBSERVATION_RESULT_INVALID"
+
+    with pytest.raises(SystemExit) as caught:
+        cli_main(["observe", "--help"])
+    norm = " ".join(capsys.readouterr().out.split())
+    assert (
+        caught.value.code == 0
+        and "usage: aiflow observe TASK-ID --input FILE --mode {apply,dry-run,ci} [--actor ACTOR]"
+        in norm
     )
-
-    with pytest.raises(ContractError) as caught:
-        serialize_observation_result(replace(result, **changes))
-
-    assert caught.value.code == "OBSERVATION_RESULT_INVALID"
+    for txt in (
+        "TASK-ID required explicit task ID",
+        "--input FILE required local UTF-8 observation JSON file",
+        "--mode {apply,dry-run,ci} required; apply writes task audit",
+        "--actor ACTOR required for apply; forbidden for dry-run and ci",
+    ):
+        assert txt in norm
 
 
 @pytest.mark.parametrize(
     "mode", [ObservationMode.APPLY, ObservationMode.DRY_RUN, ObservationMode.CI]
 )
-def test_cli_emits_one_canonical_json_result_and_returns_denial_exit(
+def test_cli_emits_canonical_json_and_denies_invalid(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     mode: ObservationMode,
 ) -> None:
-    source = "ci" if mode is ObservationMode.CI else "cli"
-    observation = _observation(source=source)
-    expected = ObservationAdapterResult(
-        task_id=TASK_ID,
-        mode=mode,
-        ledger_effect="task_local" if mode is ObservationMode.APPLY else "none",
-        decision=_decision(observation),
-        audit_event=(
-            {"event_type": "observation_refused", "sequence": 7}
-            if mode is ObservationMode.APPLY
-            else None
-        ),
+    obs = _obs("ci" if mode is ObservationMode.CI else "cli")
+    exp = ObservationAdapterResult(
+        TASK_ID,
+        mode,
+        "task_local" if mode is ObservationMode.APPLY else "none",
+        _dec(obs),
+        {"event_type": "observation_refused", "sequence": 7}
+        if mode is ObservationMode.APPLY
+        else None,
     )
-    monkeypatch.setattr("aiflow.cli.run_observation_file", lambda *_args, **_kwargs: expected)
-    input_path = tmp_path / "observation.json"
-    argv = ["observe", TASK_ID, "--input", str(input_path), "--mode", mode.value]
-    if mode is ObservationMode.APPLY:
-        argv.extend(["--actor", "reviewer"])
-
+    monkeypatch.setattr("aiflow.cli.run_observation_file", lambda *_a, **_k: exp)
+    argv = ["observe", TASK_ID, "--input", str(tmp_path / "obs.json"), "--mode", mode.value] + (
+        ["--actor", "reviewer"] if mode is ObservationMode.APPLY else []
+    )
     assert cli_main(argv) == 2
-    captured = capsys.readouterr()
-    assert captured.err == ""
-    assert json.loads(captured.out) == serialize_observation_result(expected)
+    cap = capsys.readouterr()
+    ser = serialize_observation_result(exp)
     assert (
-        captured.out
-        == json.dumps(
-            serialize_observation_result(expected),
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        )
-        + "\n"
+        cap.err == ""
+        and json.loads(cap.out) == ser
+        and cap.out
+        == json.dumps(ser, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n"
     )
 
-
-@pytest.mark.parametrize(
-    "argv",
-    [
+    for bad in (
         ["observe"],
         ["observe", TASK_ID],
         ["observe", TASK_ID, "--input", "x.json"],
         ["observe", TASK_ID, "--input", "x.json", "--mode", "SECRET_VALUE"],
-    ],
-)
-def test_cli_observe_invalid_input_returns_one_without_reflection(
-    capsys: pytest.CaptureFixture[str], argv: list[str]
-) -> None:
-    assert cli_main(argv) == 1
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert "SECRET_VALUE" not in captured.err
-
-
-def test_cli_observe_help_declares_the_closed_protocol(capsys: pytest.CaptureFixture[str]) -> None:
-    with pytest.raises(SystemExit) as caught:
-        cli_main(["observe", "--help"])
-
-    assert caught.value.code == 0
-    output = capsys.readouterr().out
-    normalized = " ".join(output.split())
-    assert (
-        "usage: aiflow observe TASK-ID --input FILE --mode {apply,dry-run,ci} "
-        "[--actor ACTOR]" in normalized
-    )
-    assert "TASK-ID required explicit task ID" in normalized
-    assert "--input FILE required local UTF-8 observation JSON file" in normalized
-    assert "--mode {apply,dry-run,ci} required; apply writes task audit" in normalized
-    assert "--actor ACTOR required for apply; forbidden for dry-run and ci" in normalized
+    ):
+        assert cli_main(bad) == 1
+        bc = capsys.readouterr()
+        assert bc.out == "" and "SECRET_VALUE" not in bc.err

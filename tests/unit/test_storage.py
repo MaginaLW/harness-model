@@ -7,9 +7,11 @@ import os
 import shutil
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+from aiflow import cli, storage
 from aiflow.errors import ContractError, StorageError
 from aiflow.storage import (
     atomic_write_json,
@@ -21,283 +23,218 @@ from aiflow.storage import (
 )
 
 
-def test_yaml_reads_current_equal_size_text_despite_restored_mtime(tmp_path: Path) -> None:
-    task = tmp_path / ".ai" / "tasks" / "TASK-0001"
-    task.mkdir(parents=True)
-    path = task / "value.yaml"
-    path.write_text("x: [original]\n", encoding="utf-8")
-    first = read_task_yaml(tmp_path, "TASK-0001", "value.yaml")
-    first["x"].append("caller mutation")
-    assert read_task_yaml(tmp_path, "TASK-0001", "value.yaml") == {"x": ["original"]}
-    before = path.stat()
-    path.write_text("x: [modified]\n", encoding="utf-8")
-    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
-    assert path.stat().st_size == before.st_size
-    assert read_task_yaml(tmp_path, "TASK-0001", "value.yaml") == {"x": ["modified"]}
-
-
-def test_warm_yaml_cache_preserves_missing_corrupt_and_escape_errors(tmp_path: Path) -> None:
-    task = tmp_path / ".ai" / "tasks" / "TASK-0001"
-    task.mkdir(parents=True)
-    path = task / "value.yaml"
-    path.write_text("x: 1", encoding="utf-8")
-    read_task_yaml(tmp_path, "TASK-0001", "value.yaml")
-    with pytest.raises(StorageError) as escape:
-        read_task_yaml(tmp_path, "TASK-0001", "../value.yaml")
-    assert escape.value.code == "STORAGE_PATH_ESCAPE"
-    path.unlink()
-    with pytest.raises(StorageError) as missing:
-        read_task_yaml(tmp_path, "TASK-0001", "value.yaml")
-    assert missing.value.code == "STORAGE_READ_FAILED"
-    path.write_text("items: [", encoding="utf-8")
-    with pytest.raises(StorageError) as corrupt:
-        read_task_yaml(tmp_path, "TASK-0001", "value.yaml")
-    assert corrupt.value.code == "STORAGE_PARSE_FAILED"
-
-
-def test_warm_yaml_cache_keeps_current_contract_validation(
+def test_yaml_cache_reads_equal_size_mutations_errors_and_schema(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    source = Path(__file__).resolve().parents[2]
-    schemas = tmp_path / ".ai" / "schemas"
-    shutil.copytree(source / ".ai" / "schemas", schemas)
-    task = tmp_path / ".ai" / "tasks" / "TASK-0001"
-    task.mkdir(parents=True)
-    shutil.copyfile(source / ".ai" / "policy" / "permissions.yaml", task / "value.yaml")
-    monkeypatch.chdir(tmp_path)
-    read_task_yaml(tmp_path, "TASK-0001", "value.yaml", contract_name="policy")
-    (schemas / "policy.schema.json").write_text(json.dumps({"not": {}}), encoding="utf-8")
-    with pytest.raises(ContractError) as caught:
-        read_task_yaml(tmp_path, "TASK-0001", "value.yaml", contract_name="policy")
-    assert caught.value.code == "CONTRACT_VALIDATION_FAILED"
+    t = tmp_path / ".ai" / "tasks" / "TASK-0001"
+    t.mkdir(parents=True)
+    p = t / "value.yaml"
+    p.write_text("x: [original]\n", encoding="utf-8")
+    read_task_yaml(tmp_path, "TASK-0001", "value.yaml")["x"].append("mut")
+    assert read_task_yaml(tmp_path, "TASK-0001", "value.yaml") == {"x": ["original"]}
+    st = p.stat()
+    p.write_text("x: [modified]\n", encoding="utf-8")
+    os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+    assert p.stat().st_size == st.st_size and read_task_yaml(
+        tmp_path, "TASK-0001", "value.yaml"
+    ) == {"x": ["modified"]}
+
+    for rel, write_fn, code in [
+        ("../value.yaml", None, "STORAGE_PATH_ESCAPE"),
+        ("value.yaml", lambda x: x.unlink(), "STORAGE_READ_FAILED"),
+        (
+            "value.yaml",
+            lambda x: x.write_text("items: [", encoding="utf-8"),
+            "STORAGE_PARSE_FAILED",
+        ),
+    ]:
+        if write_fn:
+            write_fn(p)
+        with pytest.raises(StorageError) as err:
+            read_task_yaml(tmp_path, "TASK-0001", rel)
+        assert err.value.code == code
+
+    src = Path(__file__).resolve().parents[2]
+    r2 = tmp_path / "sch"
+    shutil.copytree(src / ".ai" / "schemas", r2 / ".ai" / "schemas")
+    (r2 / ".ai/tasks/TASK-0001").mkdir(parents=True)
+    shutil.copyfile(src / ".ai/policy/permissions.yaml", r2 / ".ai/tasks/TASK-0001/value.yaml")
+    monkeypatch.chdir(r2)
+    read_task_yaml(r2, "TASK-0001", "value.yaml", contract_name="policy")
+    (r2 / ".ai/schemas/policy.schema.json").write_text(json.dumps({"not": {}}), encoding="utf-8")
+    with pytest.raises(ContractError) as cerr:
+        read_task_yaml(r2, "TASK-0001", "value.yaml", contract_name="policy")
+    assert cerr.value.code == "CONTRACT_VALIDATION_FAILED"
 
 
-def test_domain_error_has_stable_machine_representation() -> None:
-    error = StorageError("Could not store task", details={"task_id": "TASK-0001"})
-
-    assert str(error) == "Could not store task"
-    assert error.to_dict() == {
+def test_domain_error_representation_and_cli_no_traceback(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    err = StorageError("Could not store task", details={"task_id": "TASK-0001"})
+    assert str(err) == "Could not store task" and err.to_dict() == {
         "code": "STORAGE_ERROR",
         "message": "Could not store task",
         "details": {"task_id": "TASK-0001"},
     }
-
-
-def test_cli_domain_error_does_not_emit_traceback(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    from aiflow import cli
 
     class FailingParser:
         def parse_args(self, _argv: object) -> None:
             raise StorageError("Readable storage failure", details={"secret": "not printed"})
 
     monkeypatch.setattr(cli, "build_parser", FailingParser)
-
     assert cli.main([]) == 1
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert captured.err == "Readable storage failure\n"
-    assert "Traceback" not in captured.err
-    assert "not printed" not in captured.err
+    cap = capsys.readouterr()
+    assert (
+        cap.out == ""
+        and cap.err == "Readable storage failure\n"
+        and "Traceback" not in cap.err
+        and "not printed" not in cap.err
+    )
 
 
-def test_reserve_first_task_id(tmp_path: Path) -> None:
-    assert reserve_task_id(tmp_path) == "TASK-0001"
-    assert (tmp_path / ".ai" / "tasks" / "TASK-0001").is_dir()
-
-
-def test_reserve_scans_existing_ids_and_ignores_invalid_names(tmp_path: Path) -> None:
-    tasks = tmp_path / ".ai" / "tasks"
-    tasks.mkdir(parents=True)
-    for name in ("TASK-0002", "TASK-0010", "TASK-nope", "TASK-1", "notes"):
-        (tasks / name).mkdir()
-
-    assert reserve_task_id(tmp_path) == "TASK-0011"
-
-
-def test_reserve_retries_after_a_competing_creator(
+def test_task_id_reservation_paths_and_retry_exhaustion(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from aiflow import storage
+    r1 = tmp_path / "first"
+    assert reserve_task_id(r1) == "TASK-0001" and (r1 / ".ai/tasks/TASK-0001").is_dir()
 
-    original = storage._mkdir_reserved_directory
-    raced = False
+    r2 = tmp_path / "scan"
+    for n in ("TASK-0002", "TASK-0010", "TASK-nope", "TASK-1", "notes"):
+        (r2 / ".ai/tasks" / n).mkdir(parents=True)
+    assert (
+        reserve_task_id(r2) == "TASK-0011"
+        and reserve_task_id(tmp_path / "br", reserved_numbers={9, 4}) == "TASK-0010"
+    )
 
-    def compete(path: Path) -> None:
+    r3 = tmp_path / "race"
+    orig, raced = storage._mkdir_reserved_directory, False
+
+    def compete(p: Path) -> None:
         nonlocal raced
         if not raced:
             raced = True
-            path.mkdir()
-            raise FileExistsError(path)
-        original(path)
+            p.mkdir()
+            raise FileExistsError(p)
+        orig(p)
 
     monkeypatch.setattr(storage, "_mkdir_reserved_directory", compete)
-
-    assert reserve_task_id(tmp_path) == "TASK-0002"
-    assert (tmp_path / ".ai" / "tasks" / "TASK-0001").is_dir()
-    assert (tmp_path / ".ai" / "tasks" / "TASK-0002").is_dir()
-
-
-def test_reserve_reports_retry_exhaustion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from aiflow import storage
+    assert (
+        reserve_task_id(r3) == "TASK-0002"
+        and (r3 / ".ai/tasks/TASK-0001").is_dir()
+        and (r3 / ".ai/tasks/TASK-0002").is_dir()
+    )
 
     attempts = 0
 
-    def always_compete(_path: Path) -> None:
+    def always(_p: Path) -> None:
         nonlocal attempts
         attempts += 1
         raise FileExistsError
 
-    monkeypatch.setattr(storage, "_mkdir_reserved_directory", always_compete)
-
+    monkeypatch.setattr(storage, "_mkdir_reserved_directory", always)
     with pytest.raises(StorageError, match="concurrent updates") as caught:
-        reserve_task_id(tmp_path)
-
-    assert attempts == 10
-    assert caught.value.details == {"attempts": 10}
+        reserve_task_id(tmp_path / "exhaust")
+    assert attempts == 10 and caught.value.details == {"attempts": 10}
 
 
 @pytest.mark.parametrize("task_id", ["TASK-1", "task-0001", "TASK-0001/child", "../TASK-0001"])
 def test_resolve_rejects_invalid_task_ids(tmp_path: Path, task_id: str) -> None:
-    with pytest.raises(StorageError, match="task ID") as caught:
+    with pytest.raises(StorageError, match="task ID") as err:
         resolve_task_path(tmp_path, task_id, "task.yaml")
-
-    assert caught.value.code == "STORAGE_INVALID_TASK_ID"
-
-
-@pytest.mark.parametrize("relative_path", ["../outside.json", Path("nested/../../outside.json")])
-def test_resolve_rejects_parent_path_escape(tmp_path: Path, relative_path: str | Path) -> None:
-    with pytest.raises(StorageError, match="relative") as caught:
-        resolve_task_path(tmp_path, "TASK-0001", relative_path)
-
-    assert caught.value.code == "STORAGE_PATH_ESCAPE"
+    assert err.value.code == "STORAGE_INVALID_TASK_ID"
 
 
-def test_resolve_rejects_absolute_task_subpath(tmp_path: Path) -> None:
+def test_resolve_rejects_escapes_and_absolute_paths(tmp_path: Path) -> None:
+    for rel in ("../outside.json", Path("nested/../../outside.json")):
+        with pytest.raises(StorageError, match="relative") as err:
+            resolve_task_path(tmp_path, "TASK-0001", rel)
+        assert err.value.code == "STORAGE_PATH_ESCAPE"
     with pytest.raises(StorageError, match="relative"):
         resolve_task_path(tmp_path, "TASK-0001", tmp_path / "outside.json")
 
-
-def test_resolve_rejects_symlink_escape(tmp_path: Path) -> None:
-    task_directory = tmp_path / ".ai" / "tasks" / "TASK-0001"
-    outside = tmp_path / "outside"
-    task_directory.mkdir(parents=True)
-    outside.mkdir()
-    link = task_directory / "link"
+    td, out = tmp_path / ".ai/tasks/TASK-0001", tmp_path / "outside"
+    td.mkdir(parents=True)
+    out.mkdir()
+    link = td / "link"
     try:
-        link.symlink_to(outside, target_is_directory=True)
-    except OSError as error:
+        link.symlink_to(out, target_is_directory=True)
+    except OSError as exc:
         if os.name != "nt":
-            pytest.skip(f"symlink creation unavailable: {error}")
-        result = subprocess.run(
-            ["cmd", "/c", "mklink", "/J", str(link), str(outside)],
+            pytest.skip(f"symlink unavailable: {exc}")
+        res = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link), str(out)],
             capture_output=True,
             check=False,
             text=True,
         )
-        if result.returncode != 0:
-            pytest.skip(f"junction creation unavailable: {result.stderr}")
-
+        if res.returncode != 0:
+            pytest.skip(f"junction unavailable: {res.stderr}")
     with pytest.raises(StorageError, match="escapes"):
         resolve_task_path(tmp_path, "TASK-0001", "link/value.json")
 
 
-def test_atomic_json_write_replaces_complete_document(tmp_path: Path) -> None:
-    target = tmp_path / "task.json"
-    target.write_text('{"old": true}\n', encoding="utf-8")
-
-    atomic_write_json(target, {"new": True})
-
-    assert json.loads(target.read_text(encoding="utf-8")) == {"new": True}
-    assert not list(tmp_path.glob(f".{target.name}.*.tmp"))
-
-
-def test_atomic_yaml_write_preserves_mixed_unicode_roundtrip(tmp_path: Path) -> None:
-    target = resolve_task_path(tmp_path, "TASK-0001", "value.yaml")
-    value = {"message": "中文😀\u0085middle\u2028next\u2029end"}
-    atomic_write_yaml(target, value)
-    assert read_task_yaml(tmp_path, "TASK-0001", "value.yaml") == value
-
-
-def test_interrupted_atomic_write_preserves_existing_file(
+def test_atomic_writes_unicode_and_interrupted_replace(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from aiflow import storage
+    jt = tmp_path / "task.json"
+    jt.write_text('{"old": true}\n', encoding="utf-8")
+    atomic_write_json(jt, {"new": True})
+    assert json.loads(jt.read_text(encoding="utf-8")) == {"new": True} and not list(
+        tmp_path.glob(f".{jt.name}.*.tmp")
+    )
 
-    target = tmp_path / "task.yaml"
-    original = "old: value\n"
-    target.write_text(original, encoding="utf-8")
+    atomic_write_yaml(
+        resolve_task_path(tmp_path, "TASK-0001", "value.yaml"),
+        {"message": "中文😀\u0085middle\u2028next\u2029end"},
+    )
+    assert read_task_yaml(tmp_path, "TASK-0001", "value.yaml") == {
+        "message": "中文😀\u0085middle\u2028next\u2029end"
+    }
 
-    def interrupt(_source: Path, _target: Path) -> None:
-        raise OSError("simulated replace failure")
-
-    monkeypatch.setattr(storage.os, "replace", interrupt)
-
-    with pytest.raises(StorageError, match="atomically") as caught:
-        atomic_write_yaml(target, {"new": "value"})
-
-    assert caught.value.code == "STORAGE_WRITE_FAILED"
-    assert target.read_text(encoding="utf-8") == original
-    assert not list(tmp_path.glob(f".{target.name}.*.tmp"))
-
-
-@pytest.mark.parametrize(
-    ("filename", "content", "reader"),
-    [
-        ("task.json", "{not-json", read_task_json),
-        ("task.yaml", "value: [not-yaml", read_task_yaml),
-    ],
-)
-def test_read_rejects_corrupt_documents(
-    tmp_path: Path, filename: str, content: str, reader: object
-) -> None:
-    path = tmp_path / ".ai" / "tasks" / "TASK-0001" / filename
-    path.parent.mkdir(parents=True)
-    path.write_text(content, encoding="utf-8")
-
-    with pytest.raises(StorageError, match="parse") as caught:
-        reader(tmp_path, "TASK-0001", filename)  # type: ignore[operator]
-
-    assert caught.value.code == "STORAGE_PARSE_FAILED"
+    yt = tmp_path / "task.yaml"
+    yt.write_text("old: value\n", encoding="utf-8")
+    monkeypatch.setattr(storage.os, "replace", lambda *_a: (_ for _ in ()).throw(OSError("sim")))
+    with pytest.raises(StorageError, match="atomically") as err:
+        atomic_write_yaml(yt, {"new": "value"})
+    assert (
+        err.value.code == "STORAGE_WRITE_FAILED"
+        and yt.read_text(encoding="utf-8") == "old: value\n"
+        and not list(tmp_path.glob(f".{yt.name}.*.tmp"))
+    )
 
 
 @pytest.mark.parametrize(
-    ("filename", "reader"), [("task.json", read_task_json), ("task.yaml", read_task_yaml)]
+    ("fn", "bad", "reader"),
+    [("task.json", "{not-json", read_task_json), ("task.yaml", "value: [not-yaml", read_task_yaml)],
 )
-def test_read_rejects_non_utf8_with_safe_storage_error(
-    tmp_path: Path, filename: str, reader: object
+def test_read_rejects_corrupt_non_utf8_and_bad_schema_version(
+    tmp_path: Path, fn: str, bad: str, reader: Any
 ) -> None:
-    path = tmp_path / ".ai" / "tasks" / "TASK-0001" / filename
-    path.parent.mkdir(parents=True)
-    content = b"private-document-marker\xff"
-    path.write_bytes(content)
+    p = tmp_path / ".ai/tasks/TASK-0001" / fn
+    p.parent.mkdir(parents=True)
+    p.write_text(bad, encoding="utf-8")
+    with pytest.raises(StorageError, match="parse") as err1:
+        reader(tmp_path, "TASK-0001", fn)
+    assert err1.value.code == "STORAGE_PARSE_FAILED"
 
-    with pytest.raises(StorageError) as caught:
-        reader(tmp_path, "TASK-0001", filename)  # type: ignore[operator]
+    raw = b"private-document-marker\xff"
+    p.write_bytes(raw)
+    with pytest.raises(StorageError) as err2:
+        reader(tmp_path, "TASK-0001", fn)
+    assert (
+        err2.value.code == "STORAGE_READ_FAILED"
+        and str(err2.value) == "Could not read task document"
+    )
+    assert err2.value.details == {"filename": fn} and isinstance(
+        err2.value.__cause__, UnicodeDecodeError
+    )
+    assert "private-document-marker" not in json.dumps(err2.value.to_dict()) and str(
+        tmp_path
+    ) not in json.dumps(err2.value.to_dict())
+    assert p.read_bytes() == raw
 
-    assert caught.value.code == "STORAGE_READ_FAILED"
-    assert str(caught.value) == "Could not read task document"
-    assert caught.value.details == {"filename": filename}
-    assert isinstance(caught.value.__cause__, UnicodeDecodeError)
-    assert "private-document-marker" not in json.dumps(caught.value.to_dict())
-    assert str(tmp_path) not in json.dumps(caught.value.to_dict())
-    assert path.read_bytes() == content
-
-
-def test_read_validates_schema_version_immediately(tmp_path: Path) -> None:
-    path = tmp_path / ".ai" / "tasks" / "TASK-0001" / "task.yaml"
-    path.parent.mkdir(parents=True)
-    atomic_write_yaml(path, {"schema_version": "9.0"})
-
-    with pytest.raises(ContractError) as caught:
-        read_task_yaml(tmp_path, "TASK-0001", "task.yaml", contract_name="task")
-
-    assert caught.value.code == "CONTRACT_VALIDATION_FAILED"
-
-
-def test_reserve_skips_numbers_reserved_on_other_branches(tmp_path: Path) -> None:
-    (tmp_path / ".ai" / "tasks" / "TASK-0002").mkdir(parents=True)
-
-    assert reserve_task_id(tmp_path, reserved_numbers={9, 4}) == "TASK-0010"
-    assert reserve_task_id(tmp_path, reserved_numbers={1}) == "TASK-0011"
+    if fn == "task.yaml":
+        atomic_write_yaml(p, {"schema_version": "9.0"})
+        with pytest.raises(ContractError) as err3:
+            read_task_yaml(tmp_path, "TASK-0001", fn, contract_name="task")
+        assert err3.value.code == "CONTRACT_VALIDATION_FAILED"

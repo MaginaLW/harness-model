@@ -24,110 +24,95 @@ HASH = "a" * 64
 
 @pytest.mark.parametrize("reason_code", sorted(ESCALATION_REASON_CODES))
 def test_every_structured_reason_code_can_raise_auto_to_review(reason_code: str) -> None:
-    result = prepare_escalation(
+    res = prepare_escalation(
         current_route="AUTO",
         target_route="REVIEW",
         reason_code=reason_code,
         impact="risk changed",
         next_step="reclassify",
     )
-    assert result.target_state == "ESCALATED"
-    assert result.payload["old_route"] == "AUTO"
-    assert result.payload["new_route"] == "REVIEW"
-    assert result.payload["trigger_signal"] == reason_code
+    assert res.target_state == "ESCALATED" and (
+        res.payload["old_route"],
+        res.payload["new_route"],
+        res.payload["trigger_signal"],
+    ) == ("AUTO", "REVIEW", reason_code)
 
 
-@pytest.mark.parametrize(
-    ("current_route", "target_route"),
-    [("AUTO", "ASK"), ("AUTO", "REVIEW"), ("ASK", "REVIEW")],
-)
-def test_non_block_escalations_enter_escalated(current_route: str, target_route: str) -> None:
-    result = prepare_escalation(
-        current_route=current_route,  # type: ignore[arg-type]
-        target_route=target_route,  # type: ignore[arg-type]
-        reason_code="scope_expanded",
-        impact="scope changed",
-        next_step="reclassify",
-    )
-    assert result.target_state == "ESCALATED"
+@pytest.mark.parametrize(("cur", "tgt"), [("AUTO", "ASK"), ("AUTO", "REVIEW"), ("ASK", "REVIEW")])
+def test_non_block_and_version_invalidations(cur: str, tgt: str) -> None:
+    assert (
+        prepare_escalation(
+            current_route=cur,
+            target_route=tgt,
+            reason_code="scope_expanded",
+            impact="s",
+            next_step="r",
+        ).target_state
+        == "ESCALATED"
+    )  # type: ignore[arg-type]
+    for rc in ("policy_changed", "spec_changed"):
+        assert (
+            prepare_escalation(
+                current_route="REVIEW",
+                target_route="REVIEW",
+                reason_code=rc,
+                impact="b",
+                next_step="r",
+            ).target_state
+            == "ESCALATED"
+        )
 
 
-def test_block_target_enters_blocked_and_records_work_disposition() -> None:
-    result = prepare_escalation(
+def test_block_target_resolution_and_validation_errors(capsys: pytest.CaptureFixture[str]) -> None:
+    blk = prepare_escalation(
         current_route="REVIEW",
         target_route="BLOCK",
         reason_code="credentials_required",
-        impact="credentials are unavailable",
-        next_step="obtain explicit approval",
+        impact="unavail",
+        next_step="approve",
         existing_work_disposition="preserve_for_review",
     )
-    assert result.target_state == "BLOCKED"
-    assert result.payload["existing_work_disposition"] == "preserve_for_review"
-
-
-@pytest.mark.parametrize("reason_code", ["policy_changed", "spec_changed"])
-def test_named_version_invalidations_allow_same_route_reassessment(reason_code: str) -> None:
-    result = prepare_escalation(
-        current_route="REVIEW",
-        target_route="REVIEW",
-        reason_code=reason_code,
-        impact="bound version changed",
-        next_step="reclassify and reapprove",
+    assert (
+        blk.target_state == "BLOCKED"
+        and blk.payload["existing_work_disposition"] == "preserve_for_review"
     )
-    assert result.target_state == "ESCALATED"
 
-
-@pytest.mark.parametrize(
-    ("current_route", "target_route", "reason_code", "code"),
-    [
+    for cur, tgt, rc, code in [
         ("REVIEW", "ASK", "scope_expanded", "ESCALATION_ROUTE_DOWNGRADE"),
         ("REVIEW", "REVIEW", "scope_expanded", "ESCALATION_SAME_ROUTE_INVALID"),
         ("ASK", "AUTO", "scope_expanded", "ESCALATION_ROUTE_INVALID"),
-    ],
-)
-def test_route_lowering_and_unqualified_same_route_are_rejected(
-    current_route: str, target_route: str, reason_code: str, code: str
-) -> None:
-    with pytest.raises(ContractError) as caught:
-        prepare_escalation(
-            current_route=current_route,  # type: ignore[arg-type]
-            target_route=target_route,  # type: ignore[arg-type]
-            reason_code=reason_code,
-            impact="impact",
-            next_step="next",
-        )
-    assert caught.value.code == code
+    ]:
+        with pytest.raises(ContractError) as err:
+            prepare_escalation(
+                current_route=cur, target_route=tgt, reason_code=rc, impact="i", next_step="n"
+            )  # type: ignore[arg-type]
+        assert err.value.code == code
 
+    for imp, nxt, code in [
+        ("", "next", "ESCALATION_IMPACT_REQUIRED"),
+        ("impact", " ", "ESCALATION_NEXT_STEP_REQUIRED"),
+    ]:
+        with pytest.raises(ContractError) as err:
+            prepare_escalation(
+                current_route="AUTO",
+                target_route="ASK",
+                reason_code="directional_discovery",
+                impact=imp,
+                next_step=nxt,
+            )
+        assert err.value.code == code
 
-@pytest.mark.parametrize(
-    ("impact", "next_step", "code"),
-    [("", "next", "ESCALATION_IMPACT_REQUIRED"), ("impact", " ", "ESCALATION_NEXT_STEP_REQUIRED")],
-)
-def test_escalation_requires_impact_and_next_step(impact: str, next_step: str, code: str) -> None:
-    with pytest.raises(ContractError) as caught:
-        prepare_escalation(
-            current_route="AUTO",
-            target_route="ASK",
-            reason_code="directional_discovery",
-            impact=impact,
-            next_step=next_step,
-        )
-    assert caught.value.code == code
-
-
-def test_resolution_has_evidence_and_version_bindings_for_classification_recovery() -> None:
-    payload = prepare_resolution(
-        reason="restored required tooling",
+    pay = prepare_resolution(
+        reason="restored",
         evidence_refs=["evidence-002", "evidence-001"],
         previous_classification_input_sha256=HASH,
         previous_policy_sha256=HASH,
     )
-    assert payload["evidence_refs"] == ["evidence-001", "evidence-002"]
-    assert payload["previous_policy_sha256"] == HASH
-
-
-def test_downgrade_resolution_requires_complete_authorization() -> None:
-    with pytest.raises(ContractError) as caught:
+    assert (
+        pay["evidence_refs"] == ["evidence-001", "evidence-002"]
+        and pay["previous_policy_sha256"] == HASH
+    )
+    with pytest.raises(ContractError) as derr:
         prepare_resolution(
             reason="resolved",
             evidence_refs=["evidence-001"],
@@ -135,78 +120,77 @@ def test_downgrade_resolution_requires_complete_authorization() -> None:
             previous_policy_sha256=HASH,
             manual_authorization=True,
         )
-    assert caught.value.code == "RESOLUTION_AUTHORIZATION_REQUIRED"
+    assert derr.value.code == "RESOLUTION_AUTHORIZATION_REQUIRED"
+
+    for cmd in ("escalate", "resolve"):
+        with pytest.raises(SystemExit) as caught:
+            main([cmd, "--help"])
+        assert caught.value.code == 0
+    out = capsys.readouterr().out
+    assert "--next-step" in out and "--evidence-ref" in out
 
 
 @pytest.mark.parametrize(
-    ("current_route", "target_route", "expected_state"),
+    ("cur", "tgt", "exp_state"),
     [("AUTO", "ASK", "ESCALATED"), ("ASK", "REVIEW", "ESCALATED"), ("REVIEW", "BLOCK", "BLOCKED")],
 )
-def test_escalate_cli_persists_route_raise_and_is_idempotent(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    current_route: str,
-    target_route: str,
-    expected_state: str,
+def test_escalate_cli_persists_route_raise_and_same_route_rules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cur: str, tgt: str, exp_state: str
 ) -> None:
-    repository = create_repository(tmp_path / "repository")
-    start(repository, monkeypatch)
-    make_ready(repository, route=current_route)
-    arguments = [
+    repo = create_repository(tmp_path / "repository")
+    start(repo, monkeypatch)
+    make_ready(repo, route=cur)
+    args = [
         "escalate",
         "TASK-0001",
         "--to",
-        target_route,
+        tgt,
         "--reason-code",
         "scope_expanded",
         "--impact",
-        "more files are affected",
-        "--next-step",
-        "reclassify the task",
-        "--actor",
-        "agent",
-    ]
-
-    assert main(arguments) == 0
-    first = load_task_record(repository, "TASK-0001")
-    assert first.task["current_state"] == expected_state
-    assert first.events[-1]["payload"]["old_route"] == current_route
-    assert first.events[-1]["payload"]["new_route"] == target_route
-    assert main(arguments) == 0
-    assert len(load_task_record(repository, "TASK-0001").events) == len(first.events)
-
-
-def test_escalate_cli_allows_named_same_route_and_rejects_other_same_route_or_downgrade(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    repository = create_repository(tmp_path / "repository")
-    start(repository, monkeypatch)
-    make_ready(repository, route="REVIEW")
-    base = [
-        "escalate",
-        "TASK-0001",
-        "--impact",
-        "binding changed",
+        "more files",
         "--next-step",
         "reclassify",
         "--actor",
         "agent",
     ]
-    assert main([*base, "--to", "ASK", "--reason-code", "scope_expanded"]) == 1
-    assert main([*base, "--to", "REVIEW", "--reason-code", "scope_expanded"]) == 1
-    assert main([*base, "--to", "REVIEW", "--reason-code", "policy_changed"]) == 0
-    assert load_task_record(repository, "TASK-0001").task["current_state"] == "ESCALATED"
+    assert main(args) == 0
+    first = load_task_record(repo, "TASK-0001")
+    assert first.task["current_state"] == exp_state and (
+        first.events[-1]["payload"]["old_route"],
+        first.events[-1]["payload"]["new_route"],
+    ) == (cur, tgt)
+    assert main(args) == 0 and len(load_task_record(repo, "TASK-0001").events) == len(first.events)
+
+    if cur == "REVIEW":
+        r2 = create_repository(tmp_path / "same")
+        start(r2, monkeypatch)
+        make_ready(r2, route="REVIEW")
+        base = [
+            "escalate",
+            "TASK-0001",
+            "--impact",
+            "binding",
+            "--next-step",
+            "reclassify",
+            "--actor",
+            "agent",
+        ]
+        assert main([*base, "--to", "ASK", "--reason-code", "scope_expanded"]) == 1
+        assert main([*base, "--to", "REVIEW", "--reason-code", "scope_expanded"]) == 1
+        assert main([*base, "--to", "REVIEW", "--reason-code", "policy_changed"]) == 0
+        assert load_task_record(r2, "TASK-0001").task["current_state"] == "ESCALATED"
 
 
-def test_block_requires_bound_resolution_evidence_before_reclassification(
+def test_block_resolution_evidence_and_transition_failure_recovery(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    repository = create_repository(tmp_path / "repository")
-    start(repository, monkeypatch)
-    task = load_task_record(repository, "TASK-0001").task
+    repo = create_repository(tmp_path / "cli")
+    start(repo, monkeypatch)
+    task = load_task_record(repo, "TASK-0001").task
     task["decision_units"][0].update(impact_categories=[], controlled_actions=[])
-    atomic_write_yaml(resolve_task_path(repository, "TASK-0001", "task.yaml"), task)
-    make_ready(repository, route="REVIEW")
+    atomic_write_yaml(resolve_task_path(repo, "TASK-0001", "task.yaml"), task)
+    make_ready(repo, route="REVIEW")
     assert (
         main(
             [
@@ -217,9 +201,9 @@ def test_block_requires_bound_resolution_evidence_before_reclassification(
                 "--reason-code",
                 "credentials_required",
                 "--impact",
-                "credentials are unavailable",
+                "unavail",
                 "--next-step",
-                "record credential approval evidence",
+                "ev",
                 "--actor",
                 "agent",
             ]
@@ -227,8 +211,7 @@ def test_block_requires_bound_resolution_evidence_before_reclassification(
         == 0
     )
     assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 1
-    evidence_path = resolve_task_path(repository, "TASK-0001", "resolution.md")
-    evidence_path.write_text("credential requirement resolved\n", encoding="utf-8")
+    resolve_task_path(repo, "TASK-0001", "resolution.md").write_text("resolved\n", encoding="utf-8")
     assert (
         main(
             [
@@ -239,83 +222,62 @@ def test_block_requires_bound_resolution_evidence_before_reclassification(
                 "--evidence-ref",
                 "resolution.md",
                 "--reason",
-                "credential requirement removed",
+                "rm",
                 "--actor",
-                "reviewer",
+                "rev",
                 "--authorize-downgrade",
             ]
         )
         == 0
     )
     assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 0
-    events = load_task_record(repository, "TASK-0001").events
-    assert any(event["event_type"] == "block_resolved" for event in events), [
-        event["event_type"] for event in events
-    ]
-    assert any(event["event_type"] == "resolution_recorded" for event in events)
+    evs = [e["event_type"] for e in load_task_record(repo, "TASK-0001").events]
+    assert "block_resolved" in evs and "resolution_recorded" in evs
 
-
-def test_escalate_and_resolve_help_are_available(capsys: pytest.CaptureFixture[str]) -> None:
-    for command in ("escalate", "resolve"):
-        with pytest.raises(SystemExit) as caught:
-            main([command, "--help"])
-        assert caught.value.code == 0
-    output = capsys.readouterr().out
-    assert "--next-step" in output and "--evidence-ref" in output
-
-
-def test_resolution_classification_recovers_from_first_transition_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    repository = create_repository(tmp_path / "repository")
-    start(repository, monkeypatch)
-    task = load_task_record(repository, "TASK-0001").task
-    task["decision_units"][0].update(impact_categories=[], controlled_actions=[])
-    atomic_write_yaml(resolve_task_path(repository, "TASK-0001", "task.yaml"), task)
-    make_ready(repository, route="REVIEW")
+    r2 = create_repository(tmp_path / "rec")
+    start(r2, monkeypatch)
+    t2 = load_task_record(r2, "TASK-0001").task
+    t2["decision_units"][0].update(impact_categories=[], controlled_actions=[])
+    atomic_write_yaml(resolve_task_path(r2, "TASK-0001", "task.yaml"), t2)
+    make_ready(r2, route="REVIEW")
     escalate_task(
-        repository,
+        r2,
         "TASK-0001",
         target_route="BLOCK",
         reason_code="credentials_required",
-        impact="credential required",
-        next_step="record evidence",
+        impact="req",
+        next_step="ev",
         actor="agent",
     )
-    resolve_task_path(repository, "TASK-0001", "resolution.md").write_text(
-        "resolved\n", encoding="utf-8"
-    )
+    evp = resolve_task_path(r2, "TASK-0001", "resolution.md")
+    evp.write_text("resolved\n", encoding="utf-8")
     record_resolution(
-        repository,
+        r2,
         "TASK-0001",
         condition="credentials_required",
         evidence_refs=["resolution.md"],
-        actor="reviewer",
+        actor="rev",
         reason="resolved",
         authorize_downgrade=True,
     )
     from aiflow import classification_service
 
-    original = classification_service.transition_task_record
-
-    def fail_transition(*_args: object, **_kwargs: object) -> object:
-        raise StorageError("simulated", code="STATE_EVENT_APPEND_FAILED")
-
-    monkeypatch.setattr(classification_service, "transition_task_record", fail_transition)
-    assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 1
-    marker = resolve_task_path(repository, "TASK-0001", "classification_pending.json")
-    assert marker.is_file()
-    assert load_task_record(repository, "TASK-0001").task["current_state"] == "BLOCKED"
-
-    monkeypatch.setattr(classification_service, "transition_task_record", original)
-    evidence_path = resolve_task_path(repository, "TASK-0001", "resolution.md")
-    evidence_path.write_text("tampered\n", encoding="utf-8")
-    assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 1
-    assert marker.is_file()
-    evidence_path.write_text("resolved\n", encoding="utf-8")
-    assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 0
-    assert not marker.exists()
+    orig = classification_service.transition_task_record
+    monkeypatch.setattr(
+        classification_service,
+        "transition_task_record",
+        lambda *_a, **_k: (_ for _ in ()).throw(
+            StorageError("sim", code="STATE_EVENT_APPEND_FAILED")
+        ),
+    )
+    assert main(["classify", "TASK-0001", "--actor", "c"]) == 1
+    marker = resolve_task_path(r2, "TASK-0001", "classification_pending.json")
+    assert marker.is_file() and load_task_record(r2, "TASK-0001").task["current_state"] == "BLOCKED"
+    monkeypatch.setattr(classification_service, "transition_task_record", orig)
+    evp.write_text("tampered\n", encoding="utf-8")
+    assert main(["classify", "TASK-0001", "--actor", "c"]) == 1 and marker.is_file()
+    evp.write_text("resolved\n", encoding="utf-8")
+    assert main(["classify", "TASK-0001", "--actor", "c"]) == 0 and not marker.exists()
     assert any(
-        event["event_type"] == "block_resolved"
-        for event in load_task_record(repository, "TASK-0001").events
+        e["event_type"] == "block_resolved" for e in load_task_record(r2, "TASK-0001").events
     )
