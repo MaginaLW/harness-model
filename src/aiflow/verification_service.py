@@ -46,6 +46,7 @@ from aiflow.verification import VerificationContext, VerificationPlan, parse_ver
 from aiflow.verifier_service import (
     build_verifier_context,
     load_verifier_context,
+    validate_verifier_actor,
     validate_verifier_context_current,
 )
 
@@ -79,6 +80,22 @@ def _v2_targeted_mutation_artifact(root: Path, tid: str, subj: str) -> TargetedM
     return consume_targeted_mutation_evidence(root, tid, {}, recorded_artifact=rec)
 
 
+def _missing_mutation_projection(task_id: str) -> dict[str, object]:
+    """Return a schema-shaped sentinel that the public consumer rejects."""
+    return {
+        "evidence_ref": (
+            f".ai/tasks/{task_id}/logs/MUTRUN-19700101T000000Z-0000000000000000/"
+            "targeted-mutation/evidence.json"
+        ),
+        "mutation_evidence_sha256": "0" * 64,
+        "manifest_ref": ".ai/mutations/phase-02-critical-manifest.json",
+        "results": [
+            {"mutation_id": f"MUT-V2-{i:03d}", "outcome": "unverified", "log_ref": None}
+            for i in range(1, 6)
+        ],
+    }
+
+
 def _mut_from_facts(
     tid: str, f: TargetedMutationFacts | None, err_code: str = "MUTATION_EVIDENCE_INVALID"
 ) -> tuple[dict[str, object], TargetedMutationFacts]:
@@ -96,24 +113,11 @@ def _mut_from_facts(
             "manifest_ref": f.manifest_ref,
             "results": [dict(i) for i in f.results],
         }, f
-    ev_ref = (
-        f".ai/tasks/{tid}/logs/MUTRUN-19700101T000000Z-0000000000000000/"
-        "targeted-mutation/evidence.json"
-    )
-    m_ref = ".ai/mutations/phase-02-critical-manifest.json"
-    res = [
-        {"mutation_id": f"MUT-V2-{i:03d}", "outcome": "unverified", "log_ref": None}
-        for i in range(1, 6)
-    ]
-    p: dict[str, object] = {
-        "evidence_ref": ev_ref,
-        "mutation_evidence_sha256": "0" * 64,
-        "manifest_ref": m_ref,
-        "results": res,
-    }
+    p = _missing_mutation_projection(tid)
     if f is None:
+        res = cast(list[Mapping[str, object]], p["results"])
         f = TargetedMutationFacts(
-            False, err_code, ev_ref, "0" * 64, m_ref, tuple(cast(list[Mapping[str, object]], res))
+            False, err_code, str(p["evidence_ref"]), "0" * 64, str(p["manifest_ref"]), tuple(res)
         )
     return p, f
 
@@ -301,14 +305,21 @@ def _independent_verifier_result() -> ProcessResult:
 
 
 def _upgrade_v2_pre_evidence(
-    ev: dict[str, object],
-    mut_proj: Mapping[str, object],
-    mut_facts: TargetedMutationFacts,
-    actor: str,
-    ctx_sha: str,
-    design: ReviewAssessment,
-    prov_ids: Sequence[str] = (),
+    evidence: dict[str, object],
+    mutation_projection: Mapping[str, object],
+    mutation_facts: TargetedMutationFacts,
+    verifier_actor: str,
+    verifier_context_sha256: str,
+    design_review: ReviewAssessment,
+    provisional_check_ids: Sequence[str] = (),
 ) -> dict[str, object]:
+    ev, mut_proj, mut_facts = evidence, mutation_projection, mutation_facts
+    actor, ctx_sha, design, prov_ids = (
+        verifier_actor,
+        verifier_context_sha256,
+        design_review,
+        provisional_check_ids,
+    )
     chks = ev.get("checks") if isinstance(ev.get("checks"), list) else []
     assert isinstance(chks, list)
     ok_m, m_rc = mut_facts.passed, mut_facts.reason_code
@@ -583,13 +594,12 @@ def _finalize_v2_task(
     cls, bundle, spec_sha = _load_fresh(root, task_id, rec)
     _req(cls.get("effective_verification_level") == "V2", "VERIFY_FINALIZE_LEVEL_INVALID")
     _ci_git_assessment(root, task_id, rec)
-    _impl, verifier = vs.validate_verifier_actor(
-        vs.current_implementer_actor(rec.events), actor or ""
-    )
+    _impl, verifier = validate_verifier_actor(vs.current_implementer_actor(rec.events), actor or "")
     _req(not node or _ACTOR_RE.fullmatch(verifier) is not None, "VERIFY_ACTOR_REQUIRED")
     ep, ev = _read_v2_local_ev(
         root, task_id, schema="3.2" if node else "2.0", phase="pre_implementation_review"
     )
+    validate_v2_snapshot(ev)
     _req(ev.get("verifier_actor") == verifier, "VERIFY_FINALIZE_ACTOR_STALE")
     _ctx, _des, impl_rev, _refs = _v2_fresh_and_reviews(
         root, task_id, rec, cls, bundle, spec_sha, ev, node=node
@@ -615,7 +625,7 @@ def _load_v2_ci_source_evidence(
     ctx_dig, design, impl_rev, refs = _v2_fresh_and_reviews(
         root, tid, rec, cls, bundle, spec_sha, ev
     )
-    _impl, verifier = vs.validate_verifier_actor(
+    _impl, verifier = validate_verifier_actor(
         vs.current_implementer_actor(rec.events), str(ev.get("verifier_actor") or "")
     )
     _req(actor is None or actor.strip() == verifier, "VERIFY_FINALIZE_ACTOR_STALE")
@@ -715,7 +725,7 @@ def _verify_node_local(
             and ctx.run_id == installed_run
         )
         _req(bundle.policy_version == "3.2.0" and ok_im, "NODE_MUTATIONS_INVALID")
-        _impl, actor = vs.validate_verifier_actor(vs.current_implementer_actor(rec.events), actor)
+        _impl, actor = validate_verifier_actor(vs.current_implementer_actor(rec.events), actor)
         _req(_ACTOR_RE.fullmatch(actor) is not None, "VERIFY_ACTOR_REQUIRED")
         _req(rec.task.get("current_state") == "IMPLEMENTING", "VERIFY_STATE_INVALID")
         vctx_sha, design = _prepare_v2_design(root, tid, rec, save_ctx=False)
@@ -886,7 +896,7 @@ def verify_task(
             ci_v2 = _load_v2_ci_source_evidence(root, tid, rec, cls, bundle, spec_sha, actor)
             v_actor = ci_v2[1]
         else:
-            _impl, v_actor = vs.validate_verifier_actor(
+            _impl, v_actor = validate_verifier_actor(
                 vs.current_implementer_actor(rec.events), actor or ""
             )
     elif not ci:

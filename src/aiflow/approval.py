@@ -9,29 +9,41 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from aiflow import (
     contracts,
-    decision_units,
     errors,
-    freshness,
     git_context,
-    policy,
     review,
     review_service,
     specification,
     state,
-    storage,
-    task_service,
 )
-from aiflow import (
-    policy as _policy_mod,
-)
+from aiflow.decision_units import parse_decision_units
 from aiflow.evidence import V2_FINAL, validate_v2_snapshot
+from aiflow.freshness import current_classification_input_digest
+from aiflow.policy import PolicyBundle, is_node_policy, is_node_policy_candidate, load_policy_bundle
 from aiflow.review_service import latest_review_assessment
-from aiflow.storage import canonical_json_bytes, canonical_sha256
-from aiflow.task_service import TaskRecord, persist_event_and_task
+from aiflow.storage import (
+    atomic_write_json,
+    canonical_json_bytes,
+    canonical_sha256,
+    is_reparse_or_symlink,
+    read_json_object,
+    read_spec_text,
+    read_task_approvals,
+    read_task_json,
+    read_utf8_text,
+    resolve_task_path,
+)
+from aiflow.task_service import (
+    TaskRecord,
+    complete_pending_marker_commit,
+    load_task_record,
+    persist_event_and_task,
+    read_task_record_strict,
+)
 from aiflow.verifier_service import (
     build_verifier_context,
     current_implementer_actor,
@@ -322,11 +334,26 @@ def matching_approval(
 
 
 def _load_record(root: Path, tid: str, *, node_policy: bool) -> TaskRecord:
-    return (
-        task_service.read_task_record_strict(root, tid)
-        if node_policy
-        else task_service.load_task_record(root, tid)
+    return read_task_record_strict(root, tid) if node_policy else load_task_record(root, tid)
+
+
+def _load_trusted_policy(repository_root: Path) -> tuple[PolicyBundle, bool]:
+    bundle = load_policy_bundle(repository_root)
+    node_pol = is_node_policy_candidate(bundle.documents)
+    _need(
+        not node_pol or is_node_policy(bundle),
+        "Node Policy cannot be trusted",
+        "POLICY_NODE_INVALID",
     )
+    return bundle, node_pol
+
+
+def _load_approvals(root: Path, tid: str) -> list[dict[str, Any]]:
+    return read_task_approvals(root, tid, code="APPROVAL_RECORD_INVALID")
+
+
+def _remove_marker(path: Path) -> None:
+    path.unlink(missing_ok=True)
 
 
 def _governance_only(root: Path, tid: str, subject_commit: str) -> bool:
@@ -352,7 +379,7 @@ def _governance_only(root: Path, tid: str, subject_commit: str) -> bool:
     return all(p.startswith(prefix) for p in paths)
 
 
-def _v2_checks(pol: policy.PolicyBundle) -> list[Mapping[str, object]]:
+def _v2_checks(pol: PolicyBundle) -> list[Mapping[str, object]]:
     levels = pol.documents["verification-levels.yaml"].get("levels")
     if not isinstance(levels, list):
         return []
@@ -367,13 +394,13 @@ def _check_node_ev(
     root: Path,
     tid: str,
     val: Mapping[str, object],
-    pol: policy.PolicyBundle,
+    pol: PolicyBundle,
     events: Sequence[Mapping[str, object]],
     v2_checks: Sequence[Mapping[str, object]],
 ) -> tuple[bool, str | None]:
     from aiflow.node_execution import recheck_node_evidence
 
-    _need(_policy_mod.is_node_policy(pol), "Node Policy invalid", "POLICY_NODE_INVALID")
+    _need(is_node_policy(pol), "Node Policy invalid", "POLICY_NODE_INVALID")
     nf = recheck_node_evidence(root, tid, val)
     cur = nf.current and nf.passed
     if val.get("verification_level") == "V2":
@@ -390,18 +417,18 @@ def _evidence(
     task: Mapping[str, object],
     classification: Mapping[str, object],
     spec_sha256: str,
-    policy: policy.PolicyBundle,
+    policy: PolicyBundle,
     review_ids: set[str],
     events: Sequence[Mapping[str, object]],
     policy_checks: Sequence[Mapping[str, object]],
 ) -> tuple[bool, str | None, Mapping[str, object] | None]:
     root, tid, cls, pol = repository_root, task_id, classification, policy
-    if not storage.resolve_task_path(root, tid, "evidence.json").is_file():
+    if not resolve_task_path(root, tid, "evidence.json").is_file():
         return False, None, None
-    val = storage.read_task_json(root, tid, "evidence.json", contract_name="evidence")
+    val = read_task_json(root, tid, "evidence.json", contract_name="evidence")
     if not isinstance(val, Mapping):
         return False, None, None
-    if _policy_mod.is_node_policy_candidate(pol.documents):
+    if is_node_policy_candidate(pol.documents):
         cur, sha = _check_node_ev(root, tid, val, pol, events, policy_checks)
         return cur, sha, val
     checks = val.get("checks")
@@ -681,9 +708,9 @@ _validate_node_code_approval_marker = validate_node_code_approval_marker
 
 
 def _complete_marker(root: Path, tid: str) -> ApprovalResult:
-    pol, node_pol = policy.load_trusted_policy(root)
-    marker_path = storage.resolve_task_path(root, tid, APPROVAL_MARKER)
-    marker = storage.read_task_json(root, tid, APPROVAL_MARKER)
+    pol, node_pol = _load_trusted_policy(root)
+    marker_path = resolve_task_path(root, tid, APPROVAL_MARKER)
+    marker = read_task_json(root, tid, APPROVAL_MARKER)
     st_err = errors.StorageError
     _need(
         isinstance(marker, dict) and marker.get("task_id") == tid,
@@ -705,15 +732,13 @@ def _complete_marker(root: Path, tid: str) -> ApprovalResult:
     for app in approvals:
         contracts.require_valid_contract("approval", app)
     if node_pol:
-        cur_rec = task_service.read_task_record_strict(root, tid)
+        cur_rec = read_task_record_strict(root, tid)
         _validate_node_approval_marker_envelope(
             marker,
             task_id=tid,
             current_task=cur_rec.task,
             current_events=cur_rec.events,
-            current_approvals=storage.read_task_approvals(
-                root, tid, code="APPROVAL_RECORD_INVALID"
-            ),
+            current_approvals=_load_approvals(root, tid),
         )
         pl = event.get("payload")
         _need(
@@ -724,7 +749,7 @@ def _complete_marker(root: Path, tid: str) -> ApprovalResult:
         assert isinstance(pl, Mapping) and isinstance(pl["approvals"], list)
         ev_digest = None
         if pl.get("approval_type") == "code":
-            ev = storage.read_task_json(root, tid, "evidence.json", contract_name="evidence")
+            ev = read_task_json(root, tid, "evidence.json", contract_name="evidence")
             _need(isinstance(ev, Mapping), "Node evidence missing", "CODE_EVIDENCE_STALE")
             assert isinstance(ev, Mapping)
             ok, ev_digest = _check_node_ev(root, tid, ev, pol, cur_rec.events, _v2_checks(pol))
@@ -738,8 +763,8 @@ def _complete_marker(root: Path, tid: str) -> ApprovalResult:
                 and (ev_digest is None or c.get("evidence_sha256") == ev_digest)
             )
             _need(c_ok, "Node marker stale", "APPROVAL_RECOVERY_INVALID")
-    storage.atomic_write_json(storage.resolve_task_path(root, tid, "approvals.json"), approvals)
-    res_task = task_service.complete_pending_marker_commit(
+    atomic_write_json(resolve_task_path(root, tid, "approvals.json"), approvals)
+    res_task = complete_pending_marker_commit(
         root,
         tid,
         marker_path,
@@ -747,6 +772,7 @@ def _complete_marker(root: Path, tid: str) -> ApprovalResult:
         event,
         record=_load_record(root, tid, node_policy=node_pol),
         persist_fn=_persist_event_and_task,
+        unlink_fn=_remove_marker,
         conflict_msg="Approval recovery conflicts with task history",
         conflict_code="APPROVAL_RECOVERY_CONFLICT",
         unlink_msg="Approval completed but recovery marker remains",
@@ -772,17 +798,17 @@ def approve_task(
         "Action file disallowed",
         "ACTION_FILE_NOT_ALLOWED",
     )
-    marker = storage.resolve_task_path(root, tid) / APPROVAL_MARKER
+    marker = resolve_task_path(root, tid) / APPROVAL_MARKER
     try:
         info = marker.lstat()
     except FileNotFoundError:
         info = None
     _need(
-        info is None or (stat.S_ISREG(info.st_mode) and not storage.is_reparse_or_symlink(info)),
+        info is None or (stat.S_ISREG(info.st_mode) and not is_reparse_or_symlink(info)),
         "Approval recovery marker is not a regular file",
         "APPROVAL_RECOVERY_INVALID",
     )
-    pol, node_pol = policy.load_trusted_policy(root)
+    pol, node_pol = _load_trusted_policy(root)
     if info is not None:
         return _complete_marker(root, tid)
     rec = _load_record(root, tid, node_policy=node_pol)
@@ -790,18 +816,18 @@ def approve_task(
     _need(isinstance(spec_sha, str), "Frozen spec required", "APPROVAL_SPEC_NOT_FROZEN")
     assert isinstance(spec_sha, str)
     cur_spec = specification.specification_digest(
-        storage.read_spec_text(root, tid, code="APPROVAL_SPEC_READ_FAILED")
+        read_spec_text(root, tid, code="APPROVAL_SPEC_READ_FAILED")
     )
     _need(cur_spec == spec_sha, "Spec is stale", "APPROVAL_SPEC_STALE")
-    cls = storage.read_task_dict(
-        root,
-        tid,
-        "classification.json",
-        contract_name="classification",
-        code="APPROVAL_CLASSIFICATION_INVALID",
+    cls = read_task_json(root, tid, "classification.json", contract_name="classification")
+    _need(
+        isinstance(cls, dict),
+        "Task document must be an object",
+        "APPROVAL_CLASSIFICATION_INVALID",
     )
-    in_sha, synced = freshness.current_classification_input_digest(
-        rec.task, decision_units.parse_decision_units(rec.task), cls, rec.events
+    assert isinstance(cls, dict)
+    in_sha, synced = current_classification_input_digest(
+        rec.task, parse_decision_units(rec.task), cls, rec.events
     )
     cls_ok = (
         cls.get("classification_input_sha256") == in_sha
@@ -821,8 +847,8 @@ def approve_task(
     action_val: Mapping[str, object] | None = None
     structured_rev: review_service.ReviewAssessment | None = None
     if approval_type == "code":
-        rev_pkg = storage.read_utf8_text(
-            storage.resolve_task_path(root, tid, "review-package.md"),
+        rev_pkg = read_utf8_text(
+            resolve_task_path(root, tid, "review-package.md"),
             message="Review package missing",
             code="CODE_REVIEW_PACKAGE_MISSING",
         )
@@ -877,7 +903,7 @@ def approve_task(
     if approval_type == "action":
         _need(action_file is not None, "Action file required", "ACTION_FILE_REQUIRED")
         assert action_file is not None
-        action_val = storage.read_json_object(
+        action_val = read_json_object(
             action_file,
             message="Unreadable action",
             code="ACTION_FILE_INVALID",
@@ -938,7 +964,7 @@ def approve_task(
             cand["evidence_sha256"] = ev_sha
             contracts.require_valid_contract("approval", cand)
         candidates.append(cand)
-    approvals = storage.read_task_approvals(root, tid, code="APPROVAL_RECORD_INVALID")
+    approvals = _load_approvals(root, tid)
     existing_ids = {logical_identity(a) for a in approvals}
     additions = [c for c in candidates if logical_identity(c) not in existing_ids]
     if approval_type in {"spec", "code"} and act_st == retry_tgt:
@@ -987,7 +1013,7 @@ def approve_task(
         )
         task = {**rec.task, "current_state": tgt_st, "updated_at": event["occurred_at"]}
     contracts.require_valid_contract("task", task)
-    storage.atomic_write_json(
+    atomic_write_json(
         marker,
         {
             "schema_version": "1.0",

@@ -342,6 +342,7 @@ def complete_pending_marker_commit(
     *,
     record: TaskRecord,
     persist_fn: Any = None,
+    unlink_fn: Any = None,
     conflict_msg: str,
     conflict_code: str,
     unlink_msg: str,
@@ -363,7 +364,10 @@ def complete_pending_marker_commit(
         )
         res_task = task
     try:
-        marker.unlink(missing_ok=True)
+        if unlink_fn is None:
+            marker.unlink(missing_ok=True)
+        else:
+            unlink_fn(marker)
     except OSError as error:
         raise StorageError(unlink_msg, code=unlink_code) from error
     return res_task

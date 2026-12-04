@@ -1142,7 +1142,8 @@ def test_synthetic_logical_failure_cannot_become_execution_pass(
             continue
         with pure_guard(monkeypatch):
             facts = runtime.replay_installed_mutations(model.root, ref, current=cur)
-        assert not facts.passed and not facts.all_killed and facts.current is True
+        assert not facts.passed and not facts.all_killed
+        assert facts.current is (failure == "FIXTURE_NO_EXECUTION")
 
 
 def test_pair_parser_rejects_substitutions_and_failed_positive_control(
@@ -1160,7 +1161,7 @@ def test_pair_parser_rejects_substitutions_and_failed_positive_control(
         else:
             phase = run / "0/b"
             outer = node._json(phase / "report.json")
-            outer["probe"]["cases"][0]["call"] = "failed"
+            outer["probe"]["cases"][0]["observed"] = {"unrelated": True}
             _write_phase_wire(phase, outer, pair["baseline"]["receipt"])
             with pure_guard(monkeypatch):
                 assert runtime._pair_originals(run, 0, pair, PROBE, model.materials) == "unverified"

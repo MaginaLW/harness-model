@@ -308,22 +308,31 @@ def _validate_cross_file(documents: dict[str, dict[str, Any]]) -> str:
         )
         _req(node_ok, "Node Policy contract is invalid", "POLICY_LEVEL_INVALID")
         if node_v2:
-            nv2_checks = levels[2]["checks"]
-            v2_pre_ok = (
-                _canonical(nv2_checks[: len(NODE_V1_CHECKS)]) == _canonical(list(NODE_V1_CHECKS))
-                and tuple(c["id"] for c in nv2_checks[len(NODE_V1_CHECKS) :]) == _N_EXTRAS
-                and all(c["required"] is True for c in nv2_checks[len(NODE_V1_CHECKS) :])
+            node_v2_checks = levels[2]["checks"]
+            node_v2_extras = (
+                "acceptance",
+                "integration",
+                "targeted_mutation",
+                "independent_verifier",
             )
-            _req(
-                v2_pre_ok,
-                "Node V2 must retain V1 and its required extras",
-                "POLICY_CHECK_REFERENCE_INVALID",
-            )
+            if (
+                _canonical(node_v2_checks[: len(NODE_V1_CHECKS)])
+                != _canonical(list(NODE_V1_CHECKS))
+                or tuple(check["id"] for check in node_v2_checks[len(NODE_V1_CHECKS) :])
+                != node_v2_extras
+                or any(
+                    check["required"] is not True for check in node_v2_checks[len(NODE_V1_CHECKS) :]
+                )
+            ):
+                raise PolicyError(
+                    "Node V2 must retain V1 and its required extras",
+                    code="POLICY_CHECK_REFERENCE_INVALID",
+                )
             decls = {c["id"]: c for c in NODE_V2_CHECKS[len(NODE_V1_CHECKS) :]}
             _req(
                 all(
                     _canonical(c) == _canonical(decls.get(c["id"]))
-                    for c in nv2_checks[len(NODE_V1_CHECKS) :]
+                    for c in node_v2_checks[len(NODE_V1_CHECKS) :]
                 ),
                 "Node V2 declarations are invalid",
                 "POLICY_LEVEL_INVALID",
@@ -360,16 +369,15 @@ def _validate_cross_file(documents: dict[str, dict[str, Any]]) -> str:
     if major == "2":
         v2_checks = by_level["V2"]["checks"]
         extras = ("acceptance", "integration", "targeted_mutation", "independent_verifier")
-        v2_ok = (
-            v2_checks[: len(v1_checks)] == v1_checks
-            and tuple(c["id"] for c in v2_checks[len(v1_checks) :]) == extras
-            and all(c["required"] is True for c in v2_checks[len(v1_checks) :])
-        )
-        _req(
-            v2_ok,
-            "V2 must retain V1 and add the required checks in fixed order",
-            "POLICY_CHECK_REFERENCE_INVALID",
-        )
+        if (
+            v2_checks[: len(v1_checks)] != v1_checks
+            or tuple(check["id"] for check in v2_checks[len(v1_checks) :]) != extras
+            or any(check["required"] is not True for check in v2_checks[len(v1_checks) :])
+        ):
+            raise PolicyError(
+                "V2 must retain V1 and add the required checks in fixed order",
+                code="POLICY_CHECK_REFERENCE_INVALID",
+            )
     return version
 
 
