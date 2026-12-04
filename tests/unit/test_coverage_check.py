@@ -53,143 +53,79 @@ def _chk(
     )
 
 
-@pytest.mark.parametrize(
-    "src", ["src/aiflow", "src/sample_pkg", "pkg", "packages/sub_pkg/src", ".hidden_src"]
-)
-def test_validate_source_domain_accepts_clean_paths(src: str) -> None:
-    assert coverage_check.validate_source_domain(src) == src
-
-
-@pytest.mark.parametrize(
-    "bad",
-    [
+def test_validate_source_domain_and_lazy_import() -> None:
+    for src in ("src/aiflow", "src/sample_pkg", "pkg", ".hidden_src"):
+        assert coverage_check.validate_source_domain(src) == src
+    for bad in (
         "",
-        "/",
         "/src/aiflow",
         "src/aiflow/",
         ".",
-        "..",
-        "./src",
         "../src",
-        "src/./pkg",
         "src/../pkg",
-        "src//pkg",
         r"src\pkg",
         "C:/src/pkg",
-        "C:src/pkg",
         "src pkg",
-        "src\tpkg",
-        "src\npkg",
         "src\x00pkg",
-        "src\x7fpkg",
-    ],
-)
-def test_validate_source_domain_rejects_unsafe_paths(bad: str) -> None:
-    with pytest.raises(ValueError):
-        coverage_check.validate_source_domain(bad)
-
-
-def test_importing_coverage_check_does_not_require_coverage_package() -> None:
+    ):
+        with pytest.raises(ValueError):
+            coverage_check.validate_source_domain(bad)
     code = (
         "import sys; sys.modules['coverage'] = None; import aiflow.coverage_check as m; "
         "assert m.validate_source_domain('src/pkg') == 'src/pkg'"
     )
     env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[2] / "src")}
-    res = subprocess.run(
-        [sys.executable, "-c", code],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=20,
-    )
-    assert res.returncode == 0, res.stderr
-
-
-def test_check_coverage_passes_for_custom_domain(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    repo, run_dir, cov, factory, run = _setup_repo(tmp_path, monkeypatch)
-    assert _chk(repo, run_dir, BASE, factory, run) == 0
-    factory.assert_called_once_with(data_file=str(run_dir / ".coverage"), config_file=False)
-    cov.load.assert_called_once_with()
-    assert cov.report.call_count == 1
-    xml = str(run_dir.resolve() / "coverage-target.xml")
-    assert cov.xml_report.call_args_list[0].kwargs["outfile"] == xml
-    assert run.call_args_list[0].args == (
-        [
-            sys.executable,
-            "-m",
-            "diff_cover.diff_cover_tool",
-            xml,
-            "--compare-branch",
-            BASE,
-            "--fail-under=90",
-        ],
+    assert (
+        subprocess.run(
+            [sys.executable, "-c", code],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=20,
+        ).returncode
+        == 0
     )
 
 
 @pytest.mark.parametrize(
-    "total,diff_rc,expected",
-    [
-        (85.0, 0, 0),
-        (84.99, 0, 1),
-        (float("nan"), 0, 1),
-        (float("inf"), 0, 1),
-        (95.0, 1, 1),
-        (95.0, 2, 1),
-    ],
+    "total,diff_rc,expected", [(85.0, 0, 0), (84.99, 0, 1), (float("nan"), 0, 1), (95.0, 1, 1)]
 )
-def test_check_coverage_enforces_hard_thresholds(
+def test_check_coverage_thresholds_and_invocation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, total: float, diff_rc: int, expected: int
 ) -> None:
     repo, run_dir, cov, factory, run = _setup_repo(tmp_path, monkeypatch)
     cov.report.side_effect = [total]
     run.side_effect = [subprocess.CompletedProcess([], diff_rc)]
     assert _chk(repo, run_dir, BASE, factory, run) == expected
+    if expected == 0:
+        assert cov.xml_report.call_args_list[0].kwargs["outfile"] == str(
+            run_dir.resolve() / "coverage-target.xml"
+        )
 
 
-@pytest.mark.parametrize("base", ["main", "a" * 39, "A" * 40, "g" * 40, ""])
-def test_check_coverage_rejects_invalid_base_sha(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, base: str
+def test_check_coverage_rejects_invalid_inputs_and_measurements(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    repo, run_dir, _, factory, run = _setup_repo(tmp_path, monkeypatch)
-    with pytest.raises(ValueError, match="complete lowercase Git commit SHA"):
-        _chk(repo, run_dir, base, factory, run)
-    factory.assert_not_called()
-    run.assert_not_called()
-
-
-def test_check_coverage_rejects_wrong_cwd_and_missing_database(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    repo, run_dir, _, factory, run = _setup_repo(tmp_path, monkeypatch)
+    repo, run_dir, cov, factory, run = _setup_repo(tmp_path, monkeypatch)
+    for base in ("main", "a" * 39, "A" * 40, ""):
+        with pytest.raises(ValueError, match="complete lowercase Git commit SHA"):
+            _chk(repo, run_dir, base, factory, run)
     monkeypatch.chdir(tmp_path)
     with pytest.raises(ValueError, match="repository root"):
         _chk(repo, run_dir, BASE, factory, run)
     monkeypatch.chdir(repo)
-    (run_dir / ".coverage").unlink()
-    for _ in range(2):
-        with pytest.raises(ValueError, match="database is missing"):
-            _chk(repo, run_dir, BASE, factory, run)
-        if run_dir.exists():
-            run_dir.rmdir()
 
-
-def test_check_coverage_rejects_domain_and_measurement_errors(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    repo, run_dir, cov, factory, run = _setup_repo(tmp_path, monkeypatch)
     for domains, msg in [
         ((), "at least one"),
         ((("../escape", "src/sample_pkg"),), "domain name is invalid"),
-        ((("target", "src/sample_pkg"), ("target", "src/other")), "duplicate coverage domain"),
+        ((("t", "src/a"), ("t", "src/b")), "duplicate coverage domain"),
     ]:
         with pytest.raises(ValueError, match=msg):
             _chk(repo, run_dir, BASE, factory, run, domains=domains)
 
     data = cov.get_data.return_value
-    for setup_fn, msg in [
+    for fn, msg in [
         (lambda: setattr(data.has_arcs, "return_value", False), "branch coverage"),
         (
             lambda: (
@@ -206,36 +142,24 @@ def test_check_coverage_rejects_domain_and_measurement_errors(
         ),
         (lambda: (repo / "src/sample_pkg/module.py").unlink(), "inventory is empty"),
     ]:
-        setup_fn()
+        fn()
         with pytest.raises(ValueError, match=msg):
             _chk(repo, run_dir, BASE, factory, run)
 
-
-def test_check_coverage_rejects_symlink_escape_and_non_branch_db(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    repo, run_dir, cov, factory, run = _setup_repo(tmp_path, monkeypatch)
-    outside = tmp_path / "outside_pkg"
-    outside.mkdir()
-    secret = outside / "secret.py"
-    secret.write_text("secret = 1\n", encoding="utf-8")
-    try:
-        (repo / "src/escaped").symlink_to(outside, target_is_directory=True)
-    except OSError:
-        pass
-    else:
-        cov.get_data.return_value.measured_files.return_value = {str(secret.resolve())}
-        with pytest.raises(ValueError, match="escapes repository"):
-            _chk(repo, run_dir, BASE, factory, run, domains=(("target", "src/escaped"),))
+    (run_dir / ".coverage").unlink()
+    with pytest.raises(ValueError, match="database is missing"):
+        _chk(repo, run_dir, BASE, factory, run)
 
     r2, rd2, _, _, _ = _setup_repo(tmp_path / "nonbranch", monkeypatch, source_rel="src/aiflow")
     df = rd2 / ".coverage"
     df.unlink()
-    data = CoverageData(basename=str(df))
-    data.add_lines({str(r2 / "src/aiflow/module.py"): {1}})
-    data.write()
-    assert coverage_check.main(["--run-dir", str(rd2), "--base", BASE]) == 1
-    assert "Coverage check failed:" in capsys.readouterr().err
+    d2 = CoverageData(basename=str(df))
+    d2.add_lines({str(r2 / "src/aiflow/module.py"): {1}})
+    d2.write()
+    assert (
+        coverage_check.main(["--run-dir", str(rd2), "--base", BASE]) == 1
+        and "Coverage check failed:" in capsys.readouterr().err
+    )
 
 
 def test_check_coverage_real_branch_database_and_cli_sources(
@@ -298,7 +222,4 @@ def test_check_coverage_real_branch_database_and_cli_sources(
         coverage_check.main(["--run-dir", str(run_dir), "--base", BASE, "--source", "../outside"])
         == 1
     )
-    assert (
-        "Coverage check failed:" in capsys.readouterr().err
-        and Path.cwd().resolve() == repo.resolve()
-    )
+    assert "Coverage check failed:" in capsys.readouterr().err

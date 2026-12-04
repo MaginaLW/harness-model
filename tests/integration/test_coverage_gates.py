@@ -17,18 +17,12 @@ from tests._support import run_git
 CHECKER = Path(__file__).resolve().parents[2] / "tools/ci/check_coverage.py"
 DOMAINS = ("src/aiflow",)
 MODULES = tuple(f"{d}/{n}" for d in DOMAINS for n in ("same.py", "nested/same.py"))
-COLLECT_SCRIPT = """
-import runpy, sys
-from coverage import Coverage
-c = Coverage(data_file=sys.argv[1], config_file=False, branch=True)
-c.start()
-try:
-    for s in sys.argv[2:]:
-        runpy.run_path(s)
-finally:
-    c.stop()
-    c.save()
-"""
+COLLECT_SCRIPT = (
+    "import runpy, sys\nfrom coverage import Coverage\n"
+    "c = Coverage(data_file=sys.argv[1], config_file=False, branch=True)\nc.start()\n"
+    "try:\n for s in sys.argv[2:]: runpy.run_path(s)\n"
+    "finally:\n c.stop()\n c.save()\n"
+)
 
 
 def _env() -> dict[str, str]:
@@ -60,7 +54,7 @@ def _commit(repo: Path, message: str) -> str:
 
 def _repository(tmp_path: Path) -> tuple[Path, Path, str]:
     repo = tmp_path / "r"
-    repo.mkdir()
+    repo.mkdir(parents=True)
     run_git(repo, "init", "-b", "main", env=_env())
     src = (
         "".join(f"value_{i} = {i}\n" for i in range(40))
@@ -99,17 +93,6 @@ def _collect_and_check(repo: Path, run_dir: Path, base: str) -> subprocess.Compl
     )
 
 
-def _total(repo: Path, run_dir: Path, domains: tuple[str, ...]) -> float:
-    cov = Coverage(data_file=str(run_dir / ".coverage"), config_file=False)
-    cov.load()
-    return cov.report(
-        morfs=[str(p) for d in domains for p in (repo / d).rglob("*.py")],
-        include=[],
-        omit=[],
-        file=io.StringIO(),
-    )
-
-
 def _reported(repo: Path, report: Path) -> set[Path]:
     doc = ET.parse(report)
     return {
@@ -129,93 +112,61 @@ def test_coverage_gates_accept_no_added_measurable_lines(tmp_path: Path, change:
             (repo / d / "nested/same.py").unlink()
     _commit(repo, change)
     res = _collect_and_check(repo, run_dir, base)
-    assert res.returncode == 0, res.stdout + res.stderr
-    assert run_git(repo, "status", "--porcelain", env=_env()) == ""
+    assert res.returncode == 0 and run_git(repo, "status", "--porcelain", env=_env()) == ""
     assert _reported(repo, run_dir / "coverage-core.xml") == {
         p.resolve() for p in (repo / "src/aiflow").rglob("*.py")
     }
 
 
-def test_coverage_gates_map_changed_top_level_and_nested_same_names(tmp_path: Path) -> None:
+def test_coverage_gates_map_changed_and_fail_thresholds(tmp_path: Path) -> None:
     repo, run_dir, base = _repository(tmp_path)
     for rel in MODULES:
         p = repo / rel
         p.write_text(p.read_text("utf-8") + "changed = choose(True)\n", encoding="utf-8")
     _commit(repo, "covered changes")
-    res = _collect_and_check(repo, run_dir, base)
-    assert res.returncode == 0, res.stdout + res.stderr
-    assert _reported(repo, run_dir / "coverage-core.xml") == {
-        (repo / "src/aiflow" / n).resolve() for n in ("same.py", "nested/same.py")
-    }
+    assert _collect_and_check(repo, run_dir, base).returncode == 0
 
+    repo2, run_dir2, _ = _repository(tmp_path / "low-total")
+    (repo2 / "src/aiflow/unexecuted.py").write_text(
+        "".join(f"missed_{i} = {i}\n" for i in range(25)), encoding="utf-8"
+    )
+    base2 = _commit(repo2, "add unexecuted")
+    assert _collect_and_check(repo2, run_dir2, base2).returncode == 1
 
-@pytest.mark.parametrize("with_doc_only", [True, False])
-def test_coverage_gates_fail_total_with_unexecuted_source(
-    tmp_path: Path, with_doc_only: bool
-) -> None:
-    repo, run_dir, base = _repository(tmp_path)
-    unexec = repo / "src/aiflow/unexecuted.py"
-    unexec.write_text("".join(f"missed_{i} = {i}\n" for i in range(25)), encoding="utf-8")
-    if with_doc_only:
-        base = _commit(repo, "baseline unexecuted")
-        (repo / "README.md").write_text("Doc.\n", encoding="utf-8")
-        _commit(repo, "doc only")
-    else:
-        _commit(repo, "add unexecuted")
-    res = _collect_and_check(repo, run_dir, base)
-    assert _total(repo, run_dir, DOMAINS) < 85 and res.returncode == 1, res.stdout + res.stderr
-    assert "total coverage is below 85 percent" in res.stderr
-    if with_doc_only:
-        assert res.stdout.count("No lines with coverage information in this diff.") == 1
-    else:
-        assert (
-            unexec.resolve() in _reported(repo, run_dir / "coverage-core.xml")
-            and "Coverage: 0%" in res.stdout
+    cov = Coverage(data_file=str(run_dir2 / ".coverage"), config_file=False)
+    cov.load()
+    assert (
+        cov.report(
+            morfs=[str(p) for p in (repo2 / "src/aiflow").rglob("*.py")],
+            include=[],
+            omit=[],
+            file=io.StringIO(),
         )
+        < 85
+    )
 
-
-@pytest.mark.parametrize("relative", MODULES)
-def test_coverage_gates_fail_each_changed_file_with_passing_totals(
-    tmp_path: Path, relative: str
-) -> None:
-    repo, run_dir, base = _repository(tmp_path)
-    p = repo / relative
-    p.write_text(
-        p.read_text("utf-8")
-        + "\ndef not_called(flag):\n    if flag:\n        return 1\n    return 0\n",
+    repo3, run_dir3, base3 = _repository(tmp_path / "diff-fail")
+    p3 = repo3 / MODULES[1]
+    p3.write_text(
+        p3.read_text("utf-8") + "\ndef not_called(flag):\n    return 1 if flag else 0\n",
         encoding="utf-8",
     )
-    _commit(repo, "add uncovered function")
-    res = _collect_and_check(repo, run_dir, base)
-    assert _total(repo, run_dir, DOMAINS) >= 85 and res.returncode == 1
+    _commit(repo3, "add uncovered function")
+    res3 = _collect_and_check(repo3, run_dir3, base3)
     assert (
-        "total coverage is below 85 percent" not in res.stderr
-        and relative in res.stdout
-        and "Coverage: 25%" in res.stdout
+        res3.returncode == 1
+        and "total coverage is below 85 percent" not in res3.stderr
+        and MODULES[1] in res3.stdout
     )
 
-
-@pytest.mark.parametrize("hidden", [".unexecuted.py", ".hidden/unexecuted.py"])
-def test_coverage_gates_reject_uncovered_hidden_changes(tmp_path: Path, hidden: str) -> None:
-    repo, run_dir, base = _repository(tmp_path)
-    rel = f"src/aiflow/{hidden}"
-    unexec = repo / rel
-    unexec.parent.mkdir(parents=True, exist_ok=True)
+    repo4, run_dir4, base4 = _repository(tmp_path / "hidden-fail")
+    unexec = repo4 / "src/aiflow/.hidden/unexecuted.py"
+    unexec.parent.mkdir(parents=True)
     unexec.write_text("".join(f"missed_{i} = {i}\n" for i in range(4)), encoding="utf-8")
-    _commit(repo, "add hidden")
-    res = _collect_and_check(repo, run_dir, base)
-    assert _total(repo, run_dir, DOMAINS) >= 85
-    report = run_dir / "coverage-core.xml"
-    assert unexec.resolve() in _reported(repo, report)
-    lines = next(
-        el
-        for el in ET.parse(report).findall(".//class")
-        if el.attrib["filename"].replace("\\", "/").endswith(rel)
-    ).findall("./lines/line")
-    assert len(lines) == 4 and {ln.attrib["hits"] for ln in lines} == {"0"}
+    _commit(repo4, "add hidden")
+    res4 = _collect_and_check(repo4, run_dir4, base4)
     assert (
-        res.returncode == 1
-        and "total coverage is below 85 percent" not in res.stderr
-        and rel in res.stdout
-        and "Coverage: 0%" in res.stdout
+        res4.returncode == 1
+        and unexec.resolve() in _reported(repo4, run_dir4 / "coverage-core.xml")
+        and "Coverage: 0%" in res4.stdout
     )

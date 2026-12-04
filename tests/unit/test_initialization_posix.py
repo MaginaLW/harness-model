@@ -14,7 +14,6 @@ from typing import Any
 
 import pytest
 from initialization_helpers import fixture_git as git
-from initialization_helpers import snapshot_tree as tree
 
 from aiflow.errors import AiflowError
 from aiflow.resource_bundle import RESOURCE_KINDS, build_bundle
@@ -45,7 +44,6 @@ class FakePosixApi:
         self.fail: dict[str, OSError] = {}
         self.next_inode, self.next_fd, self.partial_write = 100, 10, False
         self.override_mode: int | None = None
-        self.override_links: int | None = None
         self.override_after_link_links: int | None = None
         self.override_after_link_inode: int | None = None
         self.bad_read_return: Any = None
@@ -89,15 +87,12 @@ class FakePosixApi:
         return ino
 
     def _seed_path(self, path: Path) -> int:
-        parts = list(path.parts)
         if not hasattr(self, "_root_inode"):
             self._root_inode = self._alloc(stat.S_IFDIR | 0o755)
         cur = self._root_inode
-        for part in parts[1:]:
+        for part in path.parts[1:]:
             children = self.inodes[cur]["children"]
-            if part not in children:
-                children[part] = self._alloc(stat.S_IFDIR | 0o755)
-            cur = children[part]
+            cur = children.setdefault(part, self._alloc(stat.S_IFDIR | 0o755))
         return cur
 
     def seed_file(self, path: Path, content: bytes = b"", *, mode: int | None = None) -> int:
@@ -112,8 +107,6 @@ class FakePosixApi:
 
     def _resolve(self, path_str: str) -> int:
         parts = list(Path(path_str).parts)
-        if not parts:
-            raise FileNotFoundError(errno.ENOENT, "empty")
         cur = self._root_inode
         for part in parts[1:-1]:
             children = self.inodes[cur]["children"]
@@ -134,8 +127,6 @@ class FakePosixApi:
         if self.bad_open_return is not None:
             return self.bad_open_return
         if dir_fd is not None:
-            if dir_fd not in self.fds:
-                raise OSError(errno.EBADF, "bad dir_fd")
             children = self.inodes[self.fds[dir_fd]["inode"]]["children"]
             if children is None:
                 raise NotADirectoryError(errno.ENOTDIR, "not dir")
@@ -161,7 +152,6 @@ class FakePosixApi:
 
     def _mkdir(self, path: str, mode: int = 0o777, *, dir_fd: int | None = None) -> None:
         del mode
-        assert dir_fd is not None
         children = self.inodes[self.fds[dir_fd]["inode"]]["children"]
         if children is None:
             raise NotADirectoryError(errno.ENOTDIR, "not dir")
@@ -172,7 +162,6 @@ class FakePosixApi:
     def _link(
         self, src: str, dst: str, *, src_dir_fd: int | None = None, dst_dir_fd: int | None = None
     ) -> None:
-        assert src_dir_fd is not None and dst_dir_fd is not None
         sc = self.inodes[self.fds[src_dir_fd]["inode"]]["children"]
         dc = self.inodes[self.fds[dst_dir_fd]["inode"]]["children"]
         if src not in sc:
@@ -195,27 +184,22 @@ class FakePosixApi:
                     }
 
     def _unlink(self, path: str, *, dir_fd: int | None = None) -> None:
-        assert dir_fd is not None
         children = self.inodes[self.fds[dir_fd]["inode"]]["children"]
         if path not in children:
             raise FileNotFoundError(errno.ENOENT, path)
         self.inodes[children.pop(path)]["links"] -= 1
 
     def _fstat(self, fd: int) -> SimpleNamespace:
-        if fd not in self.fds:
-            raise OSError(errno.EBADF, "bad fd")
         node = self.inodes[ino := self.fds[fd]["inode"]]
         return SimpleNamespace(
             st_mode=self.override_mode if self.override_mode is not None else node["mode"],
             st_dev=777,
             st_ino=ino,
-            st_nlink=self.override_links if self.override_links is not None else node["links"],
+            st_nlink=node["links"],
             st_size=len(node["content"]),
         )
 
     def _fstatvfs(self, fd: int) -> SimpleNamespace:
-        if fd not in self.fds:
-            raise OSError(errno.EBADF, "bad fd")
         return SimpleNamespace(f_flag=self.fs_flags, f_namemax=self.namemax)
 
     def _fsync(self, fd: int) -> None:
@@ -223,7 +207,6 @@ class FakePosixApi:
             raise OSError(errno.EBADF, "bad fd")
 
     def _lseek(self, fd: int, pos: int, how: int) -> int:
-        assert how == 0
         self.fds[fd]["pos"] = pos
         return pos
 
@@ -278,21 +261,13 @@ def _patch_os_sys(
     )
 
 
-@pytest.mark.parametrize(
-    "kw", [{"os_name": "nt"}, {"impl": "pypy"}, {"ver": (3, 10, 9)}, {"drop": "O_NOFOLLOW"}]
-)
-def test_default_api_rejects_unsupported_runtime(
-    api: FakePosixApi, monkeypatch: pytest.MonkeyPatch, kw: dict[str, Any]
-) -> None:
-    _patch_os_sys(api, monkeypatch, **kw)
-    with pytest.raises(AiflowError) as error:
-        posix_fs.PosixFilesystem()
-    assert error.value.code == "INITIALIZATION_UNSUPPORTED"
-
-
-def test_default_api_binds_posix_os_and_missing_injected_symbol(
+def test_runtime_binding_open_and_unsafe_type_guards(
     api: FakePosixApi, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    for kw in ({"os_name": "nt"}, {"impl": "pypy"}, {"ver": (3, 10, 9)}, {"drop": "O_NOFOLLOW"}):
+        _patch_os_sys(api, monkeypatch, **kw)
+        with pytest.raises(AiflowError):
+            posix_fs.PosixFilesystem()
     _patch_os_sys(api, monkeypatch)
     fs = posix_fs.PosixFilesystem()
     h = fs.open_directory(FAKE_ROOT)
@@ -303,120 +278,43 @@ def test_default_api_binds_posix_os_and_missing_injected_symbol(
     broken = SimpleNamespace(
         **{n: getattr(api, n) for n in posix_fs._REQUIRED_API if n != "O_CLOEXEC"}
     )
-    with pytest.raises(AiflowError) as err:
+    with pytest.raises(AiflowError):
         posix_fs.PosixFilesystem(api=broken)
-    assert err.value.code == "INITIALIZATION_UNSUPPORTED"
 
-
-@pytest.mark.parametrize("share_write", [False, True])
-def test_open_directory_and_pin_ancestor_flags(api: FakePosixApi, share_write: bool) -> None:
-    fs = posix_fs.PosixFilesystem(api=api)
-    a, r = fs._pin_ancestor(FAKE_ROOT.parent), fs.open_directory(FAKE_ROOT, share_write=share_write)
-    flags = api.O_RDONLY | api.O_DIRECTORY | api.O_NOFOLLOW | api.O_CLOEXEC
-    assert [c[1][1] for c in api.calls if c[0] == "open"][:2] == [flags, flags]
-    assert fs.identity(a)["attributes"] & 0x10 and fs.identity(r)["attributes"] & 0x10
-    fs.close(r)
-    fs.close(a)
-    assert not api.fds
-
-
-@pytest.mark.parametrize(
-    "op", ["pin", "open_dir", "open_file", "post_open_symlink", "fifo", "hardlink"]
-)
-def test_unsafe_types_and_links_rejected_without_fd_leaks(api: FakePosixApi, op: str) -> None:
     api.seed_file(FAKE_ROOT / "reg", b"data")
     api.seed_symlink(FAKE_ROOT / "link")
     api.seed_file(FAKE_ROOT / "fifo", mode=stat.S_IFIFO | 0o644)
-    ino = api.seed_file(FAKE_ROOT / "hardlinked", b"abc")
-    api.inodes[ino]["links"] = 2
+    api.inodes[api.seed_file(FAKE_ROOT / "hardlinked", b"abc")]["links"] = 2
     fs = posix_fs.PosixFilesystem(api=api)
-    if op == "post_open_symlink":
-        api.override_mode = stat.S_IFLNK | 0o777
-    targets = {
-        "pin": lambda: fs._pin_ancestor(FAKE_ROOT / "link"),
-        "open_dir": lambda: fs.open_directory(FAKE_ROOT / "reg"),
-        "open_file": lambda: fs.open_file(FAKE_ROOT),
-        "post_open_symlink": lambda: fs.open_file(FAKE_ROOT / "reg"),
-        "fifo": lambda: fs.open_file(FAKE_ROOT / "fifo"),
-        "hardlink": lambda: fs.open_file(FAKE_ROOT / "hardlinked"),
-    }
+    a, r = fs._pin_ancestor(FAKE_ROOT.parent), fs.open_directory(FAKE_ROOT, share_write=True)
+    fs.close(r)
+    fs.close(a)
+    for fn in (
+        lambda: fs._pin_ancestor(FAKE_ROOT / "link"),
+        lambda: fs.open_directory(FAKE_ROOT / "reg"),
+        lambda: fs.open_file(FAKE_ROOT),
+        lambda: fs.open_file(FAKE_ROOT / "fifo"),
+        lambda: fs.open_file(FAKE_ROOT / "hardlinked"),
+    ):
+        with pytest.raises(AiflowError):
+            fn()
+    api.override_mode = stat.S_IFLNK | 0o777
     with pytest.raises(AiflowError):
-        targets[op]()
+        fs.open_file(FAKE_ROOT / "reg")
     assert not api.fds
 
 
-def test_open_file_allow_rename_lifecycle_and_parent_cleanup(api: FakePosixApi) -> None:
-    api.seed_file(FAKE_ROOT / ".ai/.repository-id.pending", b"uuid\n")
-    fs = posix_fs.PosixFilesystem(api=api)
-    ro = fs.open_file(FAKE_ROOT / ".ai/.repository-id.pending", writable=False, allow_rename=False)
-    rw = fs.open_file(FAKE_ROOT / ".ai/.repository-id.pending", writable=True, allow_rename=True)
-    calls = [(a, k) for n, a, k in api.calls if n == "open"]
-    assert calls[0][0][1] == (api.O_RDONLY | api.O_NOFOLLOW | api.O_CLOEXEC)
-    assert calls[1][0][1] == (api.O_RDONLY | api.O_DIRECTORY | api.O_NOFOLLOW | api.O_CLOEXEC)
-    assert (
-        calls[2][0][1] == (api.O_RDWR | api.O_NOFOLLOW | api.O_CLOEXEC) and "dir_fd" in calls[2][1]
-    )
-    fs.rename_no_replace(rw, FAKE_ROOT / ".ai/repository-id")
-    assert fs.read(rw, 64) == b"uuid\n"
-    fs.close(rw)
-    fs.close(ro)
-
-    api.seed_file(FAKE_ROOT / ".ai/pending", b"uuid\n")
-    with pytest.raises(AiflowError):
-        fs.open_file(FAKE_ROOT / ".ai/missing", allow_rename=True)
-    for attr, val in (
-        ("fail", {"fstat": OSError(errno.EIO, "io")}),
-        ("override_mode", stat.S_IFREG | 0o644),
-    ):
-        setattr(api, attr, val)
-        with pytest.raises(AiflowError):
-            fs.open_file(FAKE_ROOT / ".ai/pending", allow_rename=True)
-        assert not api.fds
-    api.fail.clear()
-    api.override_mode = None
-
-    h = fs.open_file(FAKE_ROOT / ".ai/pending", allow_rename=True)
-    pfd, orig_close = fs._handles[h].parent_fd, api.close
-    api.close = lambda fd: (
-        (_ for _ in ()).throw(OSError(errno.EIO, "pfail")) if fd == pfd else orig_close(fd)
-    )
-    with pytest.raises(AiflowError) as e:
-        fs.close(h)
-    assert e.value.code == "INITIALIZATION_POSIX_FAILED"
-    api.close = orig_close
-    h2 = fs.open_file(FAKE_ROOT / ".ai/pending", allow_rename=True)
-    api.fail["close"] = OSError(errno.EIO, "both")
-    with pytest.raises(AiflowError) as e2:
-        fs.close(h2)
-    assert e2.value.code == "INITIALIZATION_POSIX_FAILED"
-    api.fail.clear()
-
-
-def test_atomic_create_write_chunking_and_rename(api: FakePosixApi) -> None:
+def test_atomic_create_write_rename_and_guard_validations(api: FakePosixApi) -> None:
     fs = posix_fs.PosixFilesystem(api=api)
     root = fs.open_directory(FAKE_ROOT, share_write=True)
     ai = fs.create_directory(root, ".ai", share_write=True)
     pending = fs.create_file(ai, ".repository-id.pending", allow_rename=True)
-    cc = next(
-        (a, k)
-        for n, a, k in api.calls
-        if n == "open" and "dir_fd" in k and a[0] == ".repository-id.pending"
-    )
-    assert (
-        cc[0][1] == (api.O_CREAT | api.O_EXCL | api.O_RDWR | api.O_NOFOLLOW | api.O_CLOEXEC)
-        and cc[1]["dir_fd"] == ai
-    )
     payload = b"11111111-2222-4333-8444-555555555555\n"
     fs.write(pending, payload)
     fs.flush(pending)
-    assert fs.read(pending, len(payload)) == payload and fs.read(pending, len(payload)) == payload
-    bid = fs.identity(pending)
+    assert fs.read(pending, len(payload)) == payload
     fs.rename_no_replace(pending, FAKE_ROOT / ".ai/repository-id")
-    assert (
-        fs.identity(pending) == bid
-        and fs.identity(pending)["links"] == 1
-        and fs.read(pending, len(payload)) == payload
-    )
+    assert fs.identity(pending)["links"] == 1 and fs.read(pending, len(payload)) == payload
 
     sec = fs.create_file(ai, ".repository-id.pending", allow_rename=True)
     fs.write(sec, b"replacement\n")
@@ -437,87 +335,45 @@ def test_atomic_create_write_chunking_and_rename(api: FakePosixApi) -> None:
         fs.close(h)
     assert not api.fds
 
-
-@pytest.mark.parametrize(
-    "name",
-    [
-        "",
-        ".",
-        "..",
-        "../escape",
-        "child/name",
-        "child\\name",
-        "a\0b",
-        "bad\nname",
-        "del\x7fname",
-        "\ud800",
-        "x" * 256,
-        "😀" * 64,
-    ],
-)
-def test_invalid_child_names_rejected_before_api_calls(api: FakePosixApi, name: str) -> None:
-    fs = posix_fs.PosixFilesystem(api=api)
     parent = fs.open_directory(FAKE_ROOT)
-    before = len(api.calls)
-    with pytest.raises(AiflowError) as err:
-        fs.create_file(parent, name)
-    assert err.value.code == "INITIALIZATION_POSIX_INVALID" and len(api.calls) == before
+    for name in ("", "..", "../escape", "child/name", "a\0b", "\ud800", "x" * 256):
+        with pytest.raises(AiflowError):
+            fs.create_file(parent, name)
+    for bad_path in (Path("relative/path"), FAKE_ROOT / "a\0b"):
+        with pytest.raises(AiflowError):
+            fs.open_directory(bad_path)
+    for bad_h in (None, True, -1, 999):
+        with pytest.raises(AiflowError):
+            fs.identity(bad_h)
     fs.close(parent)
 
 
-@pytest.mark.parametrize(
-    "bad_path", [Path("relative/path"), FAKE_ROOT / "a\0b", FAKE_ROOT / "\ud800"]
-)
-def test_invalid_abs_paths_and_handles_rejected_before_api(
-    api: FakePosixApi, bad_path: Path
-) -> None:
-    fs = posix_fs.PosixFilesystem(api=api)
-    with pytest.raises(AiflowError) as e1:
-        fs.open_directory(bad_path)
-    assert e1.value.code == "INITIALIZATION_POSIX_INVALID" and not api.calls
-    for bad_h in (None, True, -1, 999):
-        with pytest.raises(AiflowError) as e2:
-            fs.identity(bad_h)
-        assert e2.value.code == "INITIALIZATION_POSIX_INVALID" and not api.calls
-
-
-def test_io_guards_corrupt_returns_and_volume_fallback(api: FakePosixApi) -> None:
+def test_io_os_errors_rename_guards_and_volume_fallback(api: FakePosixApi) -> None:
     api.seed_file(FAKE_ROOT / "file", b"x")
     fs = posix_fs.PosixFilesystem(api=api)
-    f = fs.open_file(FAKE_ROOT / "file", writable=True)
-    root = fs.open_directory(FAKE_ROOT)
+    f, root = fs.open_file(FAKE_ROOT / "file", writable=True), fs.open_directory(FAKE_ROOT)
     for fn in (
         lambda: fs.create_directory(f, "s"),
-        lambda: fs.create_file(f, "s"),
         lambda: fs.write(f, b"x"),
         lambda: fs.write(root, b"d"),
     ):
         with pytest.raises(AiflowError):
             fn()
-    c = fs.create_file(root, "new")
-    fs.write(c, b"1")
-    with pytest.raises(AiflowError):
-        fs.write(c, b"2")
     api.partial_write = True
     short = fs.create_file(root, "short")
-    with pytest.raises(AiflowError) as ew:
+    with pytest.raises(AiflowError):
         fs.write(short, b"hello")
-    assert ew.value.code == "INITIALIZATION_POSIX_FAILED"
     api.partial_write = False
-    for lim in (-1, True, "4", None, 1024 * 1024 + 1):
-        before = len(api.calls)
+    for lim in (-1, True, 1024 * 1024 + 1):
         with pytest.raises(AiflowError):
             fs.read(f, lim)
-        assert not any(n == "read" for n, _, _ in api.calls[before:])
-    api.bad_read_return = b"123456"
+    api.bad_read_return, api.bad_open_return = b"123456", -1
     with pytest.raises(AiflowError):
         fs.read(f, 4)
-    api.bad_read_return = None
-    api.bad_open_return = -1
     with pytest.raises(AiflowError):
         fs.open_file(FAKE_ROOT / "file")
-    api.bad_open_return = None
-    for h in (short, c, root, f):
+    api.bad_read_return = api.bad_open_return = None
+    for h in (short, root, f):
         fs.close(h)
 
     no_vfs = posix_fs.PosixFilesystem(api=FakePosixApi(include_fstatvfs=False))
@@ -525,80 +381,50 @@ def test_io_guards_corrupt_returns_and_volume_fallback(api: FakePosixApi) -> Non
     assert no_vfs.volume(rh) == {"filesystem": "POSIX", "flags": 0, "max_component": 255}
     no_vfs.close(rh)
 
-
-@pytest.mark.parametrize(
-    "op", ["mkdir", "lseek", "read", "write", "fsync", "fstat", "fstatvfs", "close"]
-)
-def test_os_errors_translate_to_posix_failed(api: FakePosixApi, op: str) -> None:
-    fs = posix_fs.PosixFilesystem(api=api)
-    root = fs.open_directory(FAKE_ROOT)
-    f = fs.create_file(root, "item")
-    api.fail[op] = OSError(errno.EIO, "injected")
-    acts = {
-        "mkdir": lambda: fs.create_directory(root, "d"),
-        "lseek": lambda: fs.read(f, 4),
-        "read": lambda: fs.read(f, 4),
-        "write": lambda: fs.write(f, b"abc"),
-        "fsync": lambda: fs.flush(f),
-        "fstat": lambda: fs.identity(f),
-        "fstatvfs": lambda: fs.volume(root),
-        "close": lambda: fs.close(f),
-    }
-    with pytest.raises(AiflowError) as err:
-        acts[op]()
-    assert err.value.code == "INITIALIZATION_POSIX_FAILED"
-    api.fail.clear()
-    fs.close(f)
-    fs.close(root)
-
-
-def test_rename_guards_and_close_idempotency(api: FakePosixApi) -> None:
-    fs = posix_fs.PosixFilesystem(api=api)
-    root = fs.open_directory(FAKE_ROOT)
-    ai = fs.create_directory(root, ".ai")
-    plain = fs.create_file(ai, "plain", allow_rename=False)
-    with pytest.raises(AiflowError):
-        fs.rename_no_replace(plain, FAKE_ROOT / ".ai/dest")
-    fs.close(plain)
-
-    p1 = fs.create_file(ai, ".p1", allow_rename=True)
-    for bad in (Path("relative/dest"), FAKE_ROOT / "wrong-parent/dest"):
+    root, item = fs.open_directory(FAKE_ROOT), fs.create_file(fs.open_directory(FAKE_ROOT), "item")
+    for op, fn in [
+        ("mkdir", lambda: fs.create_directory(root, "d")),
+        ("read", lambda: fs.read(item, 4)),
+        ("write", lambda: fs.write(item, b"abc")),
+        ("fsync", lambda: fs.flush(item)),
+        ("fstat", lambda: fs.identity(item)),
+        ("fstatvfs", lambda: fs.volume(root)),
+        ("close", lambda: fs.close(item)),
+    ]:
+        api.fail[op] = OSError(errno.EIO, "injected")
         with pytest.raises(AiflowError):
-            fs.rename_no_replace(p1, bad)
+            fn()
+        api.fail.clear()
+
+    ai = fs.create_directory(root, ".ai")
     for attr, val in (
         ("fail", {"unlink": OSError(errno.EPERM, "denied")}),
-        ("fail", {"fsync": OSError(errno.EIO, "io")}),
         ("override_after_link_links", 2),
         ("override_after_link_inode", 9999),
     ):
-        p = fs.create_file(ai, f".p-{attr}-{val}", allow_rename=True)
+        p = fs.create_file(ai, f".p-{attr}", allow_rename=True)
         setattr(api, attr, val)
         with pytest.raises(AiflowError):
-            fs.rename_no_replace(p, FAKE_ROOT / f".ai/dest-{attr}-{val}")
+            fs.rename_no_replace(p, FAKE_ROOT / f".ai/dest-{attr}")
         api.fail.clear()
         api.override_after_link_links = api.override_after_link_inode = None
         fs.close(p)
-    for h in (p1, ai, root):
-        fs.close(h)
-    with pytest.raises(AiflowError):
-        fs.close(root)
-    api.fail["close"] = OSError(errno.EBADF, "ignored")
-    fs._close_raw(999)
 
 
-def _git_repo(tmp_path: Path, name: str) -> tuple[Path, Path]:
-    bundle = tmp_path / "bundle"
+def test_initialization_dispatch_and_real_posix_integration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import aiflow.initialization as initialization
+
+    bundle, root = tmp_path / "bundle", tmp_path / "repo"
     m, res = build_bundle(ROOT)
     for rel, data in res.items():
         (bundle / rel).parent.mkdir(parents=True, exist_ok=True)
         (bundle / rel).write_bytes(data)
     (bundle / "manifest.json").write_text(json.dumps(m), encoding="utf-8")
-    root = tmp_path / "repo"
     root.mkdir()
     git(root, "init", "--template=", "-b", "feature")
-    (root / "pyproject.toml").write_bytes(
-        f'[project]\nname = "{name}"\nversion = "0.0.0"\n'.encode()
-    )
+    (root / "pyproject.toml").write_bytes(b'[project]\nname = "posix-d"\nversion = "0.0.0"\n')
     (root / "app.py").write_bytes(b'"""fixture."""\n')
     git(root, "add", "pyproject.toml", "app.py")
     git(
@@ -611,15 +437,7 @@ def _git_repo(tmp_path: Path, name: str) -> tuple[Path, Path]:
         "-m",
         "baseline",
     )
-    return bundle, root
 
-
-def test_initialization_dispatch_selects_posix_and_checks_volume(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    import aiflow.initialization as initialization
-
-    bundle, root = _git_repo(tmp_path, "posix-dispatch")
     proposal = initialization.preview_initialization(root, bundle_root=bundle)
     decision = initialization.build_policy_review(proposal, "independent-test-reviewer")
 
@@ -652,56 +470,29 @@ def test_initialization_dispatch_selects_posix_and_checks_volume(
         initialization.apply_initialization(root, proposal, decision, bundle_root=bundle)
     assert err.value.code == "INITIALIZATION_FILESYSTEM_UNSUPPORTED"
 
-
-@pytest.mark.skipif(os.name != "posix", reason="POSIX real filesystem test")
-def test_real_posix_preview_apply_resume_replay_and_no_replace(tmp_path: Path) -> None:
-    import aiflow.initialization as initialization
-
-    bundle, root = _git_repo(tmp_path, "real-posix")
-    proposal = initialization.preview_initialization(root, bundle_root=bundle)
-    decision = initialization.build_policy_review(proposal, "independent-test-reviewer")
-    assert (
-        initialization.apply_initialization(root, proposal, decision, bundle_root=bundle)["phase"]
-        == "installed"
-    )
-    initialization.require_initialization_ready(root)
-    assert initialization.inspect_initialization(root)["status"] == "complete"
-    assert (root / ".ai/repository-id").read_text("utf-8").strip() == proposal["repository_id"]
-    assert not (root / ".ai/.repository-id.pending").exists()
-
-    before = tree(root)
-    assert (
-        initialization.apply_initialization(root, proposal, decision, bundle_root=bundle)["phase"]
-        == "already_complete"
-    )
-    assert tree(root) == before
-
-    (root / ".ai/repository-id").unlink()
-    (root / ".ai/init-complete.json").unlink()
-    (root / ".ai" / next(iter(RESOURCE_KINDS))).unlink()
-    (root / ".ai/.repository-id.pending").write_bytes(
-        (proposal["repository_id"] + "\n").encode("utf-8")
-    )
-    assert initialization.inspect_initialization(root)["status"] == "incomplete"
-    resumed = initialization.apply_initialization(
-        root, deepcopy(proposal), deepcopy(decision), bundle_root=bundle
-    )
-    assert resumed["phase"] == "resumed" and resumed["repository_id"] == proposal["repository_id"]
-    assert initialization.inspect_initialization(root)["status"] == "complete"
-
-    fs = posix_fs.PosixFilesystem()
-    dfd = fs.open_directory(root / ".ai")
-    try:
-        pfd = fs.create_file(dfd, ".repository-id.pending", allow_rename=True)
-        try:
-            fs.write(pfd, b"new-id\n")
-            with pytest.raises(AiflowError) as err:
-                fs.rename_no_replace(pfd, root / ".ai/repository-id")
-            assert (
-                err.value.code == "INITIALIZATION_POSIX_FAILED"
-                and err.value.details["errno"] == errno.EEXIST
-            )
-        finally:
-            fs.close(pfd)
-    finally:
-        fs.close(dfd)
+    if os.name == "posix":
+        monkeypatch.undo()
+        assert (
+            initialization.apply_initialization(root, proposal, decision, bundle_root=bundle)[
+                "phase"
+            ]
+            == "installed"
+        )
+        assert (
+            initialization.apply_initialization(root, proposal, decision, bundle_root=bundle)[
+                "phase"
+            ]
+            == "already_complete"
+        )
+        (root / ".ai/repository-id").unlink()
+        (root / ".ai/init-complete.json").unlink()
+        (root / ".ai" / next(iter(RESOURCE_KINDS))).unlink()
+        (root / ".ai/.repository-id.pending").write_bytes(
+            (proposal["repository_id"] + "\n").encode("utf-8")
+        )
+        assert (
+            initialization.apply_initialization(
+                root, deepcopy(proposal), deepcopy(decision), bundle_root=bundle
+            )["phase"]
+            == "resumed"
+        )

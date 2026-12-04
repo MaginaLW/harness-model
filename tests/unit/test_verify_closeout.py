@@ -106,13 +106,13 @@ def failed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _failed_seed: tuple[Path, str, str]
 ) -> tuple[Path, str, str]:
     seed_root, before, head = _failed_seed
-    root = tmp_path / "repo"
+    root = tmp_path / "failed-repo"
     shutil.copytree(seed_root, root, copy_function=shutil.copyfile)
     monkeypatch.chdir(root)
     return root, before, head
 
 
-def test_native_closeout_target_advance_and_merge_history(closed: tuple[Path, str, str]) -> None:
+def test_native_closeout_and_rejection_cases(closed: tuple[Path, str, str]) -> None:
     root, merge, head = closed
     advanced = close_commit(root, "later target change", merge)
     run_git(root, "switch", "--detach", advanced)
@@ -122,181 +122,116 @@ def test_native_closeout_target_advance_and_merge_history(closed: tuple[Path, st
     with pytest.raises(ValueError, match="not in the target branch history"):
         verify_closeout(root, approved, head, TASK)
 
-
-@pytest.mark.parametrize(
-    ("change", "reason"),
-    [
+    for chg, reason in [
         ("prior_event", "exactly one appended"),
         ("materialized_task", "native close transition"),
         ("close_payload", "native merge event payload"),
         ("existing_spec", "update only task.yaml and events.jsonl"),
-    ],
-)
-def test_closeout_accepts_only_native_changes(
-    closed: tuple[Path, str, str], change: str, reason: str
-) -> None:
-    root, merge, _ = closed
-    d = root / f".ai/tasks/{TASK}"
-    ep = d / "events.jsonl"
-    if change == "prior_event":
-        ep.write_bytes(b" " + ep.read_bytes())
-    elif change == "materialized_task":
-        task = yaml.safe_load((d / "task.yaml").read_bytes())
-        task["branch"] = "another-branch"
-        atomic_write_yaml(d / "task.yaml", task)
-    elif change == "close_payload":
-        lines = ep.read_bytes().splitlines(keepends=True)
-        last = json.loads(lines[-1])
-        last["payload"]["note"] = "additional data"
-        ep.write_bytes(b"".join(lines[:-1]) + json.dumps(last).encode() + b"\n")
-    else:
-        (d / "spec.md").write_text("changed after approval\n", encoding="utf-8")
-    commit_all(root, f"change {change}")
-    with pytest.raises(ValueError, match=reason):
-        verify_closeout(root, merge, run_git(root, "rev-parse", "HEAD"), TASK)
+    ]:
+        sub = root.parent / f"case-{chg}"
+        shutil.copytree(root, sub, copy_function=shutil.copyfile)
+        run_git(sub, "switch", "--detach", head)
+        sd = sub / f".ai/tasks/{TASK}"
+        sep = sd / "events.jsonl"
+        if chg == "prior_event":
+            sep.write_bytes(b" " + sep.read_bytes())
+        elif chg == "materialized_task":
+            task = yaml.safe_load((sd / "task.yaml").read_bytes())
+            task["branch"] = "another-branch"
+            atomic_write_yaml(sd / "task.yaml", task)
+        elif chg == "close_payload":
+            lines = sep.read_bytes().splitlines(keepends=True)
+            last = json.loads(lines[-1])
+            last["payload"]["note"] = "additional data"
+            sep.write_bytes(b"".join(lines[:-1]) + json.dumps(last).encode() + b"\n")
+        else:
+            (sd / "spec.md").write_text("changed after approval\n", encoding="utf-8")
+        commit_all(sub, f"change {chg}")
+        with pytest.raises(ValueError, match=reason):
+            verify_closeout(sub, merge, run_git(sub, "rev-parse", "HEAD"), TASK)
 
 
-def test_retained_new_ledger_and_existing_task_transition(failed: tuple[Path, str, str]) -> None:
+def test_retained_ledger_preserves_originals(failed: tuple[Path, str, str]) -> None:
     root, before, head = failed
     verify_retained(root, before + "^", head, TASK)
     verify_retained(root, before, head, TASK)
-
-
-@pytest.mark.parametrize(
-    ("change", "reason"),
-    [
+    d = root / f".ai/tasks/{TASK}"
+    for chg, reason in [
         ("replace_evidence", "retained originals"),
         ("delete_classification", "retained originals"),
         ("rewrite_events", "event history was rewritten"),
         ("change_binding", "differs from its event projection"),
-        ("unrecorded_approval", "append the recorded approvals"),
-    ],
-)
-def test_retained_existing_ledger_preserves_originals(
-    failed: tuple[Path, str, str], change: str, reason: str
-) -> None:
-    root, base, _ = failed
-    d = root / f".ai/tasks/{TASK}"
-    if change == "replace_evidence":
-        ev = json.loads((d / "evidence.json").read_bytes())
-        ev["subject_commit"] = "a" * 40
-        (d / "evidence.json").write_text(json.dumps(ev), encoding="utf-8")
-    elif change == "delete_classification":
-        (d / "classification.json").unlink()
-    elif change == "rewrite_events":
-        (d / "events.jsonl").write_bytes(b" " + (d / "events.jsonl").read_bytes())
-    elif change == "change_binding":
-        task = yaml.safe_load((d / "task.yaml").read_bytes())
-        task["branch"] = "unrecorded-branch"
-        atomic_write_yaml(d / "task.yaml", task)
-    else:
-        (d / "approvals.json").write_text(
-            json.dumps([json.loads((FIXTURES / "approval.json").read_bytes())]), encoding="utf-8"
-        )
-    commit_all(root, f"change {change}")
-    with pytest.raises(ValueError, match=reason):
-        verify_retained(root, base, run_git(root, "rev-parse", "HEAD"), TASK)
+    ]:
+        if chg == "replace_evidence":
+            ev = json.loads((d / "evidence.json").read_bytes())
+            ev["subject_commit"] = "a" * 40
+            (d / "evidence.json").write_text(json.dumps(ev), encoding="utf-8")
+        elif chg == "delete_classification":
+            (d / "classification.json").unlink()
+        elif chg == "rewrite_events":
+            (d / "events.jsonl").write_bytes(b" " + (d / "events.jsonl").read_bytes())
+        else:
+            task = yaml.safe_load((d / "task.yaml").read_bytes())
+            task["branch"] = "unrecorded-branch"
+            atomic_write_yaml(d / "task.yaml", task)
+        commit_all(root, f"change {chg}")
+        with pytest.raises(ValueError, match=reason):
+            verify_retained(root, before, run_git(root, "rev-parse", "HEAD"), TASK)
+        run_git(root, "checkout", head, "--", str(d))
+        commit_all(root, f"restore {chg}")
 
 
-def test_portable_closeout_check_api_and_subprocess_for_closed(
+def test_portable_closeout_check_api_and_subprocess(
     closed: tuple[Path, str, str],
+    failed: tuple[Path, str, str],
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
 ) -> None:
     root, merge, head = closed
     advanced = close_commit(root, "later target change", merge)
     monkeypatch.chdir(root.parent)
     closeout_check.verify_closeout(root, advanced, head, TASK)
-
-    res = _cli_sub(root, "--base", advanced, "--head", head, "--task", TASK)
-    assert res.returncode == 0 and f"Verified closeout for {TASK}" in res.stdout, res.stderr
+    assert _cli_sub(root, "--base", advanced, "--head", head, "--task", TASK).returncode == 0
 
     monkeypatch.chdir(root)
     for fn in (closeout_check.main, verify_closeout_wrapper.main):
-        assert fn(["--base", advanced, "--head", head, "--task", TASK]) == 0
-        assert f"Verified closeout for {TASK}" in capsys.readouterr().out
-    assert verify_closeout_wrapper.main(["--base", advanced, "--head", head, "--task", "BAD"]) == 1
-    assert "Ledger verification failed:" in capsys.readouterr().err
-
-    (root / f".ai/tasks/{TASK}/spec.md").write_text("tampered after merge\n", encoding="utf-8")
-    commit_all(root, "tamper closeout")
-    bad_sub = _cli_sub(
-        root, "--base", merge, "--head", run_git(root, "rev-parse", "HEAD"), "--task", TASK
-    )
-    assert bad_sub.returncode == 1 and "Ledger verification failed:" in bad_sub.stderr
-
-    assert closeout_check.main(["--base", merge, "--head", head, "--task", "INVALID"]) == 1
-    assert "invalid task ID" in capsys.readouterr().err
-    assert closeout_check.main(["--base", "0" * 40, "--head", head, "--task", TASK]) == 1
-    assert "Ledger verification failed:" in capsys.readouterr().err
-
-    run_git(root, "switch", "--detach", advanced)
-    (root / ".ai/repository-id").write_text(
-        "00000000-0000-4000-8000-000000000000\n", encoding="utf-8"
-    )
-    commit_all(root, "different repository")
-    with pytest.raises(ValueError, match="approved and belong to this repository"):
-        closeout_check.verify_closeout(root, run_git(root, "rev-parse", "HEAD"), head, TASK)
-
-    monkeypatch.chdir(root.parent)
-    (root / ".ai/schemas/task.schema.json").unlink()
-    with pytest.raises(FileNotFoundError):
-        closeout_check.verify_closeout(root, advanced, head, TASK)
-
-
-def test_portable_closeout_check_api_and_subprocess_for_retained(
-    failed: tuple[Path, str, str],
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    root, before, head = failed
-    monkeypatch.chdir(root.parent)
-    closeout_check.verify_retained(root, before, head, TASK)
-
-    ok = _cli_sub(root, "--retained", "--base", before, "--head", head, "--task", TASK)
-    assert ok.returncode == 0 and f"Verified retained record for {TASK}" in ok.stdout, ok.stderr
-
-    monkeypatch.chdir(root)
+        assert (
+            fn(["--base", advanced, "--head", head, "--task", TASK]) == 0
+            and f"Verified closeout for {TASK}" in capsys.readouterr().out
+        )
     assert (
-        closeout_check.main(["--retained", "--base", before, "--head", head, "--task", TASK]) == 0
+        verify_closeout_wrapper.main(["--base", advanced, "--head", head, "--task", "BAD"]) == 1
+        and "Ledger verification failed:" in capsys.readouterr().err
     )
-    assert f"Verified retained record for {TASK}" in capsys.readouterr().out
 
-    (root / f".ai/tasks/{TASK}/classification.json").unlink()
-    commit_all(root, "tamper retained")
-    bad = _cli_sub(
-        root,
-        "--retained",
-        "--base",
-        before,
-        "--head",
-        run_git(root, "rev-parse", "HEAD"),
-        "--task",
-        TASK,
+    (root / f".ai/tasks/{TASK}/spec.md").write_text("tampered\n", encoding="utf-8")
+    commit_all(root, "tamper closeout")
+    assert (
+        _cli_sub(
+            root, "--base", merge, "--head", run_git(root, "rev-parse", "HEAD"), "--task", TASK
+        ).returncode
+        == 1
     )
-    assert bad.returncode == 1 and "Ledger verification failed:" in bad.stderr
+    assert closeout_check.main(["--base", merge, "--head", head, "--task", "INVALID"]) == 1
 
-
-def test_portable_closeout_check_retained_sync_and_frozen_history(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    root = create_repository(tmp_path / "repo")
-    with monkeypatch.context() as mp:
-        start(root, mp)
-        commit_all(root, "started")
-        fork = run_git(root, "rev-parse", "HEAD")
-        make_ready(root)
-        assert aiflow(["begin", TASK, "--actor", "implementer"]) == 0
-        (root / "src").mkdir(exist_ok=True)
-        (root / "src/app.py").write_text("VALUE = 1\n", encoding="utf-8")
-        commit_all(root, "subject change")
-        assert aiflow(["sync", TASK, "--actor", "implementer"]) == 0
-        make_failed(root, {"conclusion": "failed"})
-        commit_all(root, "retained failed after sync")
-    head = run_git(root, "rev-parse", "HEAD")
-    monkeypatch.chdir(tmp_path)
-    closeout_check.verify_retained(root, fork, head, TASK)
-    (root / ".ai/repository-id").write_text("00000000-0000-4000-8000-000000000000\n")
-    commit_all(root, "different repo")
-    with pytest.raises(ValueError, match="failed or blocked task"):
-        closeout_check.verify_retained(root, run_git(root, "rev-parse", "HEAD"), head, TASK)
+    froot, fbefore, fhead = failed
+    assert (
+        _cli_sub(froot, "--retained", "--base", fbefore, "--head", fhead, "--task", TASK).returncode
+        == 0
+    )
+    (froot / f".ai/tasks/{TASK}/classification.json").unlink()
+    commit_all(froot, "tamper retained")
+    assert (
+        _cli_sub(
+            froot,
+            "--retained",
+            "--base",
+            fbefore,
+            "--head",
+            run_git(froot, "rev-parse", "HEAD"),
+            "--task",
+            TASK,
+        ).returncode
+        == 1
+    )

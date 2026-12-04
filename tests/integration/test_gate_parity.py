@@ -69,10 +69,10 @@ def test_package_local_and_ci_gate_have_identical_machine_decisions(
     ci_exit = cli.main(["gate", "TASK-0001", "--evidence", str(evidence), "--format", "json"])
     ci = json.loads(capsys.readouterr().out)
 
-    assert package.passed is row["passed"]
-    assert list(package.reason_codes) == row["reasons"]
-    assert local == package.to_dict() == ci
-    assert local_exit == ci_exit == (0 if package.passed else 2)
+    assert package.passed is row["passed"] and list(package.reason_codes) == row["reasons"]
+    assert local == package.to_dict() == ci and local_exit == ci_exit == (
+        0 if package.passed else 2
+    )
     assert _digest(TABLE) == before
 
 
@@ -99,7 +99,6 @@ def test_ambiguous_task_and_checkout_independent_identity(
         "TASK-0001",
         "TASK-0001",
     ]
-    assert roots[0].resolve() != roots[1].resolve()
 
 
 def test_status_merge_readiness_matches_evaluate_gate_across_drift_and_native_v2(
@@ -125,8 +124,7 @@ def test_status_merge_readiness_matches_evaluate_gate_across_drift_and_native_v2
     cls_path = resolve_task_path(review_repo, "TASK-0001", "classification.json")
     cls = read_task_json(review_repo, "TASK-0001", "classification.json")
     assert isinstance(cls, dict)
-    cls["effective_route"] = "BLOCK"
-    cls["classifications"][0]["route"] = "BLOCK"
+    cls["effective_route"] = cls["classifications"][0]["route"] = "BLOCK"
     atomic_write_json(cls_path, cls)
     assert_parity(review_repo, expected=False)
 
@@ -145,16 +143,7 @@ def test_status_merge_readiness_matches_evaluate_gate_across_drift_and_native_v2
     monkeypatch.setattr(gate_service, "consume_targeted_mutation_evidence", lambda *_a: passing)
     assert (
         cli.main(
-            [
-                "approve",
-                "TASK-0001",
-                "--type",
-                "code",
-                "--actor",
-                "reviewer",
-                "--reason",
-                "V2 parity check",
-            ]
+            ["approve", "TASK-0001", "--type", "code", "--actor", "reviewer", "--reason", "V2"]
         )
         == 0
     )

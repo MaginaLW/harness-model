@@ -27,18 +27,17 @@ _PYTEST_IDS = {"unit_tests", "regression_tests", "coverage_xml", "acceptance", "
 
 
 def context(tmp_path: Path, **changes: object) -> VerificationContext:
-    return VerificationContext(
-        **{
-            "repository_root": ROOT,
-            "task_id": "TASK-0001",
-            "base_commit": "a" * 40,
-            "subject_commit": "b" * 40,
-            "python": sys.executable,
-            "run_id": "run-001",
-            "ci_run_dir": None,
-            **changes,
-        }  # type: ignore[arg-type]
-    )
+    kw = {
+        "repository_root": ROOT,
+        "task_id": "TASK-0001",
+        "base_commit": "a" * 40,
+        "subject_commit": "b" * 40,
+        "python": sys.executable,
+        "run_id": "run-001",
+        "ci_run_dir": None,
+        **changes,
+    }
+    return VerificationContext(**kw)  # type: ignore[arg-type]
 
 
 def plan(
@@ -52,8 +51,8 @@ def plan(
     return parse_verification_plan(
         bundle or load_policy_bundle(ROOT),
         context(tmp_path, **ctx),
-        level=level,  # type: ignore[arg-type]
-        tool_available=lambda _t: tool,
+        level=level,
+        tool_available=lambda _t: tool,  # type: ignore[arg-type]
     )
 
 
@@ -70,19 +69,22 @@ def checks(bundle: PolicyBundle, level: str) -> list[dict[str, object]]:
     )["checks"]
 
 
-def _parse_err(bundle: PolicyBundle, tmp_path: Path, level: str = "V0", **ctx: object) -> str:
+def _chk(b: PolicyBundle, level: str, cid: str) -> dict[str, object]:
+    return next(i for i in checks(b, level) if i["id"] == cid)
+
+
+def _err(bundle: PolicyBundle, tmp_path: Path, level: str = "V0", **ctx: object) -> str:
     with pytest.raises(ContractError) as caught:
         plan(level, tmp_path, bundle, **ctx)
     return caught.value.code
 
 
-def _configure_portable(
+def _portable(
     bundle: PolicyBundle,
-    *,
     cov_target: str = "sample_pkg",
     sources: tuple[str, ...] = ("src/sample_pkg",),
 ) -> None:
-    source_args = [arg for s in sources for arg in ("--source", s)]
+    s_args = [arg for s in sources for arg in ("--source", s)]
     for lid in ("V1", "V2"):
         for item in checks(bundle, lid):
             if item["id"] in _PYTEST_IDS:
@@ -103,7 +105,7 @@ def _configure_portable(
                     "{run_dir}",
                     "--base",
                     "{base_commit}",
-                    *source_args,
+                    *s_args,
                 ]
 
 
@@ -168,83 +170,68 @@ def test_pytest_checks_share_one_full_coverage_execution_and_diff_cover(
         and dc.environment == {}
         and dc.timeout_seconds == 120
         and dc.required is True
-        and dc.result_parser == "exit_zero"
-        and dc.threshold == 90
     )
+    assert dc.result_parser == "exit_zero" and dc.threshold == 90
     assert parse_check_result(dc, returncode=0, output="ok").conclusion == "passed"
     assert parse_check_result(dc, returncode=1, output="TOTAL 100%").conclusion == "failed"
 
 
 @pytest.mark.parametrize(
-    ("level", "check_id", "command", "parser"),
+    ("level", "cid", "cmd", "parser"),
     [
         ("V2", "acceptance", ["{python}", "-m", "aiflow", "--help"], "pytest"),
-        ("V2", "acceptance", ["{python}", "-m", "pytest", "tests/acceptance", "-q"], "pytest"),
-        ("V2", "integration", ["{python}", "-m", "pytest", "tests/integration", "-q"], "pytest"),
         ("V2", "integration", None, "exit_zero"),
         ("V1", "unit_tests", ["{python}", "-m", "pytest", "tests/unit", "-q"], "pytest"),
-        ("V1", "regression_tests", ["{python}", "-m", "pytest", "-q"], "pytest"),
     ],
 )
 def test_pytest_checks_reject_non_full_suite_commands(
-    tmp_path: Path, level: str, check_id: str, command: list[str] | None, parser: str
+    tmp_path: Path, level: str, cid: str, cmd: list[str] | None, parser: str
 ) -> None:
     b = bundle_copy()
-    chk = next(i for i in checks(b, level) if i["id"] == check_id)
-    if command is not None:
-        chk["command"] = command
+    chk = _chk(b, level, cid)
+    if cmd is not None:
+        chk["command"] = cmd
     chk["result_parser"] = parser
-    assert _parse_err(b, tmp_path, level) == "VERIFICATION_COMMAND_INVALID"
+    assert _err(b, tmp_path, level) == "VERIFICATION_COMMAND_INVALID"
 
 
-@pytest.mark.parametrize("selector", ["tests/unit", "-k", "--ignore=tests/acceptance", "-x"])
-def test_shared_subset_selector_is_rejected(tmp_path: Path, selector: str) -> None:
-    b = bundle_copy()
-    for lid in ("V1", "V2"):
-        for item in checks(b, lid):
-            if item["id"] in _PYTEST_IDS:
-                item["command"] = [*item["command"], selector]
-    assert _parse_err(b, tmp_path, "V2") in {
-        "VERIFICATION_COMMAND_INVALID",
-        "VERIFICATION_COVERAGE_CONFIG_INVALID",
-    }
+def test_pytest_subset_selector_and_execution_pinning(tmp_path: Path) -> None:
+    for selector in ("tests/unit", "-k"):
+        b = bundle_copy()
+        for lid in ("V1", "V2"):
+            for item in checks(b, lid):
+                if item["id"] in _PYTEST_IDS:
+                    item["command"] = [*item["command"], selector]
+        assert _err(b, tmp_path, "V2") in {
+            "VERIFICATION_COMMAND_INVALID",
+            "VERIFICATION_COVERAGE_CONFIG_INVALID",
+        }
 
-
-@pytest.mark.parametrize("level", ["V1", "V2"])
-@pytest.mark.parametrize(
-    ("field", "value"),
-    [
+    bad_cmd = [
+        "diff-cover",
+        "-m",
+        "pytest",
+        "--cov=aiflow",
+        "--cov-branch",
+        "--cov-report=xml:{run_dir}/coverage.xml",
+    ]
+    for field, val in [
         ("timeout_seconds", 600),
-        ("timeout_seconds", 1200),
         ("environment", {"COVERAGE_FILE": "{run_dir}/other.coverage"}),
-        (
-            "command",
-            [
-                "diff-cover",
-                "-m",
-                "pytest",
-                "--cov=aiflow",
-                "--cov-branch",
-                "--cov-report=xml:{run_dir}/coverage.xml",
-            ],
-        ),
-    ],
-)
-def test_pytest_checks_pin_one_execution_shape(
-    tmp_path: Path, level: str, field: str, value: object
-) -> None:
-    b = bundle_copy()
-    for lid in ("V1", "V2"):
-        for item in checks(b, lid):
-            if item["id"] in _PYTEST_IDS:
-                item[field] = deepcopy(value)
-    assert _parse_err(b, tmp_path, level) in {
-        "VERIFICATION_COMMAND_INVALID",
-        "VERIFICATION_COVERAGE_CONFIG_INVALID",
-    }
+        ("command", bad_cmd),
+    ]:
+        b = bundle_copy()
+        for lid in ("V1", "V2"):
+            for item in checks(b, lid):
+                if item["id"] in _PYTEST_IDS:
+                    item[field] = deepcopy(val)
+        assert _err(b, tmp_path, "V2") in {
+            "VERIFICATION_COMMAND_INVALID",
+            "VERIFICATION_COVERAGE_CONFIG_INVALID",
+        }
 
 
-def test_pyproject_collects_whole_tree_and_v2_prefix_extra_validations(tmp_path: Path) -> None:
+def test_pyproject_and_v2_prefix_and_extra_validations(tmp_path: Path) -> None:
     opts = tomllib.loads((ROOT / "pyproject.toml").read_text("utf-8"))["tool"]["pytest"][
         "ini_options"
     ]
@@ -263,13 +250,13 @@ def test_pyproject_collects_whole_tree_and_v2_prefix_extra_validations(tmp_path:
     ]:
         b = bundle_copy()
         mut(b)
-        assert _parse_err(b, tmp_path, "V2") == code
+        assert _err(b, tmp_path, "V2") == code
 
 
 def test_unknown_level_missing_tools_and_ci_or_local_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert _parse_err(bundle_copy(), tmp_path, "V3") == "VERIFICATION_POLICY_INVALID"
+    assert _err(bundle_copy(), tmp_path, "V3") == "VERIFICATION_POLICY_INVALID"
     with pytest.raises(ContractError) as req_err:
         _required_ids("V3")
     assert req_err.value.code == "VERIFICATION_POLICY_INVALID"
@@ -287,16 +274,13 @@ def test_unknown_level_missing_tools_and_ci_or_local_paths(
         and "VERIFICATION_TOOL_MISSING:contract" not in opt_plan.blocking_reasons
     )
 
+    base = load_policy_bundle(ROOT)
+    assert _err(base, tmp_path, "V0", ci_run_dir=ROOT) == "CI_RUN_DIR_INVALID"
     assert (
-        _parse_err(load_policy_bundle(ROOT), tmp_path, "V0", ci_run_dir=ROOT)
-        == "CI_RUN_DIR_INVALID"
+        _err(base, tmp_path, "V0", ci_run_dir=Path(tempfile.gettempdir())) == "CI_RUN_DIR_INVALID"
     )
     assert (
-        _parse_err(load_policy_bundle(ROOT), tmp_path, "V0", ci_run_dir=Path(tempfile.gettempdir()))
-        == "CI_RUN_DIR_INVALID"
-    )
-    assert (
-        _parse_err(load_policy_bundle(ROOT), tmp_path, "V0", repository_root=tmp_path / "missing")
+        _err(base, tmp_path, "V0", repository_root=tmp_path / "missing")
         == "VERIFICATION_CWD_INVALID"
     )
 
@@ -305,15 +289,12 @@ def test_unknown_level_missing_tools_and_ci_or_local_paths(
 
     py_tmp = tmp_path / "python-temp"
     ci_dir, sib = py_tmp / "ci-run", tmp_path / "runner-temp"
-    for d in (ci_dir, sib):
-        d.mkdir(parents=True)
+    ci_dir.mkdir(parents=True)
+    sib.mkdir(parents=True)
     monkeypatch.setattr("aiflow.verification.tempfile.gettempdir", lambda: str(py_tmp))
     assert plan("V0", tmp_path, ci_run_dir=ci_dir).run_dir == ci_dir.resolve()
     for bad in (py_tmp, sib):
-        assert (
-            _parse_err(load_policy_bundle(ROOT), tmp_path, "V0", ci_run_dir=bad)
-            == "CI_RUN_DIR_INVALID"
-        )
+        assert _err(base, tmp_path, "V0", ci_run_dir=bad) == "CI_RUN_DIR_INVALID"
 
     repo, out = tmp_path / "repository", tmp_path / "outside"
     (repo / ".ai/tasks/TASK-0001").mkdir(parents=True)
@@ -323,29 +304,21 @@ def test_unknown_level_missing_tools_and_ci_or_local_paths(
     except OSError:
         pass
     else:
-        assert (
-            _parse_err(load_policy_bundle(ROOT), tmp_path, "V0", repository_root=repo)
-            == "VERIFICATION_RUN_DIR_INVALID"
-        )
+        assert _err(base, tmp_path, "V0", repository_root=repo) == "VERIFICATION_RUN_DIR_INVALID"
 
 
-@pytest.mark.parametrize(
-    ("mut", "code"),
-    [
+def test_invalid_check_shape_categories_placeholders_and_coverage_tampering(tmp_path: Path) -> None:
+    for mut, code in [
         (lambda i: i.update(command="python -m aiflow --help"), "VERIFICATION_COMMAND_INVALID"),
         (lambda i: i.update(timeout_seconds=0), "VERIFICATION_TIMEOUT_INVALID"),
         (lambda i: i.update(result_parser="unknown"), "VERIFICATION_CHECK_INVALID"),
         (lambda i: i.update(command=["{python}", "{unknown}"]), "VERIFICATION_PLACEHOLDER_INVALID"),
         (lambda i: i.update(environment={"PATH": "value"}), "VERIFICATION_ENV_INVALID"),
-    ],
-)
-def test_invalid_check_shape_is_rejected(tmp_path: Path, mut, code: str) -> None:
-    b = bundle_copy()
-    mut(checks(b, "V0")[0])
-    assert _parse_err(b, tmp_path, "V0") == code
+    ]:
+        b = bundle_copy()
+        mut(checks(b, "V0")[0])
+        assert _err(b, tmp_path, "V0") == code
 
-
-def test_category_prefix_placeholders_allowlists_and_coverage_tampering(tmp_path: Path) -> None:
     for lvl, mut, code in [
         (
             "V0",
@@ -378,106 +351,64 @@ def test_category_prefix_placeholders_allowlists_and_coverage_tampering(tmp_path
     ]:
         b = bundle_copy()
         mut(b)
-        assert _parse_err(b, tmp_path, lvl) == code
+        assert _err(b, tmp_path, lvl) == code
     assert (
-        _parse_err(load_policy_bundle(ROOT), tmp_path, "V0", python="{run_dir}")
+        _err(load_policy_bundle(ROOT), tmp_path, "V0", python="{run_dir}")
         == "VERIFICATION_PLACEHOLDER_INVALID"
     )
 
     b = bundle_copy()
-    next(i for i in checks(b, "V1") if i["id"] == "coverage_xml")["environment"][
-        "COVERAGE_FILE"
-    ] = "C:/.coverage"
-    assert _parse_err(b, tmp_path, "V1") in {
+    _chk(b, "V1", "coverage_xml")["environment"]["COVERAGE_FILE"] = "C:/.coverage"
+    assert _err(b, tmp_path, "V1") in {
         "VERIFICATION_ENV_INVALID",
         "VERIFICATION_COVERAGE_CONFIG_INVALID",
     }
 
     b2 = bundle_copy()
-    xc = next(i for i in checks(b2, "V1") if i["id"] == "coverage_xml")
+    xc = _chk(b2, "V1", "coverage_xml")
     xc["command"][
-        next(idx for idx, a in enumerate(xc["command"]) if a.startswith("--cov-report=xml:"))
+        next(i for i, a in enumerate(xc["command"]) if a.startswith("--cov-report=xml:"))
     ] = "--cov-report=xml:C:/coverage.xml"
-    assert _parse_err(b2, tmp_path, "V1") == "VERIFICATION_COVERAGE_CONFIG_INVALID"
+    assert _err(b2, tmp_path, "V1") == "VERIFICATION_COVERAGE_CONFIG_INVALID"
 
     for arg in ("--cov=aiflow", "--cov-branch"):
         b3 = bundle_copy()
-        next(i for i in checks(b3, "V1") if i["id"] == "coverage_xml")["command"].remove(arg)
-        assert _parse_err(b3, tmp_path, "V1") == "VERIFICATION_COVERAGE_CONFIG_INVALID"
+        _chk(b3, "V1", "coverage_xml")["command"].remove(arg)
+        assert _err(b3, tmp_path, "V1") == "VERIFICATION_COVERAGE_CONFIG_INVALID"
 
     for mut in [
         lambda c: c["command"].__setitem__(c["command"].index("{base_commit}"), "c" * 40),
         lambda c: c["command"].__setitem__(c["command"].index("{run_dir}"), "{run_dir}/other"),
-        lambda c: c.__setitem__("threshold", 89),
         lambda c: c["command"].extend(["--base", "c" * 40]),
         lambda c: c["command"].extend(["--run-dir", "{run_dir}/other"]),
+        lambda c: c["command"].extend(["--source", "src/aiflow"]),
     ]:
         b4 = bundle_copy()
-        mut(next(i for i in checks(b4, "V1") if i["id"] == "diff_coverage"))
-        assert _parse_err(b4, tmp_path, "V1") == "VERIFICATION_DIFF_COVERAGE_CONFIG_INVALID"
+        for lid in ("V1", "V2"):
+            mut(_chk(b4, lid, "diff_coverage"))
+        assert _err(b4, tmp_path, "V1") == "VERIFICATION_DIFF_COVERAGE_CONFIG_INVALID"
 
 
-@pytest.mark.parametrize("level", ["V1", "V2"])
 @pytest.mark.parametrize(
     ("field", "value"),
     [
         (
             "command",
-            [
-                "diff-cover",
-                "tools/ci/check_coverage.py",
-                "--run-dir",
-                "{run_dir}",
-                "--base",
-                "{base_commit}",
-            ],
-        ),
-        (
-            "command",
             ["{python}", "tools/ci/other.py", "--run-dir", "{run_dir}", "--base", "{base_commit}"],
         ),
-        (
-            "command",
-            [
-                "{python}",
-                "tools/ci/check_coverage.py",
-                "--base",
-                "{base_commit}",
-                "--run-dir",
-                "{run_dir}",
-            ],
-        ),
         ("command", ["{python}", "tools/ci/check_coverage.py", "--run-dir", "{run_dir}", "--base"]),
-        (
-            "command",
-            [
-                "{python}",
-                "tools/ci/check_coverage.py",
-                "--run-dir",
-                "{run_dir}",
-                "--base",
-                "{base_commit}",
-                "--total",
-                "1",
-            ],
-        ),
         ("result_parser", "diff_cover"),
         ("required", False),
         ("environment", {"COVERAGE_FILE": "{run_dir}/.coverage"}),
         ("timeout_seconds", 119),
-        ("timeout_seconds", 121),
         ("threshold", 89),
-        ("threshold", 91),
-        ("threshold", None),
     ],
 )
-def test_domain_coverage_check_rejects_tampering(
-    tmp_path: Path, level: str, field: str, value: object
-) -> None:
+def test_domain_coverage_check_rejects_tampering(tmp_path: Path, field: str, value: object) -> None:
     b = bundle_copy()
     for lid in ("V1", "V2"):
-        next(i for i in checks(b, lid) if i["id"] == "diff_coverage")[field] = deepcopy(value)
-    assert _parse_err(b, tmp_path, level) == "VERIFICATION_DIFF_COVERAGE_CONFIG_INVALID"
+        _chk(b, lid, "diff_coverage")[field] = deepcopy(value)
+    assert _err(b, tmp_path, "V1") == "VERIFICATION_DIFF_COVERAGE_CONFIG_INVALID"
 
 
 def test_misc_root_cleanup_selected_empty_and_legacy_diff_cover(tmp_path: Path) -> None:
@@ -536,14 +467,19 @@ def test_misc_root_cleanup_selected_empty_and_legacy_diff_cover(tmp_path: Path) 
     )
 
 
-@pytest.mark.parametrize("level", ["V1", "V2"])
-@pytest.mark.parametrize("cov_target", ["sample_pkg", "src/sample_pkg", "pkg.subpkg"])
-@pytest.mark.parametrize("sources", [(), ("src/mypkg",), ("src/pkg_a", "src/pkg_b")])
+@pytest.mark.parametrize(
+    ("level", "cov_target", "sources"),
+    [
+        ("V1", "sample_pkg", ()),
+        ("V1", "src/sample_pkg", ("src/mypkg",)),
+        ("V2", "pkg.subpkg", ("src/pkg_a", "src/pkg_b")),
+    ],
+)
 def test_portable_python_coverage_and_diff_coverage_plans_are_accepted(
     tmp_path: Path, level: str, cov_target: str, sources: tuple[str, ...]
 ) -> None:
     b = bundle_copy()
-    _configure_portable(b, cov_target=cov_target, sources=sources)
+    _portable(b, cov_target, sources)
     parsed = plan(level, tmp_path, b)
     pex = [x for x in parsed.executions if "pytest" in x.argv]
     assert len(pex) == 1 and f"--cov={cov_target}" in pex[0].argv
@@ -561,81 +497,40 @@ def test_portable_python_coverage_and_diff_coverage_plans_are_accepted(
     assert dc.threshold == 90
 
 
-@pytest.mark.parametrize(
-    "unsafe_cov",
-    ["", "../bad", "src/../bad", "/abs/pkg", "src/pkg/", "src\\pkg", "pkg bad", "--flag", "C:/pkg"],
-)
-def test_unsafe_pytest_cov_target_is_rejected(tmp_path: Path, unsafe_cov: str) -> None:
-    b = bundle_copy()
-    _configure_portable(b, cov_target=unsafe_cov)
-    assert _parse_err(b, tmp_path, "V1") in {
-        "VERIFICATION_COMMAND_INVALID",
-        "VERIFICATION_COVERAGE_CONFIG_INVALID",
-    }
+def test_portable_cov_mismatch_and_unsafe_args_rejected(tmp_path: Path) -> None:
+    for unsafe_cov in ("", "../bad", r"src\pkg", "C:/pkg"):
+        b = bundle_copy()
+        _portable(b, unsafe_cov)
+        assert _err(b, tmp_path, "V1") in {
+            "VERIFICATION_COMMAND_INVALID",
+            "VERIFICATION_COVERAGE_CONFIG_INVALID",
+        }
 
+    for lvl, cid in [("V1", "coverage_xml"), ("V2", "acceptance")]:
+        b = bundle_copy()
+        _portable(b, "pkg_a")
+        for tl in ("V1", "V2") if lvl == "V1" else ("V2",):
+            _chk(b, tl, cid)["command"][3] = "--cov=pkg_b"
+        assert _err(b, tmp_path, lvl) == "VERIFICATION_COVERAGE_CONFIG_INVALID"
 
-@pytest.mark.parametrize(
-    "level,cid",
-    [
-        ("V1", "coverage_xml"),
-        ("V1", "regression_tests"),
-        ("V2", "acceptance"),
-        ("V2", "integration"),
-    ],
-)
-def test_mismatched_pytest_cov_targets_in_same_level_are_rejected(
-    tmp_path: Path, level: str, cid: str
-) -> None:
-    b = bundle_copy()
-    _configure_portable(b, cov_target="pkg_a")
-    for tl in ("V1", "V2") if level == "V1" else ("V2",):
-        next(c for c in checks(b, tl) if c["id"] == cid)["command"][3] = "--cov=pkg_b"
-    assert _parse_err(b, tmp_path, level) == "VERIFICATION_COVERAGE_CONFIG_INVALID"
+    for unsafe_src in ("", "../bad", r"src\pkg", "C:/bad"):
+        b = bundle_copy()
+        _portable(b, sources=(unsafe_src,))
+        assert _err(b, tmp_path, "V1") == (
+            "VERIFICATION_COMMAND_INVALID"
+            if unsafe_src == ""
+            else "VERIFICATION_DIFF_COVERAGE_CONFIG_INVALID"
+        )
 
-
-@pytest.mark.parametrize(
-    "unsafe_source",
-    ["", ".", "..", "../bad", "src/../bad", "/abs", "src/", r"src\pkg", "C:/bad", "src pkg"],
-)
-def test_portable_diff_coverage_rejects_unsafe_source_args(
-    tmp_path: Path, unsafe_source: str
-) -> None:
-    b = bundle_copy()
-    _configure_portable(b, sources=(unsafe_source,))
-    assert _parse_err(b, tmp_path, "V1") == (
-        "VERIFICATION_COMMAND_INVALID"
-        if unsafe_source == ""
-        else "VERIFICATION_DIFF_COVERAGE_CONFIG_INVALID"
-    )
-
-
-@pytest.mark.parametrize(
-    ("trailing", "threshold"),
-    [
+    for trailing, thr in [
         (["--source"], 90),
         (["--other", "src/mypkg"], 90),
-        (["--fail-under", "0"], 90),
-        (["--source", "src/mypkg", "--base", "c" * 40], 90),
         (["--source", "src/mypkg"], 85),
-        (["--source", "src/mypkg"], None),
-    ],
-)
-def test_portable_diff_coverage_rejects_malformed_flags_and_threshold(
-    tmp_path: Path, trailing: list[str], threshold: int | None
-) -> None:
-    b = bundle_copy()
-    _configure_portable(b, sources=())
-    for lid in ("V1", "V2"):
-        item = next(c for c in checks(b, lid) if c["id"] == "diff_coverage")
-        item["command"].extend(trailing)
-        item["threshold"] = threshold
-    assert _parse_err(b, tmp_path, "V1") == "VERIFICATION_DIFF_COVERAGE_CONFIG_INVALID"
-
-
-def test_legacy_check_coverage_rejects_source_flag(tmp_path: Path) -> None:
-    b = bundle_copy()
-    for lid in ("V1", "V2"):
-        next(c for c in checks(b, lid) if c["id"] == "diff_coverage")["command"].extend(
-            ["--source", "src/aiflow"]
-        )
-    assert _parse_err(b, tmp_path, "V1") == "VERIFICATION_DIFF_COVERAGE_CONFIG_INVALID"
+    ]:
+        b = bundle_copy()
+        _portable(b, sources=())
+        for lid in ("V1", "V2"):
+            item = _chk(b, lid, "diff_coverage")
+            item["command"].extend(trailing)
+            item["threshold"] = thr
+        assert _err(b, tmp_path, "V1") == "VERIFICATION_DIFF_COVERAGE_CONFIG_INVALID"

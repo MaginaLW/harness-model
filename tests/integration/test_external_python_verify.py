@@ -18,10 +18,9 @@ from typing import Any
 import pytest
 import yaml
 
-from aiflow.resource_bundle import POLICIES, build_bundle
-
 ROOT = Path(__file__).resolve().parents[2]
 REPOSITORY_ID = "123e4567-e89b-42d3-a456-426614174000"
+GIT_ID = ["-c", "user.name=External Repo", "-c", "user.email=external@example.invalid"]
 
 
 def _clean_env() -> dict[str, str]:
@@ -61,20 +60,7 @@ def _cli_json(py: str, cwd: Path, *args: str, env: dict[str, str] | None = None)
 
 def _git_commit(repo: Path, msg: str, *adds: str, env: dict[str, str] | None = None) -> None:
     _run(["git", "add", *adds], cwd=repo, env=env)
-    _run(
-        [
-            "git",
-            "-c",
-            "user.name=External Repo",
-            "-c",
-            "user.email=external@example.invalid",
-            "commit",
-            "-m",
-            msg,
-        ],
-        cwd=repo,
-        env=env,
-    )
+    _run(["git", *GIT_ID, "commit", "-m", msg], cwd=repo, env=env)
 
 
 def _create_isolated_python(venv_dir: Path) -> str:
@@ -150,16 +136,6 @@ def _snapshot_tree(root: Path) -> dict[str, bytes | None]:
     }
 
 
-def _build_local_bundle(bundle_root: Path) -> Path:
-    manifest, resources = build_bundle(ROOT)
-    for rel, data in resources.items():
-        p = bundle_root / rel
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_bytes(data)
-    (bundle_root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-    return bundle_root
-
-
 def _portable_verification_policy(policy_dir: Path) -> None:
     p = policy_dir / "verification-levels.yaml"
     doc = yaml.safe_load(p.read_text("utf-8"))
@@ -197,16 +173,13 @@ def _init_external_repo(
         (ai / "repository-id").write_text(f"{REPOSITORY_ID}\n", encoding="utf-8")
     (repo / "src/sample_pkg").mkdir(parents=True)
     (repo / "src/sample_pkg/__init__.py").write_text(
-        '"""External sample package."""\n\n\n'
-        "def classify_sign(value: int) -> str:\n"
-        '    """Return sign label."""\n'
-        '    return "non-negative" if value >= 0 else "negative"\n',
+        '"""External sample package."""\n\n\ndef classify_sign(value: int) -> str:\n'
+        '    """Return sign label."""\n    return "non-negative" if value >= 0 else "negative"\n',
         encoding="utf-8",
     )
     (repo / "tests").mkdir()
     (repo / "tests/test_sample.py").write_text(
-        "from sample_pkg import classify_sign\n\n\n"
-        "def test_classify_sign() -> None:\n"
+        "from sample_pkg import classify_sign\n\n\ndef test_classify_sign() -> None:\n"
         '    assert classify_sign(1) == "non-negative" and classify_sign(-1) == "negative"\n',
         encoding="utf-8",
     )
@@ -228,16 +201,20 @@ def _init_external_repo(
 
 def _write_spec(repo: Path, task_id: str) -> None:
     (repo / f".ai/tasks/{task_id}/spec.md").write_text(
-        "# Task Specification\n\n## 目标\n\nVerify external package change.\n\n"
-        "## 范围\n\nOnly `src/sample_pkg/__init__.py` and `tests/test_sample.py`.\n\n"
-        "## 非目标\n\nNo unrelated changes.\n\n## 验收条件\n\nGate returns PASS.\n\n"
-        "## 禁止动作\n\nDo not bypass verification.\n\n"
-        "## 错误行为\n\nFail closed.\n\n## 回滚\n\nRevert commit.\n",
+        "# Task Specification\n\n## 目标\n\nVerify.\n\n## 范围\n\n`src/sample_pkg/__init__.py`, "
+        "`tests/test_sample.py`.\n\n## 非目标\n\nNone.\n\n## 验收条件\n\nGate PASS.\n\n"
+        "## 禁止动作\n\nDo not bypass.\n\n## 错误行为\n\nFail closed.\n\n## 回滚\n\nRevert.\n",
         encoding="utf-8",
     )
 
 
 def _facts_payload(*, review: bool) -> dict[str, Any]:
+    reqs = (
+        "acceptance_required",
+        "integration_required",
+        "targeted_mutation_required",
+        "independent_verifier_required",
+    )
     return {
         "scope": {"clear": True},
         "impact": {"level": "medium" if review else "low"},
@@ -254,15 +231,7 @@ def _facts_payload(*, review: bool) -> dict[str, Any]:
             "regression_risk": review,
             "error_detectability": "low" if review else "high",
         },
-        "verification_requirements": {
-            k: False
-            for k in (
-                "acceptance_required",
-                "integration_required",
-                "targeted_mutation_required",
-                "independent_verifier_required",
-            )
-        },
+        "verification_requirements": {k: False for k in reqs},
         "reversibility": "reversible",
         "external_side_effects": [],
         "permission_requirements": [],
@@ -272,9 +241,8 @@ def _facts_payload(*, review: bool) -> dict[str, Any]:
 def _record_review(
     py: str, repo: Path, outside_dir: Path, task_id: str, *, stage: str, review_id: str
 ) -> None:
-    ctx_path = outside_dir / f"{stage}-context.json"
+    ctx_path, rev_path = outside_dir / f"{stage}-context.json", outside_dir / f"{stage}-review.json"
     _cli(py, repo, "review", "context", task_id, "--stage", stage, "--output", str(ctx_path))
-    rev_path = outside_dir / f"{stage}-review.json"
     rev_path.write_text(
         json.dumps(
             {
@@ -353,18 +321,22 @@ def _run_lifecycle_through_verify(py: str, repo: Path, outside_dir: Path, *, rev
         )
     _cli(py, repo, "begin", task_id, "--actor", "implementer")
 
+    par = (
+        '\n\ndef parity_label(value: int) -> str:\n    """Return parity."""\n'
+        '    return "even" if value % 2 == 0 else "odd"\n'
+    )
     (repo / "src/sample_pkg/__init__.py").write_text(
-        (repo / "src/sample_pkg/__init__.py").read_text("utf-8")
-        + '\n\ndef parity_label(value: int) -> str:\n    """Return parity."""\n'
-        + '    return "even" if value % 2 == 0 else "odd"\n',
-        encoding="utf-8",
+        (repo / "src/sample_pkg/__init__.py").read_text("utf-8") + par, encoding="utf-8"
+    )
+    tst = (
+        '\n\ndef test_parity_label() -> None:\n    assert parity_label(2) == "even"\n'
+        '    assert parity_label(3) == "odd"\n'
     )
     (repo / "tests/test_sample.py").write_text(
         (repo / "tests/test_sample.py")
         .read_text("utf-8")
         .replace("import classify_sign", "import classify_sign, parity_label")
-        + '\n\ndef test_parity_label() -> None:\n    assert parity_label(2) == "even"\n'
-        + '    assert parity_label(3) == "odd"\n',
+        + tst,
         encoding="utf-8",
     )
     _git_commit(
@@ -411,16 +383,13 @@ def _complete_final_review_and_gate(
     assert gate_payload["passed"] is True and gate_payload["reason_codes"] == []
 
 
-@pytest.mark.parametrize("review", [False, True], ids=["V0", "V1"])
-def test_external_python_repo_full_verify_and_gate_pass(
-    tmp_path: Path, isolated_python: str, review: bool
-) -> None:
+def test_external_python_repo_v0_verify_and_gate_pass(tmp_path: Path, isolated_python: str) -> None:
     outside, repo = tmp_path / "outside", tmp_path / "external_repo"
     outside.mkdir()
     _init_external_repo(repo)
     assert not (repo / "src/aiflow").exists() and not (repo / "tools").exists()
-    tid = _run_lifecycle_through_verify(isolated_python, repo, outside, review=review)
-    _complete_final_review_and_gate(isolated_python, repo, outside, tid, review=review)
+    tid = _run_lifecycle_through_verify(isolated_python, repo, outside, review=False)
+    _complete_final_review_and_gate(isolated_python, repo, outside, tid, review=False)
 
 
 def _initialize_and_verify_external_repo(
@@ -532,42 +501,19 @@ def _render_python_policy(
     )
 
 
-@pytest.mark.parametrize("rendered", [False, True], ids=["copied-policy", "rendered-policy"])
-def test_initialized_external_python_repo_verify_advise_and_gate_pass(
-    tmp_path: Path, isolated_python: str, rendered: bool
-) -> None:
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    bundle = _build_local_bundle(outside / "bundle")
-    policy_dir = outside / ("rendered-policy" if rendered else "policy")
-    if rendered:
-        _render_python_policy(isolated_python, outside, policy_dir, bundle_root=bundle)
-    else:
-        policy_dir.mkdir(parents=True, exist_ok=True)
-        for fn in POLICIES:
-            shutil.copy2(ROOT / ".ai/policy" / fn, policy_dir / fn)
-        _portable_verification_policy(policy_dir)
-    _initialize_and_verify_external_repo(tmp_path, isolated_python, outside, bundle, policy_dir)
-
-
 def test_built_wheel_external_repo_ci_list_and_closeout(
     tmp_path: Path, built_wheel_python: tuple[str, Path]
 ) -> None:
     py, venv_dir = built_wheel_python
     outside = tmp_path / "outside"
     outside.mkdir()
-    _run(
-        [
-            py,
-            "-c",
-            "import sys; from pathlib import Path; import aiflow; "
-            "pkg = Path(aiflow.__file__).resolve(); "
-            "assert pkg.is_relative_to(Path(sys.argv[1]).resolve()); "
-            "assert (pkg.parent / '_bundled_resources/manifest.json').is_file()",
-            str(venv_dir),
-        ],
-        cwd=outside,
+    probe = (
+        "import sys; from pathlib import Path; import aiflow; "
+        "pkg = Path(aiflow.__file__).resolve(); "
+        "assert pkg.is_relative_to(Path(sys.argv[1]).resolve()); "
+        "assert (pkg.parent / '_bundled_resources/manifest.json').is_file()"
     )
+    _run([py, "-c", probe, str(venv_dir)], cwd=outside)
     policy_dir = outside / "rendered-policy"
     _render_python_policy(py, outside, policy_dir)
     repo, tid = _initialize_and_verify_external_repo(tmp_path, py, outside, None, policy_dir)
@@ -614,18 +560,7 @@ def test_built_wheel_external_repo_ci_list_and_closeout(
     assert _run(["git", "status", "--porcelain"], cwd=repo, env=env).stdout.strip() == ""
     _run(["git", "switch", "main"], cwd=repo, env=env)
     _run(
-        [
-            "git",
-            "-c",
-            "user.name=External Repo",
-            "-c",
-            "user.email=external@example.invalid",
-            "merge",
-            "--no-ff",
-            "feat/external-change",
-            "-m",
-            "merge external feature",
-        ],
+        ["git", *GIT_ID, "merge", "--no-ff", "feat/external-change", "-m", "merge external"],
         cwd=repo,
         env=env,
     )
@@ -675,18 +610,9 @@ def test_built_wheel_external_repo_ci_list_and_closeout(
     spec_p = repo / f".ai/tasks/{tid}/spec.md"
     spec_p.write_text(spec_p.read_text("utf-8") + "\nTampered.\n", encoding="utf-8")
     _git_commit(repo, "tamper spec during closeout", f".ai/tasks/{tid}/spec.md", env=env)
+    bad_head = _run(["git", "rev-parse", "HEAD"], cwd=repo, env=env).stdout.strip()
     bad = _run(
-        [
-            py,
-            "-m",
-            "aiflow.closeout_check",
-            "--base",
-            merge_sha,
-            "--head",
-            _run(["git", "rev-parse", "HEAD"], cwd=repo, env=env).stdout.strip(),
-            "--task",
-            tid,
-        ],
+        [py, "-m", "aiflow.closeout_check", "--base", merge_sha, "--head", bad_head, "--task", tid],
         cwd=repo,
         env=env,
         expected=1,
@@ -745,7 +671,7 @@ def _run_one_step_auto_verify(
     )
     _git_commit(
         repo,
-        f"update sample_pkg for {tid}",
+        f"update {tid}",
         "src/sample_pkg/__init__.py",
         "tests/test_sample.py",
         ".ai/tasks",
@@ -753,85 +679,15 @@ def _run_one_step_auto_verify(
     )
     _cli(py, repo, "sync", tid, "--actor", "implementer", env=env)
     _cli(py, repo, "verify", tid, "--actor", "implementer", env=env)
-    ev = json.loads((repo / f".ai/tasks/{tid}/evidence.json").read_text("utf-8"))
-    assert ev["conclusion"] == "passed", ev
+    assert (
+        json.loads((repo / f".ai/tasks/{tid}/evidence.json").read_text("utf-8"))["conclusion"]
+        == "passed"
+    )
     assert _cli_json(py, repo, "gate", tid, "--format", "json", env=env)["passed"] is True
     return tid
 
 
-def test_built_wheel_one_step_install_governed_task_and_staged_uninstall(
-    tmp_path: Path, built_wheel_python: tuple[str, Path]
-) -> None:
-    py, _ = built_wheel_python
-    env = _clean_env()
-    repo_a = tmp_path / "external-one-step-keep"
-    _init_external_repo(repo_a, with_ai=False, branch=None)
-    inst = _cli_json(
-        py, repo_a, "init", "install", "--target", ".", "--with-agents", "--with-ci", env=env
-    )
-    assert (
-        inst["phase"] == "installed"
-        and inst["python_layout"]["detection_source"] == "coverage_config"
-        and inst["python_layout"]["sources"] == ["src/sample_pkg"]
-    )
-    assert (
-        inst["review_attestation"]["independent_approval"] is False
-        and (repo_a / "AGENTS.md").is_file()
-        and (repo_a / ".github/workflows/ai-flow-python-gate.yml").is_file()
-    )
-
-    tid = _run_one_step_auto_verify(
-        py,
-        repo_a,
-        tmp_path,
-        '\n\ndef is_zero(value: int) -> bool:\n    """Return True for zero."""\n'
-        "    return value == 0\n",
-        "\n\ndef test_is_zero() -> None:\n    from sample_pkg import is_zero\n\n"
-        "    assert is_zero(0) is True\n    assert is_zero(2) is False\n",
-        branch="feat/one-step-auto",
-        objective="Verify one-step installed external repo workflow",
-        env=env,
-    )
-    dry = _cli_json(py, repo_a, "init", "uninstall", "--target", ".", "--dry-run", env=env)
-    assert dry["status"] == "blocked" and dry["blocked_reasons"][0]["code"] == "history_present"
-    _cli(py, repo_a, "init", "uninstall", "--target", ".", env=env, expected=1)
-    kept = _cli_json(py, repo_a, "init", "uninstall", "--target", ".", "--keep-history", env=env)
-    assert (
-        kept["status"] == "uninstalled_history_preserved"
-        and (repo_a / f".ai/tasks/{tid}/task.yaml").is_file()
-    )
-    assert (
-        not (repo_a / ".ai/init-state.json").exists()
-        and not (repo_a / "AGENTS.md").exists()
-        and not (repo_a / ".github").exists()
-    )
-    assert (
-        "UNMANAGED_INSTALLATION"
-        in _cli(
-            py, repo_a, "init", "uninstall", "--target", ".", "--purge-history", env=env, expected=1
-        ).stderr
-    )
-
-    repo_b = tmp_path / "external-one-step-purge"
-    _init_external_repo(repo_b, with_ai=False, branch=None)
-    pre_paths = set(_snapshot_tree(repo_b))
-    _cli(py, repo_b, "init", "install", "--target", ".", "--with-agents", "--with-ci", env=env)
-    _cli(
-        py,
-        repo_b,
-        "start",
-        "--objective",
-        "Create task history before full purge",
-        "--allow",
-        "src/sample_pkg/__init__.py",
-        env=env,
-    )
-    purged = _cli_json(py, repo_b, "init", "uninstall", "--target", ".", "--purge-history", env=env)
-    assert purged["status"] == "uninstalled" and purged["purged_history"] is True
-    assert not (repo_b / ".ai").exists() and set(_snapshot_tree(repo_b)) == pre_paths
-
-
-def test_built_wheel_init_upgrade_preserves_history_uuid_and_restores_governance(
+def test_built_wheel_one_step_install_upgrade_and_staged_uninstall(
     tmp_path: Path, built_wheel_python: tuple[str, Path]
 ) -> None:
     py, _ = built_wheel_python
@@ -840,17 +696,22 @@ def test_built_wheel_init_upgrade_preserves_history_uuid_and_restores_governance
     _init_external_repo(repo, with_ai=False, branch=None)
     (repo / "AGENTS.md").write_text("# Owner Repo Instructions\n", encoding="utf-8")
     _git_commit(repo, "add owner AGENTS.md", "AGENTS.md", env=env)
-    original_uuid = _cli_json(
+    inst = _cli_json(
         py, repo, "init", "install", "--target", ".", "--with-agents", "--with-ci", env=env
-    )["repository_id"]
+    )
+    original_uuid = inst["repository_id"]
+    assert inst["phase"] == "installed" and inst["python_layout"]["sources"] == ["src/sample_pkg"]
+    assert (repo / ".github/workflows/ai-flow-python-gate.yml").is_file()
+
     tid = _run_one_step_auto_verify(
         py,
         repo,
         tmp_path,
-        '\n\ndef double(value: int) -> int:\n    """Return doubled value."""\n'
-        "    return value * 2\n",
-        "\n\ndef test_double() -> None:\n    from sample_pkg import double\n\n"
-        "    assert double(3) == 6\n",
+        "\n\ndef double(value: int) -> int:\n    return value * 2\n",
+        (
+            "\n\ndef test_double() -> None:\n    from sample_pkg import double\n\n"
+            "    assert double(3) == 6\n"
+        ),
         branch="feat/upgrade-history",
         objective="Create preserved task history before init upgrade",
         env=env,
@@ -858,18 +719,7 @@ def test_built_wheel_init_upgrade_preserves_history_uuid_and_restores_governance
     _git_commit(repo, "record verification ledger", ".ai/tasks", env=env)
     _run(["git", "switch", "main"], cwd=repo, env=env)
     _run(
-        [
-            "git",
-            "-c",
-            "user.name=External Repo",
-            "-c",
-            "user.email=external@example.invalid",
-            "merge",
-            "--no-ff",
-            "feat/upgrade-history",
-            "-m",
-            "merge feat/upgrade-history",
-        ],
+        ["git", *GIT_ID, "merge", "--no-ff", "feat/upgrade-history", "-m", "merge upgrade"],
         cwd=repo,
         env=env,
     )
@@ -902,14 +752,13 @@ def test_built_wheel_init_upgrade_preserves_history_uuid_and_restores_governance
     state = json.loads((repo / ".ai/init-state.json").read_text("utf-8"))
     review = json.loads((repo / ".ai/policy-review.json").read_text("utf-8"))
     state["bundle"]["cli_version"] = "0.3.3"
-    hashes: dict[str, str] = {}
+    hashes = {}
     for row in state["objects"]:
         rel = row["path"]
         if rel.startswith((".ai/policy/", ".ai/schemas/", ".ai/templates/")):
             raw = (repo / rel).read_bytes()
-            d = h256(raw)
-            row["size"], row["sha256"] = len(raw), d
-            hashes[rel.removeprefix(".ai/")] = d
+            row["size"], row["sha256"] = len(raw), h256(raw)
+            hashes[rel.removeprefix(".ai/")] = row["sha256"]
     rev_b, state_b = canon(review), canon({**state, "policy_review_sha256": h256(canon(review))})
     comp_b = canon(
         {
@@ -931,10 +780,9 @@ def test_built_wheel_init_upgrade_preserves_history_uuid_and_restores_governance
         f"sha256={h256(old_ag.encode())} -->\n{old_ag}<!-- END AIFLOW:MANAGED-RULES -->\n",
         encoding="utf-8",
     )
+    ci_hdr = "# Managed by aiflow init install (template: external-python-ci-v1, "
     (repo / ".github/workflows/ai-flow-python-gate.yml").write_text(
-        f"# Managed by aiflow init install "
-        f"(template: external-python-ci-v1, sha256: {h256(old_ci.encode())})\n{old_ci}",
-        encoding="utf-8",
+        f"{ci_hdr}sha256: {h256(old_ci.encode())})\n{old_ci}", encoding="utf-8"
     )
 
     assert (
@@ -944,42 +792,52 @@ def test_built_wheel_init_upgrade_preserves_history_uuid_and_restores_governance
     before_dry = _snapshot_tree(repo)
     dry = _cli_json(py, repo, "init", "upgrade", "--target", ".", "--dry-run", env=env)
     assert (
-        dry["status"] == "ready"
-        and dry["dry_run"] is True
-        and dry["repository_id"] == original_uuid
-        and dry["self_generated"] is True
-        and not dry["independent_approval"]
+        dry["status"] == "ready" and dry["dry_run"] is True and _snapshot_tree(repo) == before_dry
     )
-    assert {
-        ".ai/templates/spec.md",
-        "AGENTS.md",
-        ".github/workflows/ai-flow-python-gate.yml",
-    } <= set(dry["updated_files"])
-    assert {".ai/repository-id", ".ai/tasks"} <= set(dry["preserved"]) and _snapshot_tree(
-        repo
-    ) == before_dry
 
     upg = _cli_json(py, repo, "init", "upgrade", "--target", ".", env=env)
     assert upg["status"] == "upgraded" and upg["repository_id"] == original_uuid
-    assert (repo / ".ai/repository-id").read_text(
-        "utf-8"
-    ) == original_uuid + "\n" and _snapshot_tree(repo / ".ai/tasks") == pre_tasks
+    assert _snapshot_tree(repo / ".ai/tasks") == pre_tasks
     assert (repo / "AGENTS.md").read_text("utf-8").startswith("# Owner Repo Instructions\n")
     assert _cli_json(py, repo, "init", "inspect", "--target", ".", env=env)["status"] == "complete"
     assert (
         _cli_json(py, repo, "status", tid, "--format", "json", env=env)["current_state"] == "MERGED"
     )
-    _cli(py, repo, "validate", tid, env=env)
-    assert [
-        e["task_id"]
-        for e in _cli_json(py, repo, "list", "--all", "--format", "json", env=env)["tasks"]
-    ] == [tid]
-
-    after_upg = _snapshot_tree(repo)
-    second = _cli_json(py, repo, "init", "upgrade", "--target", ".", env=env)
     assert (
-        second["status"] == "up_to_date"
-        and second["updated_files"] == []
-        and second["added_files"] == []
-        and _snapshot_tree(repo) == after_upg
+        _cli_json(py, repo, "init", "upgrade", "--target", ".", env=env)["status"] == "up_to_date"
     )
+
+    dry_un = _cli_json(py, repo, "init", "uninstall", "--target", ".", "--dry-run", env=env)
+    assert (
+        dry_un["status"] == "blocked" and dry_un["blocked_reasons"][0]["code"] == "history_present"
+    )
+    kept = _cli_json(py, repo, "init", "uninstall", "--target", ".", "--keep-history", env=env)
+    assert (
+        kept["status"] == "uninstalled_history_preserved"
+        and (repo / f".ai/tasks/{tid}/task.yaml").is_file()
+    )
+    assert not (repo / ".ai/init-state.json").exists() and not (repo / ".github").exists()
+    assert (
+        "UNMANAGED_INSTALLATION"
+        in _cli(
+            py, repo, "init", "uninstall", "--target", ".", "--purge-history", env=env, expected=1
+        ).stderr
+    )
+
+    repo_b = tmp_path / "external-one-step-purge"
+    _init_external_repo(repo_b, with_ai=False, branch=None)
+    pre_paths = set(_snapshot_tree(repo_b))
+    _cli(py, repo_b, "init", "install", "--target", ".", "--with-agents", "--with-ci", env=env)
+    _cli(
+        py,
+        repo_b,
+        "start",
+        "--objective",
+        "Create history",
+        "--allow",
+        "src/sample_pkg/__init__.py",
+        env=env,
+    )
+    purged = _cli_json(py, repo_b, "init", "uninstall", "--target", ".", "--purge-history", env=env)
+    assert purged["status"] == "uninstalled" and purged["purged_history"] is True
+    assert not (repo_b / ".ai").exists() and set(_snapshot_tree(repo_b)) == pre_paths

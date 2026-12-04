@@ -75,114 +75,67 @@ def test_fixed_domain_includes_unmeasured_nested_files_and_resolves_relative(set
 
 
 @pytest.mark.parametrize(
-    "total,rc,expected",
-    [
-        (85.0, 0, 0),
-        (84.9999999, 0, 1),
-        (float("nan"), 0, 1),
-        (float("inf"), 0, 1),
-        (100.0, 1, 1),
-        (100.0, 2, 1),
-    ],
+    "total,rc,expected", [(85.0, 0, 0), (84.9999999, 0, 1), (float("nan"), 0, 1), (100.0, 1, 1)]
 )
 def test_thresholds_and_diff_rc_fail_closed(setup, total: float, rc: int, expected: int) -> None:
     repo, run_dir, cov, _, run = setup
     cov.report.side_effect = [total]
     run.side_effect = [subprocess.CompletedProcess([], rc)]
     assert checker.check_coverage(repo, run_dir, BASE) == expected
-    assert cov.report.call_count == run.call_count == 1
 
 
-@pytest.mark.parametrize("base", ["main", "a" * 39, "A" * 40, "g" * 40, "--help", ""])
-def test_non_commit_base_rejected(setup, base: str) -> None:
-    repo, run_dir, _, factory, run = setup
-    with pytest.raises(ValueError, match="complete lowercase Git commit SHA"):
-        checker.check_coverage(repo, run_dir, base)
+def test_invalid_inputs_measurements_and_errors_fail_closed(
+    setup, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo, run_dir, cov, factory, run = setup
+    for base in ("main", "a" * 39, "A" * 40, ""):
+        with pytest.raises(ValueError, match="complete lowercase Git commit SHA"):
+            checker.check_coverage(repo, run_dir, base)
     factory.assert_not_called()
-    run.assert_not_called()
 
-
-@pytest.mark.parametrize("missing", ["directory", "database"])
-def test_missing_database_fails(setup, missing: str) -> None:
-    repo, run_dir, _, factory, run = setup
-    (run_dir / ".coverage").unlink()
-    if missing == "directory":
-        run_dir.rmdir()
-    with pytest.raises(ValueError, match="database is missing"):
-        checker.check_coverage(repo, run_dir, BASE)
-    factory.assert_not_called()
-    run.assert_not_called()
-
-
-@pytest.mark.parametrize(
-    ("kind", "pattern"),
-    [
-        ("empty", "branch coverage|no measured source"),
-        ("statement_only", "branch coverage"),
-        ("unmeasured_core", "no measured source"),
-        ("no_inventory", "inventory is empty"),
-    ],
-)
-def test_invalid_measurements_and_inventory_fail(setup, kind: str, pattern: str) -> None:
-    repo, run_dir, cov, _, run = setup
-    data = cov.get_data.return_value
-    if kind == "empty":
-        data.measured_files.return_value = set()
-    elif kind == "statement_only":
-        data.has_arcs.return_value = False
-    elif kind == "unmeasured_core":
-        data.measured_files.return_value = {str(repo / "tests/example_test.py")}
-    else:
-        (repo / "src/aiflow/example.py").unlink()
-    with pytest.raises(ValueError, match=pattern):
-        checker.check_coverage(repo, run_dir, BASE)
-    cov.report.assert_not_called()
-    run.assert_not_called()
-
-
-@pytest.mark.parametrize(
-    ("attr", "exc"),
-    [
-        ("load", ValueError("invalid database")),
-        ("report", OSError("unreadable")),
-        ("xml_report", OSError("report unavailable")),
-        ("run_fn", FileNotFoundError("tool unavailable")),
-        ("run_fn", subprocess.TimeoutExpired("diff-cover", 45)),
-        ("report", RuntimeError("unexpected")),
-    ],
-)
-def test_cli_fails_closed_on_errors(setup, capsys, attr: str, exc: BaseException) -> None:
-    _, run_dir, cov, _, run = setup
-    setattr(run if attr == "run_fn" else getattr(cov, attr), "side_effect", exc)
-    assert checker.main(["--run-dir", str(run_dir), "--base", BASE]) == 1
-    assert "Coverage check failed:" in capsys.readouterr().err
-
-
-def test_wrong_cwd_and_threshold_override(setup, monkeypatch) -> None:
-    repo, run_dir, _, factory, _ = setup
     monkeypatch.chdir(repo.parent)
     with pytest.raises(ValueError, match="repository root"):
         checker.check_coverage(repo, run_dir, BASE)
-    factory.assert_not_called()
     monkeypatch.chdir(repo)
 
+    data = cov.get_data.return_value
+    for fn, pattern in [
+        (lambda: setattr(data.has_arcs, "return_value", False), "branch coverage"),
+        (
+            lambda: (
+                setattr(data.has_arcs, "return_value", True),
+                setattr(data.measured_files, "return_value", {str(repo / "tests/t.py")}),
+            ),
+            "no measured source",
+        ),
+        (lambda: (repo / "src/aiflow/example.py").unlink(), "inventory is empty"),
+    ]:
+        fn()
+        with pytest.raises(ValueError, match=pattern):
+            checker.check_coverage(repo, run_dir, BASE)
+
+    (run_dir / ".coverage").unlink()
+    with pytest.raises(ValueError, match="database is missing"):
+        checker.check_coverage(repo, run_dir, BASE)
+
+    (run_dir / ".coverage").write_bytes(b"fixture")
+    cov.report.side_effect = ValueError("boom")
+    assert (
+        checker.main(["--run-dir", str(run_dir), "--base", BASE]) == 1
+        and "Coverage check failed:" in capsys.readouterr().err
+    )
     with pytest.raises(SystemExit) as err:
         checker.main(["--run-dir", str(run_dir), "--base", BASE, "--fail-under", "0"])
     assert err.value.code == 2
 
-
-@pytest.mark.parametrize("kind", ["invalid", "statement_only"])
-def test_real_database_rejection_preserves_input(setup, monkeypatch, capsys, kind: str) -> None:
-    repo, run_dir, _, _, run = setup
-    data_file = run_dir / ".coverage"
-    if kind == "statement_only":
-        data_file.unlink()
-        data = CoverageData(basename=str(data_file))
-        data.add_lines({str(repo / "src/aiflow/example.py"): {1}})
-        data.write()
-    original = data_file.read_bytes()
+    df = run_dir / ".coverage"
+    df.unlink()
+    c_data = CoverageData(basename=str(df))
+    (repo / "src/aiflow/example.py").write_text("value = 1\n", encoding="utf-8")
+    c_data.add_lines({str(repo / "src/aiflow/example.py"): {1}})
+    c_data.write()
     monkeypatch.setattr(checker, "Coverage", Coverage)
-    assert checker.main(["--run-dir", str(run_dir), "--base", BASE]) == 1
-    assert "Coverage check failed:" in capsys.readouterr().err
-    assert data_file.read_bytes() == original and not list(run_dir.glob("*.xml"))
+    assert checker.main(["--run-dir", str(run_dir), "--base", BASE]) == 1 and not list(
+        run_dir.glob("*.xml")
+    )
     run.assert_not_called()

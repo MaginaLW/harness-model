@@ -125,7 +125,7 @@ def _temporary_root() -> Path:
         ) from err
 
 
-def _environment(check: VerificationCheck, run_dir: Path, temporary_root: Path) -> dict[str, str]:
+def _environment(check: VerificationCheck, run_dir: Path, temp_root: Path) -> dict[str, str]:
     _rreq(not (set(check.environment) - {"COVERAGE_FILE"}), "RUNNER_ENV_INVALID")
     entries = [e for e in os.defpath.split(os.pathsep) if e]
     if os.name == "posix":
@@ -133,27 +133,22 @@ def _environment(check: VerificationCheck, run_dir: Path, temporary_root: Path) 
             dict.fromkeys(os.path.realpath(e) if os.path.isabs(e) else e for e in entries)
         )
     for prog in ("git", "ssh-keygen"):
-        if (loc := shutil.which(prog)) is not None and (
-            d := str(Path(loc).resolve().parent)
-        ) not in entries:
+        if (loc := shutil.which(prog)) and (d := str(Path(loc).resolve().parent)) not in entries:
             entries.append(d)
     env = {"PATH": os.pathsep.join(entries)}
     if os.name == "nt":
-        for k in ("SystemRoot", "ProgramData"):
-            if v := os.environ.get(k):
-                env[k] = v
+        env.update({k: v for k in ("SystemRoot", "ProgramData") if (v := os.environ.get(k))})
     if (cov := check.environment.get("COVERAGE_FILE")) is not None:
         p = Path(cov).resolve()
         _rreq(path_within(p, run_dir), "RUNNER_ENV_INVALID")
         env["COVERAGE_FILE"] = str(p)
     try:
-        tdir = Path(tempfile.mkdtemp(prefix="aiflow-check-", dir=temporary_root))
+        tdir = Path(tempfile.mkdtemp(prefix="aiflow-check-", dir=temp_root))
     except OSError as err:
         raise ContractError(
             "Could not create owned temp directory", code="RUNNER_TEMP_ROOT_INVALID"
         ) from err
-    env.update({k: str(tdir) for k in ("TEMP", "TMP", "TMPDIR")})
-    return env
+    return env | dict.fromkeys(("TEMP", "TMP", "TMPDIR"), str(tdir))
 
 
 def _log_refs(check_id: str, sequence: int) -> tuple[str, str]:
@@ -199,8 +194,7 @@ def _run_child(
     stdout = stderr = ""
     try:
         cf = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP") if os.name == "nt" else 0
-        proc = subprocess.Popen(
-            list(_resolved_argv(argv)),
+        kw: dict[str, Any] = dict(
             cwd=cwd,
             env=env,
             stdout=subprocess.PIPE,
@@ -212,6 +206,7 @@ def _run_child(
             start_new_session=os.name != "nt",
             creationflags=cf,
         )
+        proc = subprocess.Popen(list(_resolved_argv(argv)), **kw)
         try:
             stdout, stderr = proc.communicate(timeout=timeout)
             rc = proc.returncode
@@ -236,161 +231,157 @@ def run_execution(
     extra_redaction_patterns: Sequence[str] = (),
 ) -> tuple[ProcessResult, ...]:
     """Execute a deduplicated argv once and return one parsed result per evidence category."""
-    cids = execution.check_ids
-    _rreq(bool(cids) and len(set(cids)) == len(cids), "RUNNER_EXECUTION_INVALID")
-    try:
-        sel = tuple(checks[i] for i in cids)
-    except KeyError as err:
-        raise ContractError(
-            _ERR_MSGS["RUNNER_EXECUTION_INVALID"], code="RUNNER_EXECUTION_INVALID"
-        ) from err
-    same = bool(sel) and all(
-        c.argv == execution.argv
-        and c.cwd == execution.cwd
-        and c.environment == execution.environment
-        and c.timeout_seconds == execution.timeout_seconds
-        for c in sel
-    )
-    _rreq(same, "RUNNER_EXECUTION_INVALID")
-    cwd_root, real_cwd = repository_root.resolve(), execution.cwd.resolve()
+    cids, e = execution.check_ids, execution
     _rreq(
-        cwd_root.is_dir() and real_cwd.is_dir() and path_within(real_cwd, cwd_root),
-        "RUNNER_CWD_INVALID",
+        bool(cids) and len(set(cids)) == len(cids) and all(i in checks for i in cids),
+        "RUNNER_EXECUTION_INVALID",
     )
-    temp_root = _temporary_root()
-    directory = _validate_run_dir(run_dir, allowed_run_root)
-    env = _environment(sel[0], directory, temp_root)
-    _rreq(not any(c.environment != sel[0].environment for c in sel), "RUNNER_EXECUTION_INVALID")
-    out_ref, err_ref = _log_refs(sel[0].check_id, sequence)
-    s_at, started = utc_timestamp(), monotonic()
-    rc, tout, e_err, stdout, stderr = _run_child(
-        execution.argv, real_cwd, env, execution.timeout_seconds
+    sel = tuple(checks[i] for i in cids)
+    eq = (e.argv, e.cwd, e.environment, e.timeout_seconds)
+    _rreq(
+        all((c.argv, c.cwd, c.environment, c.timeout_seconds) == eq for c in sel),
+        "RUNNER_EXECUTION_INVALID",
     )
-    dur, f_at, log_err = round((monotonic() - started) * 1000), utc_timestamp(), False
+    cr, rcwd = repository_root.resolve(), e.cwd.resolve()
+    _rreq(cr.is_dir() and rcwd.is_dir() and path_within(rcwd, cr), "RUNNER_CWD_INVALID")
+    troot, d = _temporary_root(), _validate_run_dir(run_dir, allowed_run_root)
+    env, (o_r, e_r) = _environment(sel[0], d, troot), _log_refs(sel[0].check_id, sequence)
+    sa, st = utc_timestamp(), monotonic()
+    rc, to, e_err, out_s, err_s = _run_child(e.argv, rcwd, env, e.timeout_seconds)
+    dur, fa, l_err = round((monotonic() - st) * 1000), utc_timestamp(), False
+    sv, ep = sensitive_values, extra_redaction_patterns
     try:
-        for ref, text in ((out_ref, stdout), (err_ref, stderr)):
-            with (directory / ref).open("x", encoding="utf-8", newline="\n") as h:
-                h.write(
-                    redact_text(
-                        text,
-                        sensitive_values=sensitive_values,
-                        extra_patterns=extra_redaction_patterns,
-                    )
-                )
+        for ref, txt in ((o_r, out_s), (e_r, err_s)):
+            with (d / ref).open("x", encoding="utf-8", newline="\n") as h:
+                h.write(redact_text(txt, sensitive_values=sv, extra_patterns=ep))
     except OSError:
-        log_err = True
-    csum = redact_command_summary(
-        execution.argv, sensitive_values=sensitive_values, extra_patterns=extra_redaction_patterns
+        l_err = True
+    s = _summary_paths(
+        redact_command_summary(e.argv, sensitive_values=sv, extra_patterns=ep),
+        repository_root=cr,
+        run_dir=d,
     )
-    summary, cov_ok = (
-        _summary_paths(csum, repository_root=cwd_root, run_dir=directory),
-        (directory / "coverage.xml").is_file(),
-    )
-    eid, out_list = execution.execution_id, []
+    cov, eid, out_list = (d / "coverage.xml").is_file(), e.execution_id, []
     for chk in sel:
         p = (
             None
-            if tout or e_err
+            if to or e_err
             else parse_check_result(
-                chk, returncode=rc, output=f"{stdout}\n{stderr}", coverage_xml_exists=cov_ok
+                chk, returncode=rc, output=f"{out_s}\n{err_s}", coverage_xml_exists=cov
             )
         )
-        conc = "failed" if tout or e_err or log_err else (p.conclusion if p else "failed")
-        if tout:
-            rc_code: str | None = "RUNNER_TIMEOUT"
-        elif e_err:
-            rc_code = "RUNNER_EXECUTION_FAILED"
-        elif log_err:
-            rc_code = "RUNNER_LOG_WRITE_FAILED"
-        else:
-            rc_code = p.reason_code if p else None
-        out_list.append(
-            ProcessResult(
-                eid,
-                chk.check_id,
-                summary,
-                s_at,
-                f_at,
-                dur,
-                rc,
-                tout,
-                out_ref,
-                err_ref,
-                conc,
-                rc_code,
+        conc = "failed" if to or e_err or l_err else (p.conclusion if p else "failed")
+        r_c = (
+            "RUNNER_TIMEOUT"
+            if to
+            else (
+                "RUNNER_EXECUTION_FAILED"
+                if e_err
+                else ("RUNNER_LOG_WRITE_FAILED" if l_err else (p.reason_code if p else None))
             )
+        )
+        out_list.append(
+            ProcessResult(eid, chk.check_id, s, sa, fa, dur, rc, to, o_r, e_r, conc, r_c)
         )
     return tuple(out_list)
 
 
-def _cs(name: str, *groups: tuple[str, Any]) -> Any:
-    return type(
-        name, (c.Structure,), {"_fields_": [(f, t) for ns, t in groups for f in ns.split()]}
-    )
-
-
 _H, _DW, _B, _VP = c.c_void_p, c.c_uint32, c.c_int32, c.c_void_p
 _WP, _SZ, _LL, _ULL, _P = c.c_wchar_p, c.c_size_t, c.c_longlong, c.c_ulonglong, c.POINTER
-_SecAttr = _cs("SA", ("length", _DW), ("descriptor", _VP), ("inherit", _B))
+_TM: dict[str, Any] = {
+    "H": _H,
+    "DW": _DW,
+    "B": _B,
+    "VP": _VP,
+    "WP": _WP,
+    "SZ": _SZ,
+    "LL": _LL,
+    "ULL": _ULL,
+    "U16": c.c_uint16,
+}
+
+
+def _cs(name: str, spec: str) -> Any:
+    fields: list[tuple[str, Any]] = []
+    for grp in spec.split(";"):
+        names, tk = grp.rsplit(":", 1)
+        fields.extend((f, _TM[tk]) for f in names.split())
+    return type(name, (c.Structure,), {"_fields_": fields})
+
+
+_SecAttr = _cs("SA", "length:DW;descriptor:VP;inherit:B")
 _StartupInfo = _cs(
     "SI",
-    ("cb", _DW),
-    ("reserved desktop title", _WP),
-    ("x y xsize ysize xcount ycount fill flags", _DW),
-    ("show reserved_size", c.c_uint16),
-    ("reserved_bytes stdin stdout stderr", _VP),
+    "cb:DW;reserved desktop title:WP;x y xsize ysize xcount ycount fill flags:DW;"
+    "show reserved_size:U16;reserved_bytes stdin stdout stderr:VP",
 )
-_StartupInfoEx = _cs("SIEX", ("startup", _StartupInfo), ("attributes", _VP))
-_ProcInfo = _cs("PI", ("process thread", _VP), ("process_id thread_id", _DW))
-_FileTime = _cs("FT", ("low high", _DW))
+_StartupInfoEx = type(
+    "SIEX", (c.Structure,), {"_fields_": [("startup", _StartupInfo), ("attributes", _VP)]}
+)
+_ProcInfo = _cs("PI", "process thread:VP;process_id thread_id:DW")
+_FileTime = _cs("FT", "low high:DW")
 _BasicLimit = _cs(
     "BL",
-    ("process_time job_time", _LL),
-    ("flags", _DW),
-    ("min_working_set max_working_set", _SZ),
-    ("active_limit", _DW),
-    ("affinity", _SZ),
-    ("priority scheduling", _DW),
+    "process_time job_time:LL;flags:DW;min_working_set max_working_set:SZ;"
+    "active_limit:DW;affinity:SZ;priority scheduling:DW",
 )
 _IoCounters = _cs(
-    "IO",
-    ("read_operations write_operations other_operations read_bytes write_bytes other_bytes", _ULL),
+    "IO", "read_operations write_operations other_operations read_bytes write_bytes other_bytes:ULL"
 )
-_ExtLimit = _cs(
+_ExtLimit = type(
     "EL",
-    ("basic", _BasicLimit),
-    ("io", _IoCounters),
-    ("process_memory job_memory peak_process_memory peak_job_memory", _SZ),
+    (c.Structure,),
+    {
+        "_fields_": [
+            ("basic", _BasicLimit),
+            ("io", _IoCounters),
+            *(
+                (k, _SZ)
+                for k in ("process_memory", "job_memory", "peak_process_memory", "peak_job_memory")
+            ),
+        ]
+    },
 )
 _Accounting = _cs(
-    "AC", ("user kernel period_user period_kernel", _LL), ("faults total active terminated", _DW)
+    "AC", "user kernel period_user period_kernel:LL;faults total active terminated:DW"
 )
 
+_WM: dict[str, Any] = {
+    **_TM,
+    "N": None,
+    "SI": _StartupInfo,
+    "PI": _ProcInfo,
+    "SA": _SecAttr,
+    "FT": _FileTime,
+}
 _WIN32_SPECS: dict[str, tuple[object, list[object]]] = {
-    "CreateJobObjectW": (_H, [_VP, _WP]),
-    "SetInformationJobObject": (_B, [_H, _DW, _VP, _DW]),
-    "QueryInformationJobObject": (_B, [_H, _DW, _VP, _DW, _P(_DW)]),
-    "CreatePipe": (_B, [_P(_H), _P(_H), _P(_SecAttr), _DW]),
-    "SetHandleInformation": (_B, [_H, _DW, _DW]),
-    "CreateFileW": (_H, [_WP, _DW, _DW, _P(_SecAttr), _DW, _DW, _H]),
-    "InitializeProcThreadAttributeList": (_B, [_VP, _DW, _DW, _P(_SZ)]),
-    "UpdateProcThreadAttribute": (_B, [_VP, _DW, _SZ, _VP, _SZ, _VP, _VP]),
-    "DeleteProcThreadAttributeList": (None, [_VP]),
-    "CreateProcessW": (
-        _B,
-        [_WP, _WP, _VP, _VP, _B, _DW, _VP, _WP, _P(_StartupInfo), _P(_ProcInfo)],
-    ),
-    "AssignProcessToJobObject": (_B, [_H, _H]),
-    "ResumeThread": (_DW, [_H]),
-    "PeekNamedPipe": (_B, [_H, _VP, _DW, _VP, _P(_DW), _VP]),
-    "ReadFile": (_B, [_H, _VP, _DW, _P(_DW), _VP]),
-    "TerminateJobObject": (_B, [_H, _DW]),
-    "TerminateProcess": (_B, [_H, _DW]),
-    "WaitForSingleObject": (_DW, [_H, _DW]),
-    "GetExitCodeProcess": (_B, [_H, _P(_DW)]),
-    "CloseHandle": (_B, [_H]),
-    "IsProcessInJob": (_B, [_H, _H, _P(_B)]),
-    "GetProcessTimes": (_B, [_H, *([_P(_FileTime)] * 4)]),
+    nm: (
+        None if rt == "N" else _WM[rt],
+        [_P(_WM[a[1:]]) if a[0] == "*" else _WM[a] for a in args.split()],
+    )
+    for nm, rt, args in (
+        ("CreateJobObjectW", "H", "VP WP"),
+        ("SetInformationJobObject", "B", "H DW VP DW"),
+        ("QueryInformationJobObject", "B", "H DW VP DW *DW"),
+        ("CreatePipe", "B", "*H *H *SA DW"),
+        ("SetHandleInformation", "B", "H DW DW"),
+        ("CreateFileW", "H", "WP DW DW *SA DW DW H"),
+        ("InitializeProcThreadAttributeList", "B", "VP DW DW *SZ"),
+        ("UpdateProcThreadAttribute", "B", "VP DW SZ VP SZ VP VP"),
+        ("DeleteProcThreadAttributeList", "N", "VP"),
+        ("CreateProcessW", "B", "WP WP VP VP B DW VP WP *SI *PI"),
+        ("AssignProcessToJobObject", "B", "H H"),
+        ("ResumeThread", "DW", "H"),
+        ("PeekNamedPipe", "B", "H VP DW VP *DW VP"),
+        ("ReadFile", "B", "H VP DW *DW VP"),
+        ("TerminateJobObject", "B", "H DW"),
+        ("TerminateProcess", "B", "H DW"),
+        ("WaitForSingleObject", "DW", "H DW"),
+        ("GetExitCodeProcess", "B", "H *DW"),
+        ("CloseHandle", "B", "H"),
+        ("IsProcessInJob", "B", "H H *B"),
+        ("GetProcessTimes", "B", "H *FT *FT *FT *FT"),
+    )
 }
 
 
@@ -459,7 +450,7 @@ def run_node_process(
     except Exception:
         return unavail
 
-    def chk_win(name: str, *args: Any) -> Any:
+    def cw(name: str, *args: Any) -> Any:
         res = win[name](*args)
         _require_win(res)
         return res
@@ -468,30 +459,23 @@ def run_node_process(
     job = null = attrs = None
     reads: list[int] = []
     writes: list[int] = []
-    attrs_init = assigned = exec_err = timed_out = False
-    proc, cleanup = _ProcInfo(), "not_started"
+    attrs_init = asgn = exec_err = tout = False
+    proc, cln = _ProcInfo(), "not_started"
     ovf, outs, eof = [False, False], [bytearray(), bytearray()], [False, False]
     rc: int | None = None
     rkeys = (
-        "created_suspended",
-        "assigned",
-        "initial_membership",
-        "resumed",
-        "job_empty",
-        "stdout_eof",
-        "stderr_eof",
-        "terminate_requested",
-        "closed",
-    )
-    receipt: dict[str, object] = dict.fromkeys(rkeys, False) | {
+        "created_suspended assigned initial_membership resumed job_empty "
+        "stdout_eof stderr_eof terminate_requested closed"
+    ).split()
+    rec: dict[str, object] = dict.fromkeys(rkeys, False) | {
         "process_id": None,
         "creation_time_filetime": None,
     }
 
     def active_count() -> int:
         info = _Accounting()
-        chk_win("QueryInformationJobObject", job, 1, ref(info), szof(info), None)
-        receipt["job_empty"] = info.active == 0
+        cw("QueryInformationJobObject", job, 1, ref(info), szof(info), None)
+        rec["job_empty"] = info.active == 0
         return int(info.active)
 
     def drain() -> None:
@@ -508,7 +492,7 @@ def run_node_process(
                 rem = max_output_bytes - len(outs[idx])
                 cnt = min(avail.value, 16384, 16384 if ovf[idx] else rem + 1)
                 buf, got = c.create_string_buffer(cnt), _DW()
-                chk_win("ReadFile", rh, buf, cnt, ref(got), None)
+                cw("ReadFile", rh, buf, cnt, ref(got), None)
                 _require_win(0 < got.value <= cnt)
                 outs[idx].extend(buf.raw[: min(got.value, rem)])
                 ovf[idx] |= got.value > rem
@@ -517,33 +501,33 @@ def run_node_process(
         nonlocal rc
         wc = win["WaitForSingleObject"](proc.process, 0)
         _require_win(wc in (0, 0x102))
-        if wc == 0 and (active_count() == 0 if assigned else True) and all(eof):
+        if wc == 0 and (active_count() == 0 if asgn else True) and all(eof):
             ec = _DW()
-            chk_win("GetExitCodeProcess", proc.process, ref(ec))
+            cw("GetExitCodeProcess", proc.process, ref(ec))
             rc = int(ec.value)
             return True
         return False
 
     def close_writers() -> None:
         while writes:
-            chk_win("CloseHandle", writes[-1])
+            cw("CloseHandle", writes[-1])
             writes.pop()
 
     try:
-        job = chk_win("CreateJobObjectW", None, None)
+        job = cw("CreateJobObjectW", None, None)
         limits, obs = _ExtLimit(), _ExtLimit()
         limits.basic.flags = 0x2000
-        chk_win("SetInformationJobObject", job, 9, ref(limits), szof(limits))
-        chk_win("QueryInformationJobObject", job, 9, ref(obs), szof(obs), None)
+        cw("SetInformationJobObject", job, 9, ref(limits), szof(limits))
+        cw("QueryInformationJobObject", job, 9, ref(obs), szof(obs), None)
         _require_win(obs.basic.flags == 0x2000)
         sec = _SecAttr(szof(_SecAttr), None, True)
         for _ in range(2):
             rd, wr = _H(), _H()
-            chk_win("CreatePipe", ref(rd), ref(wr), ref(sec), 0)
+            cw("CreatePipe", ref(rd), ref(wr), ref(sec), 0)
             assert rd.value is not None and wr.value is not None
             reads.append(rd.value)
             writes.append(wr.value)
-            chk_win("SetHandleInformation", rd, 1, 0)
+            cw("SetHandleInformation", rd, 1, 0)
         null = win["CreateFileW"]("NUL", 0x80000000, 3, ref(sec), 3, 0, None)
         _require_win(null and null != _VP(-1).value)
         sz = _SZ()
@@ -551,16 +535,14 @@ def run_node_process(
         _require_win(sz.value)
         abuf = c.create_string_buffer(sz.value)
         attrs = c.cast(abuf, _VP)
-        chk_win("InitializeProcThreadAttributeList", attrs, 1, 0, ref(sz))
+        cw("InitializeProcThreadAttributeList", attrs, 1, 0, ref(sz))
         attrs_init = True
         inh = (_H * 3)(null, *writes)
-        chk_win(
-            "UpdateProcThreadAttribute", attrs, 0, 0x20002, c.cast(inh, _VP), szof(inh), None, None
-        )
+        cw("UpdateProcThreadAttribute", attrs, 0, 0x20002, c.cast(inh, _VP), szof(inh), None, None)
         si = _StartupInfoEx()
         si.startup.cb, si.startup.flags, si.attributes = szof(si), 0x100, attrs
         si.startup.stdin, si.startup.stdout, si.startup.stderr = null, *writes
-        cp_args = (
+        a = (
             argv[0],
             ubuf(cmd_text),
             None,
@@ -572,50 +554,46 @@ def run_node_process(
             ref(si.startup),
             ref(proc),
         )
-        chk_win("CreateProcessW", *cp_args)
-        cleanup, receipt["created_suspended"], receipt["process_id"] = (
-            "unknown",
-            True,
-            int(proc.process_id),
-        )
+        cw("CreateProcessW", *a)
+        cln, rec["created_suspended"], rec["process_id"] = "unknown", True, int(proc.process_id)
         _require_win(proc.process_id)
         cr, ex, kt, ut = (_FileTime() for _ in range(4))
-        chk_win("GetProcessTimes", proc.process, ref(cr), ref(ex), ref(kt), ref(ut))
+        cw("GetProcessTimes", proc.process, ref(cr), ref(ex), ref(kt), ref(ut))
         ctime = (int(cr.high) << 32) | int(cr.low)
         _require_win(ctime)
-        receipt["creation_time_filetime"] = ctime
-        chk_win("AssignProcessToJobObject", job, proc.process)
-        assigned = receipt["assigned"] = True
+        rec["creation_time_filetime"] = ctime
+        cw("AssignProcessToJobObject", job, proc.process)
+        asgn = rec["assigned"] = True
         mem = _B()
-        chk_win("IsProcessInJob", proc.process, job, ref(mem))
+        cw("IsProcessInJob", proc.process, job, ref(mem))
         _require_win(mem.value and active_count() == 1)
-        receipt["initial_membership"] = True
+        rec["initial_membership"] = True
         close_writers()
         if monotonic() >= deadline:
-            timed_out = True
+            tout = True
             raise TimeoutError("Process preparation exhausted the deadline")
         _require_win(win["ResumeThread"](proc.thread) == 1)
-        receipt["resumed"] = True
+        rec["resumed"] = True
         while True:
             drain()
             done = completed()
-            timed_out |= monotonic() >= deadline
-            if timed_out or any(ovf):
+            tout |= monotonic() >= deadline
+            if tout or any(ovf):
                 break
             if done:
-                cleanup = "confirmed"
+                cln = "confirmed"
                 break
             sleep(0.005)
     except Exception:
         exec_err = True
     finally:
-        if proc.process and cleanup != "confirmed":
+        if proc.process and cln != "confirmed":
             try:
                 close_writers()
-                receipt["terminate_requested"] = True
+                rec["terminate_requested"] = True
                 if not (
                     win["TerminateJobObject"](job, 138)
-                    if assigned
+                    if asgn
                     else win["TerminateProcess"](proc.process, 138)
                 ):
                     exec_err = True
@@ -627,20 +605,20 @@ def run_node_process(
                         break
                     sleep(0.005)
                 else:
-                    cleanup = "confirmed"
+                    cln = "confirmed"
             except Exception:
                 exec_err = True
         all_closed = True
         for item in (*writes, *reads, null, proc.thread, proc.process, job):
             if item and item != _VP(-1).value:
                 try:
-                    chk_win("CloseHandle", item)
+                    cw("CloseHandle", item)
                 except Exception:
                     exec_err = True
                     if proc.process:
-                        cleanup = "unknown"
+                        cln = "unknown"
                     try:
-                        chk_win("CloseHandle", item)
+                        cw("CloseHandle", item)
                     except Exception:
                         all_closed = False
         if attrs_init:
@@ -648,11 +626,9 @@ def run_node_process(
                 win["DeleteProcThreadAttributeList"](attrs)
             except Exception:
                 exec_err, all_closed = True, False
-        receipt["stdout_eof"], receipt["stderr_eof"], receipt["closed"] = *eof, all_closed
-    o0, o1 = bytes(outs[0]), bytes(outs[1])
-    f0, f1 = ovf
+        rec["stdout_eof"], rec["stderr_eof"], rec["closed"] = *eof, all_closed
     return NodeProcessResult(
-        rc, timed_out, o0, o1, f0, f1, cast_cleanup(cleanup), exec_err, receipt
+        rc, tout, bytes(outs[0]), bytes(outs[1]), ovf[0], ovf[1], cast_cleanup(cln), exec_err, rec
     )
 
 

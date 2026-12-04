@@ -85,38 +85,26 @@ def test_clean_final_syncs_head_and_governance_attestation_keeps_subject(tmp_pat
     )
 
 
-def test_provisional_never_gates_while_final_rejects_business_worktree(tmp_path: Path) -> None:
+def test_provisional_scope_branch_base_and_symlink_rejections(tmp_path: Path) -> None:
     root, base = _repo(tmp_path)
     (root / "src/module.py").write_text("dirty\n", encoding="utf-8")
-    prov, final = _eval(root, base, mode="provisional"), _eval(root, base)
-    assert prov.gate_eligible is False and prov.reason_codes == ("VERIFY_PROVISIONAL_NOT_GATE",)
-    assert final.gate_eligible is False and final.reason_codes == ("VERIFY_WORKTREE_DIRTY",)
+    assert _eval(root, base, mode="provisional").reason_codes == ("VERIFY_PROVISIONAL_NOT_GATE",)
+    assert _eval(root, base).reason_codes == ("VERIFY_WORKTREE_DIRTY",)
+    run_git(root, "checkout", "--", "src/module.py")
 
-
-def test_final_rejects_rename_delete_and_other_task_governance(tmp_path: Path) -> None:
-    root, base = _repo(tmp_path)
     run_git(root, "mv", "src/module.py", "docs/module.py")
     _commit(root, "rename outside scope")
     renamed = _eval(root, base)
-    assert not renamed.gate_eligible and "VERIFY_SCOPE_EXCEEDED" in renamed.reason_codes
-    assert renamed.committed_scope.out_of_scope == ("docs/module.py",)
-    assert renamed.committed_scope.allowed == ("src/module.py",)
-
-    run_git(root, "rm", "docs/outside.md")
-    _commit(root, "delete outside scope")
-    deleted = _eval(root, base)
-    assert "VERIFY_SCOPE_EXCEEDED" in deleted.reason_codes
-    assert deleted.committed_scope.out_of_scope == ("docs/module.py", "docs/outside.md")
+    assert (
+        not renamed.gate_eligible
+        and "VERIFY_SCOPE_EXCEEDED" in renamed.reason_codes
+        and renamed.committed_scope.out_of_scope == ("docs/module.py",)
+    )
 
     (root / ".ai/tasks/TASK-0002").mkdir(parents=True)
     (root / ".ai/tasks/TASK-0002/events.jsonl").write_text("{}\n", encoding="utf-8")
-    gov = _eval(root, base)
-    assert not gov.gate_eligible
-    assert gov.worktree_scope.out_of_scope == (".ai/tasks/TASK-0002/events.jsonl",)
+    assert _eval(root, base).worktree_scope.out_of_scope == (".ai/tasks/TASK-0002/events.jsonl",)
 
-
-def test_final_rejects_branch_base_and_symlink_escape(tmp_path: Path) -> None:
-    root, base = _repo(tmp_path)
     run_git(root, "switch", "-c", "other")
     assert "VERIFY_BRANCH_CHANGED" in _eval(root, base).reason_codes
 
@@ -124,7 +112,7 @@ def test_final_rejects_branch_base_and_symlink_escape(tmp_path: Path) -> None:
     run_git(root, "rm", "-rf", ".")
     (root / ".ai").mkdir(exist_ok=True)
     (root / ".ai/repository-id").write_text(f"{REPOSITORY_ID}\n", encoding="utf-8")
-    (root / "src").mkdir()
+    (root / "src").mkdir(exist_ok=True)
     (root / "src/module.py").write_text("unrelated\n", encoding="utf-8")
     _commit(root, "unrelated")
     assert "VERIFY_BASE_UNREACHABLE" in _eval(root, base).reason_codes

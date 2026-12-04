@@ -16,40 +16,10 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any, NoReturn
 
+from aiflow import initialization as _i
 from aiflow.coverage_check import validate_source_domain
 from aiflow.errors import AiflowError
-from aiflow.initialization import (
-    COMPLETE,
-    COMPLETE_KEYS,
-    DIRECTORIES,
-    IDENTITY,
-    MANAGED_AI_FILES,
-    MAX_JSON_BYTES,
-    NODE_PROFILES,
-    PENDING,
-    PROFILE,
-    REVIEW,
-    RUNTIME_DIRECTORIES,
-    STATE,
-    apply_initialization,
-    build_complete_bytes,
-    build_initialization_payloads,
-    build_policy_review,
-    canonical_json_bytes,
-    init_error,
-    load_initialization_materials,
-    parse_state_document,
-    preview_initialization,
-    read_bounded_file,
-    read_initialization_json,
-    render_python_policy,
-    scan_ai_tree,
-    scandir_entries,
-    sha256_hex,
-    validate_plain_path,
-    validate_reviewer_label,
-    validate_supported_profile,
-)
+from aiflow.initialization import apply_initialization, validate_plain_path
 from aiflow.initialization_git import resolve_initialization_root
 from aiflow.resource_bundle import RESOURCE_KINDS
 from aiflow.verification import validate_coverage_target
@@ -68,10 +38,10 @@ CI_HEADER_PATTERN = re.compile(
 )
 MAX_PURGE_ENTRIES = 50_000
 _MANAGED_INIT_MARKERS = frozenset(
-    {Path(p).name.casefold() for p in (STATE, REVIEW, COMPLETE, PENDING)}
+    {Path(p).name.casefold() for p in (_i.STATE, _i.REVIEW, _i.COMPLETE, _i.PENDING)}
 )
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
-_PACKAGE_NORMALIZE = re.compile(r"[-_.]+")
+_PKG_NORM = re.compile(r"[-_.]+")
 _IGNORED_SCAN_DIRS = frozenset({"__pycache__", ".git"})
 
 MANAGED_AGENTS_BODY = (
@@ -179,157 +149,180 @@ jobs:
             --format json
 """
 
-_error = init_error
-_sha256 = sha256_hex
-
 
 def _fail(reason: str, detail: str | None = None, /, **details: Any) -> NoReturn:
-    raise init_error(reason, detail, details=details or None)
+    raise _i.init_error(reason, detail, details=details or None)
 
 
-def _block(reasons: list[dict[str, Any]], code: str, message: str, paths: list[str]) -> None:
-    reasons.append({"code": code, "message": message, "paths": paths})
+def _cjson(v: object) -> bytes:
+    return _i.canonical_json_bytes(v, max_bytes=None)
 
 
-def _canonical_json(value: object) -> bytes:
-    return canonical_json_bytes(value, max_bytes=None)
+def _sha(b: bytes) -> str:
+    return _i.sha256_hex(b)
 
 
-def _scandir_names(directory: Path, limit: int = 10_000) -> list[Path]:
-    return scandir_entries(directory, limit, with_detail=True)
+_MAX_RES = 4 * 1024 * 1024
+_AG, _CI, _rbf = AGENTS_FILENAME, CI_WORKFLOW_RELATIVE_PATH, _i.read_bounded_file
 
 
-def _find_case_entry(parent: Path, exact_name: str) -> Path | None:
-    matches = [e for e in _scandir_names(parent) if e.name.casefold() == exact_name.casefold()]
-    if not matches:
+def _attestation(reviewer: str) -> dict[str, Any]:
+    return {"reviewer": reviewer, "self_generated": True, "independent_approval": False}
+
+
+def _un_res(status: str, dry_run: bool, **kw: Any) -> dict[str, Any]:
+    return {
+        "schema_version": "1.0",
+        "kind": "aiflow-init-uninstall",
+        "status": status,
+        "dry_run": dry_run,
+        "has_history": False,
+        "purged_history": False,
+        "preserved": [],
+        "blocked_reasons": [],
+        **kw,
+    }
+
+
+def _ls(d: Path, limit: int = 10_000) -> list[Path]:
+    return _i.scandir_entries(d, limit, with_detail=True)
+
+
+def _uniq(items: Sequence[str]) -> list[str]:
+    return sorted(dict.fromkeys(items))
+
+
+def _block(reasons: list[dict[str, Any]], code: str, msg: str, paths: list[str]) -> None:
+    reasons.append({"code": code, "message": msg, "paths": paths})
+
+
+def _find_case_entry(parent: Path, exact: str) -> Path | None:
+    hits = [e for e in _ls(parent) if e.name.casefold() == exact.casefold()]
+    if not hits:
         return None
-    if len(matches) != 1 or matches[0].name != exact_name:
+    if len(hits) != 1 or hits[0].name != exact:
         _fail(
             "INSTALLATION_CASE_CONFLICT",
-            f"case-conflicting entry for '{exact_name}'",
-            expected=exact_name,
-            found=sorted(e.name for e in matches),
+            f"case-conflicting entry for '{exact}'",
+            expected=exact,
+            found=sorted(e.name for e in hits),
         )
-    return matches[0]
+    return hits[0]
 
 
-def _check_scan_limit(count: int, label: str, limit: int | None = None) -> None:
-    effective = MAX_PURGE_ENTRIES if limit is None else limit
-    if count > effective:
-        _fail("INVENTORY_TOO_LARGE", f"{label} exceeded {effective} entries", limit=effective)
+def _check_scan_limit(count: int, label: str) -> None:
+    if count > MAX_PURGE_ENTRIES:
+        _fail(
+            "INVENTORY_TOO_LARGE",
+            f"{label} exceeded {MAX_PURGE_ENTRIES} entries",
+            limit=MAX_PURGE_ENTRIES,
+        )
 
 
-def _is_ignored_scan_dir(name: str) -> bool:
+def _is_ignored_dir(name: str) -> bool:
     return name in _IGNORED_SCAN_DIRS or name.startswith(".") or name.endswith(".egg-info")
 
 
-def _directory_has_python_files(directory: Path) -> bool:
+def _has_py_files(directory: Path) -> bool:
     validate_plain_path(directory, directory=True)
     stack, scanned = [directory], 0
     while stack:
-        for entry in _scandir_names(stack.pop()):
+        for e in _ls(stack.pop()):
             scanned += 1
             _check_scan_limit(scanned, "source directory scan")
-            info = validate_plain_path(entry)
+            info = validate_plain_path(e)
             if stat.S_ISDIR(info.st_mode):
-                if not _is_ignored_scan_dir(entry.name):
-                    stack.append(entry)
-            elif entry.suffix == ".py":
+                if not _is_ignored_dir(e.name):
+                    stack.append(e)
+            elif e.suffix == ".py":
                 return True
     return False
 
 
-def _existing_python_dir(root: Path, relative: str) -> tuple[str, tuple[int, int]] | None:
+def _existing_py_dir(root: Path, rel: str) -> tuple[str, tuple[int, int]] | None:
     try:
-        validated = validate_source_domain(relative)
+        val = validate_source_domain(rel)
     except ValueError:
         return None
-    current, actual_parts = root, []
-    for part in validated.split("/"):
-        validate_plain_path(current, directory=True)
-        entries = _scandir_names(current)
+    cur, parts = root, []
+    for part in val.split("/"):
+        validate_plain_path(cur, directory=True)
+        entries = _ls(cur)
         exact = [e for e in entries if e.name == part]
-        if exact:
-            matched = exact[0]
-        else:
-            folded = [e for e in entries if e.name.casefold() == part.casefold()]
-            if len(folded) != 1:
-                return None
-            matched = folded[0]
-        current = matched
-        actual_parts.append(matched.name)
-    info = validate_plain_path(current)
-    if not stat.S_ISDIR(info.st_mode) or not _directory_has_python_files(current):
+        folded = [e for e in entries if e.name.casefold() == part.casefold()]
+        hit = exact[0] if exact else (folded[0] if len(folded) == 1 else None)
+        if hit is None:
+            return None
+        cur = hit
+        parts.append(hit.name)
+    info = validate_plain_path(cur)
+    if not stat.S_ISDIR(info.st_mode) or not _has_py_files(cur):
         return None
-    return "/".join(actual_parts), (info.st_dev, info.st_ino)
+    return "/".join(parts), (info.st_dev, info.st_ino)
 
 
-def _resolve_item_to_source_dir(root: Path, item: str) -> str | None:
+def _resolve_item_dir(root: Path, item: str) -> str | None:
     cleaned = item.strip()
     if "/" in cleaned or "\\" in cleaned:
-        found = _existing_python_dir(root, cleaned)
+        found = _existing_py_dir(root, cleaned)
         return None if found is None else found[0]
-    normalized = _PACKAGE_NORMALIZE.sub("_", cleaned).lower()
-    if not normalized:
+    norm = _PKG_NORM.sub("_", cleaned).lower()
+    if not norm:
         return None
-    probes = [f"src/{normalized}", f"lib/{normalized}", normalized]
-    if cleaned and cleaned != normalized:
-        probes.append(cleaned)
-    candidates: list[str] = []
-    seen: set[tuple[int, int]] = set()
+    probes = [f"src/{norm}", f"lib/{norm}", norm] + (
+        [cleaned] if cleaned and cleaned != norm else []
+    )
+    cands, seen = [], set()
     for rel in probes:
-        found = _existing_python_dir(root, rel)
+        found = _existing_py_dir(root, rel)
         if found is not None and found[1] not in seen:
             seen.add(found[1])
-            candidates.append(found[0])
-    if len(candidates) > 1:
+            cands.append(found[0])
+    if len(cands) > 1:
         _fail(
-            "PYTHON_LAYOUT_AMBIGUOUS",
-            f"multiple dirs match '{item}'",
-            item=item,
-            candidates=candidates,
+            "PYTHON_LAYOUT_AMBIGUOUS", f"multiple dirs match '{item}'", item=item, candidates=cands
         )
-    return candidates[0] if candidates else None
+    return cands[0] if cands else None
 
 
-def _ambiguous(message: str, **details: Any) -> AiflowError:
-    return _error(
-        "PYTHON_LAYOUT_AMBIGUOUS", f"{message}; pass --cov-target and --source", details=details
+def _ambiguous(msg: str, **details: Any) -> AiflowError:
+    return _i.init_error(
+        "PYTHON_LAYOUT_AMBIGUOUS", f"{msg}; pass --cov-target and --source", details=details
     )
 
 
-def _finalize_layout(cov_target: str, sources: list[str], source_kind: str) -> dict[str, Any]:
+def _finalize_layout(cov: str, srcs: list[str], kind: str) -> dict[str, Any]:
     try:
         return {
-            "cov_target": validate_coverage_target(cov_target),
-            "sources": [validate_source_domain(src) for src in sources],
-            "detection_source": source_kind,
+            "cov_target": validate_coverage_target(cov),
+            "sources": [validate_source_domain(s) for s in srcs],
+            "detection_source": kind,
         }
-    except ValueError as error:
+    except ValueError as err:
         raise _ambiguous(
-            f"invalid detected Python layout ({cov_target!r})",
-            cov_target=cov_target,
-            sources=sources,
-        ) from error
+            f"invalid detected Python layout ({cov!r})", cov_target=cov, sources=srcs
+        ) from err
 
 
 def _read_pyproject(root: Path) -> dict[str, Any]:
     try:
-        parsed = tomllib.loads(read_bounded_file(root / "pyproject.toml", MAX_JSON_BYTES).decode())
-    except AiflowError as error:
-        if error.code != "INITIALIZATION_PATH_UNAVAILABLE":
+        parsed = tomllib.loads(
+            _i.read_bounded_file(root / "pyproject.toml", _i.MAX_JSON_BYTES).decode()
+        )
+    except AiflowError as err:
+        if err.code != "INITIALIZATION_PATH_UNAVAILABLE":
             raise
-        raise _error(
+        raise _i.init_error(
             "TARGET_PROFILE_UNSUPPORTED",
             "missing pyproject.toml",
             details={"reason": "pyproject_missing"},
-        ) from error
-    except (ValueError, UnicodeError) as error:
-        raise _error(
+        ) from err
+    except (ValueError, UnicodeError) as err:
+        raise _i.init_error(
             "TARGET_PROFILE_UNSUPPORTED",
             "invalid pyproject.toml",
             details={"reason": "pyproject_invalid"},
-        ) from error
+        ) from err
     if not isinstance(parsed, dict):
         _fail(
             "TARGET_PROFILE_UNSUPPORTED",
@@ -339,52 +332,30 @@ def _read_pyproject(root: Path) -> dict[str, Any]:
     return parsed
 
 
-def _validate_explicit_sources(root: Path, sources: Sequence[str]) -> list[str]:
-    unique: list[str] = []
-    for source in sources:
-        try:
-            validated = validate_source_domain(source)
-        except ValueError as error:
-            raise _error(
-                "PYTHON_SOURCE_INVALID",
-                f"invalid --source '{source}': {error}",
-                details={"source": source},
-            ) from error
-        if validated not in unique:
-            unique.append(validated)
-    for rel in unique:
-        if _existing_python_dir(root, rel) is None:
-            _fail("PYTHON_SOURCE_INVALID", f"missing Python directory '{rel}'", source=rel)
-    return unique
-
-
-def _coverage_config_layout(root: Path, pyproject: Mapping[str, Any]) -> dict[str, Any] | None:
-    tool = pyproject.get("tool")
+def _coverage_config_layout(root: Path, pp: Mapping[str, Any]) -> dict[str, Any] | None:
+    tool = pp.get("tool")
     cov = tool.get("coverage") if isinstance(tool, Mapping) else None
     run = cov.get("run") if isinstance(cov, Mapping) else None
-    cov_sources = run.get("source") if isinstance(run, Mapping) else None
-    if not isinstance(cov_sources, list) or not cov_sources:
+    srcs = run.get("source") if isinstance(run, Mapping) else None
+    if not isinstance(srcs, list) or not srcs:
         return None
-    if not all(isinstance(i, str) and i.strip() for i in cov_sources):
+    if not all(isinstance(i, str) and i.strip() for i in srcs):
         raise _ambiguous(
             "invalid [tool.coverage.run].source entries", reason="coverage_config_invalid"
         )
-    mapped_dirs: list[str] = []
-    for entry in cov_sources:
-        resolved_dir = _resolve_item_to_source_dir(root, entry)
-        if resolved_dir is None:
+    mapped: list[str] = []
+    for entry in srcs:
+        if (rd := _resolve_item_dir(root, entry)) is None:
             raise _ambiguous(f"unmapped [tool.coverage.run].source entry '{entry}'", entry=entry)
-        if resolved_dir not in mapped_dirs:
-            mapped_dirs.append(resolved_dir)
-    if len(cov_sources) > 1 or len(mapped_dirs) > 1:
-        raise _ambiguous(
-            "[tool.coverage.run].source defines multiple targets", candidates=mapped_dirs
-        )
+        if rd not in mapped:
+            mapped.append(rd)
+    if len(srcs) > 1 or len(mapped) > 1:
+        raise _ambiguous("[tool.coverage.run].source defines multiple targets", candidates=mapped)
     try:
-        cov_cand = validate_coverage_target(cov_sources[0].strip())
+        cand = validate_coverage_target(srcs[0].strip())
     except ValueError:
-        cov_cand = mapped_dirs[0]
-    return _finalize_layout(cov_cand, mapped_dirs, "coverage_config")
+        cand = mapped[0]
+    return _finalize_layout(cand, mapped, "coverage_config")
 
 
 def detect_python_layout(
@@ -392,88 +363,73 @@ def detect_python_layout(
 ) -> dict[str, Any]:
     """Resolve Python coverage target and source directories for an external repository."""
     validate_plain_path(root, directory=True)
-    explicit_sources = list(sources) if sources else []
-    validated_cov: str | None = None
-    if cov_target is not None:
-        try:
-            validated_cov = validate_coverage_target(cov_target)
-        except ValueError as error:
-            raise _error(
-                "PYTHON_COV_TARGET_INVALID",
-                f"invalid --cov-target '{cov_target}'",
-                details={"cov_target": cov_target},
-            ) from error
-    if explicit_sources:
-        resolved = _validate_explicit_sources(root, explicit_sources)
-        if validated_cov is not None:
-            return {
-                "cov_target": validated_cov,
-                "sources": resolved,
-                "detection_source": "explicit",
-            }
-        if len(resolved) != 1:
-            raise _ambiguous("multiple --source directories require --cov-target", sources=resolved)
-        return _finalize_layout(resolved[0], resolved, "explicit_sources")
-    if validated_cov is not None:
-        mapped = _resolve_item_to_source_dir(root, validated_cov)
-        if mapped is None:
-            raise _ambiguous(
-                f"cannot resolve --cov-target '{validated_cov}'", cov_target=validated_cov
-            )
+    exp_srcs = list(sources) if sources else []
+    val_cov = (
+        _i.normalize_cov_target(cov_target, with_detail=True) if cov_target is not None else None
+    )
+    if exp_srcs:
+        res = _i.normalize_source_domains(exp_srcs, with_detail=True)
+        for rel in res:
+            if _existing_py_dir(root, rel) is None:
+                _fail("PYTHON_SOURCE_INVALID", f"missing Python directory '{rel}'", source=rel)
+        if val_cov is not None:
+            return {"cov_target": val_cov, "sources": res, "detection_source": "explicit"}
+        if len(res) != 1:
+            raise _ambiguous("multiple --source directories require --cov-target", sources=res)
+        return _finalize_layout(res[0], res, "explicit_sources")
+    if val_cov is not None:
+        if (mapped := _resolve_item_dir(root, val_cov)) is None:
+            raise _ambiguous(f"cannot resolve --cov-target '{val_cov}'", cov_target=val_cov)
         return {
-            "cov_target": validated_cov,
+            "cov_target": val_cov,
             "sources": [mapped],
             "detection_source": "explicit_cov_target",
         }
-
-    pyproject = _read_pyproject(root)
-    project_table = pyproject.get("project")
-    if project_table is not None and not isinstance(project_table, Mapping):
+    pp = _read_pyproject(root)
+    pt = pp.get("project")
+    if pt is not None and not isinstance(pt, Mapping):
         _fail(
             "TARGET_PROFILE_UNSUPPORTED",
             "[project] must be a TOML table",
             reason="pyproject_invalid",
         )
-    cov_layout = _coverage_config_layout(root, pyproject)
-    if cov_layout is not None:
-        return cov_layout
-    project_name = project_table.get("name") if isinstance(project_table, Mapping) else None
-    if isinstance(project_name, str) and project_name.strip():
-        by_name = _resolve_item_to_source_dir(root, project_name)
-        if by_name is not None:
-            return _finalize_layout(by_name, [by_name], "project_name")
-
-    src_dir, candidates = root / "src", []
-    if os.path.lexists(src_dir) and stat.S_ISDIR(validate_plain_path(src_dir).st_mode):
-        candidates = [
-            f"src/{entry.name}"
-            for entry in sorted(_scandir_names(src_dir), key=lambda p: p.name)
-            if not _is_ignored_scan_dir(entry.name)
-            and stat.S_ISDIR(validate_plain_path(entry).st_mode)
-            and _directory_has_python_files(entry)
+    if (cl := _coverage_config_layout(root, pp)) is not None:
+        return cl
+    pname = pt.get("name") if isinstance(pt, Mapping) else None
+    if isinstance(pname, str) and pname.strip():
+        if (bn := _resolve_item_dir(root, pname)) is not None:
+            return _finalize_layout(bn, [bn], "project_name")
+    sdir, cands = root / "src", []
+    if os.path.lexists(sdir) and stat.S_ISDIR(validate_plain_path(sdir).st_mode):
+        cands = [
+            f"src/{e.name}"
+            for e in sorted(_ls(sdir), key=lambda p: p.name)
+            if not _is_ignored_dir(e.name)
+            and stat.S_ISDIR(validate_plain_path(e).st_mode)
+            and _has_py_files(e)
         ]
-    if len(candidates) == 1:
-        return _finalize_layout(candidates[0], candidates, "src_single_package")
-    raise _ambiguous("could not uniquely detect Python layout", candidates=candidates)
+    if len(cands) == 1:
+        return _finalize_layout(cands[0], cands, "src_single_package")
+    raise _ambiguous("could not uniquely detect Python layout", candidates=cands)
 
 
 def render_managed_agents_block() -> str:
     """Return the canonical managed AGENTS.md block with embedded content SHA-256."""
-    digest = _sha256(MANAGED_AGENTS_BODY.encode("utf-8"))
+    dig = _sha(MANAGED_AGENTS_BODY.encode("utf-8"))
     return (
-        f"<!-- BEGIN AIFLOW:MANAGED-RULES v1 sha256={digest} -->\n"
+        f"<!-- BEGIN AIFLOW:MANAGED-RULES v1 sha256={dig} -->\n"
         f"{MANAGED_AGENTS_BODY}{AGENTS_END_MARKER}\n"
     )
 
 
 def render_managed_ci_workflow() -> bytes:
     """Return the canonical external Python CI workflow with embedded content SHA-256."""
-    body_bytes = EXTERNAL_PYTHON_CI_BODY.encode("utf-8")
-    header = (
+    body = EXTERNAL_PYTHON_CI_BODY.encode("utf-8")
+    hdr = (
         "# Managed by aiflow init install "
-        f"(template: external-python-ci-v1, sha256: {_sha256(body_bytes)})\n"
+        f"(template: external-python-ci-v1, sha256: {_sha(body)})\n"
     )
-    return header.encode("utf-8") + body_bytes
+    return hdr.encode("utf-8") + body
 
 
 def _inspect_agents_file(root: Path) -> dict[str, Any]:
@@ -481,237 +437,205 @@ def _inspect_agents_file(root: Path) -> dict[str, Any]:
     if existing is None:
         return {"status": "absent", "path": AGENTS_FILENAME}
     validate_plain_path(existing, directory=False)
-    raw = read_bounded_file(existing, MAX_JSON_BYTES)
+    raw = _i.read_bounded_file(existing, _i.MAX_JSON_BYTES)
     try:
-        text = raw.decode("utf-8")
-    except UnicodeError as error:
-        raise _error(
+        text = raw.decode()
+    except UnicodeError as err:
+        raise _i.init_error(
             "MANAGED_FILE_INVALID",
             "AGENTS.md is not valid UTF-8",
             details={"path": AGENTS_FILENAME},
-        ) from error
-    newline = "\r\n" if "\r\n" in text else "\n"
-    normalized = text.replace("\r\n", "\n")
-    had_trailing = normalized.endswith("\n")
-    lines = normalized.split("\n")[:-1] if had_trailing else normalized.split("\n")
-    begins = [i for i, line in enumerate(lines) if line.startswith(AGENTS_BEGIN_PREFIX)]
-    ends = [i for i, line in enumerate(lines) if line == AGENTS_END_MARKER]
+        ) from err
+    nl = "\r\n" if "\r\n" in text else "\n"
+    norm = text.replace("\r\n", "\n")
+    trail = norm.endswith("\n")
+    lines = norm.split("\n")[:-1] if trail else norm.split("\n")
+    begins = [i for i, ln in enumerate(lines) if ln.startswith(AGENTS_BEGIN_PREFIX)]
+    ends = [i for i, ln in enumerate(lines) if ln == AGENTS_END_MARKER]
     if not begins and not ends:
         return {
             "status": "unmanaged",
             "path": AGENTS_FILENAME,
             "raw": raw,
             "text": text,
-            "newline": newline,
+            "newline": nl,
         }
     if len(begins) != 1 or len(ends) != 1 or begins[0] >= ends[0]:
         return {"status": "corrupted", "path": AGENTS_FILENAME}
-    begin_idx, end_idx = begins[0], ends[0]
-    match = AGENTS_BEGIN_PATTERN.fullmatch(lines[begin_idx])
-    if match is None:
+    bi, ei = begins[0], ends[0]
+    m = AGENTS_BEGIN_PATTERN.fullmatch(lines[bi])
+    if m is None:
         return {"status": "corrupted", "path": AGENTS_FILENAME}
-    body_lines = lines[begin_idx + 1 : end_idx]
-    body_text = ("\n".join(body_lines) + "\n") if body_lines else ""
-    status = "unmodified" if _sha256(body_text.encode("utf-8")) == match.group(1) else "modified"
-    before, after = lines[:begin_idx], lines[end_idx + 1 :]
+    blines = lines[bi + 1 : ei]
+    btxt = ("\n".join(blines) + "\n") if blines else ""
+    status = "unmodified" if _sha(btxt.encode()) == m.group(1) else "modified"
+    before, after = lines[:bi], lines[ei + 1 :]
     while before and before[-1] == "" and not after:
         before.pop()
     while after and after[0] == "" and not before:
         after.pop(0)
     if before and after and before[-1] == "" and after[0] == "":
         after.pop(0)
-    suffix = newline if had_trailing else ""
-    remaining = [*before, *after]
-    remaining_bytes = (
-        (newline.join(remaining) + suffix).encode("utf-8")
-        if any(line.strip() for line in remaining)
-        else None
-    )
-    new_block = render_managed_agents_block().rstrip("\n").split("\n")
-    upgraded = (
-        newline.join([*lines[:begin_idx], *new_block, *lines[end_idx + 1 :]]) + suffix
-    ).encode("utf-8")
+    sfx, rem = nl if trail else "", [*before, *after]
+    rem_b = (nl.join(rem) + sfx).encode() if any(ln.strip() for ln in rem) else None
+    new_blk = render_managed_agents_block().rstrip("\n").split("\n")
+    upg = (nl.join([*lines[:bi], *new_blk, *lines[ei + 1 :]]) + sfx).encode()
     return {
         "status": status,
         "path": AGENTS_FILENAME,
         "raw": raw,
-        "remaining_bytes": remaining_bytes,
-        "upgraded_bytes": upgraded,
+        "remaining_bytes": rem_b,
+        "upgraded_bytes": upg,
     }
 
 
 def _inspect_ci_file(root: Path) -> dict[str, Any]:
-    current = root
+    cur = root
     for name, is_dir in (
         (".github", True),
         ("workflows", True),
         ("ai-flow-python-gate.yml", False),
     ):
-        entry = _find_case_entry(current, name)
-        if entry is None:
+        if (entry := _find_case_entry(cur, name)) is None:
             return {"status": "absent", "path": CI_WORKFLOW_RELATIVE_PATH}
         validate_plain_path(entry, directory=is_dir)
-        current = entry
-    raw = read_bounded_file(current, MAX_JSON_BYTES)
+        cur = entry
+    raw = _i.read_bounded_file(cur, _i.MAX_JSON_BYTES)
     try:
-        normalized = raw.decode("utf-8").replace("\r\n", "\n")
+        norm = raw.decode().replace("\r\n", "\n")
     except UnicodeError:
         return {"status": "unmanaged", "path": CI_WORKFLOW_RELATIVE_PATH}
-    first_line, sep, body = normalized.partition("\n")
-    if not first_line.startswith(CI_HEADER_PREFIX):
+    first, sep, body = norm.partition("\n")
+    if not first.startswith(CI_HEADER_PREFIX):
         return {"status": "unmanaged", "path": CI_WORKFLOW_RELATIVE_PATH}
-    match = CI_HEADER_PATTERN.fullmatch(first_line)
-    if match is None or not sep:
+    m = CI_HEADER_PATTERN.fullmatch(first)
+    if m is None or not sep:
         return {"status": "corrupted", "path": CI_WORKFLOW_RELATIVE_PATH}
+    st = "unmodified" if _sha(body.encode()) == m.group(1) else "modified"
     return {
-        "status": "unmodified" if _sha256(body.encode("utf-8")) == match.group(1) else "modified",
+        "status": st,
         "path": CI_WORKFLOW_RELATIVE_PATH,
         "raw": raw,
-        "normalized_bytes": normalized.encode("utf-8"),
+        "normalized_bytes": norm.encode(),
     }
 
 
-def _repo_path(root: Path, relative: str, verb: str) -> Path:
-    path = root / relative
-    if not path.resolve().is_relative_to(root.resolve()):
-        raise _error("PATH_TYPE", f"refusing to {verb} path outside repository: '{relative}'")
-    return path
+def _repo_path(root: Path, rel: str, verb: str) -> Path:
+    p = root / rel
+    if not p.resolve().is_relative_to(root.resolve()):
+        raise _i.init_error("PATH_TYPE", f"refusing to {verb} path outside repository: '{rel}'")
+    return p
 
 
 def _write_new_exclusive(path: Path, data: bytes) -> None:
     validate_plain_path(path.parent, directory=True)
     try:
-        with open(path, "xb") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-    except FileExistsError as error:
-        raise _error(
+        with open(path, "xb") as s:
+            s.write(data)
+            s.flush()
+            os.fsync(s.fileno())
+    except FileExistsError as err:
+        raise _i.init_error(
             "MANAGED_FILE_CONFLICT",
             f"refusing to overwrite '{path.name}'",
             details={"path": path.name},
-        ) from error
-    except OSError as error:
-        raise _error("WRITE_FAILED", f"failed to write '{path.name}'") from error
+        ) from err
+    except OSError as err:
+        raise _i.init_error("WRITE_FAILED", f"failed to write '{path.name}'") from err
 
 
 def _atomic_replace_file(path: Path, data: bytes) -> None:
     validate_plain_path(path, directory=False)
     fd, tmp_name = tempfile.mkstemp(prefix=".aiflow-tmp-", dir=path.parent)
-    tmp_path = Path(tmp_name)
+    tmp_p = Path(tmp_name)
     try:
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
+        with os.fdopen(fd, "wb") as s:
+            s.write(data)
+            s.flush()
+            os.fsync(s.fileno())
         validate_plain_path(path, directory=False)
-        os.replace(tmp_path, path)
-    except Exception as error:
-        if os.path.lexists(tmp_path):
+        os.replace(tmp_p, path)
+    except Exception as err:
+        if os.path.lexists(tmp_p):
             try:
-                os.unlink(tmp_path)
+                os.unlink(tmp_p)
             except OSError:
                 pass
-        if isinstance(error, AiflowError):
+        if isinstance(err, AiflowError):
             raise
-        raise _error("WRITE_FAILED", f"failed to update '{path.name}'") from error
+        raise _i.init_error("WRITE_FAILED", f"failed to update '{path.name}'") from err
 
 
 @contextmanager
 def _staged_policy_dir(
     root: Path,
     profile: str,
-    *,
     bundle_root: Path | None,
     policy_directory: Path | None,
     cov_target: str | None,
     sources: Sequence[str] | None,
 ) -> Iterator[tuple[dict[str, Any] | None, Path | None]]:
     with ExitStack() as stack:
-        if profile == PROFILE and policy_directory is None:
-            python_layout = detect_python_layout(root, cov_target=cov_target, sources=sources)
-            temp_root = Path(
-                stack.enter_context(tempfile.TemporaryDirectory(prefix="aiflow-init-"))
-            )
-            if temp_root.resolve().is_relative_to(root.resolve()):
+        if profile == _i.PROFILE and policy_directory is None:
+            layout = detect_python_layout(root, cov_target=cov_target, sources=sources)
+            troot = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="aiflow-init-")))
+            if troot.resolve().is_relative_to(root.resolve()):
                 _fail(
                     "TEMP_DIR_INSIDE_TARGET",
                     "temp dir inside target repo; set TMPDIR outside",
                     reason="temp_dir_inside_target",
                 )
-            rendered_dir = temp_root / "policy"
-            render_python_policy(
-                rendered_dir,
-                cov_target=python_layout["cov_target"],
-                sources=python_layout["sources"],
+            rdir = troot / "policy"
+            _i.render_python_policy(
+                rdir,
+                cov_target=layout["cov_target"],
+                sources=layout["sources"],
                 bundle_root=bundle_root,
             )
-            yield python_layout, rendered_dir
+            yield layout, rdir
         else:
             yield None, policy_directory
 
 
-def _apply_managed_agents(root: Path, precheck: Mapping[str, Any]) -> dict[str, str]:
-    block, target_path = render_managed_agents_block(), root / AGENTS_FILENAME
-    if precheck["status"] == "absent":
-        _write_new_exclusive(target_path, block.encode("utf-8"))
+def _apply_managed_agents(root: Path, pre: Mapping[str, Any]) -> dict[str, str]:
+    blk, tgt = render_managed_agents_block(), root / AGENTS_FILENAME
+    if pre["status"] == "absent":
+        _write_new_exclusive(tgt, blk.encode("utf-8"))
         return {"path": AGENTS_FILENAME, "action": "created"}
-    if read_bounded_file(target_path, MAX_JSON_BYTES) != precheck["raw"]:
+    if _i.read_bounded_file(tgt, _i.MAX_JSON_BYTES) != pre["raw"]:
         _fail("READ_CHANGED", "AGENTS.md changed during initialization", path=AGENTS_FILENAME)
-    newline, current_text = precheck["newline"], precheck["text"]
-    sep = (
-        ""
-        if (not current_text or current_text.endswith(newline + newline))
-        else (newline if current_text.endswith(newline) else newline + newline)
-    )
-    _atomic_replace_file(
-        target_path, (current_text + sep + block.replace("\n", newline)).encode("utf-8")
-    )
+    nl, cur = pre["newline"], pre["text"]
+    sep = "" if (not cur or cur.endswith(nl + nl)) else (nl if cur.endswith(nl) else nl + nl)
+    _atomic_replace_file(tgt, (cur + sep + blk.replace("\n", nl)).encode("utf-8"))
     return {"path": AGENTS_FILENAME, "action": "appended"}
 
 
 def _apply_managed_ci(root: Path) -> dict[str, str]:
-    current = root
+    cur = root
     for part, label in ((".github", ".github"), ("workflows", ".github/workflows")):
-        current = current / part
-        if not os.path.lexists(current):
+        cur = cur / part
+        if not os.path.lexists(cur):
             try:
-                os.mkdir(current)
-            except OSError as error:
-                raise _error("WRITE_FAILED", f"failed to create '{label}'") from error
-        validate_plain_path(current, directory=True)
-    _write_new_exclusive(current / "ai-flow-python-gate.yml", render_managed_ci_workflow())
+                os.mkdir(cur)
+            except OSError as err:
+                raise _i.init_error("WRITE_FAILED", f"failed to create '{label}'") from err
+        validate_plain_path(cur, directory=True)
+    _write_new_exclusive(cur / "ai-flow-python-gate.yml", render_managed_ci_workflow())
     return {"path": CI_WORKFLOW_RELATIVE_PATH, "action": "created"}
 
 
-def _review_attestation(reviewer: str) -> dict[str, Any]:
-    return {"reviewer": reviewer, "self_generated": True, "independent_approval": False}
-
-
-def _require_managed_ai_markers(ai_dir: Path) -> None:
-    if not any(
-        e.name.casefold() in _MANAGED_INIT_MARKERS for e in _scandir_names(ai_dir, limit=1024)
-    ):
-        _fail(
-            "UNMANAGED_INSTALLATION",
-            ".ai/ has no aiflow init metadata markers; refusing",
-            path=".ai",
-            reason="unmanaged_ai_directory",
-        )
-
-
 def _marker_corruption_reasons(
-    agents_info: Mapping[str, Any], ci_info: Mapping[str, Any]
+    ag: Mapping[str, Any], ci: Mapping[str, Any]
 ) -> list[dict[str, Any]]:
     reasons: list[dict[str, Any]] = []
-    if agents_info["status"] == "corrupted":
+    if ag["status"] == "corrupted":
         _block(
             reasons,
             "agents_markers_corrupted",
             "AGENTS.md has corrupted AI Flow markers",
             [AGENTS_FILENAME],
         )
-    if ci_info["status"] == "corrupted":
+    if ci["status"] == "corrupted":
         _block(
             reasons,
             "ci_header_corrupted",
@@ -728,8 +652,14 @@ def _scan_managed_ai(
     if ai_dir is None:
         return None, set(), {}, [], []
     validate_plain_path(ai_dir, directory=True)
-    _require_managed_ai_markers(ai_dir)
-    found = scan_ai_tree(
+    if not any(e.name.casefold() in _MANAGED_INIT_MARKERS for e in _ls(ai_dir, limit=1024)):
+        _fail(
+            "UNMANAGED_INSTALLATION",
+            ".ai/ has no aiflow init metadata markers; refusing",
+            path=".ai",
+            reason="unmanaged_ai_directory",
+        )
+    found = _i.scan_ai_tree(
         root,
         allow_history=True,
         enforce_case=enforce_case,
@@ -738,65 +668,66 @@ def _scan_managed_ai(
         max_dir_entries=1024,
         plain_validator=validate_plain_path,
     )
-    dirs = {r for r in found if r in DIRECTORIES}
-    files = {r: p for r, p in found.items() if r in MANAGED_AI_FILES}
-    history = [
+    dirs = {r for r in found if r in _i.DIRECTORIES}
+    files = {r: p for r, p in found.items() if r in _i.MANAGED_AI_FILES}
+    hist = [
         (r, p)
         for r, p in sorted(found.items())
         if r.startswith(".ai/")
         and Path(r).parent == Path(".ai")
-        and Path(r).name in RUNTIME_DIRECTORIES
+        and Path(r).name in _i.RUNTIME_DIRECTORIES
         and (enforce_case or p.is_dir())
     ]
-    history_names = {r for r, _ in history}
-    unknown = [
+    hnames = {r for r, _ in hist}
+    unk = [
         r
         for r in found
-        if r not in DIRECTORIES and r not in MANAGED_AI_FILES and r not in history_names
+        if r not in _i.DIRECTORIES and r not in _i.MANAGED_AI_FILES and r not in hnames
     ]
-    return ai_dir, dirs, files, history, unknown
+    return ai_dir, dirs, files, hist, unk
 
 
 def _validate_manage_options(
     reviewer: str,
     profile: str | None,
-    policy_directory: Path | None,
-    cov_target: str | None,
-    sources: Sequence[str] | None,
+    pdir: Path | None,
+    cov: str | None,
+    srcs: Sequence[str] | None,
     *,
     require_profile: bool,
     with_ci: bool = False,
 ) -> tuple[str, bool]:
-    validated_reviewer = validate_reviewer_label(reviewer, detail="invalid reviewer label")
+    val_rev = _i.validate_reviewer_label(reviewer, detail="invalid reviewer label")
     if require_profile or profile is not None:
-        validate_supported_profile(profile)
-    has_py_overrides = cov_target is not None or bool(sources)
-    if with_ci and profile != PROFILE:
-        _fail("CI_PROFILE_UNSUPPORTED", f"--with-ci requires profile '{PROFILE}'", profile=profile)
-    if has_py_overrides and (
-        policy_directory is not None or (profile is not None and profile != PROFILE)
-    ):
+        _i.validate_supported_profile(profile)
+    has_py = cov is not None or bool(srcs)
+    if with_ci and profile != _i.PROFILE:
+        _fail(
+            "CI_PROFILE_UNSUPPORTED", f"--with-ci requires profile '{_i.PROFILE}'", profile=profile
+        )
+    if has_py and (pdir is not None or (profile is not None and profile != _i.PROFILE)):
+        kw = (
+            {"profile": profile}
+            if profile is not None
+            else {"reason": "conflicting_policy_options"}
+        )
         _fail(
             "OPTIONS_CONFLICT",
             "--cov-target/--source cannot combine with --policy-candidate-root "
             "or non-Python profile",
-            **(
-                {"profile": profile}
-                if profile is not None
-                else {"reason": "conflicting_policy_options"}
-            ),
+            **kw,
         )
-    if profile in NODE_PROFILES and policy_directory is None:
+    if profile in _i.NODE_PROFILES and pdir is None:
         _fail(
             "NODE_POLICY_REQUIRED", "Node profiles require --policy-candidate-root", profile=profile
         )
-    return validated_reviewer, has_py_overrides
+    return val_rev, has_py
 
 
 def install_initialization(
     target: Path,
     *,
-    profile: str = PROFILE,
+    profile: str = _i.PROFILE,
     bundle_root: Path | None = None,
     policy_directory: Path | None = None,
     cov_target: str | None = None,
@@ -807,7 +738,7 @@ def install_initialization(
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """One-step reviewed installation composing policy rendering, preview, and apply."""
-    validated_reviewer, _ = _validate_manage_options(
+    val_rev, _ = _validate_manage_options(
         reviewer,
         profile,
         policy_directory,
@@ -817,179 +748,167 @@ def install_initialization(
         with_ci=with_ci,
     )
     root = resolve_initialization_root(Path(target))
-    managed_extras_plan: list[dict[str, str]] = []
-    agents_state: dict[str, Any] | None = None
+    extras_plan: list[dict[str, str]] = []
+    agents_st: dict[str, Any] | None = None
     if with_agents:
-        agents_state = _inspect_agents_file(root)
-        if agents_state["status"] not in {"absent", "unmanaged"}:
+        agents_st = _inspect_agents_file(root)
+        st_a = agents_st["status"]
+        if st_a not in {"absent", "unmanaged"}:
             _fail(
                 "MANAGED_FILE_CONFLICT",
                 "AGENTS.md already has an AI Flow managed block",
-                path=AGENTS_FILENAME,
-                status=agents_state["status"],
+                path=_AG,
+                status=st_a,
             )
-        managed_extras_plan.append(
-            {
-                "path": AGENTS_FILENAME,
-                "action": "create" if agents_state["status"] == "absent" else "append",
-            }
-        )
+        extras_plan.append({"path": _AG, "action": "create" if st_a == "absent" else "append"})
     if with_ci:
-        ci_state = _inspect_ci_file(root)
-        if ci_state["status"] != "absent":
+        ci_st = _inspect_ci_file(root)
+        if ci_st["status"] != "absent":
             _fail(
-                "MANAGED_FILE_CONFLICT",
-                f"{CI_WORKFLOW_RELATIVE_PATH} already exists",
-                path=CI_WORKFLOW_RELATIVE_PATH,
-                status=ci_state["status"],
+                "MANAGED_FILE_CONFLICT", f"{_CI} already exists", path=_CI, status=ci_st["status"]
             )
-        managed_extras_plan.append({"path": CI_WORKFLOW_RELATIVE_PATH, "action": "create"})
+        extras_plan.append({"path": _CI, "action": "create"})
 
-    with _staged_policy_dir(
-        root,
-        profile,
-        bundle_root=bundle_root,
-        policy_directory=policy_directory,
-        cov_target=cov_target,
-        sources=sources,
-    ) as (python_layout, effective_policy_dir):
-        preview = preview_initialization(
-            root, bundle_root=bundle_root, policy_directory=effective_policy_dir, profile=profile
+    with _staged_policy_dir(root, profile, bundle_root, policy_directory, cov_target, sources) as (
+        py_layout,
+        eff_pdir,
+    ):
+        prev = _i.preview_initialization(
+            root, bundle_root=bundle_root, policy_directory=eff_pdir, profile=profile
         )
-        attestation = _review_attestation(validated_reviewer)
-        planned_ai_files = [
-            e["path"] for e in preview["objects"] if e["type"] == "file" and e["path"] != PENDING
+        planned = [
+            e["path"] for e in prev["objects"] if e["type"] == "file" and e["path"] != _i.PENDING
         ]
-        result = {
+        res = {
             "schema_version": "1.0",
             "kind": "aiflow-init-install",
             "dry_run": dry_run,
-            "repository_id": preview["repository_id"],
-            "profile": preview["profile"],
-            "policy_version": preview["policy"]["policy_version"],
-            "python_layout": python_layout,
-            "review_attestation": attestation,
+            "repository_id": prev["repository_id"],
+            "profile": prev["profile"],
+            "policy_version": prev["policy"]["policy_version"],
+            "python_layout": py_layout,
+            "review_attestation": _attestation(val_rev),
         }
         if dry_run:
             return {
-                **result,
+                **res,
                 "phase": "dry_run",
-                "planned_ai_files": planned_ai_files,
-                "managed_extras": managed_extras_plan,
+                "planned_ai_files": planned,
+                "managed_extras": extras_plan,
             }
+        rev_doc = _i.build_policy_review(prev, val_rev)
         applied = apply_initialization(
-            root,
-            preview,
-            build_policy_review(preview, validated_reviewer),
-            bundle_root=bundle_root,
-            policy_directory=effective_policy_dir,
+            root, prev, rev_doc, bundle_root=bundle_root, policy_directory=eff_pdir
         )
 
     applied_extras: list[dict[str, str]] = []
-    if with_agents and agents_state is not None:
-        applied_extras.append(_apply_managed_agents(root, agents_state))
+    if with_agents and agents_st is not None:
+        applied_extras.append(_apply_managed_agents(root, agents_st))
     if with_ci:
         applied_extras.append(_apply_managed_ci(root))
     return {
-        **result,
+        **res,
         "phase": applied["phase"],
-        "installed_ai_files": planned_ai_files,
+        "installed_ai_files": planned,
         "managed_extras": applied_extras,
     }
 
 
+def _read_state_for_manage(
+    root: Path,
+) -> tuple[bytes, dict[str, Any], str, dict[str, dict[str, Any]]]:
+    sp = root / _i.STATE
+    raw = _i.read_bounded_file(sp, _i.MAX_JSON_BYTES)
+    st = _i.read_initialization_json(sp)
+    rid, rows, _ = _i.parse_state_document(st, require_current_versions=False)
+    return raw, st, rid, rows
+
+
 def _parse_init_state_for_uninstall(root: Path) -> tuple[dict[str, str] | None, str | None]:
-    """Return (expected_sha256_map, repository_id) or (None, id_or_none) if missing/corrupt."""
-    state_path = root / STATE
-    if not os.path.lexists(state_path):
+    if not os.path.lexists(root / _i.STATE):
         return None, None
     try:
-        raw_state = read_bounded_file(state_path, MAX_JSON_BYTES)
-        state = read_initialization_json(state_path)
-        repo_id, resource_rows, _ = parse_state_document(state, require_current_versions=False)
-    except AiflowError as error:
-        if error.code in {"INITIALIZATION_PATH_LINK", "INITIALIZATION_PATH_TYPE"}:
+        raw_st, st, rid, rows = _read_state_for_manage(root)
+    except AiflowError as err:
+        if err.code in {"INITIALIZATION_PATH_LINK", "INITIALIZATION_PATH_TYPE"}:
             raise
         return None, None
-    if raw_state != _canonical_json(state) or set(resource_rows) != set(RESOURCE_KINDS):
-        return None, repo_id
-    id_sha = _sha256((repo_id + "\n").encode("utf-8"))
-    resource_hashes = {k: str(r["sha256"]) for k, r in resource_rows.items()}
-    expected_hashes: dict[str, str] = {
-        STATE: _sha256(raw_state),
-        REVIEW: state["policy_review_sha256"],
-        IDENTITY: id_sha,
-        PENDING: id_sha,
-        **{f".ai/{k}": h for k, h in resource_hashes.items()},
+    if raw_st != _cjson(st) or set(rows) != set(RESOURCE_KINDS):
+        return None, rid
+    id_sha = _sha((rid + "\n").encode("utf-8"))
+    rh = {k: str(r["sha256"]) for k, r in rows.items()}
+    exp: dict[str, str] = {
+        _i.STATE: _sha(raw_st),
+        _i.REVIEW: st["policy_review_sha256"],
+        _i.IDENTITY: id_sha,
+        _i.PENDING: id_sha,
+        **{f".ai/{k}": h for k, h in rh.items()},
     }
-    expected_hashes[COMPLETE] = _sha256(
-        build_complete_bytes(
-            repo_id,
-            state["preview_sha256"],
-            expected_hashes[STATE],
-            expected_hashes[REVIEW],
-            resource_hashes,
-        )
+    exp[_i.COMPLETE] = _sha(
+        _i.build_complete_bytes(rid, st["preview_sha256"], exp[_i.STATE], exp[_i.REVIEW], rh)
     )
-    return expected_hashes, repo_id
+    return exp, rid
 
 
 def _scan_history_directory(
-    root: Path, history_dir: Path, *, counter: list[int]
+    root: Path, hdir: Path, *, counter: list[int]
 ) -> tuple[list[str], list[str]]:
-    """Read-only preflight scan returning bottom-up (files, dirs) inside a history directory."""
-    validate_plain_path(history_dir, directory=True)
-    files_to_remove: list[str] = []
-    dirs_to_remove: list[str] = []
-    stack: list[tuple[Path, bool]] = [(history_dir, False)]
+    validate_plain_path(hdir, directory=True)
+    files: list[str] = []
+    dirs: list[str] = []
+    stack: list[tuple[Path, bool]] = [(hdir, False)]
     while stack:
-        current, visited = stack.pop()
+        cur, visited = stack.pop()
         if visited:
-            dirs_to_remove.append(current.relative_to(root).as_posix())
+            dirs.append(cur.relative_to(root).as_posix())
             continue
         counter[0] += 1
         _check_scan_limit(counter[0], "history directory scan")
-        stack.append((current, True))
-        for entry in sorted(_scandir_names(current, limit=MAX_PURGE_ENTRIES), key=lambda p: p.name):
-            info = validate_plain_path(entry)
-            if stat.S_ISDIR(info.st_mode):
-                stack.append((entry, False))
+        stack.append((cur, True))
+        for e in sorted(_ls(cur, limit=MAX_PURGE_ENTRIES), key=lambda p: p.name):
+            if stat.S_ISDIR(validate_plain_path(e).st_mode):
+                stack.append((e, False))
             else:
                 counter[0] += 1
                 _check_scan_limit(counter[0], "history directory scan")
-                files_to_remove.append(entry.relative_to(root).as_posix())
-    return files_to_remove, dirs_to_remove
+                files.append(e.relative_to(root).as_posix())
+    return files, dirs
 
 
-def _safe_unlink(root: Path, relative: str) -> None:
-    path = _repo_path(root, relative, "delete")
-    validate_plain_path(path, directory=False)
+def _safe_unlink(root: Path, rel: str) -> None:
+    p = _repo_path(root, rel, "delete")
+    validate_plain_path(p, directory=False)
     try:
-        os.unlink(path)
-    except OSError as error:
-        raise _error("DELETE_FAILED", f"failed to remove file '{relative}'") from error
+        os.unlink(p)
+    except OSError as err:
+        raise _i.init_error("DELETE_FAILED", f"failed to remove file '{rel}'") from err
 
 
-def _safe_rmdir_if_empty(root: Path, relative: str) -> bool:
-    path = root / relative
-    if not os.path.lexists(path):
+def _safe_rmdir_if_empty(root: Path, rel: str) -> bool:
+    p = root / rel
+    if not os.path.lexists(p):
         return False
-    _repo_path(root, relative, "remove directory")
-    validate_plain_path(path, directory=True)
+    _repo_path(root, rel, "remove directory")
+    validate_plain_path(p, directory=True)
     try:
-        with os.scandir(path) as entries:
+        with os.scandir(p) as entries:
             if next(entries, None) is not None:
                 return False
-        os.rmdir(path)
-    except OSError as error:
-        raise _error("DELETE_FAILED", f"failed to remove directory '{relative}'") from error
+        os.rmdir(p)
+    except OSError as err:
+        raise _i.init_error("DELETE_FAILED", f"failed to remove directory '{rel}'") from err
     return True
 
 
+def _rmdir_all(root: Path, rels: Sequence[str], out: list[str]) -> None:
+    for rel in rels:
+        if _safe_rmdir_if_empty(root, rel):
+            out.append(rel)
+
+
 def _ai_removal_order(files: Sequence[str]) -> list[str]:
-    """Delete activation markers first, init-state.json last to keep partial failure retryable."""
-    first = [path for path in (IDENTITY, PENDING, COMPLETE) if path in files]
-    last = [STATE] if STATE in files else []
+    first = [p for p in (_i.IDENTITY, _i.PENDING, _i.COMPLETE) if p in files]
+    last = [_i.STATE] if _i.STATE in files else []
     return [*first, *sorted(p for p in files if p not in first and p not in last), *last]
 
 
@@ -1009,297 +928,242 @@ def uninstall_initialization(
             reason="conflicting_history_flags",
         )
     root = resolve_initialization_root(Path(target))
-    ai_dir, _, managed_files, history_entries, unknown_objects = _scan_managed_ai(
-        root, enforce_case=False
-    )
-    managed_unmod, managed_mod, history_dirs, history_files, history_dirs_bottom_up = (
-        [],
-        [],
-        [],
-        [],
-        [],
-    )
-    repository_id: str | None = None
-    corrupted_init_state = False
+    ai_dir, _, mfiles, hist_entries, unk = _scan_managed_ai(root, enforce_case=False)
+    unmod: list[str] = []
+    mod: list[str] = []
+    hdirs: list[str] = []
+    hfiles: list[str] = []
+    hdirs_bu: list[str] = []
+    rid: str | None = None
+    corrupt_st = False
 
     if ai_dir is not None:
-        expected_hashes, repository_id = _parse_init_state_for_uninstall(root)
-        corrupted_init_state = expected_hashes is None
-        history_counter = [0]
-        for rel, entry in history_entries:
-            history_dirs.append(rel)
-            hf, hd = _scan_history_directory(root, entry, counter=history_counter)
-            history_files.extend(hf)
-            history_dirs_bottom_up.extend(hd)
-        for rel, entry in sorted(managed_files.items()):
-            if (
-                expected_hashes is not None
-                and rel in expected_hashes
-                and _sha256(read_bounded_file(entry, 4 * 1024 * 1024)) == expected_hashes[rel]
-            ):
-                managed_unmod.append(rel)
-            else:
-                managed_mod.append(rel)
+        exp_hashes, rid = _parse_init_state_for_uninstall(root)
+        corrupt_st = exp_hashes is None
+        cnt = [0]
+        for rel, entry in hist_entries:
+            hdirs.append(rel)
+            hf, hd = _scan_history_directory(root, entry, counter=cnt)
+            hfiles.extend(hf)
+            hdirs_bu.extend(hd)
+        for rel, entry in sorted(mfiles.items()):
+            ok = (
+                exp_hashes is not None
+                and rel in exp_hashes
+                and _sha(_i.read_bounded_file(entry, _MAX_RES)) == exp_hashes[rel]
+            )
+            (unmod if ok else mod).append(rel)
 
-    agents_info, ci_info = _inspect_agents_file(root), _inspect_ci_file(root)
-    managed_statuses = {"unmodified", "modified", "corrupted"}
+    ag, ci = _inspect_agents_file(root), _inspect_ci_file(root)
+    ag_s, ci_s = ag["status"], ci["status"]
     if (
         ai_dir is None
-        and agents_info["status"] not in managed_statuses
-        and ci_info["status"] not in managed_statuses
+        and ag_s not in {"unmodified", "modified", "corrupted"}
+        and ci_s not in {"unmodified", "modified", "corrupted"}
     ):
-        return {
-            "schema_version": "1.0",
-            "kind": "aiflow-init-uninstall",
-            "status": "absent",
-            "dry_run": dry_run,
-            "has_history": False,
-            "purged_history": False,
-            "removed_files": [],
-            "updated_files": [],
-            "removed_directories": [],
-            "preserved": [],
-            "blocked_reasons": [],
-        }
+        return _un_res(
+            "absent", dry_run, removed_files=[], updated_files=[], removed_directories=[]
+        )
 
-    blocked_reasons = _marker_corruption_reasons(agents_info, ci_info)
-    has_history = bool(history_dirs)
-    if has_history and not keep_history and not purge_history:
+    reasons = _marker_corruption_reasons(ag, ci)
+    has_hist = bool(hdirs)
+    if has_hist and not keep_history and not purge_history:
         _block(
-            blocked_reasons,
+            reasons,
             "history_present",
             "history exists; pass --keep-history or --purge-history",
-            sorted(history_dirs),
+            sorted(hdirs),
         )
-    all_modified = sorted(
+    all_mod = sorted(
         [
-            *managed_mod,
-            *([AGENTS_FILENAME] if agents_info["status"] == "modified" else []),
-            *([CI_WORKFLOW_RELATIVE_PATH] if ci_info["status"] == "modified" else []),
+            *mod,
+            *([AGENTS_FILENAME] if ag_s == "modified" else []),
+            *([CI_WORKFLOW_RELATIVE_PATH] if ci_s == "modified" else []),
         ]
     )
-    if (all_modified or corrupted_init_state) and not force:
+    if (all_mod or corrupt_st) and not force:
         _block(
-            blocked_reasons,
+            reasons,
             "modified_managed_files",
             "managed files modified or invalid; pass --force",
-            all_modified or [STATE],
+            all_mod or [_i.STATE],
         )
-    unknown_sorted = sorted(unknown_objects)
-    if unknown_sorted and not force and not keep_history:
+    unk_s = sorted(unk)
+    if unk_s and not force and not keep_history:
         _block(
-            blocked_reasons,
+            reasons,
             "unknown_ai_objects",
             "unknown entries inside .ai/; pass --keep-history or --force",
-            unknown_sorted,
+            unk_s,
         )
 
-    ai_files_to_remove = _ai_removal_order([*managed_unmod, *(managed_mod if force else [])])
-    extra_files_to_remove: list[str] = []
-    files_to_update: list[str] = []
-    preserved = [
-        *unknown_sorted,
-        *(sorted(history_dirs) if has_history and not purge_history else []),
-    ]
-    will_update_agents = agents_info["status"] == "unmodified" or (
-        agents_info["status"] == "modified" and force
-    )
-    if will_update_agents:
-        (
-            extra_files_to_remove if agents_info["remaining_bytes"] is None else files_to_update
-        ).append(AGENTS_FILENAME)
-    elif agents_info["status"] == "unmanaged":
-        preserved.append(AGENTS_FILENAME)
-    will_remove_ci = ci_info["status"] == "unmodified" or (
-        ci_info["status"] == "modified" and force
-    )
-    if will_remove_ci:
-        extra_files_to_remove.append(CI_WORKFLOW_RELATIVE_PATH)
-    elif ci_info["status"] == "unmanaged":
-        preserved.append(CI_WORKFLOW_RELATIVE_PATH)
+    ai_rm = _ai_removal_order([*unmod, *(mod if force else [])])
+    ext_rm: list[str] = []
+    to_upd: list[str] = []
+    pres = [*unk_s, *(sorted(hdirs) if has_hist and not purge_history else [])]
+    upd_ag = ag_s == "unmodified" or (ag_s == "modified" and force)
+    if upd_ag:
+        (ext_rm if ag["remaining_bytes"] is None else to_upd).append(AGENTS_FILENAME)
+    elif ag_s == "unmanaged":
+        pres.append(AGENTS_FILENAME)
+    rm_ci = ci_s == "unmodified" or (ci_s == "modified" and force)
+    if rm_ci:
+        ext_rm.append(CI_WORKFLOW_RELATIVE_PATH)
+    elif ci_s == "unmanaged":
+        pres.append(CI_WORKFLOW_RELATIVE_PATH)
 
-    planned_removals = [
-        *ai_files_to_remove,
-        *(history_files if purge_history else []),
-        *extra_files_to_remove,
-    ]
-    preserved_sorted = sorted(dict.fromkeys(preserved))
+    pres_s = _uniq(pres)
     if dry_run:
-        return {
-            "schema_version": "1.0",
-            "kind": "aiflow-init-uninstall",
-            "status": "blocked" if blocked_reasons else "ready",
-            "dry_run": True,
-            "repository_id": repository_id,
-            "has_history": has_history,
-            "purged_history": purge_history and has_history and not blocked_reasons,
-            "would_remove_files": planned_removals,
-            "would_update_files": files_to_update,
-            "preserved": preserved_sorted,
-            "blocked_reasons": blocked_reasons,
-        }
-    if blocked_reasons:
+        w_rm = [*ai_rm, *(hfiles if purge_history else []), *ext_rm]
+        ph = purge_history and has_hist and not reasons
+        return _un_res(
+            "blocked" if reasons else "ready",
+            True,
+            repository_id=rid,
+            has_history=has_hist,
+            purged_history=ph,
+            would_remove_files=w_rm,
+            would_update_files=to_upd,
+            preserved=pres_s,
+            blocked_reasons=reasons,
+        )
+    if reasons:
+        msg_b = "; ".join(i["message"] for i in reasons)
         _fail(
             "UNINSTALL_BLOCKED",
-            "; ".join(item["message"] for item in blocked_reasons),
-            blocked_reasons=blocked_reasons,
-            has_history=has_history,
-            preserved=preserved_sorted,
+            msg_b,
+            blocked_reasons=reasons,
+            has_history=has_hist,
+            preserved=pres_s,
         )
 
-    removed_files, updated_files, removed_directories = [], [], []
-    for rel in ai_files_to_remove:
-        if rel != STATE:
+    rm_files: list[str] = []
+    upd_files: list[str] = []
+    rm_dirs: list[str] = []
+    for rel in ai_rm:
+        if rel != _i.STATE:
             _safe_unlink(root, rel)
-            removed_files.append(rel)
-    if purge_history and has_history:
-        for rel in history_files:
+            rm_files.append(rel)
+    if purge_history and has_hist:
+        for rel in hfiles:
             _safe_unlink(root, rel)
-            removed_files.append(rel)
-        for rel in history_dirs_bottom_up:
-            if _safe_rmdir_if_empty(root, rel):
-                removed_directories.append(rel)
-    if STATE in ai_files_to_remove:
-        _safe_unlink(root, STATE)
-        removed_files.append(STATE)
-    for rel in (".ai/schemas", ".ai/policy", ".ai/templates", ".ai"):
-        if _safe_rmdir_if_empty(root, rel):
-            removed_directories.append(rel)
-    if will_update_agents:
-        agents_path = root / AGENTS_FILENAME
-        if read_bounded_file(agents_path, MAX_JSON_BYTES) != agents_info["raw"]:
-            _fail("READ_CHANGED", "AGENTS.md changed during uninstall", path=AGENTS_FILENAME)
-        if agents_info["remaining_bytes"] is None:
-            _safe_unlink(root, AGENTS_FILENAME)
-            removed_files.append(AGENTS_FILENAME)
+            rm_files.append(rel)
+        _rmdir_all(root, hdirs_bu, rm_dirs)
+    if _i.STATE in ai_rm:
+        _safe_unlink(root, _i.STATE)
+        rm_files.append(_i.STATE)
+    _rmdir_all(root, (".ai/schemas", ".ai/policy", ".ai/templates", ".ai"), rm_dirs)
+    if upd_ag:
+        ag_p = root / _AG
+        if _rbf(ag_p, _i.MAX_JSON_BYTES) != ag["raw"]:
+            _fail("READ_CHANGED", "AGENTS.md changed during uninstall", path=_AG)
+        if ag["remaining_bytes"] is None:
+            _safe_unlink(root, _AG)
+            rm_files.append(_AG)
         else:
-            _atomic_replace_file(agents_path, agents_info["remaining_bytes"])
-            updated_files.append(AGENTS_FILENAME)
-    if will_remove_ci:
-        _safe_unlink(root, CI_WORKFLOW_RELATIVE_PATH)
-        removed_files.append(CI_WORKFLOW_RELATIVE_PATH)
-        for rel in (".github/workflows", ".github"):
-            if _safe_rmdir_if_empty(root, rel):
-                removed_directories.append(rel)
-    return {
-        "schema_version": "1.0",
-        "kind": "aiflow-init-uninstall",
-        "status": "uninstalled_history_preserved"
-        if (has_history and keep_history)
-        else "uninstalled",
-        "dry_run": False,
-        "repository_id": repository_id,
-        "has_history": has_history,
-        "purged_history": purge_history and has_history,
-        "removed_files": removed_files,
-        "updated_files": updated_files,
-        "removed_directories": removed_directories,
-        "preserved": preserved_sorted,
-        "blocked_reasons": [],
-    }
-
-
-def _read_upgrade_json(path: Path, label: str) -> tuple[bytes, dict[str, Any]]:
-    raw = read_bounded_file(path, MAX_JSON_BYTES)
-    try:
-        return raw, read_initialization_json(path)
-    except AiflowError as error:
-        if error.code in {"INITIALIZATION_PATH_LINK", "INITIALIZATION_PATH_TYPE"}:
-            raise
-        raise _error(
-            "INSTALLATION_STATE_INVALID",
-            f"invalid JSON in '{label}'",
-            details={"path": label, "reason": "invalid_json"},
-        ) from error
+            _atomic_replace_file(ag_p, ag["remaining_bytes"])
+            upd_files.append(_AG)
+    if rm_ci:
+        _safe_unlink(root, _CI)
+        rm_files.append(_CI)
+        _rmdir_all(root, (".github/workflows", ".github"), rm_dirs)
+    st_out = "uninstalled_history_preserved" if (has_hist and keep_history) else "uninstalled"
+    return _un_res(
+        st_out,
+        False,
+        repository_id=rid,
+        has_history=has_hist,
+        purged_history=purge_history and has_hist,
+        removed_files=rm_files,
+        updated_files=upd_files,
+        removed_directories=rm_dirs,
+        preserved=pres_s,
+    )
 
 
 def _parse_installed_state_for_upgrade(
     root: Path,
 ) -> tuple[dict[str, Any], dict[str, tuple[int, str]], dict[str, bytes], list[str]]:
-    """Strictly parse installed metadata for upgrade without requiring current CLI_VERSION."""
-    raw_state, state = _read_upgrade_json(root / STATE, STATE)
+    raw_st = _rbf(root / _i.STATE, _i.MAX_JSON_BYTES)
     try:
-        repository_id, resource_rows, _ = parse_state_document(
-            state, require_current_versions=False
-        )
-    except AiflowError as error:
-        if error.code in {
+        _, st, rid, rows = _read_state_for_manage(root)
+    except AiflowError as err:
+        if err.code in {
             "INITIALIZATION_PATH_LINK",
             "INITIALIZATION_PATH_TYPE",
             "INITIALIZATION_BUNDLE_TOO_LARGE",
         }:
             raise
-        raise _error(
+        raise _i.init_error(
             "INSTALLATION_STATE_INVALID",
             "invalid init-state.json",
-            details={"path": STATE, "reason": "state_schema_invalid"},
-        ) from error
+            details={"path": _i.STATE, "reason": "state_schema_invalid"},
+        ) from err
 
-    recorded_resources = {
-        f".ai/{k}": (int(r["size"]), str(r["sha256"])) for k, r in resource_rows.items()
-    }
-    if read_bounded_file(root / IDENTITY, 64) != (repository_id + "\n").encode("utf-8"):
+    rec_res = {f".ai/{k}": (int(r["size"]), str(r["sha256"])) for k, r in rows.items()}
+    if _rbf(root / _i.IDENTITY, 64) != (rid + "\n").encode():
         _fail(
-            "IDENTITY_INVALID", "repository-id mismatch", path=IDENTITY, reason="identity_mismatch"
+            "IDENTITY_INVALID",
+            "repository-id mismatch",
+            path=_i.IDENTITY,
+            reason="identity_mismatch",
         )
-    raw_complete, complete = _read_upgrade_json(root / COMPLETE, COMPLETE)
+    cp = root / _i.COMPLETE
+    raw_comp = _rbf(cp, _i.MAX_JSON_BYTES)
+    try:
+        comp = _i.read_initialization_json(cp)
+    except AiflowError as err:
+        if err.code in {"INITIALIZATION_PATH_LINK", "INITIALIZATION_PATH_TYPE"}:
+            raise
+        raise _i.init_error(
+            "INSTALLATION_STATE_INVALID",
+            f"invalid JSON in '{_i.COMPLETE}'",
+            details={"path": _i.COMPLETE, "reason": "invalid_json"},
+        ) from err
+    comp_hex = ("preview_sha256", "state_sha256", "policy_review_sha256", "resources_sha256")
     if (
-        set(complete) != COMPLETE_KEYS
-        or complete["schema_version"] != "1.0"
-        or complete["kind"] != "aiflow-init-complete"
-        or complete["repository_id"] != repository_id
-        or any(
-            not isinstance(complete[k], str) or _HEX64.fullmatch(complete[k]) is None
-            for k in ("preview_sha256", "state_sha256", "policy_review_sha256", "resources_sha256")
-        )
+        set(comp) != _i.COMPLETE_KEYS
+        or comp["schema_version"] != "1.0"
+        or comp["kind"] != "aiflow-init-complete"
+        or comp["repository_id"] != rid
+        or any(not isinstance(comp[k], str) or _HEX64.fullmatch(comp[k]) is None for k in comp_hex)
     ):
         _fail(
             "INSTALLATION_STATE_INVALID",
             "invalid init-complete.json",
-            path=COMPLETE,
+            path=_i.COMPLETE,
             reason="complete_schema_invalid",
         )
-    raw_review = read_bounded_file(root / REVIEW, MAX_JSON_BYTES)
-    actual_state_sha, actual_review_sha = _sha256(raw_state), _sha256(raw_review)
-    expected_resources_sha = _sha256(
-        _canonical_json({k: r["sha256"] for k, r in resource_rows.items()})
-    )
-    modified_meta = [
+    raw_rev = _rbf(root / _i.REVIEW, _i.MAX_JSON_BYTES)
+    st_sha, rev_sha = _sha(raw_st), _sha(raw_rev)
+    exp_res_sha = _sha(_cjson({k: r["sha256"] for k, r in rows.items()}))
+    mod_meta = [
         rel
-        for rel, changed in (
+        for rel, chg in (
+            (_i.STATE, raw_st != _cjson(st) or comp["state_sha256"] != st_sha),
             (
-                STATE,
-                raw_state != _canonical_json(state) or complete["state_sha256"] != actual_state_sha,
+                _i.REVIEW,
+                rev_sha != st["policy_review_sha256"] or rev_sha != comp["policy_review_sha256"],
             ),
             (
-                REVIEW,
-                actual_review_sha != state["policy_review_sha256"]
-                or actual_review_sha != complete["policy_review_sha256"],
-            ),
-            (
-                COMPLETE,
-                raw_complete != _canonical_json(complete)
-                or complete["resources_sha256"] != expected_resources_sha
-                or complete["preview_sha256"] != state["preview_sha256"],
+                _i.COMPLETE,
+                raw_comp != _cjson(comp)
+                or comp["resources_sha256"] != exp_res_sha
+                or comp["preview_sha256"] != st["preview_sha256"],
             ),
         )
-        if changed
+        if chg
     ]
-    return (
-        state,
-        recorded_resources,
-        {STATE: raw_state, REVIEW: raw_review, COMPLETE: raw_complete},
-        modified_meta,
-    )
+    return st, rec_res, {_i.STATE: raw_st, _i.REVIEW: raw_rev, _i.COMPLETE: raw_comp}, mod_meta
 
 
 def _safe_replace_verified(
-    root: Path, relative: str, expected_before: bytes, new_bytes: bytes, *, max_bytes: int
+    root: Path, rel: str, expected_before: bytes, new_bytes: bytes, *, max_bytes: int
 ) -> None:
-    path = _repo_path(root, relative, "write")
-    if read_bounded_file(path, max_bytes) != expected_before:
-        _fail("READ_CHANGED", f"'{relative}' changed during upgrade", path=relative)
-    _atomic_replace_file(path, new_bytes)
+    p = _repo_path(root, rel, "write")
+    if _rbf(p, max_bytes) != expected_before:
+        _fail("READ_CHANGED", f"'{rel}' changed during upgrade", path=rel)
+    _atomic_replace_file(p, new_bytes)
 
 
 def upgrade_initialization(
@@ -1315,13 +1179,11 @@ def upgrade_initialization(
     force: bool = False,
 ) -> dict[str, Any]:
     """Safely upgrade managed AI Flow initialization files while preserving UUID and history."""
-    validated_reviewer, has_python_overrides = _validate_manage_options(
+    val_rev, has_py = _validate_manage_options(
         reviewer, profile, policy_directory, cov_target, sources, require_profile=False
     )
     root = resolve_initialization_root(Path(target))
-    ai_dir, managed_dirs_found, managed_files_on_disk, history_entries, unknown_objects = (
-        _scan_managed_ai(root, enforce_case=True)
-    )
+    ai_dir, dirs_found, files_disk, hist_entries, unk = _scan_managed_ai(root, enforce_case=True)
     if ai_dir is None:
         _fail(
             "NOT_INSTALLED",
@@ -1329,17 +1191,17 @@ def upgrade_initialization(
             path=".ai",
             reason="not_installed",
         )
-    history_directories = [rel for rel, _ in history_entries]
-    if PENDING in managed_files_on_disk:
+    hdirs = [rel for rel, _ in hist_entries]
+    if _i.PENDING in files_disk:
         _fail(
             "INSTALLATION_INCOMPLETE",
             "pending identity marker exists",
-            path=PENDING,
+            path=_i.PENDING,
             reason="pending_identity",
         )
     missing_core = [
-        *sorted(set(DIRECTORIES) - managed_dirs_found),
-        *sorted(p for p in (STATE, REVIEW, COMPLETE, IDENTITY) if p not in managed_files_on_disk),
+        *sorted(set(_i.DIRECTORIES) - dirs_found),
+        *sorted(p for p in (_i.STATE, _i.REVIEW, _i.COMPLETE, _i.IDENTITY) if p not in files_disk),
     ]
     if missing_core:
         _fail(
@@ -1347,222 +1209,173 @@ def upgrade_initialization(
             "missing required paths: " + ", ".join(missing_core),
             missing_paths=missing_core,
         )
-    state, recorded_resources, current_meta_bytes, modified_meta = (
-        _parse_installed_state_for_upgrade(root)
-    )
-    missing_recorded = sorted(rel for rel in recorded_resources if rel not in managed_files_on_disk)
-    if missing_recorded:
+    st, rec_res, cur_meta, mod_meta = _parse_installed_state_for_upgrade(root)
+    missing_rec = sorted(rel for rel in rec_res if rel not in files_disk)
+    if missing_rec:
         _fail(
             "INSTALLATION_INCOMPLETE",
-            "missing resource files: " + ", ".join(missing_recorded),
-            missing_paths=missing_recorded,
+            "missing resource files: " + ", ".join(missing_rec),
+            missing_paths=missing_rec,
         )
 
-    repository_id, installed_profile = str(state["repository_id"]), str(state["profile"])
-    target_profile = installed_profile if profile is None else profile
-    if (installed_profile in NODE_PROFILES) != (target_profile in NODE_PROFILES):
+    rid, inst_prof = str(st["repository_id"]), str(st["profile"])
+    tgt_prof = inst_prof if profile is None else profile
+    if (inst_prof in _i.NODE_PROFILES) != (tgt_prof in _i.NODE_PROFILES):
         _fail(
             "PROFILE_MISMATCH",
-            f"incompatible profile switch '{installed_profile}' -> '{target_profile}'",
-            installed_profile=installed_profile,
-            target_profile=target_profile,
+            f"incompatible profile switch '{inst_prof}' -> '{tgt_prof}'",
+            installed_profile=inst_prof,
+            target_profile=tgt_prof,
         )
-    if has_python_overrides and target_profile != PROFILE:
-        _fail(
-            "OPTIONS_CONFLICT",
-            "--cov-target/--source require Python profile",
-            profile=target_profile,
-        )
-    if target_profile in NODE_PROFILES and policy_directory is None:
+    if has_py and tgt_prof != _i.PROFILE:
+        _fail("OPTIONS_CONFLICT", "--cov-target/--source require Python profile", profile=tgt_prof)
+    if tgt_prof in _i.NODE_PROFILES and policy_directory is None:
         _fail(
             "NODE_POLICY_REQUIRED",
             "Node profiles require --policy-candidate-root",
-            profile=target_profile,
+            profile=tgt_prof,
         )
 
-    installed_disk_bytes: dict[str, bytes] = {}
-    modified_managed_files: list[str] = [*modified_meta]
-    for rel, (_, recorded_sha) in sorted(recorded_resources.items()):
-        disk_bytes = read_bounded_file(managed_files_on_disk[rel], 4 * 1024 * 1024)
-        installed_disk_bytes[rel] = disk_bytes
-        if _sha256(disk_bytes) != recorded_sha:
-            modified_managed_files.append(rel)
+    disk_bytes: dict[str, bytes] = {}
+    mod_files: list[str] = [*mod_meta]
+    for rel, (_, rec_sha) in sorted(rec_res.items()):
+        db = _rbf(files_disk[rel], _MAX_RES)
+        disk_bytes[rel] = db
+        if _sha(db) != rec_sha:
+            mod_files.append(rel)
 
-    agents_info, ci_info = _inspect_agents_file(root), _inspect_ci_file(root)
-    with _staged_policy_dir(
-        root,
-        target_profile,
-        bundle_root=bundle_root,
-        policy_directory=policy_directory,
-        cov_target=cov_target,
-        sources=sources,
-    ) as (python_layout, effective_policy_dir):
-        target_bundle, target_policy, target_resources = load_initialization_materials(
-            root,
-            bundle_root=bundle_root,
-            policy_directory=effective_policy_dir,
-            profile=target_profile,
+    ag, ci = _inspect_agents_file(root), _inspect_ci_file(root)
+    with _staged_policy_dir(root, tgt_prof, bundle_root, policy_directory, cov_target, sources) as (
+        py_layout,
+        eff_pdir,
+    ):
+        tgt_bnd, tgt_pol, tgt_res = _i.load_initialization_materials(
+            root, bundle_root=bundle_root, policy_directory=eff_pdir, profile=tgt_prof
         )
-    target_proposal, target_payloads = build_initialization_payloads(
-        repository_id=repository_id,
-        profile=target_profile,
-        bundle=target_bundle,
-        policy=target_policy,
-        resources=target_resources,
-        reviewer=validated_reviewer,
+    tgt_prop, tgt_pay = _i.build_initialization_payloads(
+        repository_id=rid,
+        profile=tgt_prof,
+        bundle=tgt_bnd,
+        policy=tgt_pol,
+        resources=tgt_res,
+        reviewer=val_rev,
     )
 
-    added_files: list[str] = []
-    updated_ai_resources: list[str] = []
-    unchanged_files: list[str] = []
-    colliding_unknown: list[str] = []
-    for rel in sorted(".ai/" + name for name in target_resources):
-        if rel in recorded_resources:
-            (
-                unchanged_files
-                if installed_disk_bytes[rel] == target_payloads[rel]
-                else updated_ai_resources
-            ).append(rel)
-        elif rel in managed_files_on_disk:
-            colliding_unknown.append(rel)
+    added: list[str] = []
+    upd_res: list[str] = []
+    unchg: list[str] = []
+    colliding: list[str] = []
+    for rel in sorted(".ai/" + n for n in tgt_res):
+        if rel in rec_res:
+            (unchg if disk_bytes[rel] == tgt_pay[rel] else upd_res).append(rel)
+        elif rel in files_disk:
+            colliding.append(rel)
         else:
-            added_files.append(rel)
+            added.append(rel)
 
-    updated_files = [*updated_ai_resources]
-    preserved = [
-        IDENTITY,
-        *sorted(history_directories),
-        *sorted(unknown_objects),
-        *colliding_unknown,
-    ]
-    if agents_info["status"] == "unmodified":
-        (
-            unchanged_files
-            if agents_info["upgraded_bytes"] == agents_info["raw"]
-            else updated_files
-        ).append(AGENTS_FILENAME)
-    elif agents_info["status"] == "modified":
-        modified_managed_files.append(AGENTS_FILENAME)
-        updated_files.append(AGENTS_FILENAME)
-    elif agents_info["status"] in {"unmanaged", "corrupted"}:
-        preserved.append(AGENTS_FILENAME)
+    upd, pres = [*upd_res], [_i.IDENTITY, *sorted(hdirs), *sorted(unk), *colliding]
 
-    target_ci_bytes = render_managed_ci_workflow()
-    if ci_info["status"] in {"unmodified", "modified"}:
-        if target_profile != PROFILE:
-            preserved.append(CI_WORKFLOW_RELATIVE_PATH)
-        elif ci_info["status"] == "unmodified":
-            (
-                unchanged_files if ci_info["normalized_bytes"] == target_ci_bytes else updated_files
-            ).append(CI_WORKFLOW_RELATIVE_PATH)
-        else:
-            modified_managed_files.append(CI_WORKFLOW_RELATIVE_PATH)
-            updated_files.append(CI_WORKFLOW_RELATIVE_PATH)
-    elif ci_info["status"] in {"unmanaged", "corrupted"}:
-        preserved.append(CI_WORKFLOW_RELATIVE_PATH)
+    def ext(
+        nm: str, info: Mapping[str, Any], new_b: bytes, old_b: bytes | None, allow: bool = True
+    ) -> None:
+        st_x = info["status"]
+        if st_x in {"unmodified", "modified"} and not allow:
+            pres.append(nm)
+        elif st_x == "unmodified":
+            (unchg if old_b == new_b else upd).append(nm)
+        elif st_x == "modified":
+            mod_files.append(nm)
+            upd.append(nm)
+        elif st_x in {"unmanaged", "corrupted"}:
+            pres.append(nm)
 
-    metadata_needs_update = (
-        bool(added_files)
-        or bool(updated_ai_resources)
-        or installed_profile != target_profile
-        or state["bundle"] != target_bundle
-        or state["policy"] != target_policy
-        or state["objects"] != target_proposal["objects"]
-        or bool(modified_meta)
+    ext(_AG, ag, ag.get("upgraded_bytes") or b"", ag.get("raw"))
+    tgt_ci = render_managed_ci_workflow()
+    ext(_CI, ci, tgt_ci, ci.get("normalized_bytes"), tgt_prof == _i.PROFILE)
+
+    meta_chg = (
+        bool(added or upd_res or mod_meta)
+        or inst_prof != tgt_prof
+        or st["bundle"] != tgt_bnd
+        or st["policy"] != tgt_pol
+        or st["objects"] != tgt_prop["objects"]
     )
-    if metadata_needs_update:
-        for meta_rel in (REVIEW, STATE, COMPLETE):
-            (
-                updated_files
-                if current_meta_bytes[meta_rel] != target_payloads[meta_rel]
-                else unchanged_files
-            ).append(meta_rel)
+    if meta_chg:
+        for mr in (_i.REVIEW, _i.STATE, _i.COMPLETE):
+            (upd if cur_meta[mr] != tgt_pay[mr] else unchg).append(mr)
     else:
-        unchanged_files.extend([COMPLETE, REVIEW, STATE])
+        unchg.extend([_i.COMPLETE, _i.REVIEW, _i.STATE])
 
-    all_modified = sorted(dict.fromkeys(modified_managed_files))
-    updated_sorted = sorted(dict.fromkeys(updated_files))
-    added_sorted = sorted(dict.fromkeys(added_files))
-    unchanged_sorted = sorted(dict.fromkeys(unchanged_files))
-    preserved_sorted = sorted(dict.fromkeys(preserved))
-    blocked_reasons = _marker_corruption_reasons(agents_info, ci_info)
-    if colliding_unknown:
+    all_mod, upd_s, add_s, unchg_s, pres_s = map(_uniq, (mod_files, upd, added, unchg, pres))
+    reasons = _marker_corruption_reasons(ag, ci)
+    if colliding:
         _block(
-            blocked_reasons,
+            reasons,
             "unknown_target_conflict",
             "unknown files occupy target paths",
-            sorted(colliding_unknown),
+            sorted(colliding),
         )
-    if all_modified and not force:
-        _block(
-            blocked_reasons,
-            "modified_managed_files",
-            "managed files modified; pass --force",
-            all_modified,
-        )
+    if all_mod and not force:
+        _block(reasons, "modified_managed_files", "managed files modified; pass --force", all_mod)
 
-    base_result: dict[str, Any] = {
+    base = {
         "schema_version": "1.0",
         "kind": "aiflow-init-upgrade",
         "dry_run": dry_run,
         "force": force,
-        "repository_id": repository_id,
-        "profile": target_profile,
-        "previous_profile": installed_profile,
-        "previous_bundle": dict(state["bundle"]),
-        "target_bundle": target_bundle,
-        "previous_policy_version": state["policy"]["policy_version"],
-        "policy_version": target_policy["policy_version"],
-        "python_layout": python_layout,
-        "updated_files": updated_sorted,
-        "added_files": added_sorted,
-        "unchanged_files": unchanged_sorted,
-        "modified_managed_files": all_modified,
-        "preserved": preserved_sorted,
-        "blocked_reasons": blocked_reasons,
+        "repository_id": rid,
+        "profile": tgt_prof,
+        "previous_profile": inst_prof,
+        "previous_bundle": dict(st["bundle"]),
+        "target_bundle": tgt_bnd,
+        "previous_policy_version": st["policy"]["policy_version"],
+        "policy_version": tgt_pol["policy_version"],
+        "python_layout": py_layout,
+        "updated_files": upd_s,
+        "added_files": add_s,
+        "unchanged_files": unchg_s,
+        "modified_managed_files": all_mod,
+        "preserved": pres_s,
+        "blocked_reasons": reasons,
         "self_generated": True,
         "independent_approval": False,
-        "review_attestation": _review_attestation(validated_reviewer),
+        "review_attestation": _attestation(val_rev),
     }
-    if blocked_reasons:
+    if reasons:
         if dry_run:
-            return {**base_result, "status": "blocked"}
+            return {**base, "status": "blocked"}
+        msg_u = "; ".join(i["message"] for i in reasons)
         _fail(
             "UPGRADE_BLOCKED",
-            "; ".join(item["message"] for item in blocked_reasons),
+            msg_u,
             status="blocked",
-            blocked_reasons=blocked_reasons,
-            modified_managed_files=all_modified,
-            preserved=preserved_sorted,
+            blocked_reasons=reasons,
+            modified_managed_files=all_mod,
+            preserved=pres_s,
         )
-    if not updated_sorted and not added_sorted:
-        return {**base_result, "status": "up_to_date"}
+    if not upd_s and not add_s:
+        return {**base, "status": "up_to_date"}
     if dry_run:
-        return {**base_result, "status": "ready"}
+        return {**base, "status": "ready"}
 
-    updated_set = set(updated_sorted)
-    for rel in added_sorted:
-        _write_new_exclusive(_repo_path(root, rel, "write"), target_payloads[rel])
-    replacements: list[tuple[str, bytes, bytes, int]] = [
-        (rel, installed_disk_bytes[rel], target_payloads[rel], 4 * 1024 * 1024)
-        for rel in sorted(updated_ai_resources)
+    upd_set = set(upd_s)
+    for rel in add_s:
+        _write_new_exclusive(_repo_path(root, rel, "write"), tgt_pay[rel])
+    reps: list[tuple[str, bytes, bytes, int]] = [
+        (r, disk_bytes[r], tgt_pay[r], _MAX_RES) for r in sorted(upd_res)
     ]
-    if metadata_needs_update:
-        replacements.extend(
-            (r, current_meta_bytes[r], target_payloads[r], MAX_JSON_BYTES)
-            for r in (REVIEW, STATE, COMPLETE)
-            if r in updated_set
+    if meta_chg:
+        reps.extend(
+            (r, cur_meta[r], tgt_pay[r], _i.MAX_JSON_BYTES)
+            for r in (_i.REVIEW, _i.STATE, _i.COMPLETE)
+            if r in upd_set
         )
-    if AGENTS_FILENAME in updated_set:
-        replacements.append(
-            (AGENTS_FILENAME, agents_info["raw"], agents_info["upgraded_bytes"], MAX_JSON_BYTES)
-        )
-    if CI_WORKFLOW_RELATIVE_PATH in updated_set:
-        replacements.append(
-            (CI_WORKFLOW_RELATIVE_PATH, ci_info["raw"], target_ci_bytes, MAX_JSON_BYTES)
-        )
-    for rel, old_bytes, new_bytes, max_b in replacements:
-        _safe_replace_verified(root, rel, old_bytes, new_bytes, max_bytes=max_b)
-    if read_bounded_file(root / IDENTITY, 64) != (repository_id + "\n").encode("utf-8"):
-        _fail("IDENTITY_INVALID", "'.ai/repository-id' changed during upgrade", path=IDENTITY)
-    return {**base_result, "status": "upgraded"}
+    if _AG in upd_set:
+        reps.append((_AG, ag["raw"], ag["upgraded_bytes"], _i.MAX_JSON_BYTES))
+    if _CI in upd_set:
+        reps.append((_CI, ci["raw"], tgt_ci, _i.MAX_JSON_BYTES))
+    for rel, old_b, new_b, max_b in reps:
+        _safe_replace_verified(root, rel, old_b, new_b, max_bytes=max_b)
+    if _rbf(root / _i.IDENTITY, 64) != (rid + "\n").encode():
+        _fail("IDENTITY_INVALID", "'.ai/repository-id' changed during upgrade", path=_i.IDENTITY)
+    return {**base, "status": "upgraded"}

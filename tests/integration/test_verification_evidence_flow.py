@@ -42,6 +42,10 @@ _FLOW_SEED_BASE_DIR: Path | None = None
 _FLOW_SEED_ENTRIES: dict[str, tuple[Path, str]] = {}
 
 
+def _m(*args: str) -> int:
+    return main(list(args))
+
+
 def _commit(repo: Path, msg: str, *paths: str) -> None:
     run_git(repo, "add", *paths)
     run_git(
@@ -58,8 +62,7 @@ def _commit(repo: Path, msg: str, *paths: str) -> None:
 
 def _assert_no_known_paths(value: object, paths: tuple[Path, ...]) -> None:
     if isinstance(value, str):
-        norm = value.replace("\\", "/")
-        flags = re.IGNORECASE if os.name == "nt" else 0
+        norm, flags = value.replace("\\", "/"), (re.IGNORECASE if os.name == "nt" else 0)
         for p in paths:
             root = re.escape(str(p.resolve()).replace("\\", "/"))
             assert re.search(rf"(?<![\w./~+\-]){root}(?=$|/|[^\w.~+\-])", norm, flags) is None
@@ -77,7 +80,7 @@ def test_evidence_path_scan_respects_components_and_platform_case(tmp_path: Path
     _assert_no_known_paths({"arg": f"--config={root}-other/config.toml"}, (root,))
     for bad in (
         {"arg": f"--config={root}/config.toml"},
-        [f"--config={str(root).replace(chr(92), '/')}/config.toml"],
+        [f"--config={root.as_posix()}/config.toml"],
     ):
         with pytest.raises(AssertionError):
             _assert_no_known_paths(bad, (root,))
@@ -94,11 +97,13 @@ def _full_category_plan():
         cids = V0_CHECK_IDS if level == "V0" else V1_CHECK_IDS
         run_dir = (
             ctx.ci_run_dir.resolve()
-            if ctx.ci_run_dir is not None
+            if ctx.ci_run_dir
             else (ctx.repository_root / f".ai/tasks/{ctx.task_id}/logs/{ctx.run_id}").resolve()
         )
-        argv = (sys.executable, "-c", "print('chapter-five-checks-passed')")
-        cwd = ctx.repository_root.resolve()
+        argv, cwd = (
+            (sys.executable, "-c", "print('chapter-five-checks-passed')"),
+            ctx.repository_root.resolve(),
+        )
         checks = tuple(
             VerificationCheck(cid, level, argv, {}, cwd, 10, True, "exit_zero") for cid in cids
         )
@@ -174,21 +179,16 @@ def _build_real_policy_base_seed(repo: Path) -> None:
     (repo / "src/sample.py").write_text("value: int = 1\n", encoding="utf-8")
     (repo / "tests/unit").mkdir(parents=True)
     (repo / "tests/unit/test_sample.py").write_text(
-        "from pathlib import Path\n\nimport aiflow\n\n\n"
-        "def test_sample_source_exists() -> None:\n"
-        '    assert (Path(__file__).parents[2] / "src" / "sample.py").is_file()\n'
+        "from pathlib import Path\nimport aiflow\n"
+        "def test_sample() -> None:\n"
+        '    assert (Path(__file__).parents[2] / "src/sample.py").is_file()\n'
         "    assert aiflow.__version__\n",
         encoding="utf-8",
     )
     (repo / "pyproject.toml").write_text(
-        "[tool.pytest.ini_options]\ntestpaths = ['tests']\n"
-        "[tool.mypy]\npython_version = '3.11'\nstrict = true\nfiles = ['src']\n"
-        "[tool.ruff]\ntarget-version = 'py311'\n",
-        encoding="utf-8",
+        "[tool.pytest.ini_options]\ntestpaths = ['tests']\n", encoding="utf-8"
     )
-    (repo / ".gitignore").write_text(
-        ".pytest_cache/\n.mypy_cache/\n.ruff_cache/\n__pycache__/\n*.pyc\n", encoding="utf-8"
-    )
+    (repo / ".gitignore").write_text(".pytest_cache/\n__pycache__/\n*.pyc\n", encoding="utf-8")
     _commit(repo, "verification fixture", "src", "tests", "pyproject.toml", ".gitignore")
     with pytest.MonkeyPatch.context() as mp:
         start(repo, mp)
@@ -229,7 +229,7 @@ def _prepare_real_policy_plan(
         approvals = read_task_json(repo, "TASK-0001", "approvals.json")
         approvals[0]["base_commit"] = task["base_commit"]
         atomic_write_json(resolve_task_path(repo, "TASK-0001", "approvals.json"), approvals)
-    assert main(["begin", "TASK-0001", "--actor", "implementer"]) == 0
+    assert _m("begin", "TASK-0001", "--actor", "implementer") == 0
     return repo
 
 
@@ -260,28 +260,21 @@ def _approve_code(repo: Path, *, reason: str) -> None:
     )
     _record_structured_review(repo, stage="implementation")
     assert (
-        main(["approve", "TASK-0001", "--type", "code", "--actor", "reviewer", "--reason", reason])
-        == 0
+        _m("approve", "TASK-0001", "--type", "code", "--actor", "reviewer", "--reason", reason) == 0
     )
 
 
 @pytest.mark.parametrize(
-    ("review", "expected_level", "expected_check_ids"),
-    [(False, "V0", V0_CHECK_IDS), (True, "V1", V1_CHECK_IDS)],
+    ("review", "level", "cids"), [(False, "V0", V0_CHECK_IDS), (True, "V1", V1_CHECK_IDS)]
 )
 def test_v0_v1_evidence_reproduction_and_gate(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    review: bool,
-    expected_level: str,
-    expected_check_ids: tuple[str, ...],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, review: bool, level: str, cids: tuple[str, ...]
 ) -> None:
     repo = _prepare_real_policy_plan(tmp_path, monkeypatch, review=review)
     monkeypatch.setattr(verification_service, "parse_verification_plan", _full_category_plan())
-    assert main(["verify", "TASK-0001", "--actor", "verifier"]) == 0
+    assert _m("verify", "TASK-0001", "--actor", "verifier") == 0
     ev = read_task_json(repo, "TASK-0001", "evidence.json", contract_name="evidence")
-    assert ev["verification_level"] == expected_level
-    assert tuple(c["check_id"] for c in ev["checks"]) == expected_check_ids
+    assert ev["verification_level"] == level and tuple(c["check_id"] for c in ev["checks"]) == cids
     run_dir = repo / ".ai/tasks/TASK-0001" / Path(ev["checks"][0]["stdout_log_ref"]).parent
     _assert_no_known_paths(ev, (Path(sys.executable), repo, run_dir))
     for chk in ev["checks"]:
@@ -295,7 +288,7 @@ def test_v0_v1_evidence_reproduction_and_gate(
     )
     if review:
         _approve_code(repo, reason="chapter exit review")
-    assert main(["gate", "TASK-0001", "--format", "json"]) == 0
+    assert _m("gate", "TASK-0001", "--format", "json") == 0
     assert not (repo / ".coverage").exists() and not (repo / "coverage.xml").exists()
 
 
@@ -304,7 +297,7 @@ def test_failed_evidence_and_logs_are_retained_after_reasoned_retry(
 ) -> None:
     repo = _prepare_gate(tmp_path, monkeypatch)
     monkeypatch.setattr(verification_service, "parse_verification_plan", _plan(failed=True))
-    assert main(["verify", "TASK-0001", "--actor", "verifier"]) == 0
+    assert _m("verify", "TASK-0001", "--actor", "verifier") == 0
     failed = read_task_json(repo, "TASK-0001", "evidence.json", contract_name="evidence")
     failed_ref = failed["checks"][0]["stdout_log_ref"]
     failed_log = resolve_task_path(repo, "TASK-0001", failed_ref)
@@ -314,28 +307,16 @@ def test_failed_evidence_and_logs_are_retained_after_reasoned_retry(
     assert (
         failed["conclusion"] == "failed"
         and failed_log.is_file()
-        and main(["gate", "TASK-0001", "--format", "json"]) == 2
+        and _m("gate", "TASK-0001", "--format", "json") == 2
     )
 
-    assert (
-        main(
-            [
-                "begin",
-                "TASK-0001",
-                "--actor",
-                "implementer",
-                "--reason",
-                "fix the failed verification",
-            ]
-        )
-        == 0
-    )
+    assert _m("begin", "TASK-0001", "--actor", "implementer", "--reason", "fix") == 0
     impl = repo / "src/module.py"
     impl.parent.mkdir(exist_ok=True)
-    impl.write_text("fixed after failed verification\n", encoding="utf-8")
+    impl.write_text("fixed\n", encoding="utf-8")
     _commit(repo, "fix failed verification", "src/module.py")
     monkeypatch.setattr(verification_service, "parse_verification_plan", _plan())
-    assert main(["verify", "TASK-0001", "--actor", "verifier"]) == 0
+    assert _m("verify", "TASK-0001", "--actor", "verifier") == 0
     passed = read_task_json(repo, "TASK-0001", "evidence.json", contract_name="evidence")
     assert (
         passed["conclusion"] == "passed"
@@ -344,7 +325,7 @@ def test_failed_evidence_and_logs_are_retained_after_reasoned_retry(
     )
     assert (
         json.loads(failed_archive.read_text("utf-8"))["conclusion"] == "failed"
-        and main(["gate", "TASK-0001", "--format", "json"]) == 0
+        and _m("gate", "TASK-0001", "--format", "json") == 0
     )
 
 
@@ -354,21 +335,20 @@ def test_governance_attestation_and_review_business_change_flows(
     auto_repo = _prepare_gate(tmp_path / "auto", monkeypatch)
     subj = load_task_record(auto_repo, "TASK-0001").task["subject_commit"]
     resolve_task_path(auto_repo, "TASK-0001", "attestation.md").write_text(
-        "governance attestation\n", encoding="utf-8"
+        "governance\n", encoding="utf-8"
     )
     _commit(auto_repo, "task governance attestation", ".ai/tasks/TASK-0001/attestation.md")
     assert (
-        main(["verify", "TASK-0001", "--actor", "verifier"]) == 0
+        _m("verify", "TASK-0001", "--actor", "verifier") == 0
         and load_task_record(auto_repo, "TASK-0001").task["subject_commit"] == subj
     )
     ci_run = tmp_path / "chapter-ci-run"
     ci_run.mkdir()
     ci_ev = ci_run / "evidence.json"
     assert (
-        main(["verify", "TASK-0001", "--ci", "--ci-run-dir", str(ci_run), "--output", str(ci_ev)])
-        == 0
+        _m("verify", "TASK-0001", "--ci", "--ci-run-dir", str(ci_run), "--output", str(ci_ev)) == 0
     )
-    assert main(["gate", "TASK-0001", "--evidence", str(ci_ev), "--format", "json"]) == 0
+    assert _m("gate", "TASK-0001", "--evidence", str(ci_ev), "--format", "json") == 0
     rec = json.loads(ci_ev.read_text("utf-8"))
     repro = rec["reproduce_command"]
     assert rec["attestation_governance_only"] and repro[:6] == [
@@ -388,11 +368,11 @@ def test_governance_attestation_and_review_business_change_flows(
 
     rev_repo = _prepare_gate(tmp_path / "rev", monkeypatch, review=True)
     _approve_code(rev_repo, reason="approve first review snapshot")
-    assert main(["gate", "TASK-0001", "--format", "json"]) == 0
+    assert _m("gate", "TASK-0001", "--format", "json") == 0
     r_subj = load_task_record(rev_repo, "TASK-0001").task["subject_commit"]
     _commit(
         rev_repo,
-        "review evidence attestation",
+        "review attestation",
         ".ai/tasks/TASK-0001/evidence.json",
         ".ai/tasks/TASK-0001/approvals.json",
         ".ai/tasks/TASK-0001/events.jsonl",
@@ -400,10 +380,8 @@ def test_governance_attestation_and_review_business_change_flows(
     r_ci = tmp_path / "review-ci"
     r_ci.mkdir()
     ext = r_ci / "evidence.json"
-    assert (
-        main(["verify", "TASK-0001", "--ci", "--ci-run-dir", str(r_ci), "--output", str(ext)]) == 0
-    )
-    assert main(["gate", "TASK-0001", "--evidence", str(ext), "--format", "json"]) == 0
+    assert _m("verify", "TASK-0001", "--ci", "--ci-run-dir", str(r_ci), "--output", str(ext)) == 0
+    assert _m("gate", "TASK-0001", "--evidence", str(ext), "--format", "json") == 0
     assert load_task_record(rev_repo, "TASK-0001").task["subject_commit"] == r_subj
 
     impl = rev_repo / "src/module.py"
@@ -411,14 +389,14 @@ def test_governance_attestation_and_review_business_change_flows(
     impl.write_text("reviewed business update\n", encoding="utf-8")
     _commit(rev_repo, "review business update", "src/module.py")
     assert (
-        main(["gate", "TASK-0001", "--format", "json"]) == 2
-        and main(["verify", "TASK-0001", "--actor", "verifier"]) == 0
+        _m("gate", "TASK-0001", "--format", "json") == 2
+        and _m("verify", "TASK-0001", "--actor", "verifier") == 0
     )
     capsys.readouterr()
-    assert main(["gate", "TASK-0001", "--format", "json"]) == 2
+    assert _m("gate", "TASK-0001", "--format", "json") == 2
     assert "GATE_CODE_APPROVAL_STALE" in json.loads(capsys.readouterr().out)["reason_codes"]
     _approve_code(rev_repo, reason="approve updated review snapshot")
-    assert main(["gate", "TASK-0001", "--format", "json"]) == 0
+    assert _m("gate", "TASK-0001", "--format", "json") == 0
 
 
 def test_business_commit_stales_gate_until_reverification(
@@ -430,9 +408,9 @@ def test_business_commit_stales_gate_until_reverification(
     for text in ("changed after evidence\n", "second implementation snapshot\n"):
         impl.write_text(text, encoding="utf-8")
         _commit(repo, text.strip(), "src/module.py")
-        assert main(["gate", "TASK-0001", "--format", "json"]) == 2
-        assert main(["verify", "TASK-0001", "--actor", "verifier"]) == 0
-        assert main(["gate", "TASK-0001", "--format", "json"]) == 0
+        assert _m("gate", "TASK-0001", "--format", "json") == 2
+        assert _m("verify", "TASK-0001", "--actor", "verifier") == 0
+        assert _m("gate", "TASK-0001", "--format", "json") == 0
 
 
 @pytest.mark.parametrize(
@@ -447,7 +425,7 @@ def test_missing_tool_and_timeout_produce_failed_evidence(
 ) -> None:
     repo = _prepare_gate(tmp_path, monkeypatch)
     monkeypatch.setattr(verification_service, "parse_verification_plan", plan_builder())
-    assert main(["verify", "TASK-0001", "--actor", "verifier"]) == 0
+    assert _m("verify", "TASK-0001", "--actor", "verifier") == 0
     ev = read_task_json(repo, "TASK-0001", "evidence.json", contract_name="evidence")
     assert (
         ev["conclusion"] == "failed"
@@ -461,9 +439,8 @@ def test_missing_tool_and_timeout_produce_failed_evidence(
     )
 
 
-@pytest.mark.parametrize("kind", ["spec_changed", "policy_changed"])
-def test_spec_or_policy_change_recovers_via_escalate_resolve(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+def test_spec_change_recovers_via_escalate_resolve(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo = _prepare_gate(tmp_path, monkeypatch)
     task = read_task_yaml(repo, "TASK-0001", "task.yaml", contract_name="task")
@@ -472,85 +449,59 @@ def test_spec_or_policy_change_recovers_via_escalate_resolve(
     unit["change_characteristics"].update(
         {"mechanical": False, "behavior_changed": True, "code_modified": True}
     )
-    if kind == "spec_changed":
-        spec = resolve_task_path(repo, "TASK-0001", "spec.md")
-        spec.write_text(spec.read_text("utf-8") + "\nChanged requirement.\n", encoding="utf-8")
-        atomic_write_yaml(resolve_task_path(repo, "TASK-0001", "task.yaml"), task)
-    else:
-        pp = repo / ".ai/policy/routing.yaml"
-        pp.write_text(
-            pp.read_text("utf-8").replace(
-                "Multiple reasonable business directions require a user choice.",
-                "Multiple reasonable business directions require an explicit user choice.",
-            ),
-            encoding="utf-8",
-        )
-        task["allowed_scope"].append(".ai/policy/**")
-        unit["impact_scope"].append(".ai/policy/routing.yaml")
-        atomic_write_yaml(resolve_task_path(repo, "TASK-0001", "task.yaml"), task)
-        _commit(repo, "update verification policy explanation", ".ai/policy/routing.yaml")
-        assert main(["sync", "TASK-0001", "--actor", "implementer"]) == 0
+    spec = resolve_task_path(repo, "TASK-0001", "spec.md")
+    spec.write_text(spec.read_text("utf-8") + "\nChanged requirement.\n", encoding="utf-8")
+    atomic_write_yaml(resolve_task_path(repo, "TASK-0001", "task.yaml"), task)
     resolve_task_path(repo, "TASK-0001", "resolution.md").write_text(
         "reviewed recovery\n", encoding="utf-8"
     )
     assert (
-        main(
-            [
-                "escalate",
-                "TASK-0001",
-                "--to",
-                "REVIEW",
-                "--reason-code",
-                kind,
-                "--impact",
-                "binding changed",
-                "--next-step",
-                "reclassify and reapprove",
-                "--actor",
-                "implementer",
-            ]
+        _m(
+            "escalate",
+            "TASK-0001",
+            "--to",
+            "REVIEW",
+            "--reason-code",
+            "spec_changed",
+            "--impact",
+            "binding",
+            "--next-step",
+            "reapprove",
+            "--actor",
+            "implementer",
         )
         == 0
     )
     assert (
-        main(
-            [
-                "resolve",
-                "TASK-0001",
-                "--condition",
-                kind,
-                "--evidence-ref",
-                "resolution.md",
-                "--reason",
-                "ready",
-                "--actor",
-                "implementer",
-            ]
+        _m(
+            "resolve",
+            "TASK-0001",
+            "--condition",
+            "spec_changed",
+            "--evidence-ref",
+            "resolution.md",
+            "--reason",
+            "ready",
+            "--actor",
+            "implementer",
         )
         == 0
     )
-    assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 0
-    assert main(["freeze", "TASK-0001", "--actor", "specifier"]) == 0
+    assert (
+        _m("classify", "TASK-0001", "--actor", "classifier") == 0
+        and _m("freeze", "TASK-0001", "--actor", "specifier") == 0
+    )
     _record_structured_review(repo, stage="design")
     assert (
-        main(
-            [
-                "approve",
-                "TASK-0001",
-                "--type",
-                "spec",
-                "--actor",
-                "reviewer",
-                "--reason",
-                "revised approved",
-            ]
-        )
+        _m("approve", "TASK-0001", "--type", "spec", "--actor", "reviewer", "--reason", "revised")
         == 0
     )
-    assert main(["begin", "TASK-0001", "--actor", "implementer"]) == 0
-    assert main(["verify", "TASK-0001", "--actor", "verifier"]) == 0
-    _approve_code(repo, reason="recovered implementation approved")
-    assert main(["gate", "TASK-0001", "--format", "json"]) == 0
+    assert (
+        _m("begin", "TASK-0001", "--actor", "implementer") == 0
+        and _m("verify", "TASK-0001", "--actor", "verifier") == 0
+    )
+    _approve_code(repo, reason="recovered")
+    assert _m("gate", "TASK-0001", "--format", "json") == 0
 
 
 @pytest.mark.parametrize(
@@ -568,15 +519,12 @@ def test_specification_and_policy_changes_invalidate_gate(
     capsys.readouterr()
     if changed_artifact == "spec":
         p = resolve_task_path(repo, "TASK-0001", "spec.md")
-        p.write_text(p.read_text("utf-8") + "\nChanged requirement.\n", encoding="utf-8")
+        p.write_text(p.read_text("utf-8") + "\nChanged.\n", encoding="utf-8")
     else:
         p = repo / ".ai/policy/routing.yaml"
         p.write_text(
-            p.read_text("utf-8").replace(
-                "Multiple reasonable business directions require a user choice.",
-                "Multiple reasonable business directions require an explicit user choice.",
-            ),
+            p.read_text("utf-8").replace("a user choice.", "an explicit user choice."),
             encoding="utf-8",
         )
-    assert main(["gate", "TASK-0001", "--format", "json"]) == 2
+    assert _m("gate", "TASK-0001", "--format", "json") == 2
     assert expected in json.loads(capsys.readouterr().out)["reason_codes"]

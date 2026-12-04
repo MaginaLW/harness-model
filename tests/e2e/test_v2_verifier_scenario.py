@@ -173,8 +173,7 @@ def test_v2_pre_review_finalize_replay_is_runner_free(
     monkeypatch.setattr(verification_service, "run_execution", unexpected)
     result = verification_service.verify_task(repo, TASK_ID, actor="verifier", finalize=True)
     final = read_task_json(repo, TASK_ID, "evidence.json", contract_name="evidence")
-    assert result.conclusion == "passed"
-    assert final["phase"] == "final"
+    assert result.conclusion == "passed" and final["phase"] == "final"
     assert final["verification_snapshot_sha256"] == pre["verification_snapshot_sha256"]
     assert final["review_refs"]["implementation"]["review_id"] == "REV-1002"
 
@@ -194,16 +193,7 @@ def test_v2_pre_review_finalize_replay_is_runner_free(
     monkeypatch.setattr(gate, "consume_targeted_mutation_evidence", lambda *_a: replay)
     assert (
         main(
-            [
-                "approve",
-                TASK_ID,
-                "--type",
-                "code",
-                "--actor",
-                "reviewer",
-                "--reason",
-                "V2 final evidence approved",
-            ]
+            ["approve", TASK_ID, "--type", "code", "--actor", "reviewer", "--reason", "V2 approved"]
         )
         == 0
     )

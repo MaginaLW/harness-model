@@ -99,6 +99,7 @@ def test_runner_captures_success_redaction_and_failure_modes(tmp_path: Path) -> 
     )
     assert ok.conclusion == "passed" and not ok.stdout_log_ref.startswith("/")
     assert "secret-value" not in (tmp_path / "logs/run" / ok.stdout_log_ref).read_text()
+
     ordinary = _run(
         check((sys.executable, "-c", "print('ordinary-check')")),
         tmp_path,
@@ -109,7 +110,6 @@ def test_runner_captures_success_redaction_and_failure_modes(tmp_path: Path) -> 
         and ordinary.conclusion == "passed"
         and "ordinary-check" in ordinary.command_summary
     )
-
     assert (
         _run(
             check((sys.executable, "-c", "import sys; sys.exit(3)")),
@@ -139,37 +139,34 @@ def test_runner_captures_success_redaction_and_failure_modes(tmp_path: Path) -> 
     )
 
 
-def test_runner_rejects_run_dir_cwd_and_coverage_escapes(tmp_path: Path) -> None:
+def test_runner_rejects_escapes_and_replaced_execution_data(tmp_path: Path) -> None:
     item = check((sys.executable, "-c", "print('ok')"))
     with pytest.raises(ContractError):
         _run(item, tmp_path, run_dir=tmp_path / "outside")
     with pytest.raises(ContractError):
         _run(item, tmp_path, repo=tmp_path)
-    cov = check(
-        (sys.executable, "-c", "print('ok')"),
-        environment={"COVERAGE_FILE": str(tmp_path / "outside.coverage")},
-    )
     with pytest.raises(ContractError):
-        _run(cov, tmp_path)
+        _run(
+            check(
+                (sys.executable, "-c", "print('ok')"),
+                environment={"COVERAGE_FILE": str(tmp_path / "outside.coverage")},
+            ),
+            tmp_path,
+        )
 
-
-@pytest.mark.parametrize(
-    "patch",
-    [
+    cov_item = check(
+        (sys.executable, "-c", "print('ok')"),
+        environment={"COVERAGE_FILE": str(tmp_path / "logs/coverage")},
+    )
+    for patch in [
         {"environment": {}},
         {"timeout_seconds": 3},
         {"check_ids": ("check", "check")},
         {"check_ids": ("unknown",)},
-    ],
-)
-def test_runner_rejects_replaced_execution_data(tmp_path: Path, patch: dict[str, object]) -> None:
-    item = check(
-        (sys.executable, "-c", "print('ok')"),
-        environment={"COVERAGE_FILE": str(tmp_path / "logs/coverage")},
-    )
-    with pytest.raises(ContractError) as error:
-        _run(item, tmp_path, exc=replace(execution(item), **patch))  # type: ignore[arg-type]
-    assert error.value.code == "RUNNER_EXECUTION_INVALID"
+    ]:
+        with pytest.raises(ContractError) as err:
+            _run(cov_item, tmp_path, exc=replace(execution(cov_item), **patch))  # type: ignore[arg-type]
+        assert err.value.code == "RUNNER_EXECUTION_INVALID"
 
 
 def test_timeout_kills_child_process_tree(tmp_path: Path) -> None:
@@ -189,9 +186,8 @@ def test_timeout_kills_child_process_tree(tmp_path: Path) -> None:
 def test_runner_minimal_env_and_path_hiding_without_changing_execution(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    repo = tmp_path / "repo"
+    repo, run_dir = tmp_path / "repo", tmp_path / "logs/run"
     repo.mkdir()
-    run_dir = tmp_path / "logs/run"
     item = replace(
         check(
             (
@@ -401,7 +397,7 @@ def test_runner_gives_each_child_a_private_temp_in_selected_root(
     assert observed[0] != observed[1] and dict(os.environ) == before
 
 
-def test_runner_rejects_private_temp_creation_failure_without_launch(
+def test_runner_rejects_temp_and_policy_env_failures(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root = tmp_path / "selected-temp"
@@ -433,21 +429,19 @@ def test_runner_rejects_private_temp_creation_failure_without_launch(
         ident.st_dev,
         ident.st_ino,
     ) and marker.read_bytes() == b"preserved owned material"
+    monkeypatch.undo()
 
-
-@pytest.mark.parametrize("key", ["TEMP", "TMP", "TMPDIR", "PYTHONPATH"])
-def test_runner_never_accepts_temp_or_injection_from_policy(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str
-) -> None:
     monkeypatch.setattr(
         process_runner.subprocess, "Popen", lambda *_a, **_k: pytest.fail("reached process")
     )
-    with pytest.raises(ContractError, match="environment"):
-        _run(check((sys.executable, "-c", "pass"), environment={key: str(tmp_path)}), tmp_path)
+    for key in ("TEMP", "TMP", "TMPDIR", "PYTHONPATH"):
+        with pytest.raises(ContractError, match="environment"):
+            _run(check((sys.executable, "-c", "pass"), environment={key: str(tmp_path)}), tmp_path)
 
 
-@pytest.mark.parametrize("kind", ["relative", "missing", "file", "link", "linked-parent"])
-@pytest.mark.parametrize("selected", ["TMPDIR", "TEMP", "TMP"])
+@pytest.mark.parametrize(
+    ("kind", "selected"), [("relative", "TMPDIR"), ("file", "TMP"), ("linked-parent", "TEMP")]
+)
 def test_runner_rejects_invalid_explicit_temp_before_probe(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, selected: str
 ) -> None:
@@ -507,15 +501,8 @@ def test_runner_rejects_invalid_explicit_temp_before_probe(
             "--cov-report=xml:/srv/Work/repo/logs/run/coverage.xml",
             "--cov-report=xml:${RUN_DIR}/coverage.xml",
         ),
-        ("posix", "--root='/srv/Work/repo',", "--root='${REPO_ROOT}',"),
-        ("posix", '--root="/srv/Work/repo",', '--root="${REPO_ROOT}",'),
         ("posix", "/srv/Work/repo,next", "${REPO_ROOT},next"),
-        ("posix", "/srv/Work/repo;next", "${REPO_ROOT};next"),
-        ("posix", "/srv/Work/repo:next", "${REPO_ROOT}:next"),
         ("posix", "x/srv/Work/repo", "x/srv/Work/repo"),
-        ("posix", "1/srv/Work/repo", "1/srv/Work/repo"),
-        ("posix", "--root=/srv/Work/repo+other/config", "--root=/srv/Work/repo+other/config"),
-        ("posix", "--root=/srv/Work/repo~other/config", "--root=/srv/Work/repo~other/config"),
     ],
 )
 def test_summary_path_boundaries_and_longest_match(

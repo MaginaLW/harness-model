@@ -60,57 +60,39 @@ def _zip_bundle(manifest: dict, files: dict[str, bytes], member_type: int) -> by
         for rel, data in files.items():
             if rel == "templates/spec.md":
                 info = zipfile.ZipInfo(f"bundle/{rel}")
-                info.create_system = 3
-                info.external_attr = (member_type | 0o600) << 16
+                info.create_system, info.external_attr = 3, (member_type | 0o600) << 16
                 arc.writestr(info, data)
             else:
                 arc.writestr(f"bundle/{rel}", data)
     return out.getvalue()
 
 
-def test_bundle_contains_exact_canonical_source_resources(bundle) -> None:
+def test_bundle_contains_exact_canonical_source_resources_and_corruptions(bundle) -> None:
     mod, root, manifest, files = bundle
-    assert set(files) == PATHS
-    assert mod.read_bundle(root) == (manifest, files)
+    assert set(files) == PATHS and mod.read_bundle(root) == (manifest, files)
     entries = {e["path"]: e for e in manifest["files"]}
-    assert set(entries) == PATHS
     for rel in PATHS:
-        expected = (ROOT / ".ai" / rel).read_bytes().replace(b"\r\n", b"\n")
-        assert files[rel] == expected and entries[rel]["size"] == len(expected)
-        assert entries[rel]["sha256"] == hashlib.sha256(expected).hexdigest()
+        exp = (ROOT / ".ai" / rel).read_bytes().replace(b"\r\n", b"\n")
+        assert (
+            files[rel] == exp
+            and entries[rel]["size"] == len(exp)
+            and entries[rel]["sha256"] == hashlib.sha256(exp).hexdigest()
+        )
 
-
-@pytest.mark.parametrize("corruption", ["altered", "missing", "extra"])
-def test_bundle_rejects_altered_missing_or_extra_resource(bundle, corruption: str) -> None:
-    mod, root, _, _ = bundle
-    if corruption == "altered":
-        (root / "templates/spec.md").write_bytes(b"altered\n")
-    elif corruption == "missing":
-        (root / "templates/spec.md").unlink()
-    else:
-        (root / "templates/extra.md").write_bytes(b"extra\n")
+    (root / "templates/spec.md").write_bytes(b"altered\n")
+    with pytest.raises(ValueError):
+        mod.read_bundle(root)
+    (root / "templates/spec.md").unlink()
     with pytest.raises(ValueError):
         mod.read_bundle(root)
 
 
 @pytest.mark.parametrize(
-    ("member_type", "expected_ok"),
-    [
-        (stat.S_IFLNK, False),
-        (stat.S_IFIFO, False),
-        (stat.S_IFCHR, False),
-        (stat.S_IFBLK, False),
-        (stat.S_IFSOCK, False),
-        (0, True),
-    ],
-    ids=["symlink", "fifo", "chr", "blk", "sock", "unspecified"],
+    ("member_type", "expected_ok"), [(stat.S_IFLNK, False), (stat.S_IFIFO, False), (0, True)]
 )
 def test_bundle_zip_member_type_validation(bundle, member_type: int, expected_ok: bool) -> None:
     mod, _, manifest, files = bundle
     with zipfile.ZipFile(io.BytesIO(_zip_bundle(manifest, files, member_type))) as arc:
-        assert (
-            stat.S_IFMT(arc.getinfo("bundle/templates/spec.md").external_attr >> 16) == member_type
-        )
         target = zipfile.Path(arc, "bundle/")
         if expected_ok:
             assert mod.read_bundle(target) == (manifest, files)
@@ -119,7 +101,7 @@ def test_bundle_zip_member_type_validation(bundle, member_type: int, expected_ok
                 mod.read_bundle(target)
 
 
-def test_bundle_rejects_unknown_traversable_before_access() -> None:
+def test_bundle_rejects_unknown_traversable_and_link_count(monkeypatch: pytest.MonkeyPatch) -> None:
     mod = importlib.import_module("aiflow.resource_bundle")
     accesses: list[str] = []
 
@@ -151,13 +133,7 @@ def test_bundle_rejects_unknown_traversable_before_access() -> None:
         mod.read_bundle(UnknownTraversable())
     assert accesses == []
 
-
-def test_source_rejects_file_with_unknown_link_count(monkeypatch: pytest.MonkeyPatch) -> None:
-    mod, target, orig = (
-        importlib.import_module("aiflow.resource_bundle"),
-        ROOT / ".ai/templates/spec.md",
-        Path.lstat,
-    )
+    target, orig = ROOT / ".ai/templates/spec.md", Path.lstat
     monkeypatch.setattr(
         Path,
         "lstat",

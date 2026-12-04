@@ -16,8 +16,7 @@ import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
-QUICKSTART = ROOT / "docs/operations/quickstart.md"
-RECOVERY = ROOT / "docs/operations/recovery.md"
+QUICKSTART, RECOVERY = ROOT / "docs/operations/quickstart.md", ROOT / "docs/operations/recovery.md"
 VERIFY_COMMAND = re.compile(r"<!-- verify-command: (.+?) -->")
 REQUIRED_PATH = re.compile(r"<!-- required-path: (.+?) -->")
 TASK_ID = re.compile(r"TASK-[0-9]{4,}")
@@ -66,15 +65,24 @@ def _isolated_environment(root: Path) -> dict[str, str]:
         "APPDATA": str(root / "config"),
         "LOCALAPPDATA": str(root / "cache"),
         "NETRC": str(root / "home/.netrc"),
-        "TMPDIR": str(root / "temp"),
-        "TEMP": str(root / "temp"),
-        "TMP": str(root / "temp"),
-        "GIT_ATTR_NOSYSTEM": "1",
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_CONFIG_SYSTEM": os.devnull,
-        "GIT_CONFIG_GLOBAL": os.devnull,
+        **{k: str(root / "temp") for k in ("TMPDIR", "TEMP", "TMP")},
+        **{
+            k: "1"
+            for k in (
+                "GIT_ATTR_NOSYSTEM",
+                "GIT_CONFIG_NOSYSTEM",
+                "GIT_NO_LAZY_FETCH",
+                "PIP_NO_INPUT",
+                "PIP_NO_INDEX",
+                "PIP_NO_CACHE_DIR",
+                "PIP_DISABLE_PIP_VERSION_CHECK",
+                "PYTHONNOUSERSITE",
+                "PYTHONDONTWRITEBYTECODE",
+                "PYTEST_DISABLE_PLUGIN_AUTOLOAD",
+            )
+        },
+        **{k: os.devnull for k in ("GIT_CONFIG_SYSTEM", "GIT_CONFIG_GLOBAL", "PIP_CONFIG_FILE")},
         "GIT_TERMINAL_PROMPT": "0",
-        "GIT_NO_LAZY_FETCH": "1",
         "GIT_ALLOW_PROTOCOL": "file",
         "GIT_TEMPLATE_DIR": str(root / "template"),
         "GIT_CONFIG_COUNT": "2",
@@ -82,34 +90,14 @@ def _isolated_environment(root: Path) -> dict[str, str]:
         "GIT_CONFIG_VALUE_0": "false",
         "GIT_CONFIG_KEY_1": "core.hooksPath",
         "GIT_CONFIG_VALUE_1": str(root / "hooks"),
-        "PIP_CONFIG_FILE": os.devnull,
         "PIP_KEYRING_PROVIDER": "disabled",
-        "PIP_NO_INPUT": "1",
-        "PIP_NO_INDEX": "1",
-        "PIP_NO_CACHE_DIR": "1",
-        "PIP_DISABLE_PIP_VERSION_CHECK": "1",
-        "PYTHONNOUSERSITE": "1",
-        "PYTHONDONTWRITEBYTECODE": "1",
-        "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
     }
 
 
 def _clone_at_head(source: Path, clone: Path, env: dict[str, str]) -> str:
     head = _run(["git", "rev-parse", "HEAD"], cwd=source, env=env).stdout.strip()
-    _run(
-        [
-            "git",
-            "clone",
-            "--no-local",
-            "--single-branch",
-            "--no-tags",
-            "--no-checkout",
-            str(source),
-            str(clone),
-        ],
-        cwd=clone.parent,
-        env=env,
-    )
+    clone_args = ["git", "clone", "--no-local", "--single-branch", "--no-tags", "--no-checkout"]
+    _run([*clone_args, str(source), str(clone)], cwd=clone.parent, env=env)
     assert _run(["git", "rev-parse", "HEAD"], cwd=clone, env=env).stdout.strip() == head
     _run(["git", "checkout", "-B", "clean-checkout", head], cwd=clone, env=env)
     return head
@@ -123,24 +111,11 @@ def _install_clean_clone(clone: Path, installed: Path, env: dict[str, str]) -> N
         assert base is not None and Path(base).is_file(), "no pip or base interpreter available"
         interp = str(Path(base))
     wheelhouse = installed.parent / "wheelhouse"
-    _run(
-        [
-            sys.executable,
-            "-I",
-            "-B",
-            "-m",
-            "build",
-            "--wheel",
-            "--no-isolation",
-            "--outdir",
-            str(wheelhouse),
-            str(clone),
-        ],
-        cwd=installed.parent,
-        env=env,
-    )
+    build_cmd = [sys.executable, "-I", "-B", "-m", "build", "--wheel", "--no-isolation"]
+    _run([*build_cmd, "--outdir", str(wheelhouse), str(clone)], cwd=installed.parent, env=env)
     wheels = list(wheelhouse.glob("*.whl"))
     assert len(wheels) == 1
+    pip_flags = ["--disable-pip-version-check", "--no-index", "--no-deps", "--no-cache-dir"]
     _run(
         [
             interp,
@@ -149,10 +124,7 @@ def _install_clean_clone(clone: Path, installed: Path, env: dict[str, str]) -> N
             "-m",
             "pip",
             "install",
-            "--disable-pip-version-check",
-            "--no-index",
-            "--no-deps",
-            "--no-cache-dir",
+            *pip_flags,
             "--target",
             str(installed),
             str(wheels[0]),
@@ -195,7 +167,6 @@ def test_clean_clone_install_uses_base_interpreter_and_skips_meta_path(
         str(tmp_path / "installed"),
         str(tmp_path / "wheelhouse/aiflow-test.whl"),
     ]
-
     calls.clear()
 
     class RejectPipMetaFinder:
@@ -228,21 +199,18 @@ def test_transport_clone_excludes_unrelated_private_refs_and_objects(
     priv_head = _run(["git", "rev-parse", "HEAD"], cwd=source, env=env).stdout.strip()
     priv_blob = _run(["git", "rev-parse", "HEAD:private.txt"], cwd=source, env=env).stdout.strip()
     _run(["git", "tag", "private-tag"], cwd=source, env=env)
-    _run(
-        ["git", "checkout", "--detach", pub_head] if detached else ["git", "checkout", "public"],
-        cwd=source,
-        env=env,
+    ref_cmd = (
+        ["git", "checkout", "--detach", pub_head] if detached else ["git", "checkout", "public"]
     )
+    _run(ref_cmd, cwd=source, env=env)
 
     clone = tmp_path / "clone"
     assert (
         _clone_at_head(source, clone, env) == pub_head
         and (clone / "public.txt").read_text("utf-8") == "public\n"
     )
-    assert (
-        "private"
-        not in _run(["git", "for-each-ref", "--format=%(refname)"], cwd=clone, env=env).stdout
-    )
+    refs = _run(["git", "for-each-ref", "--format=%(refname)"], cwd=clone, env=env).stdout
+    assert "private" not in refs
     for obj in (priv_head, priv_blob):
         _run(["git", "cat-file", "-t", obj], cwd=clone, env=env, expected=128)
     assert not (clone / ".git/objects/info/alternates").exists()
@@ -273,18 +241,11 @@ def test_clean_environment_ignores_inherited_config_and_controls_temp(
     monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.fsmonitor")
     monkeypatch.setenv("GIT_CONFIG_VALUE_0", "synthetic-private-value")
     env = _isolated_environment(tmp_path / "env")
-    facts = json.loads(
-        _run(
-            [
-                sys.executable,
-                "-c",
-                "import json, os, tempfile; "
-                "print(json.dumps({'env': dict(os.environ), 'temp': tempfile.mkdtemp()}))",
-            ],
-            cwd=tmp_path,
-            env=env,
-        ).stdout
+    probe = (
+        "import json, os, tempfile; "
+        "print(json.dumps({'env': dict(os.environ), 'temp': tempfile.mkdtemp()}))"
     )
+    facts = json.loads(_run([sys.executable, "-c", probe], cwd=tmp_path, env=env).stdout)
     assert (
         "synthetic-private-value" not in facts["env"].values() and "PYTHONPATH" not in facts["env"]
     )
@@ -299,21 +260,8 @@ def test_clean_environment_ignores_inherited_config_and_controls_temp(
         f"#!/bin/sh\nprintf fired > {shlex.quote(hook_marker.as_posix())}\n", encoding="utf-8"
     )
     hook.chmod(0o700)
-    _run(
-        [
-            "git",
-            "-c",
-            "user.name=synthetic",
-            "-c",
-            "user.email=s@example.invalid",
-            "commit",
-            "--allow-empty",
-            "-qm",
-            "s",
-        ],
-        cwd=repo,
-        env=env,
-    )
+    id_cfg = ["-c", "user.name=synthetic", "-c", "user.email=s@example.invalid"]
+    _run(["git", *id_cfg, "commit", "--allow-empty", "-qm", "s"], cwd=repo, env=env)
     assert not hook_marker.exists()
     _run(["git", "config", "core.fsmonitor", str(hook)], cwd=repo, env=env)
     _run(["git", "status", "--porcelain"], cwd=repo, env=env)
@@ -382,21 +330,15 @@ def test_clean_clone_installs_and_runs_documented_safe_subset(tmp_path: Path) ->
             "safe local quickstart example",
             "--allow",
             "docs/quickstart-demo.md",
-            "--forbid-action",
-            "push",
-            "--forbid-action",
-            "merge",
-            "--forbid-action",
-            "deploy",
-            "--forbid-action",
-            "delete",
+            *[a for act in ("push", "merge", "deploy", "delete") for a in ("--forbid-action", act)],
         ],
         cwd=clone,
         env=env,
     )
     task_id = TASK_ID.search(started.stdout)
     assert task_id
-    task_path = clone / ".ai/tasks" / task_id.group() / "task.yaml"
+    tid = task_id.group()
+    task_path = clone / ".ai/tasks" / tid / "task.yaml"
     task = yaml.safe_load(task_path.read_text(encoding="utf-8"))
     task["decision_units"][0].update(
         {
@@ -419,31 +361,21 @@ def test_clean_clone_installs_and_runs_documented_safe_subset(tmp_path: Path) ->
     )
     task_path.write_text(yaml.safe_dump(task, sort_keys=False), encoding="utf-8")
     _run(
-        [sys.executable, "-m", "aiflow", "classify", task_id.group(), "--actor", "quickstart"],
+        [sys.executable, "-m", "aiflow", "classify", tid, "--actor", "quickstart"],
         cwd=clone,
         env=env,
     )
-    assert (
-        json.loads(
-            _run(
-                [sys.executable, "-m", "aiflow", "status", task_id.group(), "--format", "json"],
-                cwd=clone,
-                env=env,
-            ).stdout
-        )["route"]
-        == "AUTO"
+    st = _run(
+        [sys.executable, "-m", "aiflow", "status", tid, "--format", "json"], cwd=clone, env=env
     )
-    assert (
-        json.loads(
-            _run(
-                [sys.executable, "-m", "aiflow", "gate", task_id.group(), "--format", "json"],
-                cwd=clone,
-                env=env,
-                expected=2,
-            ).stdout
-        )["passed"]
-        is False
+    assert json.loads(st.stdout)["route"] == "AUTO"
+    gt = _run(
+        [sys.executable, "-m", "aiflow", "gate", tid, "--format", "json"],
+        cwd=clone,
+        env=env,
+        expected=2,
     )
+    assert json.loads(gt.stdout)["passed"] is False
     assert _run(["git", "status", "--porcelain"], cwd=clone, env=env).stdout.startswith(
         "?? .ai/tasks/"
     )
