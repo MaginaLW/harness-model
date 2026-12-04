@@ -24,14 +24,21 @@ from aiflow import (
     state,
     storage,
     task_service,
-    verifier_service,
 )
 from aiflow import (
     policy as _policy_mod,
 )
+from aiflow.evidence import V2_FINAL, validate_v2_snapshot
 from aiflow.review_service import latest_review_assessment
 from aiflow.storage import canonical_json_bytes, canonical_sha256
 from aiflow.task_service import TaskRecord, persist_event_and_task
+from aiflow.verifier_service import (
+    build_verifier_context,
+    current_implementer_actor,
+    load_verifier_context,
+    validate_verifier_actor,
+    validate_verifier_context_current,
+)
 
 if TYPE_CHECKING:
     from aiflow.mutation_evidence import TargetedMutationFacts
@@ -436,21 +443,17 @@ def _v2_evidence_current(
     node_facts: NodeEvidenceFacts | None = None,
 ) -> bool:
     """Require the V2 final facts that make local code approval meaningful."""
-    from aiflow import evidence as ev_mod
-
-    if evidence.get("phase") != ev_mod.V2_FINAL or evidence.get("mode") != "local":
+    if evidence.get("phase") != V2_FINAL or evidence.get("mode") != "local":
         return False
     try:
-        ev_mod.validate_v2_snapshot(evidence)
+        validate_v2_snapshot(evidence)
         ver, digest = evidence.get("verifier_actor"), evidence.get("verifier_context_sha256")
         if not isinstance(ver, str) or not isinstance(digest, str):
             return False
-        verifier_service.validate_verifier_actor(
-            verifier_service.current_implementer_actor(events), ver
-        )
-        verifier_service.validate_verifier_context_current(
-            verifier_service.load_verifier_context(repository_root, task_id, digest),
-            verifier_service.build_verifier_context(repository_root, task_id),
+        validate_verifier_actor(current_implementer_actor(events), ver)
+        validate_verifier_context_current(
+            load_verifier_context(repository_root, task_id, digest),
+            build_verifier_context(repository_root, task_id),
         )
     except errors.ContractError:
         return False

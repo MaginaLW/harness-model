@@ -1353,7 +1353,7 @@ def test_protocol_rejects_duplicate_json_keys_trailing_bytes_and_overflow() -> N
         ),
         (
             "MUT-V2-002",
-            1272,
+            1004,
             AssertionError("V2 rejection must happen before plan parsing or runner start"),
             ("assertion_error", "actor_unexpected", "actor_sentinel"),
         ),
@@ -1366,7 +1366,7 @@ def test_protocol_rejects_duplicate_json_keys_trailing_bytes_and_overflow() -> N
         ("MUT-V2-004", 169, AssertionError("private"), ("assertion_error", "gate_assert", "none")),
         (
             "MUT-V2-005",
-            165,
+            164,
             pytest.fail.Exception("DID NOT RAISE ContractError"),
             ("pytest_failed", "snapshot_raises", "missing_contract_error"),
         ),
@@ -1435,7 +1435,7 @@ def test_reporter_inner_frame_real_raises_and_file_checks(
     c5 = SimpleNamespace(
         excinfo=SimpleNamespace(
             value=missing.value,
-            traceback=[SimpleNamespace(path=det, lineno=164), *list(missing.traceback)[-2:]],
+            traceback=[SimpleNamespace(path=det, lineno=163), *list(missing.traceback)[-2:]],
         )
     )
     monkeypatch.setattr(reporter, "_PYTEST", pytest)
@@ -1494,22 +1494,27 @@ def test_reporter_checks_target_and_direct_import_identity(
     exec(compile(f"def {contract[2]}():\n    pass\n", str(det), "exec"), d_mod.__dict__)
     mods = {"aiflow": pkg, "aiflow.errors": errs, contract[4]: mod}
     if mutation_id == "MUT-V2-002":
-        svc, hlp = (
+        svc, hlp, sup = (
             ModuleType("aiflow.verification_service"),
             ModuleType("test_begin_close_commands"),
+            ModuleType("tests._support"),
         )
-        sp, hp = (
+        sp, hp, sup_p = (
             tmp_path / "src/aiflow/verification_service.py",
             tmp_path / "tests/integration/test_begin_close_commands.py",
+            tmp_path / "tests/_support.py",
         )
         sp.write_text("# s\n", encoding="utf-8")
         hp.write_text("# s\n", encoding="utf-8")
-        svc.__file__, hlp.__file__ = str(sp), str(hp)
+        sup_p.write_text("# s\n", encoding="utf-8")
+        svc.__file__, hlp.__file__, sup.__file__ = str(sp), str(hp), str(sup_p)
         svc.validate_verifier_actor = fn
-        for n in ("create_repository", "start", "make_ready", "commit_all", "run_git"):
+        for n in ("create_repository", "start", "make_ready", "commit_all"):
             exec(compile(f"def {n}():\n    pass\n", str(hp), "exec"), hlp.__dict__)
             setattr(d_mod, n, getattr(hlp, n))
-        mods[svc.__name__], mods[hlp.__name__] = svc, hlp
+        exec(compile("def run_git():\n    pass\n", str(sup_p), "exec"), sup.__dict__)
+        d_mod.run_git = sup.run_git
+        mods[svc.__name__], mods[hlp.__name__], mods[sup.__name__] = svc, hlp, sup
         d_mod.verification_service, d_mod.ContractError = svc, errs.ContractError
     elif mutation_id in {"MUT-V2-003", "MUT-V2-004"}:
         setattr(d_mod, contract[4].rsplit(".", 1)[1], mod)

@@ -18,13 +18,13 @@ REVIEWED_INPUT_SHA256 = {
         "32292a52c992fa5827bc5c2e446b37ce41751c0175d57237fab45b6c30a5fb9b"
     ),
     "tests/integration/test_verify_command.py": (
-        "51857857dda18bd293e7ebf1487dd6997ac87864481e6c1ecd1c46bb0198e755"
+        "90ee7d7e35678c17297fe28b0feb3f834a2158cd7552beba493da5c8fbaf0006"
     ),
     "tests/integration/test_mutation_manifest_contract.py": (
         "353656eb2dc585c76751a5eebd7ee5654723949ecff1b621f9b9a217e2f516d9"
     ),
     "tests/unit/test_evidence.py": (
-        "d27687837225257ac2ae89c89f5eae267f40d31a046d32d0099283b8a54005a8"
+        "72096cde77b66ebe2c4f90c1014c0e56567ec65f67a3e84bc069c5cf8a01b363"
     ),
 }
 STATES = frozenset("passed failed skipped xfailed xpassed".split())

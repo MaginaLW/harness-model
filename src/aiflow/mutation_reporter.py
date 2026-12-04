@@ -46,7 +46,7 @@ _CONTRACTS = {
         "aiflow.verifier_service",
         "validate_verifier_actor",
         "actor_unexpected",
-        (1272,),
+        (1004,),
     ),
     "MUT-V2-003": (
         "tests/integration/test_mutation_manifest_contract.py",
@@ -76,7 +76,7 @@ _CONTRACTS = {
         "aiflow.evidence",
         "validate_v2_snapshot",
         "snapshot_raises",
-        (165,),
+        (164,),
     ),
 }
 
@@ -163,18 +163,23 @@ def _reference_ok(mutation_id: str, root: Path, digest: str, item: Any) -> bool:
             if _module_path(errors) != err_p or getattr(item.module, en) is not getattr(errors, en):
                 return False
         if mutation_id == "MUT-V2-002":
-            svc, hlp = (
+            svc, hlp, sup = (
                 sys.modules["aiflow.verification_service"],
                 sys.modules["test_begin_close_commands"],
+                sys.modules["tests._support"],
             )
-            hp = _safe_file(root, "tests/integration/test_begin_close_commands.py")
+            hp = _safe_file(root, "tests/integration/test_begin_close_commands.py").resolve()
+            sup_p = _safe_file(root, "tests/_support.py").resolve()
             svc_p = _safe_file(root, "src/aiflow/verification_service.py").resolve()
-            helpers = ("create_repository", "start", "make_ready", "commit_all", "run_git")
+            helpers = ("create_repository", "start", "make_ready", "commit_all")
             return (
                 item.module.verification_service is svc
                 and _module_path(svc) == svc_p
                 and svc.validate_verifier_actor is fn
                 and _module_path(hlp) == hp
+                and _module_path(sup) == sup_p
+                and item.module.run_git is sup.run_git
+                and Path(sup.run_git.__code__.co_filename).resolve() == sup_p
                 and all(
                     getattr(item.module, n) is getattr(hlp, n)
                     and Path(getattr(hlp, n).__code__.co_filename).resolve() == hp
