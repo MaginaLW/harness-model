@@ -52,8 +52,10 @@ from aiflow.verifier_service import (
     validate_verifier_context,
 )
 
-ACTION_TYPE = "installed_engine_mutation_v1"
-PROBE_IDS = tuple(f"MUT-V2-{number:03d}" for number in range(1, 6))
+ACTION_TYPE, PROBE_IDS = (
+    "installed_engine_mutation_v1",
+    tuple(f"MUT-V2-{n:03d}" for n in range(1, 6)),
+)
 _TARGETS = {
     "MUT-V2-001": ("policy.py", "_validate_cross_file", "drop_targeted_mutation_required_check"),
     "MUT-V2-002": ("verifier_service.py", "validate_verifier_actor", "allow_same_verifier_actor"),
@@ -62,8 +64,7 @@ _TARGETS = {
     "MUT-V2-005": ("evidence.py", "validate_v2_snapshot", "ignore_snapshot_mismatch"),
 }
 _RUN_REF = re.compile(r"\.ai/tasks/(TASK-[0-9]{4,})/logs/IMUT-[0-9a-f]{16}/run\.json\Z")
-_SHA = re.compile(r"[0-9a-f]{64}\Z")
-_COMMIT_RE = re.compile(r"[0-9a-f]{40}\Z")
+_SHA, _COMMIT_RE = re.compile(r"[0-9a-f]{64}\Z"), re.compile(r"[0-9a-f]{40}\Z")
 _NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*\Z")
 _TIMEOUT = 60
 _ALLOWED_NAMESPACES = frozenset(
@@ -78,6 +79,16 @@ _ADVANCE_EVENTS = frozenset(
     "verification_passed evidence_generated final_review_required merge_approved_automatically "
     "code_approved merge_recorded review_recorded approval_recorded review_finding_resolved".split()
 )
+_E_INV, _E_OP, _E_MAT, _E_PROC = (
+    "INSTALLED_MUTATION_INVALID",
+    "INSTALLED_MUTATION_OPERATOR_INVALID",
+    "INSTALLED_MUTATION_MATERIAL_STALE",
+    "INSTALLED_MUTATION_PROCESS_INVALID",
+)
+_TASK_BIND_KEYS = (
+    "task_id repository_id branch base_commit subject_commit spec_sha256 "
+    "policy_sha256 classification_input_sha256 verifier_actor verifier_context_sha256"
+).split()
 
 
 @dataclass(frozen=True)
@@ -99,7 +110,7 @@ class InstalledMutationInputs:
 
     @property
     def sha256(self) -> str:
-        return node._sha(node._canonical(_input_document(self)))
+        return _csha(_input_document(self))
 
 
 @dataclass(frozen=True)
@@ -129,29 +140,37 @@ class InstalledMutationFacts:
         return self.current and self.all_killed
 
 
-def _error(message: str, code: str = "INSTALLED_MUTATION_INVALID") -> ContractError:
+def _error(message: str, code: str = _E_INV) -> ContractError:
     return ContractError(message, code=code)
 
 
-def _ok(
-    cond: bool, msg: str = "Installed mutation invalid", code: str = "INSTALLED_MUTATION_INVALID"
-) -> None:
+def _ok(cond: bool, msg: str = "Installed mutation invalid", code: str = _E_INV) -> None:
     if not cond:
         raise _error(msg, code)
 
 
-def _eq(
-    a: object,
-    b: object,
-    msg: str = "Installed mutation mismatch",
-    code: str = "INSTALLED_MUTATION_INVALID",
-) -> None:
-    _ok(node._canonical(a) == node._canonical(b), msg, code)
+def _same(a: object, b: object) -> bool:
+    return node._canonical(a) == node._canonical(b)
+
+
+def _csha(val: object) -> str:
+    return node._sha(node._canonical(val))
+
+
+def _eq(a: object, b: object, msg: str = "Installed mutation mismatch", code: str = _E_INV) -> None:
+    _ok(_same(a, b), msg, code)
+
+
+def _wjson(path: Path, val: object) -> None:
+    node._write_new(path, node._canonical(val))
 
 
 def _closed(value: object, keys: str | Iterable[str]) -> dict[str, Any]:
-    key_set = keys.split() if isinstance(keys, str) else keys
-    return mats.require_closed_dict(value, key_set, lambda: _error("Invalid closed shape"))
+    return mats.require_closed_dict(
+        value,
+        keys.split() if isinstance(keys, str) else keys,
+        lambda: _error("Invalid closed shape"),
+    )
 
 
 def _check(m: Mapping[str, Any], msg: str, **kw: Any) -> None:
@@ -159,53 +178,47 @@ def _check(m: Mapping[str, Any], msg: str, **kw: Any) -> None:
         raise _error(msg)
 
 
+def _sha_ok(val: object) -> bool:
+    return isinstance(val, str) and bool(_SHA.fullmatch(val))
+
+
+def _size_sha_ok(row: Mapping[str, Any], max_size: int) -> bool:
+    return type(row["size"]) is int and 0 <= row["size"] <= max_size and _sha_ok(row["sha256"])
+
+
 def _input_document(inputs: InstalledMutationInputs) -> dict[str, Any]:
     _ok(
-        type(inputs) is InstalledMutationInputs
-        and type(inputs.materials) is bytes
-        and len(inputs.materials) <= node.MAX_JSON_BYTES,
+        type(inputs) is InstalledMutationInputs and type(inputs.materials) is bytes,
         "Invalid inputs",
     )
+    _ok(len(inputs.materials) <= node.MAX_JSON_BYTES, "Invalid inputs")
     value = asdict(inputs)
-    materials = _closed(
+    mat = _closed(
         node._json_bytes(inputs.materials),
         "kind version engine interpreter host_tools probes operators",
     )
+    _ok(node._canonical(mat) == inputs.materials, "Noncanonical materials")
     _ok(
-        node._canonical(materials) == inputs.materials
-        and materials["kind"] == ACTION_TYPE
-        and type(materials["version"]) is int
-        and materials["version"] == 1,
+        mat["kind"] == ACTION_TYPE and mat["version"] == 1 and type(mat["version"]) is int,
         "Noncanonical materials",
     )
-    value["materials"] = materials
+    value["materials"] = mat
+    shas = (
+        "spec_sha256",
+        "policy_sha256",
+        "classification_input_sha256",
+        "verifier_context_sha256",
+    )
     _check(
         value,
         "Invalid input bindings",
         strs=("repository_id", "branch", "implementer_actor", "verifier_actor"),
-        patterns=(
-            (("base_commit", "subject_commit", "subject_tree"), _COMMIT_RE),
-            (
-                (
-                    "spec_sha256",
-                    "policy_sha256",
-                    "classification_input_sha256",
-                    "verifier_context_sha256",
-                ),
-                _SHA,
-            ),
-        ),
+        patterns=((("base_commit", "subject_commit", "subject_tree"), _COMMIT_RE), (shas, _SHA)),
     )
-    _ok(
-        bool(re.fullmatch(r"TASK-[0-9]{4,}", inputs.task_id) and inputs.decision_unit_ids),
-        "Invalid task",
-    )
-    _ok(
-        type(inputs.decision_unit_ids) is tuple
-        and len(set(inputs.decision_unit_ids)) == len(inputs.decision_unit_ids)
-        and all(re.fullmatch(r"DU-[0-9]{3,}", u) for u in inputs.decision_unit_ids),
-        "Invalid decision units",
-    )
+    uids = inputs.decision_unit_ids
+    _ok(bool(re.fullmatch(r"TASK-[0-9]{4,}", inputs.task_id)) and bool(uids), "Invalid task")
+    _ok(type(uids) is tuple and len(set(uids)) == len(uids), "Invalid decision units")
+    _ok(all(re.fullmatch(r"DU-[0-9]{3,}", u) for u in uids), "Invalid decision units")
     validate_verifier_actor(inputs.implementer_actor, inputs.verifier_actor)
     return value
 
@@ -224,20 +237,16 @@ def _transformed(mutation_id: str, original: bytes) -> bytes:
     if mutation_id != "MUT-V2-001":
         try:
             return operators.mutation_bytes(_decl_for(mutation_id), original)
-        except (operators._RunFailure, UnicodeError) as error:
-            raise _error(
-                "Operator precondition failed", "INSTALLED_MUTATION_OPERATOR_INVALID"
-            ) from error
+        except (operators._RunFailure, UnicodeError) as err:
+            raise _error("Operator precondition failed", _E_OP) from err
     try:
         tree = ast.parse(original.decode("utf8"), filename=filename)
         fns = [i for i in tree.body if isinstance(i, ast.FunctionDef) and i.name == symbol]
         if len(fns) != 1:
             raise ValueError("missing or ambiguous symbol")
-        fn, outside, kept = (
-            fns[0],
-            operators._outside_target_dump(tree, symbol),
-            ("acceptance", "integration", "independent_verifier"),
-        )
+        fn, outside = fns[0], operators._outside_target_dump(tree, symbol)
+        kept = ("acceptance", "integration", "independent_verifier")
+        full = ("acceptance", "integration", "targeted_mutation", "independent_verifier")
         for ename, cmp_src in (
             ("extras", "tuple(check['id'] for check in v2_checks[len(v1_checks):]) != extras"),
             (
@@ -254,12 +263,7 @@ def _transformed(mutation_id: str, original: bytes) -> bytes:
                 and isinstance(i.targets[0], ast.Name)
                 and i.targets[0].id == ename
             ]
-            if len(assigns) != 1 or ast.literal_eval(assigns[0].value) != (
-                "acceptance",
-                "integration",
-                "targeted_mutation",
-                "independent_verifier",
-            ):
+            if len(assigns) != 1 or ast.literal_eval(assigns[0].value) != full:
                 raise ValueError("unknown complete extras")
             exp_cmp = ast.dump(ast.parse(cmp_src, mode="eval").body, include_attributes=False)
             cmps = [
@@ -284,27 +288,20 @@ def _transformed(mutation_id: str, original: bytes) -> bytes:
         res = (ast.unparse(ast.fix_missing_locations(tree)) + "\n").encode("utf8")
         compile(res, filename, "exec")
         return res
-    except (ValueError, TypeError, SyntaxError, UnicodeError, RecursionError) as error:
-        raise _error(
-            "Operator precondition failed", "INSTALLED_MUTATION_OPERATOR_INVALID"
-        ) from error
+    except (ValueError, TypeError, SyntaxError, UnicodeError, RecursionError) as err:
+        raise _error("Operator precondition failed", _E_OP) from err
 
 
 def _mutate(mutation_id: str, path: Path) -> None:
     if mutation_id not in _TARGETS:
         raise _error("Unknown installed mutation", "INSTALLED_MUTATION_UNKNOWN")
-    filename = _TARGETS[mutation_id][0]
-    _ok(
-        isinstance(path, Path) and path.name == filename,
-        "Wrong target",
-        "INSTALLED_MUTATION_OPERATOR_INVALID",
-    )
+    _ok(isinstance(path, Path) and path.name == _TARGETS[mutation_id][0], "Wrong target", _E_OP)
     expected = _transformed(mutation_id, node.read_material_bytes(path))
     if mutation_id != "MUT-V2-001":
         try:
             operators._apply_mutation(_decl_for(mutation_id), path)
-        except (operators._RunFailure, OSError) as error:
-            raise _error("Operator failed", "INSTALLED_MUTATION_OPERATOR_INVALID") from error
+        except (operators._RunFailure, OSError) as err:
+            raise _error("Operator failed", _E_OP) from err
         _ok(node.read_material_bytes(path) == expected, "Native operator differs")
         return
     before = node._safe_info(path)
@@ -328,12 +325,8 @@ def _file(path: Path) -> dict[str, Any]:
 
 def _check_file_match(row: Mapping[str, Any], path: Path, *, os_role: str | None = None) -> None:
     data = node.read_material_bytes(path, os_role=os_role)
-    _eq(
-        (len(data), node._sha(data), node._identity(node._safe_info(path, os_role=os_role))),
-        (row["size"], row["sha256"], row["identity"]),
-        "Original changed",
-        "INSTALLED_MUTATION_MATERIAL_STALE",
-    )
+    actual = (len(data), node._sha(data), node._identity(node._safe_info(path, os_role=os_role)))
+    _eq(actual, (row["size"], row["sha256"], row["identity"]), "Original changed", _E_MAT)
 
 
 def _probe_contract() -> dict[str, Any]:
@@ -359,29 +352,21 @@ def _probe_contract() -> dict[str, Any]:
 
 
 def _interpreter() -> dict[str, Any]:
-    _ok(
+    host_ok = (
         os.name == "nt"
         and ctypes.sizeof(ctypes.c_void_p) == 8
         and sys.implementation.name == "cpython"
         and sys.version_info[:2] == (3, 11)
         and __debug__
-        and sys.dont_write_bytecode,
-        "Unsupported host",
-        "INSTALLED_MUTATION_HOST_UNSUPPORTED",
+        and sys.dont_write_bytecode
     )
+    _ok(host_ok, "Unsupported host", "INSTALLED_MUTATION_HOST_UNSUPPORTED")
     prefix, base = Path(sys.prefix).resolve(), Path(sys.base_prefix).resolve()
-    exe, base_exe = (
-        Path(sys.executable).resolve(),
-        Path(getattr(sys, "_base_executable", "")).resolve(),
-    )
+    exe = Path(sys.executable).resolve()
+    base_exe = Path(getattr(sys, "_base_executable", "")).resolve()
     site = prefix / "Lib/site-packages"
-    _ok(
-        prefix != base
-        and exe == prefix / "Scripts/python.exe"
-        and site.is_dir()
-        and base_exe == base / "python.exe",
-        "Unsupported layout",
-    )
+    _ok(prefix != base and exe == prefix / "Scripts/python.exe", "Unsupported layout")
+    _ok(site.is_dir() and base_exe == base / "python.exe", "Unsupported layout")
     return {
         "executable": _file(exe),
         "base_executable": _file(base_exe),
@@ -396,21 +381,20 @@ def _interpreter() -> dict[str, Any]:
 
 
 def _closure(engine: Mapping[str, Any], prefix: Path) -> dict[str, Any]:
-    files: dict[str, dict[str, Any]] = {}
-    for row in [r for d in engine["distributions"] for r in d["files"]] + list(
-        engine["startup"]["files"]
-    ):
-        files[row["path"]] = row
-    if engine["startup"]["pyvenv_configuration"] is not None:
-        cfg = engine["startup"]["pyvenv_configuration"]
+    files = {
+        r["path"]: r
+        for r in [r for d in engine["distributions"] for r in d["files"]]
+        + list(engine["startup"]["files"])
+    }
+    if (cfg := engine["startup"]["pyvenv_configuration"]) is not None:
         files[cfg["path"]] = cfg
     rows: dict[str, dict[str, Any]] = {}
     for absolute, row in files.items():
         path = Path(absolute).resolve(strict=True)
         try:
             rel = validate_canonical_path(path.relative_to(prefix).as_posix())
-        except ValueError as error:
-            raise _error("Installed file escapes environment") from error
+        except ValueError as err:
+            raise _error("Installed file escapes environment") from err
         _ok(
             rel.startswith(("Lib/site-packages/", "Scripts/")) or rel == "pyvenv.cfg",
             "Unsupported file role",
@@ -430,9 +414,11 @@ def _closure(engine: Mapping[str, Any], prefix: Path) -> dict[str, Any]:
             }
             parent = parent.parent
     ordered = sorted(rows.values(), key=lambda i: i["path"].encode("utf8"))
-    _ok(len(ordered) <= node.MAX_ENTRIES, "Entry budget exceeded")
     total = sum(i["size"] for i in ordered if i["kind"] == "file")
-    _ok(total <= node.MAX_TOTAL_BYTES, "Byte budget exceeded")
+    _ok(
+        len(ordered) <= node.MAX_ENTRIES and total <= node.MAX_TOTAL_BYTES,
+        "Closure budget exceeded",
+    )
     return {
         "root": str(prefix),
         "identity": node._identity(node._safe_info(prefix, directory=True)),
@@ -442,11 +428,10 @@ def _closure(engine: Mapping[str, Any], prefix: Path) -> dict[str, Any]:
 
 
 def _materials() -> bytes:
-    interpreter = _interpreter()
-    budget = [node.MAX_ENTRIES, node.MAX_TOTAL_BYTES]
+    interp, budget = _interpreter(), [node.MAX_ENTRIES, node.MAX_TOTAL_BYTES]
     for role in ("executable", "base_executable", "runtime"):
-        node._take_budget(budget, interpreter[role]["size"])
-    engine, probes, inst = node._engine(budget=budget), _probe_contract(), Path(interpreter["site"])
+        node._take_budget(budget, interp[role]["size"])
+    engine, probes, inst = node._engine(budget=budget), _probe_contract(), Path(interp["site"])
     _ok(
         Path(probes["source"]["path"]) == inst / "aiflow/installed_probe.py"
         and Path(__file__).absolute() == inst / "aiflow/installed_mutations.py",
@@ -456,11 +441,8 @@ def _materials() -> bytes:
         {
             "kind": ACTION_TYPE,
             "version": 1,
-            "engine": {
-                "installed": engine,
-                "closure": _closure(engine, Path(interpreter["prefix"])),
-            },
-            "interpreter": interpreter,
+            "engine": {"installed": engine, "closure": _closure(engine, Path(interp["prefix"]))},
+            "interpreter": interp,
             "host_tools": node._host_tools(budget=budget),
             "probes": probes,
             "operators": {
@@ -473,31 +455,48 @@ def _materials() -> bytes:
     )
 
 
+def _nv2_flags(root: Path) -> tuple[bool, bool]:
+    b = load_policy_bundle(root)
+    cand = is_node_policy_candidate(b.documents)
+    return cand, cand and b.policy_version == "3.2.0" and is_node_policy(b)
+
+
 def _node_v2_policy(root: Path) -> bool:
-    bundle = load_policy_bundle(root)
-    return (
-        is_node_policy_candidate(bundle.documents)
-        and bundle.policy_version == "3.2.0"
-        and is_node_policy(bundle)
-    )
+    return _nv2_flags(root)[1]
 
 
 def _check_node_ev(ev: object, msg: str, *, phase: str | None = None) -> dict[str, Any]:
-    _ok(
+    ok = (
         isinstance(ev, dict)
         and ev.get("schema_version") == "3.2"
         and ev.get("verification_level") == "V2"
         and ev.get("mode") == "local"
-        and (phase is None or ev.get("phase") == phase),
-        msg,
+        and (phase is None or ev.get("phase") == phase)
     )
+    _ok(ok, msg)
     assert isinstance(ev, dict)
     return ev
+
+
+def _validated_node_ev(
+    raw: Mapping[str, object], msg: str, *, phase: str | None = None
+) -> dict[str, Any]:
+    from aiflow.evidence import validate_node_evidence, validate_v2_snapshot
+
+    validate_node_evidence(raw)
+    validate_v2_snapshot(raw)
+    return _check_node_ev(raw, msg, phase=phase)
 
 
 def _require_node_v2_cls(root: Path, task_id: str, msg: str) -> None:
     cls = read_task_json(root, task_id, "classification.json", contract_name="classification")
     _ok(isinstance(cls, Mapping) and cls.get("effective_verification_level") == "V2", msg)
+
+
+def _has_node_pending(root: Path, task_id: str) -> bool:
+    return (
+        resolve_task_path(root, task_id) / "approval_pending.json"
+    ).exists() and _node_v2_policy(root)
 
 
 def _require_pending_approval(root: Path, task_id: str, *, executing: bool, node_v2: bool) -> None:
@@ -523,26 +522,6 @@ def _require_pending_approval(root: Path, task_id: str, *, executing: bool, node
     node._governance_snapshot(root, task_id, read_task_record_strict(root, task_id).events)
 
 
-def _task_binding_tuple(
-    task: Mapping[str, Any],
-    policy_sha: str,
-    cls_digest: str,
-    unit_ids: tuple[str, ...],
-    implementer: str,
-) -> tuple[object, ...]:
-    return (
-        str(task["repository_id"]),
-        str(task["branch"]),
-        str(task["base_commit"]),
-        str(task["subject_commit"]),
-        str(task["frozen_spec_sha256"]),
-        policy_sha,
-        cls_digest,
-        unit_ids,
-        implementer,
-    )
-
-
 def _authority(
     root: Path, task_id: str, verifier_actor: str, *, executing: bool = True
 ) -> tuple[InstalledMutationInputs, dict[str, Any], dict[str, Any]]:
@@ -553,56 +532,44 @@ def _authority(
     )
     node._ancestors(root)
     record = read_task_record_strict(root, task_id)
-    task, cls, policy_sha = native._validate_bindings(
-        root, task_id, str(record.task["subject_commit"])
-    )
-    bundle = load_policy_bundle(root)
-    node_v2 = (
-        is_node_policy_candidate(bundle.documents)
-        and bundle.policy_version == "3.2.0"
-        and is_node_policy(bundle)
-    )
+    task, cls, p_sha = native._validate_bindings(root, task_id, str(record.task["subject_commit"]))
+    cand, nv2 = _nv2_flags(root)
+    state_ok = not executing or task["current_state"] == "IMPLEMENTING"
     _ok(
-        (not executing or task["current_state"] == "IMPLEMENTING")
-        and cls.get("effective_verification_level") == "V2"
-        and (not is_node_policy_candidate(bundle.documents) or node_v2),
+        state_ok and cls.get("effective_verification_level") == "V2" and (not cand or nv2),
         "Unsupported task state or level",
     )
-    _require_pending_approval(root, task_id, executing=executing, node_v2=node_v2)
+    _require_pending_approval(root, task_id, executing=executing, node_v2=nv2)
     approvals = native._action_approvals(root, task_id)
-    native._require_current_spec_approvals(task_id, task, cls, approvals, policy_sha256=policy_sha)
+    native._require_current_spec_approvals(task_id, task, cls, approvals, policy_sha256=p_sha)
     units = parse_decision_units(task)
     _ok(any(native._unit_supports_targeted_mutation(u) for u in units), "Missing action facts")
-    prefix = f".ai/tasks/{task_id}/"
-    _ok(
-        not any(
-            p != prefix[:-1] and not p.startswith(prefix)
-            for p in collect_git_context(root).dirty_paths
-        ),
-        "Worktree not governance-only",
+    pre = f".ai/tasks/{task_id}/"
+    dirty = any(
+        p != pre[:-1] and not p.startswith(pre) for p in collect_git_context(root).dirty_paths
     )
-    implementer, verifier = validate_verifier_actor(
-        current_implementer_actor(record.events), verifier_actor
-    )
-    verifier_context = build_verifier_context(root, task_id)
+    _ok(not dirty, "Worktree not governance-only")
+    impl, ver = validate_verifier_actor(current_implementer_actor(record.events), verifier_actor)
+    vctx, sub = build_verifier_context(root, task_id), str(task["subject_commit"])
+    tree = node._git(root, "rev-parse", sub + "^{tree}").decode().strip()
     result = InstalledMutationInputs(
         str(task["repository_id"]),
         task_id,
         tuple(str(u["decision_unit_id"]) for u in units),
         str(task["branch"]),
         str(task["base_commit"]),
-        str(task["subject_commit"]),
-        node._git(root, "rev-parse", str(task["subject_commit"]) + "^{tree}").decode().strip(),
+        sub,
+        tree,
         str(task["frozen_spec_sha256"]),
-        policy_sha,
+        p_sha,
         str(cls["classification_input_sha256"]),
-        implementer,
-        verifier,
-        context_sha256(verifier_context),
+        impl,
+        ver,
+        context_sha256(vctx),
         _materials(),
     )
     _input_document(result)
-    return result, task, verifier_context
+    return result, task, vctx
 
 
 def prepare_installed_mutations(
@@ -645,27 +612,29 @@ def _normalize_action(
         str(u["decision_unit_id"]): u
         for u in parse_decision_units(read_task_record_strict(root, inputs.task_id).task)
     }
-    _ok(
+    ok = (
         action.get("action_type") == ACTION_TYPE
         and action.get("target") == inputs.task_id
         and action.get("parameter_summary") == _summary(inputs)
         and action.get("classification_input_sha256") == inputs.classification_input_sha256
-        and native._unit_supports_targeted_mutation(units.get(str(action.get("decision_unit_id")))),
-        "Action binding mismatch",
-        "ACTION_BINDING_STALE",
+        and native._unit_supports_targeted_mutation(units.get(str(action.get("decision_unit_id"))))
     )
+    _ok(ok, "Action binding mismatch", "ACTION_BINDING_STALE")
     return action
 
 
-def _action_marker(task_dir: Path, role: str, digest: str) -> Path:
-    return task_dir / "logs" / f"installed-action-{role}-{digest}.json"
+def _action_markers(task_dir: Path, digest: str) -> tuple[Path, Path]:
+    return (
+        task_dir / "logs" / f"installed-action-use-{digest}.json",
+        task_dir / "logs" / f"installed-action-launch-{digest}.json",
+    )
 
 
 def _select_action(
     root: Path, inputs: InstalledMutationInputs
 ) -> tuple[Path, Mapping[str, object], Mapping[str, object]]:
     task_dir = resolve_task_path(root, inputs.task_id)
-    _dig, path, action, approval = native.select_task_action(
+    _, path, action, approval = native.select_task_action(
         root,
         inputs.task_id,
         inputs.subject_commit,
@@ -675,10 +644,7 @@ def _select_action(
         context_for=lambda act: _approval_context(
             inputs, str(act["decision_unit_id"]), canonical_action_sha256(act)
         ),
-        markers_for=lambda d: (
-            _action_marker(task_dir, "use", d),
-            _action_marker(task_dir, "launch", d),
-        ),
+        markers_for=lambda d: _action_markers(task_dir, d),
     )
     return path, action, approval
 
@@ -695,29 +661,32 @@ def _action_doc(inputs: InstalledMutationInputs, digest: str, **extra: object) -
     }
 
 
-def _use_doc(
-    inputs: InstalledMutationInputs, digest: str, action_ref: str, unit_id: object, ts: str
+def _consumed_payload(
+    inputs: InstalledMutationInputs, dig: str, receipt_ref: str, ident: Mapping[str, Any]
 ) -> dict[str, Any]:
-    return _action_doc(
-        inputs, digest, action_ref=action_ref, decision_unit_id=unit_id, created_at=ts
+    return dict(
+        approval_type="action",
+        action_status="consumed",
+        action_sha256=dig,
+        receipt_ref=receipt_ref,
+        receipt_device=ident["device"],
+        receipt_inode=ident["inode"],
+        kind=ACTION_TYPE,
+        inputs_sha256=inputs.sha256,
     )
 
 
+def _receipt_doc(
+    inputs: InstalledMutationInputs, digest: str, action_ref: str, unit: str, ts: str
+) -> dict[str, Any]:
+    return _action_doc(inputs, digest, action_ref=action_ref, decision_unit_id=unit, created_at=ts)
+
+
 def _claim_doc(
-    inputs: InstalledMutationInputs,
-    digest: str,
-    receipt_ref: str,
-    identity: Mapping[str, Any],
-    run_ref: str,
-    ts: str,
+    inputs: InstalledMutationInputs, digest: str, r_ref: str, ident: Any, run_ref: str, ts: str
 ) -> dict[str, Any]:
     return _action_doc(
-        inputs,
-        digest,
-        receipt_ref=receipt_ref,
-        receipt_identity=identity,
-        run_ref=run_ref,
-        claimed_at=ts,
+        inputs, digest, receipt_ref=r_ref, receipt_identity=ident, run_ref=run_ref, claimed_at=ts
     )
 
 
@@ -728,49 +697,31 @@ def _consume_action(root: Path, inputs: InstalledMutationInputs, run_ref: str) -
             root, inputs.task_id, verifier_actor=inputs.verifier_actor
         )
         _ok(fresh.sha256 == inputs.sha256, "Inputs changed before consumption")
-        path, action, approval = _select_action(root, inputs)
-        digest = canonical_action_sha256(action)
-        task_dir = resolve_task_path(root, inputs.task_id)
-        receipt, claim = (
-            _action_marker(task_dir, "use", digest),
-            _action_marker(task_dir, "launch", digest),
-        )
-        action_ref, receipt_ref, ts = (
+        path, act, approval = _select_action(root, inputs)
+        dig, unit = canonical_action_sha256(act), str(act["decision_unit_id"])
+        receipt, claim = _action_markers(resolve_task_path(root, inputs.task_id), dig)
+        a_ref, r_ref, ts = (
             path.relative_to(root).as_posix(),
             receipt.relative_to(root).as_posix(),
             _now(),
         )
-        node._write_new(
-            receipt,
-            node._canonical(_use_doc(inputs, digest, action_ref, action["decision_unit_id"], ts)),
-        )
-        identity = node._identity(node._safe_info(receipt))
+        _wjson(receipt, _receipt_doc(inputs, dig, a_ref, unit, ts))
+        ident = node._identity(node._safe_info(receipt))
         record_task_event(
             root,
             inputs.task_id,
             event_type="approval_recorded",
             actor="aiflow-installed-mutations",
-            payload={
-                "approval_type": "action",
-                "action_status": "consumed",
-                "action_sha256": digest,
-                "receipt_ref": receipt_ref,
-                "receipt_device": identity["device"],
-                "receipt_inode": identity["inode"],
-                "kind": ACTION_TYPE,
-                "inputs_sha256": inputs.sha256,
-            },
+            payload=_consumed_payload(inputs, dig, r_ref, ident),
         )
-        node._write_new(
-            claim, node._canonical(_claim_doc(inputs, digest, receipt_ref, identity, run_ref, ts))
-        )
+        _wjson(claim, _claim_doc(inputs, dig, r_ref, ident, run_ref, ts))
         return {
-            "digest": digest,
-            "action_ref": action_ref,
-            "approval_sha256": node._sha(node._canonical(approval)),
+            "digest": dig,
+            "action_ref": a_ref,
+            "approval_sha256": _csha(approval),
             "receipt": _file(receipt),
             "claim": _file(claim),
-            "decision_unit_id": str(action["decision_unit_id"]),
+            "decision_unit_id": unit,
         }
 
 
@@ -793,10 +744,9 @@ def _guard_origin(value,ns,path,name):
         and bool(wrapped.__code__.co_flags & 0x20)
         and Path(wrapped.__code__.co_filename).absolute()==path)
 site,probe_id,cache=Path(sys.argv[1]),sys.argv[2],Path(sys.argv[3])
-assert __debug__ and sys.implementation.name=='cpython'
-assert sys.flags.isolated==1 and sys.flags.no_site==1 and sys.flags.optimize==0
-assert sys.dont_write_bytecode and Path(sys.pycache_prefix)==cache
-sys.path.insert(0,str(site))
+assert __debug__ and sys.implementation.name=='cpython' and sys.dont_write_bytecode
+assert Path(sys.pycache_prefix)==cache and sys.flags.isolated==1 and sys.flags.no_site==1
+assert sys.flags.optimize==0; sys.path.insert(0,str(site))
 from aiflow.installed_probe import run_probe
 report=run_probe(probe_id)
 loaded,roots=[],{'aiflow','yaml','_yaml','jsonschema','attrs','attr','referencing',
@@ -818,16 +768,15 @@ for name,module in sorted(tuple(sys.modules.items())):
     data=path.read_bytes()
     loaded.append({'name':name,'path':path.relative_to(site).as_posix(),
         'size':len(data),'sha256':hashlib.sha256(data).hexdigest()})
-facts={'executable':sys.executable,'base_executable':sys._base_executable,
-    'base_prefix':sys.base_prefix,'implementation':sys.implementation.name,
+facts={k:getattr(sys,k) for k in ('executable','base_prefix')} | {
+    'base_executable':sys._base_executable,'implementation':sys.implementation.name,
     'version':list(sys.version_info[:3]),'cache_tag':sys.implementation.cache_tag,
     'isolated':sys.flags.isolated,'no_site':sys.flags.no_site,'optimize':sys.flags.optimize,
     'dont_write_bytecode':sys.dont_write_bytecode,'debug':__debug__,
     'cache_prefix':sys.pycache_prefix}
-env={'kind':'installed-probe-execution-v1','probe':report,'loaded':loaded,'interpreter':facts}
-sys.stdout.buffer.write((json.dumps(env,ensure_ascii=False,sort_keys=True,
-    separators=(',',':'),allow_nan=False)+'\n').encode('utf-8'))
-sys.stdout.buffer.flush()
+wire=json.dumps({'kind':'installed-probe-execution-v1','probe':report,'loaded':loaded,
+    'interpreter':facts},ensure_ascii=False,sort_keys=True,separators=(',',':'),allow_nan=False)
+sys.stdout.buffer.write((wire+'\n').encode('utf-8')); sys.stdout.buffer.flush()
 ok=all(c['setup']==c['call']==c['teardown']=='passed' for c in report['cases'])
 raise SystemExit(0 if ok else 1)
 """
@@ -835,12 +784,13 @@ raise SystemExit(0 if ok else 1)
 
 def _environment(phase: Path, interpreter: Mapping[str, Any]) -> dict[str, str]:
     system, home, tmp = node._windows_root(), str(phase / "h"), str(phase / "t")
+    path = os.pathsep.join(
+        (str(Path(interpreter["base_executable"]["path"]).parent), str(system / "System32"))
+    )
     return {
         "SystemRoot": str(system),
         "COMSPEC": str(system / "System32/cmd.exe"),
-        "PATH": os.pathsep.join(
-            (str(Path(interpreter["base_executable"]["path"]).parent), str(system / "System32"))
-        ),
+        "PATH": path,
         "HOME": home,
         "USERPROFILE": home,
         "APPDATA": home,
@@ -852,8 +802,9 @@ def _environment(phase: Path, interpreter: Mapping[str, Any]) -> dict[str, str]:
 
 
 def _argv(phase: Path, probe_id: str, materials: Mapping[str, Any]) -> tuple[str, ...]:
+    exe = str(materials["interpreter"]["executable"]["path"])
     return (
-        str(materials["interpreter"]["executable"]["path"]),
+        exe,
         "-I",
         "-S",
         "-B",
@@ -874,11 +825,7 @@ def _retained_file(row: object, *, os_role: str | None = None) -> None:
 
 def _current_materials(inputs: InstalledMutationInputs) -> dict[str, Any]:
     material = _input_document(inputs)["materials"]
-    _ok(
-        _materials() == inputs.materials,
-        "Installed materials differ",
-        "INSTALLED_MUTATION_MATERIAL_STALE",
-    )
+    _ok(_materials() == inputs.materials, "Installed materials differ", _E_MAT)
     return cast(dict[str, Any], material)
 
 
@@ -895,13 +842,9 @@ def _receipt(
     _ok(
         type(receipt["returncode"]) is int and receipt["returncode"] in (0, 1),
         "Unsupported exit",
-        "INSTALLED_MUTATION_PROCESS_INVALID",
+        _E_PROC,
     )
-    _ok(
-        node._successful({**receipt, "returncode": 0}),
-        "Unverified cleanup",
-        "INSTALLED_MUTATION_PROCESS_INVALID",
-    )
+    _ok(node._successful({**receipt, "returncode": 0}), "Unverified cleanup", _E_PROC)
     _check(
         receipt,
         "Invalid receipt field type",
@@ -912,30 +855,28 @@ def _receipt(
         receipt["receipt"],
         ("process_id", "creation_time_filetime", "terminate_requested", *_LIFECYCLE_TRUE),
     )
-    _ok(
+    ok_job = (
         all(type(obs[k]) is int and obs[k] > 0 for k in ("process_id", "creation_time_filetime"))
         and all(obs[k] is True for k in _LIFECYCLE_TRUE)
-        and obs["terminate_requested"] is False,
-        "Incomplete Job ownership",
-        "INSTALLED_MUTATION_PROCESS_INVALID",
+        and obs["terminate_requested"] is False
     )
-    _ok(
+    _ok(ok_job, "Incomplete Job ownership", _E_PROC)
+    ok_roles = (
         receipt["argv"] == list(_argv(phase, probe_id, materials))
         and receipt["cwd"] == str(phase)
         and receipt["timeout_seconds"] == _TIMEOUT
-        and receipt["environment_sha256"]
-        == node._sha(node._canonical(_environment(phase, materials["interpreter"]))),
-        "Process roles differ",
+        and receipt["environment_sha256"] == _csha(_environment(phase, materials["interpreter"]))
     )
+    _ok(ok_roles, "Process roles differ")
     from aiflow.redaction import redact_text
 
     for s in ("stdout", "stderr"):
         data = node.read_material_bytes(phase / "raw" / f"{s}.raw", limit=1024 * 1024)
+        log = node.read_material_bytes(phase / "raw" / f"{s}.log", limit=1024 * 1024)
         _ok(
             receipt[s + "_size"] == len(data)
             and receipt[s + "_sha256"] == node._sha(data)
-            and node.read_material_bytes(phase / "raw" / f"{s}.log", limit=1024 * 1024)
-            == redact_text(data.decode("utf8", errors="replace")).encode(),
+            and log == redact_text(data.decode("utf8", errors="replace")).encode(),
             "Raw stream changed",
         )
     _ok(receipt["stderr_size"] == 0, "Stderr must be empty")
@@ -948,10 +889,7 @@ def _envelope(
     _closed(stage, "closure cache receipt")
     closure, cache = node._inventory(phase / "i"), node._inventory(phase / "c")
     _eq(closure, stage["closure"], "Installed copy changed")
-    _ok(
-        not cache["entries"] and node._canonical(cache) == node._canonical(stage["cache"]),
-        "Bytecode cache not isolated",
-    )
+    _ok(not cache["entries"] and _same(cache, stage["cache"]), "Bytecode cache not isolated")
     receipt = _receipt(phase, stage, probe_id, materials)
     data = node.read_material_bytes(phase / "raw/stdout.raw", limit=1024 * 1024)
     report = _closed(node._json_bytes(data), "kind probe loaded interpreter")
@@ -963,34 +901,25 @@ def _envelope(
         "Noncanonical report",
     )
     interp = materials["interpreter"]
-    _eq(
-        report["interpreter"],
-        {
-            "executable": interp["executable"]["path"],
-            "base_executable": interp["base_executable"]["path"],
-            "base_prefix": interp["base_prefix"],
-            "implementation": interp["implementation"],
-            "version": interp["version"],
-            "cache_tag": interp["cache_tag"],
-            "isolated": 1,
-            "no_site": 1,
-            "optimize": 0,
-            "dont_write_bytecode": True,
-            "debug": True,
-            "cache_prefix": str(phase / "c"),
-        },
-        "Interpreter mismatch",
-    )
+    exp_interp = {
+        "executable": interp["executable"]["path"],
+        "base_executable": interp["base_executable"]["path"],
+        **{k: interp[k] for k in ("base_prefix", "implementation", "version", "cache_tag")},
+        "isolated": 1,
+        "no_site": 1,
+        "optimize": 0,
+        "dont_write_bytecode": True,
+        "debug": True,
+        "cache_prefix": str(phase / "c"),
+    }
+    _eq(report["interpreter"], exp_interp, "Interpreter mismatch")
     files = {
         i["path"].removeprefix("Lib/site-packages/"): i
         for i in closure["entries"]
         if i["kind"] == "file" and i["path"].startswith("Lib/site-packages/")
     }
     loaded = report["loaded"]
-    _ok(
-        isinstance(loaded, list) and bool(loaded) and len(loaded) <= node.MAX_ENTRIES,
-        "Invalid loaded list",
-    )
+    _ok(isinstance(loaded, list) and bool(loaded) and len(loaded) <= node.MAX_ENTRIES, "Bad loaded")
     names = []
     for mod in loaded:
         _closed(mod, "name path size sha256")
@@ -1000,28 +929,20 @@ def _envelope(
             isinstance(mod["name"], str)
             and bool(_NAME_RE.fullmatch(mod["name"]))
             and orig is not None
-            and node._canonical({k: mod[k] for k in ("size", "sha256")})
-            == node._canonical({k: orig[k] for k in ("size", "sha256")}),
+            and (mod["size"], mod["sha256"]) == (orig["size"], orig["sha256"]),
             "Unbound loaded module",
         )
         _ok(mod["name"].split(".", 1)[0] in _ALLOWED_NAMESPACES, "Unknown namespace")
         stem = mod["name"].replace(".", "/")
-        _ok(
-            rel
-            in (
-                {stem + ".py", stem + "/__init__.py"}
-                | {stem + s for s in importlib.machinery.EXTENSION_SUFFIXES}
-            ),
-            "Module name/path mismatch",
-        )
+        allowed_mod = {stem + ".py", stem + "/__init__.py"} | {
+            stem + s for s in importlib.machinery.EXTENSION_SUFFIXES
+        }
+        _ok(rel in allowed_mod, "Module name/path mismatch")
         names.append(mod["name"])
+    target_mod = "aiflow." + _TARGETS[probe_id][0].removesuffix(".py")
     _ok(
         names == sorted(set(names))
-        and {
-            "aiflow",
-            "aiflow.installed_probe",
-            "aiflow." + _TARGETS[probe_id][0].removesuffix(".py"),
-        }.issubset(names),
+        and {"aiflow", "aiflow.installed_probe", target_mod}.issubset(names),
         "Guard not loaded",
     )
     probe = _closed(report["probe"], "protocol probe_id cases terminal")
@@ -1035,11 +956,9 @@ def _envelope(
     _ok(isinstance(cases, list) and len(cases) == len(exp_cases), "Case count mismatch")
     for case, (cid, _obs) in zip(cases, exp_cases, strict=True):
         _closed(case, "id setup call teardown observed exception")
+        phases = ("setup", "call", "teardown")
         _ok(
-            case["id"] == cid
-            and all(
-                case[r] in {"passed", "failed", "not_run"} for r in ("setup", "call", "teardown")
-            ),
+            case["id"] == cid and all(case[r] in {"passed", "failed", "not_run"} for r in phases),
             "Invalid case phase",
         )
         if case["exception"] is not None:
@@ -1059,40 +978,33 @@ def _envelope(
         == int(any(c[r] != "passed" for c in cases for r in ("setup", "call", "teardown"))),
         "Exit and report disagree",
     )
-    allowed_files = (
-        {"i/" + i["path"] for i in closure["entries"] if i["kind"] == "file"}
-        | {"report.json"}
+    allowed = (
+        {(i["kind"], "i/" + i["path"]) for i in closure["entries"]}
+        | {("file", "report.json")}
         | {
-            f"raw/{n}"
+            ("file", f"raw/{n}")
             for n in ("receipt.json", "stdout.raw", "stderr.raw", "stdout.log", "stderr.log")
         }
+        | {("directory", d) for d in ("i", "c", "h", "t", "raw")}
     )
-    allowed_dirs = {"i/" + i["path"] for i in closure["entries"] if i["kind"] == "directory"} | {
-        "i",
-        "c",
-        "h",
-        "t",
-        "raw",
-    }
     for item in node._inventory(phase)["entries"]:
-        _ok(
-            item["path"] in (allowed_files if item["kind"] == "file" else allowed_dirs),
-            "Undeclared output",
-        )
+        _ok((item["kind"], item["path"]) in allowed, "Undeclared output")
     return probe
+
+
+def _cases_pass(cases: Iterable[Mapping[str, Any]], expected: Iterable[Any]) -> bool:
+    return all(
+        c["setup"] == c["call"] == c["teardown"] == "passed"
+        and c["exception"] is None
+        and _same(c["observed"], obs)
+        for c, (_cid, obs) in zip(cases, expected, strict=True)
+    )
 
 
 def _baseline_passes(
     report: Mapping[str, Any], probe_id: str, materials: Mapping[str, Any]
 ) -> bool:
-    return all(
-        c["setup"] == c["call"] == c["teardown"] == "passed"
-        and c["exception"] is None
-        and node._canonical(c["observed"]) == node._canonical(obs)
-        for c, (_cid, obs) in zip(
-            report["cases"], materials["probes"]["cases"][probe_id], strict=True
-        )
-    )
+    return _cases_pass(report["cases"], materials["probes"]["cases"][probe_id])
 
 
 def _derive_mutant(
@@ -1101,31 +1013,23 @@ def _derive_mutant(
     if _baseline_passes(report, probe_id, materials):
         return "survived"
     expected = materials["probes"]["cases"][probe_id]
-    for case, (_cid, obs) in zip(report["cases"][:-1], expected[:-1], strict=True):
-        if (
-            case["setup"] != "passed"
-            or case["call"] != "passed"
-            or case["teardown"] != "passed"
-            or case["exception"] is not None
-            or node._canonical(case["observed"]) != node._canonical(obs)
-        ):
-            return "unverified"
+    if not _cases_pass(report["cases"][:-1], expected[:-1]):
+        return "unverified"
     case = report["cases"][-1]
     exc, anchor = case["exception"], materials["probes"]["anchors"][probe_id]
+    exp_frame = {
+        "path": str(phase / "i/Lib/site-packages/aiflow/installed_probe.py"),
+        "line": anchor["line"],
+        "function": anchor["function"],
+    }
     if (
         case["setup"] != "passed"
         or case["call"] != "failed"
         or case["teardown"] != "passed"
-        or node._canonical(case["observed"])
-        != node._canonical(materials["probes"]["mutant_observations"][probe_id])
+        or not _same(case["observed"], materials["probes"]["mutant_observations"][probe_id])
         or not isinstance(exc, dict)
         or exc["type"] != "AssertionError"
-        or exc["frames"][-1]
-        != {
-            "path": str(phase / "i/Lib/site-packages/aiflow/installed_probe.py"),
-            "line": anchor["line"],
-            "function": anchor["function"],
-        }
+        or exc["frames"][-1] != exp_frame
     ):
         return "unverified"
     return "killed"
@@ -1170,51 +1074,41 @@ def _run_stage(
         timeout=_TIMEOUT,
         output=phase / "raw",
     )
-    parsed = node._json_bytes(node.read_material_bytes(phase / "raw/stdout.raw", limit=1024 * 1024))
-    node._write_new(phase / "report.json", node._canonical(parsed))
+    node._write_new(
+        phase / "report.json",
+        node._canonical(
+            node._json_bytes(node.read_material_bytes(phase / "raw/stdout.raw", limit=1024 * 1024))
+        ),
+    )
     _envelope(phase, stage, probe_id, materials)
 
 
 def _pure_task(root: Path, inputs: InstalledMutationInputs) -> None:
-    record = read_task_record_strict(root, inputs.task_id)
-    task = record.task
+    rec = read_task_record_strict(root, inputs.task_id)
+    task = rec.task
     cls = read_task_json(
         root, inputs.task_id, "classification.json", contract_name="classification"
     )
     _ok(isinstance(cls, Mapping), "Invalid classification")
     assert isinstance(cls, Mapping)
-    digest, _sync = current_classification_input_digest(
-        task, task["decision_units"], cls, record.events
+    digest, _ = current_classification_input_digest(task, task["decision_units"], cls, rec.events)
+    spec_sha = specification_digest(
+        resolve_task_path(root, inputs.task_id, "spec.md").read_text(encoding="utf8")
     )
-    actual = _task_binding_tuple(
-        task,
-        load_policy_bundle(root).sha256,
-        digest,
-        tuple(str(u["decision_unit_id"]) for u in parse_decision_units(task)),
-        current_implementer_actor(record.events),
-    )
-    expected = (
-        inputs.repository_id,
-        inputs.branch,
-        inputs.base_commit,
-        inputs.subject_commit,
-        inputs.spec_sha256,
-        inputs.policy_sha256,
-        inputs.classification_input_sha256,
-        inputs.decision_unit_ids,
-        inputs.implementer_actor,
-    )
-    _ok(
-        actual == expected
+    ok = (
+        all(str(task[k]) == getattr(inputs, k) for k in _TASK_BIND_KEYS[:5])
+        and str(task["frozen_spec_sha256"]) == inputs.spec_sha256
+        and load_policy_bundle(root).sha256 == inputs.policy_sha256
+        and digest == inputs.classification_input_sha256
+        and tuple(str(u["decision_unit_id"]) for u in parse_decision_units(task))
+        == inputs.decision_unit_ids
+        and current_implementer_actor(rec.events) == inputs.implementer_actor
         and cls.get("effective_verification_level") == "V2"
         and cls.get("policy_sha256") == inputs.policy_sha256
         and cls.get("classification_input_sha256") == inputs.classification_input_sha256
-        and specification_digest(
-            resolve_task_path(root, inputs.task_id, "spec.md").read_text(encoding="utf8")
-        )
-        == inputs.spec_sha256,
-        "Task facts stale",
+        and spec_sha == inputs.spec_sha256
     )
+    _ok(ok, "Task facts stale")
 
 
 def _action_originals(
@@ -1224,10 +1118,7 @@ def _action_originals(
     digest = action["digest"]
     _check(action, "Invalid action digest", patterns=((("digest",), _SHA),))
     task_dir = resolve_task_path(root, inputs.task_id)
-    receipt_path, claim_path = (
-        _action_marker(task_dir, "use", digest),
-        _action_marker(task_dir, "launch", digest),
-    )
+    receipt_path, claim_path = _action_markers(task_dir, digest)
     _ok(
         action["receipt"]["path"] == str(receipt_path)
         and action["claim"]["path"] == str(claim_path),
@@ -1237,8 +1128,8 @@ def _action_originals(
     _retained_file(action["claim"])
     claim = _closed(
         node.read_material_json(claim_path),
-        "kind version task_id action_sha256 inputs_sha256 "
-        "receipt_ref receipt_identity run_ref claimed_at single_use",
+        "kind version task_id action_sha256 inputs_sha256 receipt_ref "
+        "receipt_identity run_ref claimed_at single_use",
     )
     receipt_ref = receipt_path.relative_to(root).as_posix()
     _eq(
@@ -1268,7 +1159,7 @@ def _action_originals(
     )
     _eq(
         node.read_material_json(receipt_path),
-        _use_doc(inputs, digest, action["action_ref"], unit, claim["claimed_at"]),
+        _receipt_doc(inputs, digest, action["action_ref"], unit, claim["claimed_at"]),
         "Consumption receipt differs",
     )
     identity = action["receipt"]["identity"]
@@ -1280,7 +1171,7 @@ def _action_originals(
     selected = [
         a
         for a in native._action_approvals(root, inputs.task_id)
-        if node._sha(node._canonical(a)) == action["approval_sha256"]
+        if _csha(a) == action["approval_sha256"]
     ]
     _ok(
         len(selected) == 1
@@ -1293,62 +1184,65 @@ def _action_originals(
     )
 
 
+def _file_ids(inv: Mapping[str, Any]) -> set[tuple[Any, Any]]:
+    return {
+        (r["identity"]["device"], r["identity"]["inode"])
+        for r in inv["entries"]
+        if r["kind"] == "file"
+    }
+
+
 def _pair_originals(
     run: Path, index: int, pair: object, probe_id: str, materials: Mapping[str, Any]
 ) -> str:
-    value = _closed(pair, "id overlay baseline mutant")
+    val = _closed(pair, "id overlay baseline mutant")
     _ok(
-        value["id"] == probe_id and value["baseline"] is not None and value["mutant"] is not None,
+        val["id"] == probe_id and val["baseline"] is not None and val["mutant"] is not None,
         "Incomplete pair",
     )
-    original = materials["engine"]["closure"]
-    baseline, mutant = value["baseline"]["closure"], value["mutant"]["closure"]
+    orig, base, mut = (
+        materials["engine"]["closure"],
+        val["baseline"]["closure"],
+        val["mutant"]["closure"],
+    )
     b, m = run / str(index) / "b", run / str(index) / "m"
-    _ok(baseline["root"] == str(b / "i") and mutant["root"] == str(m / "i"), "Wrong copy role")
-    _eq(node._content(baseline), node._content(original), "Baseline copy differs")
+    _ok(base["root"] == str(b / "i") and mut["root"] == str(m / "i"), "Wrong copy role")
+    _eq(node._content(base), node._content(orig), "Baseline copy differs")
     rel = "Lib/site-packages/aiflow/" + _TARGETS[probe_id][0]
-    source = node.read_material_bytes(b / "i" / rel)
-    transformed = _transformed(probe_id, source)
-    overlay = {
-        "path": rel,
-        "before_sha256": node._sha(source),
-        "after_sha256": node._sha(transformed),
-    }
+    src = node.read_material_bytes(b / "i" / rel)
+    tx = _transformed(probe_id, src)
+    overlay = {"path": rel, "before_sha256": node._sha(src), "after_sha256": node._sha(tx)}
     _ok(
-        node._canonical(value["overlay"]) == node._canonical(overlay)
-        and node.read_material_bytes(m / "i" / rel) == transformed,
+        _same(val["overlay"], overlay) and node.read_material_bytes(m / "i" / rel) == tx,
         "Overlay differs",
     )
-    expected = [
-        {**r, "size": len(transformed), "sha256": node._sha(transformed)}
-        if r["path"] == rel
-        else dict(r)
-        for r in node._content(baseline)
+    exp = [
+        {**r, "size": len(tx), "sha256": node._sha(tx)} if r["path"] == rel else dict(r)
+        for r in node._content(base)
     ]
-    _eq(node._content(mutant), expected, "Undeclared mutant change")
-    orig_ids = {
-        (r["identity"]["device"], r["identity"]["inode"])
-        for r in original["entries"]
-        if r["kind"] == "file"
-    }
-    for inv in (baseline, mutant):
-        _ok(
-            not any(
-                (r["identity"]["device"], r["identity"]["inode"]) in orig_ids
-                for r in inv["entries"]
-                if r["kind"] == "file"
-            ),
-            "Shared inode",
-        )
+    _eq(node._content(mut), exp, "Undeclared mutant change")
+    _ok(not (_file_ids(orig) & (_file_ids(base) | _file_ids(mut))), "Shared inode")
     b_rep, m_rep = (
-        _envelope(b, value["baseline"], probe_id, materials),
-        _envelope(m, value["mutant"], probe_id, materials),
+        _envelope(b, val["baseline"], probe_id, materials),
+        _envelope(m, val["mutant"], probe_id, materials),
     )
     return (
         _derive_mutant(m_rep, probe_id, m, materials)
         if _baseline_passes(b_rep, probe_id, materials)
         else "unverified"
     )
+
+
+def _completion_doc(
+    inputs_sha256: str, reference: InstalledMutationReference, failure: object
+) -> dict[str, Any]:
+    return {
+        "kind": "installed-mutation-completion-v1",
+        "version": 1,
+        "inputs_sha256": inputs_sha256,
+        "reference": asdict(reference),
+        "failure": failure,
+    }
 
 
 def record_installed_mutations(
@@ -1358,16 +1252,14 @@ def record_installed_mutations(
     root = Path(root).absolute()
     inputs, _task, context = _authority(root, task_id, verifier_actor)
     _ok(
-        isinstance(expected_inputs_sha256, str)
-        and bool(_SHA.fullmatch(expected_inputs_sha256))
-        and inputs.sha256 == expected_inputs_sha256,
+        _sha_ok(expected_inputs_sha256) and inputs.sha256 == expected_inputs_sha256,
         "Preparation changed",
     )
     run = resolve_task_path(root, task_id, "logs") / ("IMUT-" + secrets.token_hex(8))
     action = _consume_action(root, inputs, run.relative_to(root).as_posix())
     run.mkdir()
     before = node._root_snapshot(root, task_id, run)
-    node._write_new(run / "context.json", node._canonical(context))
+    _wjson(run / "context.json", context)
     materials = _input_document(inputs)["materials"]
     pairs: list[dict[str, Any]] = [
         {"id": pid, "overlay": None, "baseline": None, "mutant": None} for pid in PROBE_IDS
@@ -1391,12 +1283,12 @@ def record_installed_mutations(
             _run_stage(run / str(index) / "m", pair, "mutant", pid, materials, budget)
             _pair_originals(run, index, pair, pid, materials)
         _current_materials(inputs)
-    except (AiflowError, OSError, ValueError, TypeError, KeyError) as error:
+    except (AiflowError, OSError, ValueError, TypeError, KeyError) as err:
         failure = (
-            error.code if isinstance(error, AiflowError) else "INSTALLED_MUTATION_EXECUTION_INVALID"
+            err.code if isinstance(err, AiflowError) else "INSTALLED_MUTATION_EXECUTION_INVALID"
         )
     after = node._root_snapshot(root, task_id, run)
-    if node._canonical(after) != node._canonical(before):
+    if not _same(after, before):
         failure = "INSTALLED_MUTATION_ROOT_CHANGED"
     raw = node._canonical(
         {
@@ -1415,32 +1307,20 @@ def record_installed_mutations(
     ref = InstalledMutationReference(
         (run / "run.json").relative_to(root).as_posix(), len(raw), node._sha(raw)
     )
-    node._write_new(
-        run / "completion.json",
-        node._canonical(
-            {
-                "kind": "installed-mutation-completion-v1",
-                "version": 1,
-                "inputs_sha256": inputs.sha256,
-                "reference": asdict(ref),
-                "failure": failure,
-            }
-        ),
-    )
+    _wjson(run / "completion.json", _completion_doc(inputs.sha256, ref, failure))
     return ref
 
 
 def _reference_path(root: Path, reference: InstalledMutationReference) -> Path:
-    _ok(
+    ok = (
         type(reference) is InstalledMutationReference
         and type(reference.size) is int
         and 0 < reference.size <= node.MAX_JSON_BYTES
-        and isinstance(reference.sha256, str)
-        and bool(_SHA.fullmatch(reference.sha256))
+        and _sha_ok(reference.sha256)
         and isinstance(reference.ref, str)
-        and bool(_RUN_REF.fullmatch(reference.ref)),
-        "Invalid reference",
+        and bool(_RUN_REF.fullmatch(reference.ref))
     )
+    _ok(ok, "Invalid reference")
     return root / validate_canonical_path(reference.ref)
 
 
@@ -1458,13 +1338,7 @@ def _run_original(root: Path, reference: InstalledMutationReference) -> dict[str
     )
     _eq(
         node.read_material_json(path.parent / "completion.json"),
-        {
-            "kind": "installed-mutation-completion-v1",
-            "version": 1,
-            "inputs_sha256": node._sha(node._canonical(doc["inputs"])),
-            "reference": asdict(reference),
-            "failure": doc["failure"],
-        },
+        _completion_doc(_csha(doc["inputs"]), reference, doc["failure"]),
         "Completion differs",
     )
     return doc
@@ -1473,35 +1347,25 @@ def _run_original(root: Path, reference: InstalledMutationReference) -> dict[str
 def _validate_node_pre_archive(
     root: Path, reference: InstalledMutationReference, inputs: InstalledMutationInputs, run: Path
 ) -> None:
-    from aiflow.evidence import validate_node_evidence, validate_v2_snapshot
-
+    pre = "Installed Node pre archive "
     raw = node.read_material_bytes(run / "evidence.json", limit=node.MAX_JSON_BYTES)
     parsed = node._json_bytes(raw)
-    validate_node_evidence(parsed)
-    validate_v2_snapshot(parsed)
-    ev = _check_node_ev(
-        parsed, "Installed Node pre archive has the wrong role", phase="pre_implementation_review"
-    )
-    _ok(raw == node._canonical(ev), "Installed Node pre archive has the wrong role")
-    for k in (
-        "task_id repository_id branch base_commit subject_commit spec_sha256 "
-        "policy_sha256 classification_input_sha256 verifier_actor verifier_context_sha256"
-    ).split():
-        _ok(ev[k] == getattr(inputs, k), "Installed Node pre archive has a foreign task binding")
+    _ok(isinstance(parsed, Mapping), pre + "has the wrong role")
+    assert isinstance(parsed, Mapping)
+    ev = _validated_node_ev(parsed, pre + "has the wrong role", phase="pre_implementation_review")
+    _ok(raw == node._canonical(ev), pre + "has the wrong role")
+    for k in _TASK_BIND_KEYS:
+        _ok(ev[k] == getattr(inputs, k), pre + "has a foreign task binding")
     _ok(
         tuple(ev["decision_unit_ids"]) == inputs.decision_unit_ids,
-        "Installed Node pre archive has foreign decision units",
+        pre + "has foreign decision units",
     )
     exp_mut = {
         "reference": asdict(reference),
         "inputs_sha256": inputs.sha256,
         "results": [[p, "killed"] for p in PROBE_IDS],
     }
-    _eq(
-        ev["installed_mutation"],
-        exp_mut,
-        "Installed Node pre archive has a foreign mutation original",
-    )
+    _eq(ev["installed_mutation"], exp_mut, pre + "has a foreign mutation original")
     compact = ev["node_binding"]
     run_ref, orig = (
         compact["run"],
@@ -1512,32 +1376,29 @@ def _validate_node_pre_archive(
         and run_ref["ref"] == f"logs/{run.name}/node/run.json"
         and run_ref["size"] == len(orig)
         and run_ref["sha256"] == node._sha(orig),
-        "Installed Node pre archive has a foreign Node run",
+        pre + "has a foreign Node run",
     )
     node_run = node._json_bytes(orig)
     _ok(
         isinstance(node_run, dict)
         and node_run.get("kind") == "aiflow-node-run-3.2"
-        and node._canonical(node_run.get("installed_mutation")) == node._canonical(exp_mut),
+        and _same(node_run.get("installed_mutation"), exp_mut),
         "Installed Node run does not bind this exact mutation original",
     )
-    current = node.read_material_json(resolve_task_path(root, inputs.task_id) / "evidence.json")
-    validate_node_evidence(current)
-    validate_v2_snapshot(current)
-    cur_ev = _check_node_ev(
-        current, "Installed Node pre archive differs from the current stable snapshot"
+    cur_ev = _validated_node_ev(
+        node.read_material_json(resolve_task_path(root, inputs.task_id) / "evidence.json"),
+        pre + "differs from the current stable snapshot",
     )
     _ok(
         cur_ev.get("verification_snapshot_sha256") == ev["verification_snapshot_sha256"],
-        "Installed Node pre archive differs from the current stable snapshot",
+        pre + "differs from the current stable snapshot",
     )
 
 
 def _validate_run_children(root: Path, reference: InstalledMutationReference) -> None:
     """Validate the one owned run's roles; Node replay owns its Node subtree."""
     root = Path(root).absolute()
-    run = _reference_path(root, reference).parent
-    doc = _run_original(root, reference)
+    run, doc = _reference_path(root, reference).parent, _run_original(root, reference)
     value = dict(_closed(doc["inputs"], InstalledMutationInputs.__dataclass_fields__))
     units = value["decision_unit_ids"]
     _ok(isinstance(units, list), "Installed original decision units are invalid")
@@ -1605,6 +1466,25 @@ def _snapshot_identity(value: object, *, metadata: bool = False) -> dict[str, An
     return ident
 
 
+def _replay_approvals(events: list[Mapping[str, Any]]) -> list[Any]:
+    approvals, identities = [], set()
+    for ev in events:
+        if ev["event_type"] not in {"spec_approved", "code_approved", "approval_recorded"}:
+            continue
+        payload = ev["payload"]
+        if "approvals" not in payload and ev["event_type"] == "approval_recorded":
+            continue
+        additions = payload.get("approvals")
+        _ok(isinstance(additions, list), "Invalid approval event")
+        for app in additions:
+            require_valid_contract("approval", app)
+            ident = logical_identity(app)
+            if ident not in identities:
+                identities.add(ident)
+                approvals.append(app)
+    return approvals
+
+
 def _snapshot(
     value: object, root: Path, inputs: InstalledMutationInputs, *, current: bool = False
 ) -> dict[str, Any]:
@@ -1627,27 +1507,14 @@ def _snapshot(
     for row in _closed(
         audit["logs"], {str(git_dir / "logs/HEAD"), str(common / "logs" / audit["ref"])}
     ).values():
-        row = _closed(row, "size sha256")
-        _ok(
-            type(row["size"]) is int
-            and 0 <= row["size"] <= node.MAX_JSON_BYTES
-            and isinstance(row["sha256"], str)
-            and bool(_SHA.fullmatch(row["sha256"])),
-            "Invalid reflog prefix",
-        )
+        _ok(_size_sha_ok(_closed(row, "size sha256"), node.MAX_JSON_BYTES), "Invalid reflog prefix")
     files = snap["files"]
     _ok(isinstance(files, list) and len(files) <= node.MAX_ENTRIES, "Invalid protected inventory")
     for row in files:
         row = _closed(row, "path size sha256 identity")
         validate_canonical_path(row["path"])
         _snapshot_identity(row["identity"])
-        _ok(
-            type(row["size"]) is int
-            and 0 <= row["size"] <= node.MAX_FILE_BYTES
-            and isinstance(row["sha256"], str)
-            and bool(_SHA.fullmatch(row["sha256"])),
-            "Invalid protected file",
-        )
+        _ok(_size_sha_ok(row, node.MAX_FILE_BYTES), "Invalid protected file")
     validate_ordered_paths([r["path"] for r in files])
     meta = snap["metadata"]
     _ok(isinstance(meta, list) and 0 < len(meta) <= node.MAX_ENTRIES, "Invalid metadata")
@@ -1672,39 +1539,19 @@ def _snapshot(
         "Invalid governance roles",
     )
     for p, dig in gov["immutable"].items():
-        _ok(
-            p in reg and isinstance(dig, str) and bool(_SHA.fullmatch(dig)),
-            "Invalid immutable review",
-        )
+        _ok(p in reg and _sha_ok(dig), "Invalid immutable review")
     _ok(isinstance(gov["approvals"], list), "Invalid approval list")
     for app in gov["approvals"]:
         require_valid_contract("approval", app)
     _ok(isinstance(snap["task"], dict) and isinstance(snap["events"], list), "Invalid task history")
     replay_events(snap["events"], task_id=inputs.task_id)
-    approvals, identities = [], set()
-    for ev in snap["events"]:
-        if ev["event_type"] not in {"spec_approved", "code_approved", "approval_recorded"}:
-            continue
-        payload = ev["payload"]
-        if "approvals" not in payload and ev["event_type"] == "approval_recorded":
-            continue
-        additions = payload.get("approvals")
-        _ok(isinstance(additions, list), "Invalid approval event")
-        for app in additions:
-            require_valid_contract("approval", app)
-            ident = logical_identity(app)
-            if ident not in identities:
-                identities.add(ident)
-                approvals.append(app)
-    if node._canonical(approvals) != node._canonical(gov["approvals"]):
-        marker = resolve_task_path(root, inputs.task_id) / "approval_pending.json"
-        _ok(current and marker.exists() and _node_v2_policy(root), "Approval inventory differs")
+    if not _same(_replay_approvals(snap["events"]), gov["approvals"]):
+        _ok(current and _has_node_pending(root, inputs.task_id), "Approval inventory differs")
         _require_pending_approval(root, inputs.task_id, executing=False, node_v2=True)
         rec = read_task_record_strict(root, inputs.task_id)
         live = node._governance_snapshot(root, inputs.task_id, rec.events)
         _ok(
-            node._canonical(snap["events"]) == node._canonical(rec.events)
-            and node._canonical(gov) == node._canonical(live),
+            _same(snap["events"], rec.events) and _same(gov, live),
             "Current pending approval inventory is not the exact validated live state",
         )
     return snap
@@ -1719,30 +1566,26 @@ def _root_transition(
     run: Path,
     action: Mapping[str, Any],
 ) -> None:
-    consumed, ident = before["events"][-1], action["receipt"]["identity"]
-    exp_consumed = {
-        "approval_type": "action",
-        "action_status": "consumed",
-        "action_sha256": action["digest"],
-        "receipt_ref": Path(action["receipt"]["path"]).relative_to(root).as_posix(),
-        "receipt_device": ident["device"],
-        "receipt_inode": ident["inode"],
-        "kind": ACTION_TYPE,
-        "inputs_sha256": inputs.sha256,
-    }
+    consumed = before["events"][-1]
+    exp_consumed = _consumed_payload(
+        inputs,
+        action["digest"],
+        Path(action["receipt"]["path"]).relative_to(root).as_posix(),
+        action["receipt"]["identity"],
+    )
     _ok(
         consumed["event_type"] == "approval_recorded"
         and consumed["actor"] == "aiflow-installed-mutations"
         and consumed["from_state"] == "IMPLEMENTING"
         and consumed["to_state"] == "IMPLEMENTING"
-        and node._canonical(consumed["payload"]) == node._canonical(exp_consumed),
+        and _same(consumed["payload"], exp_consumed),
         "Snapshot does not end at consumption",
     )
     _ok(
         before["git"]["head"] != after["git"]["head"]
         or (
             before["git"]["tree"] == after["git"]["tree"]
-            and node._canonical(before["git_audit"]) == node._canonical(after["git_audit"])
+            and _same(before["git_audit"], after["git_audit"])
         ),
         "Inconsistent Git facts",
     )
@@ -1765,18 +1608,15 @@ def _root_transition(
             )
         else:
             _ok(ev["event_type"] in _ADVANCE_EVENTS, "Unexpected advancement")
-    marker = resolve_task_path(root, inputs.task_id) / "approval_pending.json"
-    hist = (
-        node._governance_snapshot(root, inputs.task_id, prefix, include_pending=False)
-        if marker.exists() and _node_v2_policy(root)
-        else node._governance_snapshot(root, inputs.task_id, prefix)
+    hist = node._governance_snapshot(
+        root, inputs.task_id, prefix, include_pending=not _has_node_pending(root, inputs.task_id)
     )
-    _ok(
-        all(node._canonical(old[k]) == node._canonical(hist[k]) for k in ("paths", "immutable")),
-        "Review inventory incomplete",
+    _ok(all(_same(old[k], hist[k]) for k in ("paths", "immutable")), "Review inventory incomplete")
+    node._check_root_metadata(
+        before["metadata"],
+        after["metadata"],
+        {root / p for p in new["paths"]} | {Path(p) for p in allowed_git} | {run},
     )
-    allowed = {root / p for p in new["paths"]} | {Path(p) for p in allowed_git} | {run}
-    node._check_root_metadata(before["metadata"], after["metadata"], allowed)
 
 
 def _complete_current_root(
@@ -1787,9 +1627,7 @@ def _complete_current_root(
     for value in (snapshot["git_audit"]["git"], snapshot["git_audit"]["common"]):
         directory = Path(value)
         if not any(directory.is_relative_to(parent) for parent in roots):
-            roots = [parent for parent in roots if not parent.is_relative_to(directory)] + [
-                directory
-            ]
+            roots = [p for p in roots if not p.is_relative_to(directory)] + [directory]
     pending: list[Path] = list(roots)
     rows: list[dict[str, Any]] = []
     while pending:
@@ -1805,7 +1643,7 @@ def _complete_current_root(
             _ok(node._metadata_identity(path) == ident, "Directory changed during enumeration")
     rows.sort(key=lambda r: str(r["path"]).encode("utf8"))
     _ok(
-        node._canonical(rows) == node._canonical(snapshot["metadata"])
+        _same(rows, snapshot["metadata"])
         and node._identity(node._safe_info(root, directory=True)) == snapshot["identity"],
         "Root metadata changed",
     )
@@ -1816,7 +1654,7 @@ def _complete_current_root(
     gov = node._governance_snapshot(root, inputs.task_id, rec.events)
     _ok(
         all(
-            node._canonical(a) == node._canonical(snapshot[k])
+            _same(a, snapshot[k])
             for k, a in (("task", task), ("events", list(rec.events)), ("governance", gov))
         ),
         "Task facts changed",
@@ -1826,6 +1664,7 @@ def _complete_current_root(
 def _verified_before(
     doc: Mapping[str, Any], root: Path, inputs: InstalledMutationInputs
 ) -> dict[str, Any]:
+    _eq(doc["inputs"], _input_document(inputs), "Current binding differs")
     before = _snapshot(doc["before"], root, inputs)
     _snapshot(doc["after"], root, inputs)
     _eq(before, doc["after"], "Mutation changed original root")
@@ -1839,7 +1678,6 @@ def collect_installed_mutation_current(
     root = Path(root).absolute()
     doc, path = _run_original(root, reference), _reference_path(root, reference)
     inputs, _t, _c = _authority(root, path.parents[2].name, verifier_actor, executing=False)
-    _eq(doc["inputs"], _input_document(inputs), "Current binding differs")
     before = _verified_before(doc, root, inputs)
     current = _snapshot(
         node._root_snapshot(root, path.parents[2].name, path.parent), root, inputs, current=True
@@ -1861,11 +1699,9 @@ def collect_installed_mutation_current(
         ("diff", "--name-only", "-z", old_head, head, "--"),
         ("diff", "--name-only", "-z", "--cached", head, "--"),
     ):
+        g_paths = node._git(root, *args).decode("utf8").split("\0")
         _ok(
-            not any(
-                p and p not in current["governance"]["paths"]
-                for p in node._git(root, *args).decode("utf8").split("\0")
-            ),
+            not any(p and p not in current["governance"]["paths"] for p in g_paths),
             "Git changed non-governance path",
         )
     allowed = tuple(sorted(str(p) for p in node._git_audit_delta(root, before, current)))
@@ -1901,10 +1737,7 @@ def replay_installed_mutations(
             and current.allowed_git_paths == tuple(sorted(set(current.allowed_git_paths))),
             "Noncanonical current authority",
         )
-        git_roots = (
-            _absolute(actual["git_audit"]["git"]),
-            _absolute(actual["git_audit"]["common"]),
-        )
+        git_roots = _absolute(actual["git_audit"]["git"]), _absolute(actual["git_audit"]["common"])
         for val in current.allowed_git_paths:
             allowed = _absolute(val)
             _ok(
@@ -1914,16 +1747,10 @@ def replay_installed_mutations(
             if allowed.exists():
                 node._safe_info(allowed)
         doc = _run_original(root, reference)
-        _eq(doc["inputs"], _input_document(inputs), "Current binding differs")
         before = _verified_before(doc, root, inputs)
         _pure_task(root, inputs)
         _require_pending_approval(
-            root,
-            inputs.task_id,
-            executing=False,
-            node_v2=_node_v2_policy(root)
-            if (resolve_task_path(root, inputs.task_id) / "approval_pending.json").exists()
-            else False,
+            root, inputs.task_id, executing=False, node_v2=_has_node_pending(root, inputs.task_id)
         )
         materials = _current_materials(inputs)
         ctx = node.read_material_json(path.parent / "context.json")
@@ -1948,13 +1775,8 @@ def replay_installed_mutations(
             "Invalid failure marker",
         )
         all_killed = failure is None and all(o == "killed" for _p, o in results)
-        return InstalledMutationFacts(
-            True, all_killed, results, () if all_killed else ("INSTALLED_MUTATION_NOT_KILLED",)
-        )
-    except (AiflowError, OSError, ValueError, TypeError, KeyError, AttributeError) as error:
-        return InstalledMutationFacts(
-            False,
-            False,
-            results,
-            (error.code if isinstance(error, AiflowError) else "INSTALLED_MUTATION_INVALID",),
-        )
+        reasons = () if all_killed else ("INSTALLED_MUTATION_NOT_KILLED",)
+        return InstalledMutationFacts(True, all_killed, results, reasons)
+    except (AiflowError, OSError, ValueError, TypeError, KeyError, AttributeError) as err:
+        code = err.code if isinstance(err, AiflowError) else _E_INV
+        return InstalledMutationFacts(False, False, results, (code,))

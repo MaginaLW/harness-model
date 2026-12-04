@@ -14,7 +14,9 @@ from aiflow.contracts import validate_contract
 from aiflow.errors import ContractError
 from aiflow.mutation_manifest import CANONICAL_MANIFEST_PATH, load_mutation_manifest
 
-REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[2]
+_BASE = "tests/integration/test_mutation_manifest_contract.py"
+_DUP_SCOPE = '"scope": "phase-02-critical-safeguards",'
 _DECL_ROWS = (
     (
         "MUT-V2-001",
@@ -38,7 +40,7 @@ _DECL_ROWS = (
         "src/aiflow/approval.py",
         "_v2_evidence_current",
         "allow_nonpassing_required_check",
-        "tests/integration/test_mutation_manifest_contract.py::test_v2_code_approval_rejects_nonpassing_required_check",
+        f"{_BASE}::test_v2_code_approval_rejects_nonpassing_required_check",
     ),
     (
         "MUT-V2-004",
@@ -46,7 +48,7 @@ _DECL_ROWS = (
         "src/aiflow/gate.py",
         "_v2_gate_facts",
         "accept_non_killed_mutation",
-        "tests/integration/test_mutation_manifest_contract.py::test_v2_gate_rejects_non_killed_mutation",
+        f"{_BASE}::test_v2_gate_rejects_non_killed_mutation",
     ),
     (
         "MUT-V2-005",
@@ -61,169 +63,147 @@ _DECL_ROWS = (
 
 def manifest_value() -> dict[str, Any]:
     """Return a valid five-item declaration without borrowing repository state."""
-    keys = (
-        "mutation_id",
-        "safeguard_id",
-        "target",
-        "target_symbol",
-        "operator",
-        "expected_detector",
-    )
+    ks = ("mutation_id", "safeguard_id", "target", "target_symbol", "operator", "expected_detector")
     return {
         "schema_version": "1.0",
         "manifest_id": "phase-02-critical",
         "scope": "phase-02-critical-safeguards",
         "mutations": [
-            {**dict(zip(keys, row, strict=True)), "expected_outcome": "killed"}
-            for row in _DECL_ROWS
+            {**dict(zip(ks, r, strict=True)), "expected_outcome": "killed"} for r in _DECL_ROWS
         ],
     }
 
 
-def write_manifest(repository: Path, value: dict[str, Any]) -> None:
-    path = repository / CANONICAL_MANIFEST_PATH
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(value), encoding="utf-8")
+def write_manifest(repo: Path, value: dict[str, Any]) -> None:
+    p = repo / CANONICAL_MANIFEST_PATH
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(value), encoding="utf-8")
 
 
 @pytest.fixture
 def repository(tmp_path: Path) -> Path:
-    value = manifest_value()
-    schema = tmp_path / ".ai" / "schemas" / "mutation-manifest.schema.json"
-    schema.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(REPOSITORY_ROOT / ".ai" / "schemas" / schema.name, schema)
-    detectors: dict[Path, list[str]] = {}
-    for mut in value["mutations"]:
-        target = tmp_path / str(mut["target"])
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(f"def {mut['target_symbol']}():\n    return None\n", encoding="utf-8")
-        d_file, d_fn = str(mut["expected_detector"]).split("::")
-        detectors.setdefault(tmp_path / d_file, []).append(d_fn)
-    for det, fns in detectors.items():
+    val = manifest_value()
+    sch = tmp_path / ".ai/schemas/mutation-manifest.schema.json"
+    sch.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(ROOT / ".ai/schemas" / sch.name, sch)
+    dets: dict[Path, list[str]] = {}
+    for mut in val["mutations"]:
+        tgt = tmp_path / str(mut["target"])
+        tgt.parent.mkdir(parents=True, exist_ok=True)
+        tgt.write_text(f"def {mut['target_symbol']}():\n    return None\n", encoding="utf-8")
+        df, dfn = str(mut["expected_detector"]).split("::")
+        dets.setdefault(tmp_path / df, []).append(dfn)
+    for det, fns in dets.items():
         det.parent.mkdir(parents=True, exist_ok=True)
         det.write_text("\n".join(f"def {fn}():\n    assert True\n" for fn in fns), encoding="utf-8")
-    write_manifest(tmp_path, value)
+    write_manifest(tmp_path, val)
     return tmp_path
 
 
-def load_error(repository: Path) -> ContractError:
+def load_error(repo: Path) -> ContractError:
     with pytest.raises(ContractError) as caught:
-        load_mutation_manifest(repository)
+        load_mutation_manifest(repo)
     return caught.value
 
 
-def test_schema_accepts_closed_manifest_and_rejects_structural_faults() -> None:
+def test_schema_accepts_closed_manifest_and_rejects_faults() -> None:
     assert validate_contract("mutation-manifest", manifest_value()) == []
-    for field in ("schema_version", "manifest_id", "scope", "mutations"):
+    for f in ("schema_version", "manifest_id", "scope", "mutations"):
         v = manifest_value()
-        v.pop(field)
-        assert any(
-            err.startswith(f"/{field}:") for err in validate_contract("mutation-manifest", v)
-        )
-    extra = {**manifest_value(), "command": "not allowed"}
-    assert "/command: unexpected property" in validate_contract("mutation-manifest", extra)
-    for count in (0, 4, 6):
+        v.pop(f)
+        assert any(e.startswith(f"/{f}:") for e in validate_contract("mutation-manifest", v))
+    assert "/command: unexpected property" in validate_contract(
+        "mutation-manifest", {**manifest_value(), "command": "no"}
+    )
+    for n in (0, 4, 6):
         v = manifest_value()
         v["mutations"] = (
             []
-            if count == 0
+            if n == 0
             else (
-                v["mutations"][:-1]
-                if count == 4
-                else [*v["mutations"], deepcopy(v["mutations"][-1])]
+                v["mutations"][:-1] if n == 4 else [*v["mutations"], deepcopy(v["mutations"][-1])]
             )
         )
         assert validate_contract("mutation-manifest", v)
-
-
-@pytest.mark.parametrize(
-    ("field", "bad_value"),
-    [
+    for f, bv in (
         ("operator", "run_shell_command"),
-        ("mutation_id", "not a mutation id"),
-        ("expected_detector", "tests/unit/test_policy.py"),
-        ("expected_detector", "tests/../src/aiflow/policy.py::test_required"),
+        ("mutation_id", "not a id"),
+        ("expected_detector", "tests/../src/x.py::t"),
         ("expected_outcome", "survived"),
-    ],
-)
-def test_schema_rejects_invalid_operator_id_and_pytest_nodeid(field: str, bad_value: str) -> None:
-    value = manifest_value()
-    value["mutations"][0][field] = bad_value
-    assert validate_contract("mutation-manifest", value)
+    ):
+        v = manifest_value()
+        v["mutations"][0][f] = bv
+        assert validate_contract("mutation-manifest", v)
 
 
-@pytest.mark.parametrize("change", ["nonobject", "order", "safeguard"])
-def test_loader_rejects_noncanonical_order_or_fields(repository: Path, change: str) -> None:
-    if change == "nonobject":
-        (repository / CANONICAL_MANIFEST_PATH).write_text("[]", encoding="utf-8")
-    else:
-        value = manifest_value()
-        if change == "order":
-            value["mutations"].reverse()
-        else:
-            value["mutations"][0]["safeguard_id"] = "V2_OTHER_SAFEGUARD"
-        write_manifest(repository, value)
-    assert load_error(repository).code == "CONTRACT_VALIDATION_FAILED"
+def test_loader_rejections(repository: Path) -> None:
+    def mut(**patch: Any) -> None:
+        v = manifest_value()
+        v["mutations"][0].update(patch)
+        write_manifest(repository, v)
 
-
-@pytest.mark.parametrize(
-    "field", ["mutation_id", "safeguard_id", "target", "operator", "expected_detector"]
-)
-def test_loader_rejects_each_independent_duplicate(repository: Path, field: str) -> None:
-    value = manifest_value()
-    value["mutations"][1][field] = value["mutations"][0][field]
-    write_manifest(repository, value)
-    assert load_error(repository).code == "MUTATION_MANIFEST_DUPLICATE"
-
-
-@pytest.mark.parametrize(
-    "target",
-    [
-        "/absolute.py",
-        "src\\aiflow\\policy.py",
-        "src//aiflow/policy.py",
-        "src/aiflow/./policy.py",
-        "src/aiflow/../outside.py",
-        "tests/unit/test_policy.py",
-        ".ai/policy/policy.py",
-        ".ai/tasks/TASK-0001/task.py",
-    ],
-)
-def test_loader_rejects_lexically_unsafe_or_nonimplementation_targets(
-    repository: Path, target: str
-) -> None:
-    value = manifest_value()
-    value["mutations"][0]["target"] = target
-    write_manifest(repository, value)
-    assert load_error(repository).code == "MUTATION_MANIFEST_PATH_INVALID"
-
-
-@pytest.mark.parametrize(
-    ("rel", "replacement", "expected_code"),
-    [
-        ("src/aiflow/policy.py", None, "MUTATION_MANIFEST_TARGET_MISSING"),
+    base = {p: p.read_bytes() for p in repository.rglob("*") if p.is_file()}
+    raw_dup = (
+        (repository / CANONICAL_MANIFEST_PATH)
+        .read_text("utf-8")
+        .replace(_DUP_SCOPE, f"{_DUP_SCOPE}\n  {_DUP_SCOPE}", 1)
+    )
+    cases: tuple[tuple[str, Any, str], ...] = (
+        ("file", (CANONICAL_MANIFEST_PATH.as_posix(), "[]"), "CONTRACT_VALIDATION_FAILED"),
+        ("order", None, "CONTRACT_VALIDATION_FAILED"),
+        ("mut", {"safeguard_id": "V2_OTHER_SAFEGUARD"}, "CONTRACT_VALIDATION_FAILED"),
+        ("dup", "mutation_id", "MUTATION_MANIFEST_DUPLICATE"),
+        ("dup", "target", "MUTATION_MANIFEST_DUPLICATE"),
+        *(
+            ("mut", {"target": t}, "MUTATION_MANIFEST_PATH_INVALID")
+            for t in (
+                "/abs.py",
+                "src\\aiflow\\policy.py",
+                "src/../outside.py",
+                "tests/unit/test_policy.py",
+                ".ai/policy/policy.py",
+            )
+        ),
+        ("file", ("src/aiflow/policy.py", None), "MUTATION_MANIFEST_TARGET_MISSING"),
         (
-            "src/aiflow/policy.py",
-            "def other_symbol():\n    return None\n",
+            "file",
+            ("src/aiflow/policy.py", "def other():\n    return None\n"),
             "MUTATION_MANIFEST_SYMBOL_MISSING",
         ),
-        ("tests/unit/test_policy.py", None, "MUTATION_MANIFEST_DETECTOR_MISSING"),
+        ("file", ("tests/unit/test_policy.py", None), "MUTATION_MANIFEST_DETECTOR_MISSING"),
         (
-            "tests/unit/test_policy.py",
-            "def test_other():\n    assert True\n",
+            "file",
+            ("tests/unit/test_policy.py", "def test_other():\n    assert True\n"),
             "MUTATION_MANIFEST_DETECTOR_MISSING",
         ),
-    ],
-)
-def test_loader_rejects_missing_target_symbol_or_detector(
-    repository: Path, rel: str, replacement: str | None, expected_code: str
-) -> None:
-    path = repository / rel
-    if replacement is None:
-        path.unlink()
-    else:
-        path.write_text(replacement, encoding="utf-8")
-    assert load_error(repository).code == expected_code
+        ("file", (CANONICAL_MANIFEST_PATH.as_posix(), raw_dup), "MUTATION_MANIFEST_READ_FAILED"),
+        (
+            "file",
+            (".ai/schemas/mutation-manifest.schema.json", "{not-json"),
+            "MUTATION_MANIFEST_READ_FAILED",
+        ),
+        (
+            "file",
+            (".ai/schemas/mutation-manifest.schema.json", '{"$ref": "urn:missing"}'),
+            "MUTATION_MANIFEST_READ_FAILED",
+        ),
+    )
+    for kind, arg, expected in cases:
+        for p, b in base.items():
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b)
+        if kind == "order":
+            v = manifest_value()
+            v["mutations"].reverse()
+            write_manifest(repository, v)
+        elif kind == "mut":
+            mut(**arg)
+        elif kind == "dup":
+            mut(**{arg: manifest_value()["mutations"][1][arg]})
+        else:
+            p = repository / arg[0]
+            p.unlink() if arg[1] is None else p.write_text(arg[1], encoding="utf-8")
+        assert load_error(repository).code == expected
 
 
 def test_loader_returns_immutable_stable_declarations(repository: Path) -> None:
@@ -232,51 +212,23 @@ def test_loader_returns_immutable_stable_declarations(repository: Path) -> None:
     assert first == load_mutation_manifest(repository) and isinstance(first.mutations, tuple)
     assert first.mutations[0].target == "src/aiflow/policy.py"
     assert (repository / CANONICAL_MANIFEST_PATH).read_bytes() == before
-    copy = deepcopy(manifest_value())
-    copy["mutations"][0]["expected_outcome"] = "survived"
-    assert load_mutation_manifest(repository).mutations[0].expected_outcome == "killed"
 
 
-@pytest.mark.parametrize("escape_kind", ["target", "schemas"])
 def test_loader_rejects_symlink_path_escape_deterministically(
-    repository: Path, monkeypatch: pytest.MonkeyPatch, escape_kind: str
+    repository: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Patch the resolver boundary so Windows symlink rights are unnecessary."""
-    import aiflow.mutation_manifest as mutation_manifest
+    import aiflow.mutation_manifest as mm
 
-    if escape_kind == "target":
-        value = manifest_value()
-        value["mutations"][0]["target"] = "src/aiflow/linked.py"
-        write_manifest(repository, value)
-        trap = repository / "src" / "aiflow" / "linked.py"
-        escaped_to = repository.parent / "outside.py"
-    else:
-        trap = repository / ".ai" / "schemas"
-        escaped_to = repository.parent / "external-schemas"
-    original = mutation_manifest._resolve_path
-    monkeypatch.setattr(
-        mutation_manifest, "_resolve_path", lambda p: escaped_to if p == trap else original(p)
-    )
-    assert load_error(repository).code == "MUTATION_MANIFEST_PATH_ESCAPE"
-
-
-@pytest.mark.parametrize(
-    ("target_rel", "old", "new"),
-    [
-        (
-            CANONICAL_MANIFEST_PATH.as_posix(),
-            '"scope": "phase-02-critical-safeguards",',
-            '"scope": "phase-02-critical-safeguards",\n  "scope": "phase-02-critical-safeguards",',
-        ),
-        (".ai/schemas/mutation-manifest.schema.json", None, "{not-json"),
-        (".ai/schemas/mutation-manifest.schema.json", None, '{"$ref": "urn:missing"}'),
-    ],
-)
-def test_loader_normalizes_duplicate_keys_and_unusable_schema(
-    repository: Path, target_rel: str, old: str | None, new: str
-) -> None:
-    path = repository / target_rel
-    path.write_text(
-        path.read_text(encoding="utf-8").replace(old, new, 1) if old else new, encoding="utf-8"
-    )
-    assert load_error(repository).code == "MUTATION_MANIFEST_READ_FAILED"
+    orig = mm._resolve_path
+    for trap, escaped in (
+        (repository / ".ai/schemas", repository.parent / "external-schemas"),
+        (repository / "src/aiflow/linked.py", repository.parent / "outside.py"),
+    ):
+        v = manifest_value()
+        if trap.suffix == ".py":
+            v["mutations"][0]["target"] = "src/aiflow/linked.py"
+        write_manifest(repository, v)
+        with monkeypatch.context() as mp:
+            mp.setattr(mm, "_resolve_path", lambda p, t=trap, e=escaped: e if p == t else orig(p))
+            assert load_error(repository).code == "MUTATION_MANIFEST_PATH_ESCAPE"

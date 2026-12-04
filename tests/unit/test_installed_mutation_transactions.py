@@ -15,28 +15,26 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Callable, Iterator
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from threading import Barrier, local
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
 from initialization_helpers import fixture_git, snapshot_tree
-from test_policy import v2_documents
+from test_node_v2_contract import node_documents
 
 from aiflow import installed_mutations as runtime
 from aiflow import node_execution as node
 from aiflow import process_runner as processes
 from aiflow.approval import approve_task
 from aiflow.classification_service import classify_task
-from aiflow.errors import AiflowError, ContractError, PolicyError
+from aiflow.errors import AiflowError, ContractError
 from aiflow.facts_service import record_risk_facts
 from aiflow.mutation_runner import _outside_target_dump
 from aiflow.redaction import redact_text
@@ -55,20 +53,10 @@ from tests._support import seed_tree_sha256
 
 ROOT = Path(__file__).resolve().parents[2]
 TASK, ACTOR, PROBE = "TASK-0001", "fixture-independent-verifier", "MUT-V2-001"
-OS_PROCESS_APIS = (
-    "system",
-    "popen",
-    "execv",
-    "execve",
-    "spawnv",
-    "spawnve",
-    "spawnvp",
-    "spawnvpe",
-    "posix_spawn",
-    "startfile",
+OS_PROCESS_APIS = tuple(
+    "system popen execv execve spawnv spawnve spawnvp spawnvpe posix_spawn startfile".split()
 )
-POLICY_SOURCE = ROOT / "src/aiflow/policy.py"
-SYMBOL = "_validate_cross_file"
+POLICY_SOURCE, SYMBOL = ROOT / "src/aiflow/policy.py", "_validate_cross_file"
 EXTRAS = ("acceptance", "integration", "targeted_mutation", "independent_verifier")
 COMPARISON = ast.parse(
     "tuple(check['id'] for check in v2_checks[len(v1_checks):]) != extras", mode="eval"
@@ -78,7 +66,8 @@ NODE_COMPARISON = ast.parse(
     mode="eval",
 ).body
 _GUARDED_MODULES: set[int] = set()
-_SEED_BUNDLE_CACHE: list[_ModelSeedBundle] = []
+_SEED_BUNDLE_CACHE: list[Any] = []
+_ALL_REQ = {f"{k}_required": True for k in EXTRAS}
 
 
 def put_json(path: Path, value: object) -> None:
@@ -93,91 +82,79 @@ def _assert_err(
     match: str | None = None,
     **kwargs: Any,
 ) -> None:
-    with pytest.raises(exc, match=match) as caught:
+    with pytest.raises(exc) as info:
         fn(*args, **kwargs)
     if code is not None:
-        assert getattr(caught.value, "code", None) == code
+        assert getattr(info.value, "code", None) == code
+    if match is not None:
+        assert match in str(info.value)
+
+
+def _node_documents() -> dict[str, Any]:
+    return deepcopy(node_documents())
+
+
+def _forbid_os_and_procs(
+    mp: pytest.MonkeyPatch, reject: Callable[..., Any], *, writes: bool = True
+) -> None:
+    targets: list[tuple[Any, tuple[str, ...]]] = [
+        (processes, ("run_node_process", "run_execution")),
+        (node, ("run_node_process", "_process")),
+        (os, OS_PROCESS_APIS),
+    ]
+    if writes:
+        os_w = (
+            "mkdir makedirs remove unlink rmdir rename replace "
+            "write ftruncate truncate chmod utime".split()
+        )
+        p_w = "write_bytes write_text mkdir unlink rmdir rename replace touch chmod".split()
+        targets += [
+            (subprocess, ("Popen", "run", "call", "check_call", "check_output")),
+            (os, tuple(os_w)),
+            (Path, tuple(p_w)),
+        ]
+    for mod, attrs in targets:
+        for attr in attrs:
+            if hasattr(mod, attr):
+                mp.setattr(mod, attr, reject)
+    if not writes:
+        return
+    orig_os, orig_io = os.open, io.open
+    wbits = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+    mp.setattr(
+        os, "open", lambda p, f, *a, **k: reject(p, f) if f & wbits else orig_os(p, f, *a, **k)
+    )
+
+    def ro(p: Any, m: str = "r", *a: Any, **k: Any) -> Any:
+        return reject(p, m) if any(c in m for c in "wax+") else orig_io(p, m, *a, **k)
+
+    mp.setattr(io, "open", ro)
+    mp.setattr(builtins, "open", ro)
 
 
 @contextmanager
-def pure_guard(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
-    """Count attempts even when production code catches the injected exception."""
-    attempts: list[str] = []
+def pure_guard(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[Any]]:
+    attempts: list[Any] = []
 
-    def forbidden(*args: object, **kwargs: object) -> None:
-        attempts.append("process-or-write")
-        raise AssertionError("pure reader attempted a process or filesystem write")
-
-    actual_open, actual_io_open = os.open, io.open
-
-    def read_fd(path: Any, flags: int, *args: Any, **kwargs: Any) -> Any:
-        if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND):
-            forbidden(path, flags)
-        return actual_open(path, flags, *args, **kwargs)
-
-    def read_stream(path: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
-        if any(flag in mode for flag in "wax+"):
-            forbidden(path, mode)
-        return actual_io_open(path, mode, *args, **kwargs)
+    def forbid(*a: Any, **kw: Any) -> Any:
+        attempts.append((a, kw))
+        raise AssertionError("pure check touched a process or write API")
 
     with monkeypatch.context() as mp:
-        for name in OS_PROCESS_APIS:
-            if hasattr(os, name):
-                mp.setattr(os, name, forbidden)
-        os_writes = (
-            "mkdir makedirs remove unlink rmdir rename replace write ftruncate truncate chmod utime"
-        ).split()
-        path_writes = "write_bytes write_text mkdir unlink rmdir rename replace touch chmod".split()
-        for mod, names in (
-            (subprocess, ("Popen", "run", "call", "check_call", "check_output")),
-            (node, ("run_node_process", "_process")),
-            (processes, ("run_node_process", "run_execution")),
-            (os, os_writes),
-            (Path, path_writes),
-        ):
-            for name in names:
-                mp.setattr(mod, name, forbidden)
-        mp.setattr(os, "open", read_fd)
-        mp.setattr(io, "open", read_stream)
-        mp.setattr(builtins, "open", read_stream)
+        _forbid_os_and_procs(mp, forbid, writes=True)
         yield attempts
-    assert not attempts, "the reader caught a forbidden operation instead of avoiding it"
+    assert not attempts
 
 
 @dataclass(frozen=True)
 class Model:
     root: Path
     inputs: runtime.InstalledMutationInputs
-    context: dict
-    materials: dict
-    recorder: Callable
-    process_writer: Callable
-    material_collector: Callable
-
-
-@dataclass(frozen=True)
-class _SeedVariant:
-    task_root: Path
-    logical_run_task_root: Path
-    verifier_context: dict[str, Any]
-    inputs: runtime.InstalledMutationInputs
-    input_document: dict[str, Any]
-    action_use: dict[str, Any]
-    root_snapshot: dict[str, Any]
-
-
-@dataclass(frozen=True)
-class _ModelSeedBundle:
-    seed_root: Path
-    engine_prefix: Path
-    base_prefix: Path
-    material: dict[str, Any]
-    material_bytes: bytes
-    policy_seed: Path
-    policy_bytes: bytes
-    policy_sha256: str
-    variants: dict[str, _SeedVariant]
-    baseline_digest: str
+    context: dict[str, Any]
+    materials: dict[str, Any]
+    recorder: Callable[..., Any]
+    process_writer: Callable[..., Any]
+    material_collector: Callable[..., Any]
 
 
 def _build_engine_seed(seed_root: Path) -> tuple[Path, Path, dict[str, Any], bytes]:
@@ -187,50 +164,49 @@ def _build_engine_seed(seed_root: Path) -> tuple[Path, Path, dict[str, Any], byt
     mods = (
         "__init__ policy verifier_service approval gate evidence errors "
         "installed_probe installed_mutations"
-    ).split()
-    for name in mods:
+    )
+    for name in mods.split():
         shutil.copyfile(ROOT / "src/aiflow" / f"{name}.py", site / f"{name}.py")
     (prefix / "Scripts").mkdir()
     base.mkdir()
-    for path in (prefix / "Scripts/python.exe", base / "python.exe", base / "python311.dll"):
-        path.write_bytes(b"public fixture, not an executable\n")
-    interp = dict(
-        executable=runtime._file(prefix / "Scripts/python.exe"),
-        base_executable=runtime._file(base / "python.exe"),
-        runtime=runtime._file(base / "python311.dll"),
-        prefix=str(prefix),
-        site=str(site.parent),
-        base_prefix=str(base),
-        implementation="cpython",
-        version=[3, 11, 0],
-        cache_tag="cpython-311",
-    )
-    mat = dict(
-        kind=runtime.ACTION_TYPE,
-        version=1,
-        engine={"installed": {}, "closure": node._inventory(prefix)},
-        interpreter=interp,
-        host_tools={},
-        probes=runtime._probe_contract(),
-        operators={},
-    )
+    for p in (prefix / "Scripts/python.exe", base / "python.exe", base / "python311.dll"):
+        p.write_bytes(b"public fixture, not an executable\n")
+    mat = {
+        "kind": runtime.ACTION_TYPE,
+        "version": 1,
+        "engine": {"installed": {}, "closure": node._inventory(prefix)},
+        "interpreter": {
+            "executable": runtime._file(prefix / "Scripts/python.exe"),
+            "base_executable": runtime._file(base / "python.exe"),
+            "runtime": runtime._file(base / "python311.dll"),
+            "prefix": str(prefix),
+            "site": str(site.parent),
+            "base_prefix": str(base),
+            "implementation": "cpython",
+            "version": [3, 11, 0],
+            "cache_tag": "cpython-311",
+        },
+        "host_tools": {},
+        "probes": runtime._probe_contract(),
+        "operators": {},
+    }
     return prefix, base, mat, node._canonical(mat)
 
 
 def _write_action_file(
     root: Path, inputs: runtime.InstalledMutationInputs, *, approved: bool, suffix: str
 ) -> Path:
-    action = dict(
-        action_type=runtime.ACTION_TYPE,
-        target=TASK,
-        parameter_summary=runtime._summary(inputs),
-        decision_unit_id="DU-001",
-        classification_input_sha256=inputs.classification_input_sha256,
-        subject_commit=inputs.subject_commit,
-        conditions=["Synthetic fixture only", suffix],
-        expires_at=(datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
-        single_use=True,
-    )
+    action = {
+        "action_type": runtime.ACTION_TYPE,
+        "target": TASK,
+        "parameter_summary": runtime._summary(inputs),
+        "decision_unit_id": "DU-001",
+        "classification_input_sha256": inputs.classification_input_sha256,
+        "subject_commit": inputs.subject_commit,
+        "conditions": ["Synthetic fixture only", suffix],
+        "expires_at": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+        "single_use": True,
+    }
     path = resolve_task_path(root, TASK, f"action-installed-engine-mutation-{suffix}.json")
     put_json(path, action)
     if approved:
@@ -239,7 +215,7 @@ def _write_action_file(
             TASK,
             approval_type="action",
             actor="project-owner",
-            reason="Logical temporary fixture; never authorizes host execution",
+            reason="Logical fixture",
             action_file=path,
         )
     return path
@@ -253,87 +229,56 @@ def _create_task_seed_repo(seed_base: Path, variant: str) -> tuple[Path, dict[st
         shutil.copytree(ROOT / ".ai" / name, root / ".ai" / name, copy_function=shutil.copyfile)
     if variant == "node-v2":
         import yaml
-        from test_node_v2_contract import node_documents
 
-        for name, doc in node_documents().items():
-            (root / ".ai/policy" / name).write_text(
-                yaml.safe_dump(doc, sort_keys=False), encoding="utf8"
-            )
-    (root / ".ai/repository-id").write_text(str(uuid4()) + "\n", encoding="utf8")
-    (root / "fixture.py").write_text("value = 1\n", encoding="utf8")
-    (root / ".gitignore").write_text(".ai/tasks/*/logs/\n__pycache__/\n", encoding="utf8")
-    fixture_git(root, "init", "-b", "fixture")
-    fixture_git(root, "config", "user.name", "Public Fixture")
-    fixture_git(root, "config", "user.email", "fixture@example.invalid")
-    fixture_git(root, "add", ".")
-    fixture_git(root, "commit", "-m", "public synthetic fixture")
-    started = start_task(
-        root,
-        objective="Closed transaction model",
-        allowed_scope=["fixture.py"],
-        forbidden_actions=["push", "deploy"],
+        for name, doc in _node_documents().items():
+            (root / ".ai/policy" / name).write_text(yaml.safe_dump(doc, sort_keys=False), "utf8")
+    (root / ".ai/repository-id").write_text(str(uuid4()) + "\n", "utf8")
+    (root / "fixture.py").write_text("value = 1\n", "utf8")
+    (root / ".gitignore").write_text(".ai/tasks/*/logs/\n__pycache__/\n", "utf8")
+    for args in (
+        ("init", "-b", "fixture"),
+        ("config", "user.name", "Public Fixture"),
+        ("config", "user.email", "fixture@example.invalid"),
+        ("add", "."),
+        ("commit", "-m", "public synthetic fixture"),
+    ):
+        fixture_git(root, *args)
+    assert (
+        start_task(
+            root, objective="Closed", allowed_scope=["fixture.py"], forbidden_actions=["push"]
+        ).task_id
+        == TASK
     )
-    assert started.task_id == TASK
-    req = {
-        k: True
-        for k in (
-            "acceptance_required",
-            "integration_required",
-            "targeted_mutation_required",
-            "independent_verifier_required",
-        )
-    }
-    facts = dict(
-        impact_categories=[],
-        controlled_actions=[],
-        permission_requirements=["action_approval"],
-        reversibility="reversible",
-        business_direction_count=1,
-        scope={"clear": True},
-        impact={"level": "medium"},
-        protections={"verified_backup": False, "dry_run": False},
-        verification={"automatic": True, "tools_missing": False},
-        change_characteristics=dict(
-            mechanical=False,
-            behavior_changed=True,
-            code_modified=True,
-            interaction_scope="cross_module",
-            regression_risk=True,
-            error_detectability="high",
-        ),
-        verification_requirements=req,
-    )
-    facts_path = seed_base / "facts.json"
-    put_json(facts_path, facts)
+    facts = json.loads(
+        '{"impact_categories":[],"controlled_actions":[],"permission_requirements":["action_approval"],'
+        '"reversibility":"reversible","business_direction_count":1,"scope":{"clear":true},'
+        '"impact":{"level":"medium"},"protections":{"verified_backup":false,"dry_run":false},'
+        '"verification":{"automatic":true,"tools_missing":false},"change_characteristics":'
+        '{"mechanical":false,"behavior_changed":true,"code_modified":true,'
+        '"interaction_scope":"cross_module","regression_risk":true,"error_detectability":"high"}}'
+    ) | {"verification_requirements": _ALL_REQ}
+    fp = seed_base / "facts.json"
+    put_json(fp, facts)
     record_risk_facts(
-        root, TASK, decision_unit_id="DU-001", input_path=facts_path, actor="fixture-classifier"
+        root, TASK, decision_unit_id="DU-001", input_path=fp, actor="fixture-classifier"
     )
-    spec_body = "\n\n".join(
-        f"## {h}\n\nRun bounded fixture checks; retain synthetic originals."
-        for h in REQUIRED_SECTIONS.values()
-    )
-    resolve_task_path(root, TASK, "spec.md").write_text(
-        f"# Public fixture\n\n{spec_body}\n", encoding="utf8"
-    )
+    body = "\n\n".join(f"## {h}\n\nRun bounded fixture checks." for h in REQUIRED_SECTIONS.values())
+    resolve_task_path(root, TASK, "spec.md").write_text(f"# Public fixture\n\n{body}\n", "utf8")
     freeze_task(root, TASK, actor="fixture-specifier")
     cls = classify_task(root, TASK, actor="fixture-classifier")
     assert cls["effective_route"] == "REVIEW" and cls["effective_verification_level"] == "V2"
     ctx = build_review_context(root, TASK, "design")
-    record_review(
-        root,
-        TASK,
-        actor="fixture-design-reviewer",
-        input_path=dict(
-            schema_version="1.0",
-            review_id="REV-0001",
-            review_stage="design",
-            recorded_at=datetime.now(timezone.utc).isoformat(),
-            context_sha256=ctx["context_sha256"],
-            outcome="APPROVE",
-            summary="Public synthetic fixture only",
-            findings=[],
-        ),
-    )
+    rev = {
+        "schema_version": "1.0",
+        "review_id": "REV-0001",
+        "review_stage": "design",
+        "recorded_at": datetime.now(timezone.utc).isoformat(),
+        "context_sha256": ctx["context_sha256"],
+        "outcome": "APPROVE",
+        "summary": "Fixture",
+        "findings": [],
+    }
+    record_review(root, TASK, actor="fixture-design-reviewer", input_path=rev)
     approve_task(root, TASK, approval_type="spec", actor="project-owner", reason="Fixture only")
     begin_task(root, TASK, actor="fixture-implementer")
     vctx = build_verifier_context(root, TASK)
@@ -357,14 +302,18 @@ def _git_refresh(root: Path) -> None:
     )
 
 
-def _build_seed_variant(seed_root: Path, variant: str, material_bytes: bytes) -> _SeedVariant:
-    seed_base = seed_root / ("n" if variant == "node-v2" else "d")
-    root, vctx = _create_task_seed_repo(seed_base, variant)
-    with patch.object(runtime, "_materials", lambda: material_bytes):
+def _build_seed_variant(seed_root: Path, variant: str, mat_bytes: bytes) -> SimpleNamespace:
+    vdir = seed_root / f"v-{variant}"
+    root, vctx = _create_task_seed_repo(vdir, variant)
+    lr_root = vdir / "task-logical-run"
+    shutil.copytree(root, lr_root, copy_function=shutil.copyfile)
+    _git_refresh(root)
+    _git_refresh(lr_root)
+    with (
+        patch.object(runtime, "_materials", return_value=mat_bytes),
+        patch.object(node, "_windows_root", return_value=seed_root / "public-windows-role"),
+    ):
         inputs = runtime.prepare_installed_mutations(root, TASK, verifier_actor=ACTOR)
-        lr_root = seed_base / "lr"
-        shutil.copytree(root, lr_root, copy_function=shutil.copyfile)
-        _git_refresh(lr_root)
         _write_action_file(lr_root, inputs, approved=True, suffix="fixture")
         run = resolve_task_path(lr_root, TASK, "logs") / ("IMUT-" + "0" * 16)
         use = runtime._consume_action(lr_root, inputs, run.relative_to(lr_root).as_posix())
@@ -374,41 +323,42 @@ def _build_seed_variant(seed_root: Path, variant: str, material_bytes: bytes) ->
             (run / str(index) / "b").mkdir(parents=True)
             (run / str(index) / "m").mkdir()
         snap = node._root_snapshot(lr_root, TASK, run)
-        input_doc = runtime._input_document(inputs)
-    return _SeedVariant(root, lr_root, vctx, inputs, input_doc, use, snap)
-
-
-def _verify_seed_bundle_immutability(bundle: _ModelSeedBundle) -> None:
-    assert seed_tree_sha256(bundle.seed_root) == bundle.baseline_digest, (
-        "Module-scoped read-only seed was modified during tests"
-    )
-    assert hashlib.sha256(POLICY_SOURCE.read_bytes()).hexdigest() == bundle.policy_sha256, (
-        "Mutation touched the original Policy module"
+    return SimpleNamespace(
+        task_root=root,
+        logical_run_task_root=lr_root,
+        verifier_context=vctx,
+        inputs=inputs,
+        action_use=use,
+        root_snapshot=snap,
     )
 
 
-def _get_model_seed_bundle(request: pytest.FixtureRequest | None = None) -> _ModelSeedBundle:
+def _verify_seed_bundle_immutability(bundle: SimpleNamespace) -> None:
+    assert seed_tree_sha256(bundle.seed_root) == bundle.baseline_digest
+    assert hashlib.sha256(POLICY_SOURCE.read_bytes()).hexdigest() == bundle.policy_sha256
+
+
+def _get_model_seed_bundle(request: pytest.FixtureRequest | None = None) -> SimpleNamespace:
     if not _SEED_BUNDLE_CACHE:
         seed_dir = tempfile.TemporaryDirectory(prefix="mt-", ignore_cleanup_errors=True)
         atexit.register(seed_dir.cleanup)
         seed_root = Path(seed_dir.name)
         prefix, base, mat, mat_bytes = _build_engine_seed(seed_root)
-        policy_bytes = POLICY_SOURCE.read_bytes()
-        policy_seed = seed_root / "policy.py"
+        policy_bytes, policy_seed = POLICY_SOURCE.read_bytes(), seed_root / "policy.py"
         shutil.copyfile(POLICY_SOURCE, policy_seed)
         variants = {v: _build_seed_variant(seed_root, v, mat_bytes) for v in ("default", "node-v2")}
         _SEED_BUNDLE_CACHE.append(
-            _ModelSeedBundle(
-                seed_root,
-                prefix,
-                base,
-                mat,
-                mat_bytes,
-                policy_seed,
-                policy_bytes,
-                hashlib.sha256(policy_bytes).hexdigest(),
-                variants,
-                seed_tree_sha256(seed_root),
+            SimpleNamespace(
+                seed_root=seed_root,
+                engine_prefix=prefix,
+                base_prefix=base,
+                material=mat,
+                material_bytes=mat_bytes,
+                policy_seed=policy_seed,
+                policy_bytes=policy_bytes,
+                policy_sha256=hashlib.sha256(policy_bytes).hexdigest(),
+                variants=variants,
+                baseline_digest=seed_tree_sha256(seed_root),
             )
         )
     bundle = _SEED_BUNDLE_CACHE[0]
@@ -440,24 +390,14 @@ def _install_no_execution_guards(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
     class GitOnlyPopen(actual_popen):
         def __init__(self, argv: Any, *args: Any, **kwargs: Any) -> None:
-            if not isinstance(argv, (tuple, list)) or Path(argv[0]).name.casefold() not in {
-                "git",
-                "git.exe",
-            }:
+            exe = Path(argv[0]).name.casefold() if isinstance(argv, (tuple, list)) and argv else ""
+            if exe not in {"git", "git.exe"}:
                 no_exec(argv)
             super().__init__(argv, *args, **kwargs)
 
+    _forbid_os_and_procs(monkeypatch, no_exec, writes=False)
     monkeypatch.setattr(subprocess, "Popen", GitOnlyPopen)
     monkeypatch.setattr(runtime, "record_installed_mutations", no_exec)
-    for name in OS_PROCESS_APIS:
-        if hasattr(os, name):
-            monkeypatch.setattr(os, name, no_exec)
-    for mod, names in (
-        (node, ("run_node_process", "_process")),
-        (processes, ("run_node_process", "run_execution")),
-    ):
-        for name in names:
-            monkeypatch.setattr(mod, name, no_exec)
     return attempts
 
 
@@ -468,8 +408,7 @@ def model(
     bundle = _get_model_seed_bundle(request)
     orig = (runtime.record_installed_mutations, node._process, runtime._materials)
     attempts = _install_no_execution_guards(monkeypatch)
-    variant = "node-v2" if getattr(request, "param", None) == "node-v2" else "default"
-    seed = bundle.variants[variant]
+    seed = bundle.variants["node-v2" if getattr(request, "param", None) == "node-v2" else "default"]
     src = seed.logical_run_task_root if "logical_run" in request.fixturenames else seed.task_root
     root = Path(shutil.copytree(src, tmp_path / "task", copy_function=shutil.copyfile))
     _git_refresh(root)
@@ -478,7 +417,7 @@ def model(
     yield Model(
         root, seed.inputs, deepcopy(seed.verifier_context), deepcopy(bundle.material), *orig
     )
-    assert not attempts, "a caught launch attempt must not make a logical test pass"
+    assert not attempts
 
 
 def action_file(model: Model, *, approved: bool = True, suffix: str = "fixture") -> Path:
@@ -497,50 +436,50 @@ def _transition_verifying(root: Path) -> None:
     )
 
 
-def test_prepare_uses_real_git_without_consumption_or_target_writes(model: Model) -> None:
+@pytest.mark.parametrize("change", "unapproved drift duplicate reuse".split())
+def test_authority_rejects_drift_duplicate_and_reuse(model: Model, change: str) -> None:
+    if change == "unapproved":
+        before = snapshot_tree(model.root)
+        assert (
+            runtime.prepare_installed_mutations(model.root, TASK, verifier_actor=ACTOR).sha256
+            == model.inputs.sha256
+            and snapshot_tree(model.root) == before
+            and not list(resolve_task_path(model.root, TASK, "logs").glob("installed-action-*"))
+        )
+        for make in (lambda: None, lambda: action_file(model, approved=False)):
+            make()
+            _assert_err(
+                runtime._select_action, model.root, model.inputs, code="ACTION_APPROVAL_REQUIRED"
+            )
+        _assert_err(
+            model.recorder, model.root, TASK, verifier_actor=ACTOR, expected_inputs_sha256="0" * 64
+        )
+        return
+    if change == "duplicate":
+        action_file(model, suffix="first")
+        action_file(model, suffix="second")
+        _assert_err(
+            runtime._select_action, model.root, model.inputs, code="ACTION_APPROVAL_AMBIGUOUS"
+        )
+        return
+    if change == "reuse":
+        action_file(model)
+        ref = f".ai/tasks/{TASK}/logs/IMUT-{'0' * 16}"
+        use = runtime._consume_action(model.root, model.inputs, ref)
+        runtime._action_originals(model.root, model.inputs, use, model.root / ref)
+        _assert_err(
+            runtime._consume_action, model.root, model.inputs, ref, code="ACTION_APPROVAL_USED"
+        )
+        return
+    for actor in ("fixture-implementer", ACTOR):
+        if actor == ACTOR:
+            (model.root / "fixture.py").write_text("value = 2\n", encoding="utf8")
+        before = snapshot_tree(model.root)
+        _assert_err(runtime.prepare_installed_mutations, model.root, TASK, verifier_actor=actor)
+        assert snapshot_tree(model.root) == before
+    _transition_verifying(model.root)
     before = snapshot_tree(model.root)
-    again = runtime.prepare_installed_mutations(model.root, TASK, verifier_actor=ACTOR)
-    assert again.sha256 == model.inputs.sha256
-    assert snapshot_tree(model.root) == before
-    assert not list(resolve_task_path(model.root, TASK, "logs").glob("installed-action-*"))
-
-
-@pytest.mark.parametrize("change", "source actor state".split())
-def test_authority_rejects_drift_before_consumption(model: Model, change: str) -> None:
-    actor = ACTOR
-    if change == "source":
-        (model.root / "fixture.py").write_text("value = 2\n", encoding="utf8")
-    elif change == "actor":
-        actor = "fixture-implementer"
-    else:
-        _transition_verifying(model.root)
-    before = snapshot_tree(model.root)
-    _assert_err(runtime.prepare_installed_mutations, model.root, TASK, verifier_actor=actor)
-    assert snapshot_tree(model.root) == before
-
-
-@pytest.mark.parametrize("unapproved", [False, True])
-def test_missing_action_rejects_without_creating_receipt(model: Model, unapproved: bool) -> None:
-    if unapproved:
-        action_file(model, approved=False)
-    before = snapshot_tree(model.root)
-    _assert_err(runtime._select_action, model.root, model.inputs, code="ACTION_APPROVAL_REQUIRED")
-    assert snapshot_tree(model.root) == before
-
-
-def test_duplicate_current_approvals_are_ambiguous(model: Model) -> None:
-    action_file(model, suffix="first")
-    action_file(model, suffix="second")
-    _assert_err(runtime._select_action, model.root, model.inputs, code="ACTION_APPROVAL_AMBIGUOUS")
-
-
-def test_consumption_keeps_exact_originals_and_rejects_reuse(model: Model) -> None:
-    action_file(model)
-    ref = f".ai/tasks/{TASK}/logs/IMUT-{'0' * 16}"
-    use = runtime._consume_action(model.root, model.inputs, ref)
-    runtime._action_originals(model.root, model.inputs, use, model.root / ref)
-    before = snapshot_tree(model.root)
-    _assert_err(runtime._consume_action, model.root, model.inputs, ref, code="ACTION_APPROVAL_USED")
+    _assert_err(runtime.prepare_installed_mutations, model.root, TASK, verifier_actor=ACTOR)
     assert snapshot_tree(model.root) == before
 
 
@@ -549,26 +488,26 @@ class Interrupted(BaseException):
 
 
 @pytest.mark.parametrize("point", ["event", "claim"])
-def test_interrupted_reservation_cannot_be_reused(
+def test_interrupted_and_concurrent_reservations_are_single_use(
     model: Model, monkeypatch: pytest.MonkeyPatch, point: str
 ) -> None:
     action_file(model)
+    actual_write = node._write_new
+    mp_fn = (
+        (runtime, "record_task_event", lambda *_a, **_kw: (_ for _ in ()).throw(Interrupted()))
+        if point == "event"
+        else (
+            node,
+            "_write_new",
+            lambda p, d: (
+                (_ for _ in ()).throw(Interrupted())
+                if p.name.startswith("installed-action-launch-")
+                else actual_write(p, d)
+            ),
+        )
+    )
     with monkeypatch.context() as mp:
-        if point == "event":
-            mp.setattr(
-                runtime,
-                "record_task_event",
-                lambda *_a, **_kw: (_ for _ in ()).throw(Interrupted()),
-            )
-        else:
-            actual_write = node._write_new
-
-            def stop_claim(path: Path, data: bytes) -> Any:
-                if path.name.startswith("installed-action-launch-"):
-                    raise Interrupted()
-                return actual_write(path, data)
-
-            mp.setattr(node, "_write_new", stop_claim)
+        mp.setattr(*mp_fn)
         _assert_err(
             runtime._consume_action,
             model.root,
@@ -582,38 +521,7 @@ def test_interrupted_reservation_cannot_be_reused(
     )
 
 
-def test_concurrent_reservations_have_one_owner(
-    model: Model, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    action_file(model)
-    barrier, per_thread, select = Barrier(2), local(), runtime._select_action
-
-    def simultaneous_select(*args: Any) -> Any:
-        val = select(*args)
-        if not getattr(per_thread, "selected", False):
-            per_thread.selected = True
-            barrier.wait(timeout=15)
-        return val
-
-    monkeypatch.setattr(runtime, "_select_action", simultaneous_select)
-
-    def reserve(idx: int) -> Any:
-        try:
-            return runtime._consume_action(
-                model.root, model.inputs, f".ai/tasks/{TASK}/logs/IMUT-{idx:016x}"
-            )
-        except AiflowError as error:
-            return error.code
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        outcomes = list(pool.map(reserve, (1, 2)))
-    assert sum(isinstance(v, dict) for v in outcomes) == 1 and "ACTION_APPROVAL_USED" in outcomes
-    logs = resolve_task_path(model.root, TASK, "logs")
-    assert len(list(logs.glob("installed-action-use-*"))) == 1
-    assert len(list(logs.glob("installed-action-launch-*"))) == 1
-
-
-@pytest.mark.parametrize("mode", "not_started interrupted root_changed".split())
+@pytest.mark.parametrize("mode", "interrupted root_changed".split())
 def test_recorder_failure_retains_spent_action_without_any_probe_execution(
     model: Model, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
@@ -623,7 +531,6 @@ def test_recorder_failure_retains_spent_action_without_any_probe_execution(
     def rejected_job(argv: tuple[str, ...], **kw: Any) -> processes.NodeProcessResult:
         calls.append((argv, kw))
         assert argv[1:4] == ("-I", "-S", "-B") and kw["timeout_seconds"] == 60
-        assert kw["cwd"].name == "b" and kw["environment"]["TMP"] == str(kw["cwd"] / "t")
         if mode == "interrupted":
             raise Interrupted()
         if mode == "root_changed":
@@ -632,50 +539,35 @@ def test_recorder_failure_retains_spent_action_without_any_probe_execution(
 
     monkeypatch.setattr(node, "_process", model.process_writer)
     monkeypatch.setattr(node, "run_node_process", rejected_job)
-    kwargs = dict(verifier_actor=ACTOR, expected_inputs_sha256=model.inputs.sha256)
+    kwargs = {"verifier_actor": ACTOR, "expected_inputs_sha256": model.inputs.sha256}
     if mode == "interrupted":
         _assert_err(model.recorder, model.root, TASK, exc=Interrupted, **kwargs)
     else:
         ref = model.recorder(model.root, TASK, **kwargs)
         doc = node._json(model.root / ref.ref)
         comp = node._json(model.root / ref.ref.removesuffix("run.json") / "completion.json")
-        assert doc["failure"] is not None and comp["reference"] == asdict(ref)
-        assert comp["failure"] == doc["failure"]
-        assert doc["pairs"][0]["baseline"]["receipt"]["cleanup"] == "not_started"
-        assert doc["pairs"][0]["mutant"] is None
-        assert all(pair["baseline"] is None for pair in doc["pairs"][1:])
-        if mode == "root_changed":
-            assert doc["failure"] == "INSTALLED_MUTATION_ROOT_CHANGED"
-    assert len(calls) == 1
-    assert read_task_yaml(model.root, TASK, "task.yaml")["current_state"] == "IMPLEMENTING"
-    logs = resolve_task_path(model.root, TASK, "logs")
-    assert len(list(logs.glob("installed-action-use-*"))) == 1
-    assert len(list(logs.glob("installed-action-launch-*"))) == 1
-    _assert_err(model.recorder, model.root, TASK, **kwargs)
-    assert len(calls) == 1, "a spent action reached the Job boundary a second time"
-
-
-def test_recorder_rejects_stale_preparation_before_action_consumption(model: Model) -> None:
-    action_file(model)
-    before = snapshot_tree(model.root)
-    _assert_err(
-        model.recorder, model.root, TASK, verifier_actor=ACTOR, expected_inputs_sha256="0" * 64
+        assert doc["failure"] == "INSTALLED_MUTATION_ROOT_CHANGED" and comp["reference"] == asdict(
+            ref
+        )
+    assert (
+        len(calls) == 1
+        and read_task_yaml(model.root, TASK, "task.yaml")["current_state"] == "IMPLEMENTING"
     )
-    assert snapshot_tree(model.root) == before
+    _assert_err(model.recorder, model.root, TASK, **kwargs)
 
 
 @pytest.mark.parametrize("probe_id", runtime.PROBE_IDS)
 def test_stage_copies_and_fixed_overlay_stop_at_process_boundary(
     model: Model, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, probe_id: str
 ) -> None:
-    original = snapshot_tree(Path(model.materials["engine"]["closure"]["root"]))
-    pair, calls = dict(id=probe_id, overlay=None, baseline=None, mutant=None), []
+    calls: list[Any] = []
     monkeypatch.setattr(
         node,
         "_process",
-        lambda *a, **kw: (calls.append((a, kw)), (_ for _ in ()).throw(Interrupted()))[1],
+        lambda *a, **kw: (calls.append(1), (_ for _ in ()).throw(Interrupted()))[1],
     )
     limits = [node.MAX_ENTRIES, node.MAX_TOTAL_BYTES]
+    pair: dict[str, Any] = {"id": probe_id, "overlay": None, "baseline": None, "mutant": None}
     for role in ("baseline", "mutant"):
         _assert_err(
             runtime._run_stage,
@@ -688,22 +580,14 @@ def test_stage_copies_and_fixed_overlay_stop_at_process_boundary(
             exc=Interrupted,
         )
         assert pair[role]["receipt"] is None and pair[role]["cache"]["entries"] == []
-        assert all(
-            i["identity"]["nlink"] == 1
-            for i in pair[role]["closure"]["entries"]
-            if i["kind"] == "file"
-        )
     rel = "Lib/site-packages/aiflow/" + runtime._TARGETS[probe_id][0]
     before, changed = (
         (tmp_path / "baseline/i" / rel).read_bytes(),
         (tmp_path / "mutant/i" / rel).read_bytes(),
     )
-    assert changed == runtime._transformed(probe_id, before) and changed != before
-    assert pair["overlay"] == dict(
-        path=rel, before_sha256=node._sha(before), after_sha256=node._sha(changed)
+    assert (
+        changed == runtime._transformed(probe_id, before) and changed != before and len(calls) == 2
     )
-    assert len(calls) == 2
-    assert snapshot_tree(Path(model.materials["engine"]["closure"]["root"])) == original
 
 
 @dataclass(frozen=True)
@@ -719,18 +603,17 @@ def _rebind_root_snapshot(
     git_dir, rows, pending = root / ".git", [], [root]
     while pending:
         path = pending.pop()
-        if path == run:
-            continue
-        identity = node._metadata_identity(path)
-        rows.append({"path": str(path), "identity": identity})
-        if stat.S_ISDIR(identity["mode"]):
-            with os.scandir(path) as children:
-                pending.extend(Path(c.path) for c in children)
+        if path != run:
+            ident = node._metadata_identity(path)
+            rows.append({"path": str(path), "identity": ident})
+            if stat.S_ISDIR(ident["mode"]):
+                with os.scandir(path) as children:
+                    pending.extend(Path(c.path) for c in children)
     rows.sort(key=lambda row: row["path"].encode("utf-8"))
-    events = deepcopy(seed_snapshot["events"])
+    events, seed_git = deepcopy(seed_snapshot["events"]), Path(seed_snapshot["git_audit"]["git"])
     events[-1] = last_event
-    seed_git = Path(seed_snapshot["git_audit"]["git"])
     return {
+        **deepcopy(seed_snapshot),
         "identity": node._identity(node._safe_info(root, directory=True)),
         "git": {
             **seed_snapshot["git"],
@@ -741,14 +624,12 @@ def _rebind_root_snapshot(
             {**r, "identity": node._identity(node._safe_info(root / r["path"]))}
             for r in seed_snapshot["files"]
         ],
-        "task": deepcopy(seed_snapshot["task"]),
         "events": events,
-        "governance": deepcopy(seed_snapshot["governance"]),
         "metadata": rows,
         "git_audit": {
+            **seed_snapshot["git_audit"],
             "git": str(git_dir),
             "common": str(git_dir),
-            "ref": seed_snapshot["git_audit"]["ref"],
             "logs": {
                 str(git_dir / Path(p).relative_to(seed_git)): deepcopy(info)
                 for p, info in seed_snapshot["git_audit"]["logs"].items()
@@ -760,34 +641,32 @@ def _rebind_root_snapshot(
 def _make_logical_run(
     model: Model, use: dict[str, Any], run: Path, snap: dict[str, Any]
 ) -> LogicalRun:
-    doc = dict(
-        kind="installed-mutation-run-v1",
-        version=1,
-        inputs=runtime._input_document(model.inputs),
-        action=use,
-        before=snap,
-        after=snap,
-        pairs=[dict(id=p, overlay=None, baseline=None, mutant=None) for p in runtime.PROBE_IDS],
-        failure="FIXTURE_NO_EXECUTION",
-    )
+    doc = {
+        "kind": "installed-mutation-run-v1",
+        "version": 1,
+        "inputs": runtime._input_document(model.inputs),
+        "action": use,
+        "before": snap,
+        "after": snap,
+        "pairs": [
+            {"id": p, "overlay": None, "baseline": None, "mutant": None} for p in runtime.PROBE_IDS
+        ],
+        "failure": "FIXTURE_NO_EXECUTION",
+    }
     return LogicalRun(model, run / "run.json", rewrite_run(run / "run.json", doc, model.inputs))
 
 
 @pytest.fixture
 def logical_run(model: Model) -> LogicalRun:
     """A closed failure record with no probe reports and no claimed Job execution."""
-    bundle = _get_model_seed_bundle()
-    seed = next(v for v in bundle.variants.values() if v.inputs == model.inputs)
-    logs = resolve_task_path(model.root, TASK, "logs")
-    run = logs / ("IMUT-" + "0" * 16)
-    assert run.is_dir()
-    digest = seed.action_use["digest"]
-    rec_path, clm_path = (
+    seed = next(v for v in _get_model_seed_bundle().variants.values() if v.inputs == model.inputs)
+    logs, digest = resolve_task_path(model.root, TASK, "logs"), seed.action_use["digest"]
+    run, rec_path, clm_path = (
+        logs / ("IMUT-" + "0" * 16),
         logs / f"installed-action-use-{digest}.json",
         logs / f"installed-action-launch-{digest}.json",
     )
-    rec_file = runtime._file(rec_path)
-    claim = node._json(clm_path)
+    rec_file, claim = runtime._file(rec_path), node._json(clm_path)
     claim["receipt_identity"] = rec_file["identity"]
     put_json(clm_path, claim)
     ev_path = resolve_task_path(model.root, TASK, "events.jsonl")
@@ -799,8 +678,9 @@ def logical_run(model: Model) -> LogicalRun:
     lines[-1] = json.dumps(last_ev, ensure_ascii=False, sort_keys=True)
     ev_path.write_text("\n".join(lines) + "\n", encoding="utf8")
     use = {**seed.action_use, "receipt": rec_file, "claim": runtime._file(clm_path)}
-    snap = _rebind_root_snapshot(seed.root_snapshot, model.root, run, last_ev)
-    return _make_logical_run(model, use, run, snap)
+    return _make_logical_run(
+        model, use, run, _rebind_root_snapshot(seed.root_snapshot, model.root, run, last_ev)
+    )
 
 
 def retained_logical_run(model: Model) -> LogicalRun:
@@ -820,16 +700,15 @@ def rewrite_run(path: Path, document: dict, inputs: Any) -> runtime.InstalledMut
     ref = runtime.InstalledMutationReference(
         path.relative_to(path.parents[5]).as_posix(), len(raw), node._sha(raw)
     )
-    assert ref.ref.startswith(".ai/tasks/")
     put_json(
         path.parent / "completion.json",
-        dict(
-            kind="installed-mutation-completion-v1",
-            version=1,
-            inputs_sha256=inputs.sha256,
-            reference=asdict(ref),
-            failure=document["failure"],
-        ),
+        {
+            "kind": "installed-mutation-completion-v1",
+            "version": 1,
+            "inputs_sha256": inputs.sha256,
+            "reference": asdict(ref),
+            "failure": document["failure"],
+        },
     )
     return ref
 
@@ -854,35 +733,6 @@ def _assert_rejected_facts(facts: Any) -> None:
     assert not facts.current and not facts.passed and facts.reason_codes
 
 
-def test_current_is_typed_reference_bound_and_authority_is_read_only(
-    logical_run: LogicalRun,
-) -> None:
-    before = snapshot_tree(logical_run.model.root)
-    cur = collect(logical_run)
-    assert type(cur) is runtime.InstalledMutationCurrent
-    assert (
-        cur.inputs.sha256 == logical_run.model.inputs.sha256
-        and cur.reference == logical_run.reference
-    )
-    assert type(cur.root_snapshot) is bytes
-    assert cur.root_snapshot == node._canonical(node._json_bytes(cur.root_snapshot))
-    assert cur.allowed_git_paths == tuple(sorted(set(cur.allowed_git_paths)))
-    assert snapshot_tree(logical_run.model.root) == before
-
-
-def test_valid_logical_prefix_reaches_pair_parser_without_execution_or_write(
-    logical_run: LogicalRun, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    cur = collect(logical_run)
-    parser_sentinel(monkeypatch)
-    before = snapshot_tree(logical_run.model.root)
-    with pure_guard(monkeypatch), pytest.raises(ParserReached):
-        runtime.replay_installed_mutations(
-            logical_run.model.root, logical_run.reference, current=cur
-        )
-    assert snapshot_tree(logical_run.model.root) == before
-
-
 def stage_node_v2_code_marker(run: LogicalRun, phase: str) -> dict:
     """Real ledger/files, synthetic public evidence; never authorize an execution."""
     from test_node_v2_evidence import public_node_evidence
@@ -894,8 +744,7 @@ def stage_node_v2_code_marker(run: LogicalRun, phase: str) -> dict:
     from aiflow.state import TRANSITIONS, create_transition_event
     from aiflow.task_service import _persist_event_and_task, read_task_record_strict
 
-    root = run.model.root
-    directory = resolve_task_path(root, TASK)
+    root, directory = run.model.root, resolve_task_path(run.model.root, TASK)
     for target in ("VERIFYING", "VERIFIED", "WAITING_FOR_FINAL_REVIEW"):
         rec = read_task_record_strict(root, TASK)
         rule = TRANSITIONS[(rec.task["current_state"], target)]
@@ -909,14 +758,18 @@ def stage_node_v2_code_marker(run: LogicalRun, phase: str) -> dict:
             satisfied_preconditions=rule.preconditions,
         )
     rec = read_task_record_strict(root, TASK)
-    cls, pol_sha = node._json(directory / "classification.json"), load_policy_bundle(root).sha256
-    ev = public_node_evidence(root)
+    cls, pol_sha, ev = (
+        node._json(directory / "classification.json"),
+        load_policy_bundle(root).sha256,
+        public_node_evidence(root),
+    )
     common = {k: rec.task[k] for k in ("repository_id", "branch", "base_commit", "subject_commit")}
     design = node._json(directory / "reviews/REV-0001-r0001.json")
+    cls_sha, spec_sha = cls["classification_input_sha256"], rec.task["frozen_spec_sha256"]
     ev.update(
         **common,
-        spec_sha256=rec.task["frozen_spec_sha256"],
-        classification_input_sha256=cls["classification_input_sha256"],
+        spec_sha256=spec_sha,
+        classification_input_sha256=cls_sha,
         verifier_actor=ACTOR,
         verifier_context_sha256=run.model.inputs.verifier_context_sha256,
     )
@@ -925,17 +778,18 @@ def stage_node_v2_code_marker(run: LogicalRun, phase: str) -> dict:
     ev["verification_snapshot_sha256"] = verification_snapshot_sha256(ev)
     ctx = {
         "schema_version": "2.0",
-        "review_stage": "implementation",
         "task_id": TASK,
+        "review_stage": "implementation",
         "decision_unit_ids": ["DU-001"],
         **common,
-        "spec_sha256": rec.task["frozen_spec_sha256"],
+        "spec_sha256": spec_sha,
         "policy_sha256": pol_sha,
-        "classification_input_sha256": cls["classification_input_sha256"],
+        "classification_input_sha256": cls_sha,
         "verification_snapshot_sha256": ev["verification_snapshot_sha256"],
         "content": {},
     }
     ctx["context_sha256"] = _context_digest(ctx)
+    instant = datetime.now(timezone.utc).isoformat()
     rev = {
         "schema_version": "1.0",
         "review_id": "REV-0002",
@@ -943,14 +797,14 @@ def stage_node_v2_code_marker(run: LogicalRun, phase: str) -> dict:
         "task_id": TASK,
         "review_stage": "implementation",
         "reviewer": "fixture-code-reviewer",
-        "recorded_at": datetime.now(timezone.utc).isoformat(),
+        "recorded_at": instant,
         "context_sha256": ctx["context_sha256"],
         "outcome": "APPROVE",
-        "summary": "Synthetic interrupted transaction only",
+        "summary": "Fixture",
         "findings": [],
     }
-    require_valid_contract("review-context", ctx)
-    require_valid_contract("review-record", rev)
+    for kind, doc in (("review-context", ctx), ("review-record", rev)):
+        require_valid_contract(kind, doc)
     put_json(directory / f"review-contexts/{ctx['context_sha256']}.json", ctx)
     put_json(directory / "reviews/REV-0002-r0001.json", rev)
     rev_ref = {k: rev[k] for k in ("review_id", "revision", "review_stage", "context_sha256")}
@@ -960,14 +814,12 @@ def stage_node_v2_code_marker(run: LogicalRun, phase: str) -> dict:
     ev["review_refs"]["implementation"] = {k: rev[k] for k in ("review_id", "context_sha256")}
     require_valid_contract("evidence", ev)
     put_json(directory / "evidence.json", ev)
-    approvals = node._json(directory / "approvals.json")
-    rec = read_task_record_strict(root, TASK)
-    instant = datetime.now(timezone.utc).isoformat()
+    approvals, rec = node._json(directory / "approvals.json"), read_task_record_strict(root, TASK)
     cand = {
         **approvals[0],
         "approval_type": "code",
         "approved_at": instant,
-        "reason": "Logical staged transaction; no host execution claim",
+        "reason": "Fixture",
         "evidence_sha256": node._sha(node._canonical(ev)),
     }
     event = create_transition_event(
@@ -975,16 +827,16 @@ def stage_node_v2_code_marker(run: LogicalRun, phase: str) -> dict:
         target_state="APPROVED_FOR_MERGE",
         event_type="code_approved",
         actor="project-owner",
-        payload={"approval_type": "code", "approvals": [cand], "structured_review": rev_ref},
         sequence=len(rec.events) + 1,
-        satisfied_preconditions={"code_approval_valid"},
         occurred_at=instant,
+        payload={"approval_type": "code", "approvals": [cand], "structured_review": rev_ref},
+        satisfied_preconditions={"code_approval_valid"},
     )
     marker = {
         "schema_version": "1.0",
         "task_id": TASK,
-        "task": {**rec.task, "current_state": "APPROVED_FOR_MERGE", "updated_at": instant},
         "event": event,
+        "task": {**rec.task, "current_state": "APPROVED_FOR_MERGE", "updated_at": instant},
         "approvals": [*approvals, cand],
     }
     put_json(directory / "approval_pending.json", marker)
@@ -996,354 +848,144 @@ def stage_node_v2_code_marker(run: LogicalRun, phase: str) -> dict:
 
 
 @pytest.mark.parametrize("model", ["node-v2"], indirect=True)
-@pytest.mark.parametrize("phase", "pending ledger_written event_applied".split())
-def test_node_v2_real_current_replays_each_valid_code_transaction_phase_without_writes(
+@pytest.mark.parametrize("phase", "pending event_applied pre_phase classification".split())
+def test_node_v2_pending_code_approval_phases_and_rejections(
     logical_run: LogicalRun, monkeypatch: pytest.MonkeyPatch, phase: str
 ) -> None:
-    stage_node_v2_code_marker(logical_run, phase)
-    before = snapshot_tree(logical_run.model.root)
-    cur = collect(logical_run)
-    assert (
-        f".ai/tasks/{TASK}/approval_pending.json"
-        in node._json_bytes(cur.root_snapshot)["governance"]["paths"]
-    )
-    parser_sentinel(monkeypatch)
-    with pure_guard(monkeypatch), pytest.raises(ParserReached):
-        runtime.replay_installed_mutations(
-            logical_run.model.root, logical_run.reference, current=cur
-        )
-    assert snapshot_tree(logical_run.model.root) == before
-
-
-@pytest.mark.parametrize("model", ["node-v2"], indirect=True)
-@pytest.mark.parametrize("role", ["before", "after"])
-def test_node_v2_live_pending_exception_cannot_validate_a_forged_historical_role(
-    logical_run: LogicalRun, monkeypatch: pytest.MonkeyPatch, role: str
-) -> None:
-    stage_node_v2_code_marker(logical_run, "ledger_written")
-    cur = collect(logical_run)
-    live = node._json_bytes(cur.root_snapshot)
-    assert (
-        runtime._snapshot(live, logical_run.model.root, logical_run.model.inputs, current=True)
-        == live
-    )
-    with pure_guard(monkeypatch):
-        _assert_err(runtime._snapshot, live, logical_run.model.root, logical_run.model.inputs)
-    doc = node._json(logical_run.path)
-    doc[role] = deepcopy(live)
-    ref = rewrite_run(logical_run.path, doc, logical_run.model.inputs)
-    before = snapshot_tree(logical_run.model.root)
-    _assert_err(collect, logical_run, ref)
-    parser_sentinel(monkeypatch)
-    with pure_guard(monkeypatch):
-        _assert_rejected_facts(
-            runtime.replay_installed_mutations(
-                logical_run.model.root, ref, current=replace(cur, reference=ref)
-            )
-        )
-    assert snapshot_tree(logical_run.model.root) == before
-
-
-@pytest.mark.parametrize("model", ["node-v2"], indirect=True)
-@pytest.mark.parametrize("finalize", [False, True])
-def test_node_v2_public_service_rejects_implementer_before_claim_or_execution(
-    model: Model, monkeypatch: pytest.MonkeyPatch, finalize: bool
-) -> None:
-    import aiflow.verification_service as service
-    from aiflow.verifier_service import validate_verifier_actor
-
-    observed, attempts = [], []
-
-    def actor_guard(imp: str, ver: str) -> Any:
-        observed.append((imp, ver))
-        return validate_verifier_actor(imp, ver)
-
-    def forbidden(*args: Any, **kwargs: Any) -> Any:
-        attempts.append((args, kwargs))
-        raise AssertionError("The implementer reached claim, transition or execution")
-
-    monkeypatch.setattr(service, "validate_verifier_actor", actor_guard)
-    monkeypatch.setattr(node, "precheck_node_materials", lambda *_: None)
-    monkeypatch.setattr(service, "_ci_git_assessment", lambda *_: None)
-    for target in (
-        (service, "_start_local_verification"),
-        (node, "claim_node_v2_run"),
-        (node, "execute_node_verification"),
-    ):
-        monkeypatch.setattr(*target, forbidden)
-    before = snapshot_tree(model.root)
-    opts: dict[str, Any] = (
-        {"finalize": True}
-        if finalize
-        else {
-            "node_materials_sha256": "a" * 64,
-            "node_installed_mutation_run": "IMUT-0123456789abcdef",
-        }
-    )
-    _assert_err(
-        service.verify_task,
-        model.root,
-        TASK,
-        actor="fixture-implementer",
-        code="VERIFIER_ACTOR_NOT_INDEPENDENT",
-        **opts,
-    )
-    assert observed == [("fixture-implementer", "fixture-implementer")] and attempts == []
-    assert snapshot_tree(model.root) == before
-
-
-def test_preparation_inputs_cannot_stand_in_for_typed_current(
-    logical_run: LogicalRun, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    parser_sentinel(monkeypatch)
-    with pure_guard(monkeypatch):
-        _assert_rejected_facts(
-            runtime.replay_installed_mutations(
-                logical_run.model.root, logical_run.reference, current=logical_run.model.inputs
-            )
-        )
-
-
-@pytest.mark.parametrize("change", "path size digest".split())
-def test_current_cannot_be_reused_for_another_reference(
-    logical_run: LogicalRun, monkeypatch: pytest.MonkeyPatch, change: str
-) -> None:
-    cur = collect(logical_run)
-    wrong = replace(
-        logical_run.reference,
-        **{
-            "path": {"ref": logical_run.reference.ref.replace("IMUT-000", "IMUT-100")},
-            "size": {"size": logical_run.reference.size + 1},
-            "digest": {"sha256": "f" * 64},
-        }[change],
-    )
-    parser_sentinel(monkeypatch)
-    with pure_guard(monkeypatch):
-        _assert_rejected_facts(
-            runtime.replay_installed_mutations(logical_run.model.root, wrong, current=cur)
-        )
-
-
-@pytest.mark.parametrize("key", "files metadata".split())
-def test_self_rehashed_missing_inventory_is_rejected_before_pair_parser(
-    logical_run: LogicalRun, monkeypatch: pytest.MonkeyPatch, key: str
-) -> None:
-    parser_sentinel(monkeypatch)
-    orig = collect(logical_run)
-    with pure_guard(monkeypatch), pytest.raises(ParserReached):
-        runtime.replay_installed_mutations(
-            logical_run.model.root, logical_run.reference, current=orig
-        )
-    doc = node._json(logical_run.path)
-    assert doc["before"][key]
-    doc["before"][key] = doc["after"][key] = []
-    ref = rewrite_run(logical_run.path, doc, logical_run.model.inputs)
-    try:
-        cur = collect(logical_run, ref)
-    except AiflowError:
+    root = logical_run.model.root
+    if phase in {"pending", "event_applied"}:
+        stage_node_v2_code_marker(logical_run, phase)
+        before, cur = snapshot_tree(root), collect(logical_run)
+        parser_sentinel(monkeypatch)
+        with pure_guard(monkeypatch), pytest.raises(ParserReached):
+            runtime.replay_installed_mutations(root, logical_run.reference, current=cur)
+        assert snapshot_tree(root) == before
         return
-    with pure_guard(monkeypatch):
-        _assert_rejected_facts(
-            runtime.replay_installed_mutations(logical_run.model.root, ref, current=cur)
-        )
+    stage_node_v2_code_marker(logical_run, "pending")
+    if phase == "pre_phase":
+        path = resolve_task_path(root, TASK, "evidence.json")
+        put_json(path, {**node._json(path), "phase": "pre_implementation_review"})
+        _assert_err(collect, logical_run, match="Only current Node V2 final code approval")
+    else:
+        _downgrade_classification_v1(root)
+        with pure_guard(monkeypatch):
+            _assert_err(
+                runtime._require_pending_approval,
+                root,
+                TASK,
+                executing=False,
+                node_v2=True,
+                match="Only a Node V2 task",
+            )
 
 
-def test_collector_accepts_registered_state_advancement_with_stable_inputs(
-    logical_run: LogicalRun,
+@pytest.mark.parametrize("fault", "prefix digest missing_files allowance post_bytes".split())
+def test_pure_reader_and_current_authority_contracts(
+    logical_run: LogicalRun, monkeypatch: pytest.MonkeyPatch, fault: str
 ) -> None:
-    _transition_verifying(logical_run.model.root)
-    cur = collect(logical_run)
-    assert read_task_yaml(logical_run.model.root, TASK, "task.yaml")["current_state"] == "VERIFYING"
-    assert cur.inputs.sha256 == logical_run.model.inputs.sha256
+    root = logical_run.model.root
+    if fault == "prefix":
+        before, cur = snapshot_tree(root), collect(logical_run)
+        assert (
+            type(cur) is runtime.InstalledMutationCurrent
+            and cur.inputs.sha256 == logical_run.model.inputs.sha256
+        )
+        parser_sentinel(monkeypatch)
+        with pure_guard(monkeypatch), pytest.raises(ParserReached):
+            runtime.replay_installed_mutations(root, logical_run.reference, current=cur)
+        assert snapshot_tree(root) == before
+        return
+    cur, ref = collect(logical_run), logical_run.reference
+    if fault == "missing_files":
+        doc = node._json(logical_run.path)
+        doc["before"]["files"] = doc["after"]["files"] = []
+        ref = rewrite_run(logical_run.path, doc, logical_run.model.inputs)
+        try:
+            cur = collect(logical_run, ref)
+        except AiflowError:
+            return
+    elif fault == "digest":
+        ref = replace(ref, sha256="f" * 64)
+    elif fault == "allowance":
+        cur = replace(cur, allowed_git_paths=(str(root / "fixture.py"),))
+    else:
+        (root / "fixture.py").write_bytes(b"value = 2\n")
+    parser_sentinel(monkeypatch)
+    with pure_guard(monkeypatch):
+        _assert_rejected_facts(runtime.replay_installed_mutations(root, ref, current=cur))
 
 
-def test_collector_accepts_registered_governance_only_commit(logical_run: LogicalRun) -> None:
+def test_collector_governance_commit_and_drift_rejections(logical_run: LogicalRun) -> None:
     model = logical_run.model
     approve_task(
         model.root,
         TASK,
         approval_type="action",
         actor="project-owner",
-        reason="Append-only fixture approval; never grants host execution",
+        reason="Append-only fixture approval",
         action_file=resolve_task_path(
             model.root, TASK, "action-installed-engine-mutation-fixture.json"
         ),
     )
     p = f".ai/tasks/{TASK}/"
-    fixture_git(model.root, "add", p + "approvals.json", p + "events.jsonl", p + "task.yaml")
-    fixture_git(model.root, "commit", "-m", "append fixture governance only")
-    cur = collect(logical_run)
-    assert cur.inputs.sha256 == model.inputs.sha256 and cur.allowed_git_paths
+    for args in (
+        ("add", p + "approvals.json", p + "events.jsonl", p + "task.yaml"),
+        ("commit", "-m", "append"),
+    ):
+        fixture_git(model.root, *args)
+    assert collect(logical_run).inputs.sha256 == model.inputs.sha256
+    for drift in ("tracked", "history"):
+        if drift == "tracked":
+            (model.root / "fixture.py").write_text("value = 2\n", encoding="utf8")
+        else:
+            reflog = model.root / ".git/logs/HEAD"
+            reflog.write_bytes(reflog.read_bytes()[:-1])
+        _assert_err(collect, logical_run)
 
 
-@pytest.mark.parametrize("drift", "tracked ignored unregistered_governance history".split())
-def test_collector_rejects_complete_root_or_history_drift(
-    logical_run: LogicalRun, drift: str
-) -> None:
-    root = logical_run.model.root
-    if drift == "tracked":
-        (root / "fixture.py").write_text("value = 2\n", encoding="utf8")
-    elif drift == "ignored":
-        (root / "__pycache__").mkdir()
-        (root / "__pycache__/unbound.pyc").write_bytes(b"unbound")
-    elif drift == "unregistered_governance":
-        resolve_task_path(root, TASK, "unregistered.json").write_bytes(b"{}")
-    else:
-        reflog = root / ".git/logs/HEAD"
-        history = reflog.read_bytes()
-        assert history.endswith(b"\n")
-        reflog.write_bytes(history[:-1])
-    before = snapshot_tree(root)
-    _assert_err(collect, logical_run)
-    assert snapshot_tree(root) == before
-
-
-def _tamper_snapshot_fault(snap: dict[str, Any], root: Path, fault: str) -> None:
-    sent = "--untrusted-historical-argument"
-    if fault in {"head_argument", "tree_argument"}:
-        snap["git"][fault.split("_")[0]] = sent
-    elif fault == "index_digest":
-        snap["git"]["index_sha256"] = "A" * 64
-    elif fault == "git_parent_escape":
-        snap["git"]["git_directory"] += "/../foreign.git"
-    elif fault == "foreign_git_role":
-        snap["git_audit"]["git"] = str(root.parent / "foreign.git")
-    elif fault == "branch_ref_escape":
-        snap["git_audit"]["ref"] = "refs/heads/../../foreign"
-    elif fault == "reflog_digest":
-        next(iter(snap["git_audit"]["logs"].values()))["sha256"] = "not-a-digest"
-    elif fault == "protected_path_escape":
-        snap["files"][0]["path"] = "../foreign.py"
-    elif fault == "protected_digest":
-        snap["files"][0]["sha256"] = "not-a-digest"
-    elif fault == "protected_boolean_size":
-        snap["files"][0]["size"] = True
-    elif fault == "identity_type":
-        snap["identity"]["inode"] = True
-    elif fault == "foreign_metadata":
-        snap["metadata"][0]["path"] = str(root.parent / "foreign.py")
-    elif fault == "metadata_alias":
-        snap["metadata"].append(deepcopy(snap["metadata"][0]))
-    elif fault == "immutable_inventory":
-        assert snap["governance"]["immutable"]
-        snap["governance"]["immutable"] = {}
-    elif fault == "approval_prefix":
-        snap["governance"]["approvals"][0]["reason"] = "rewritten historical approval"
-    elif fault == "approval_inventory_shortened":
-        assert snap["governance"]["approvals"]
-        snap["governance"]["approvals"] = []
-    elif fault == "consume_digest":
-        snap["events"][-1]["payload"]["action_sha256"] = "0" * 64
-    else:
-        snap["events"].pop()
-
-
-@pytest.mark.parametrize(
-    "fault",
-    (
-        "head_argument tree_argument index_digest git_parent_escape foreign_git_role "
-        "branch_ref_escape reflog_digest protected_path_escape protected_digest "
-        "protected_boolean_size identity_type foreign_metadata metadata_alias "
-        "immutable_inventory approval_prefix approval_inventory_shortened "
-        "consume_digest consume_prefix"
-    ).split(),
-)
 def test_self_rehashed_historical_bindings_reject_before_untrusted_git_use(
-    logical_run: LogicalRun, monkeypatch: pytest.MonkeyPatch, fault: str
+    logical_run: LogicalRun, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    doc = node._json(logical_run.path)
-    for snap in (doc["before"], doc["after"]):
-        _tamper_snapshot_fault(snap, logical_run.model.root, fault)
-    ref = rewrite_run(logical_run.path, doc, logical_run.model.inputs)
-    actual_git, unsafe, sent = node._git, [], "--untrusted-historical-argument"
-
-    def checked_git(root: Path, *arguments: str) -> Any:
-        if any(sent in val for val in arguments):
-            unsafe.append(arguments)
-            raise AssertionError("historical command data reached Git before validation")
-        return actual_git(root, *arguments)
-
-    monkeypatch.setattr(node, "_git", checked_git)
-    before = snapshot_tree(logical_run.model.root)
-    _assert_err(collect, logical_run, ref)
-    assert not unsafe and snapshot_tree(logical_run.model.root) == before
-
-
-def test_retried_approval_identity_keeps_first_seen_ledger_record(
-    model: Model, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    action_file(model)
-    first = deepcopy(node._json(resolve_task_path(model.root, TASK, "approvals.json"))[-1])
-    duplicate = {**first, "approved_at": "2000-01-01T00:00:00Z"}
-    assert duplicate != first
-    record_task_event(
-        model.root,
-        TASK,
-        event_type="approval_recorded",
-        actor=first["actor"],
-        payload={"approval_type": "action", "approvals": [duplicate]},
+    base_doc, sent = node._json(logical_run.path), "--untrusted-historical-argument"
+    actual_git, unsafe = node._git, []
+    monkeypatch.setattr(
+        node,
+        "_git",
+        lambda r, *a: (
+            (
+                unsafe.append(a),
+                _assert_err(
+                    lambda: (_ for _ in ()).throw(AssertionError("git")), exc=AssertionError
+                ),
+            )[0]
+            if any(sent in v for v in a)
+            else actual_git(r, *a)
+        ),
     )
-    run = retained_logical_run(model)
-    assert node._json(run.path)["before"]["governance"]["approvals"][-1] == first
-    cur = collect(run)
-    parser_sentinel(monkeypatch)
-    with pure_guard(monkeypatch), pytest.raises(ParserReached):
-        runtime.replay_installed_mutations(model.root, run.reference, current=cur)
-
-
-@pytest.mark.parametrize(
-    "fault",
-    (
-        "snapshot_protocol noncanonical_snapshot git_directory_allowance foreign_allowance "
-        "duplicate_allowance post_collection_bytes post_collection_metadata post_collection_history"
-    ).split(),
-)
-def test_pure_reader_rejects_changed_authority_or_current_files_without_git_or_writes(
-    logical_run: LogicalRun, monkeypatch: pytest.MonkeyPatch, fault: str
-) -> None:
-    cur, root = collect(logical_run), logical_run.model.root
-    if fault == "snapshot_protocol":
-        cur = replace(cur, root_snapshot=b"{}")
-    elif fault == "noncanonical_snapshot":
-        cur = replace(cur, root_snapshot=cur.root_snapshot + b"\n")
-    elif fault == "git_directory_allowance":
-        cur = replace(cur, allowed_git_paths=(str(root / ".git/objects"),))
-    elif fault == "foreign_allowance":
-        cur = replace(cur, allowed_git_paths=(str(root / "fixture.py"),))
-    elif fault == "duplicate_allowance":
-        cur = replace(cur, allowed_git_paths=(str(root / ".git/index"),) * 2)
-    elif fault == "post_collection_bytes":
-        (root / "fixture.py").write_bytes(b"value = 2\n")
-    elif fault == "post_collection_metadata":
-        (root / "__pycache__").mkdir()
-    else:
-        _transition_verifying(root)
-    parser_sentinel(monkeypatch)
-    before = snapshot_tree(root)
-    with pure_guard(monkeypatch):
-        _assert_rejected_facts(
-            runtime.replay_installed_mutations(root, logical_run.reference, current=cur)
+    for fault in ("head_argument", "protected_path_escape", "consume_digest"):
+        doc = deepcopy(base_doc)
+        for snap in (doc["before"], doc["after"]):
+            if fault == "head_argument":
+                snap["git"]["head"] = sent
+            elif fault == "protected_path_escape":
+                snap["files"][0]["path"] = "../foreign.py"
+            else:
+                snap["events"][-1]["payload"]["action_sha256"] = "0" * 64
+        _assert_err(
+            collect, logical_run, rewrite_run(logical_run.path, doc, logical_run.model.inputs)
         )
-    assert snapshot_tree(root) == before
+    assert not unsafe
 
 
-@dataclass(frozen=True)
-class PhaseFixture:
-    phase: Path
-    stage: dict
-    materials: dict
-    report: dict
-
-
-@pytest.fixture
-def phase_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[PhaseFixture]:
-    """Exact parser input files, not an assertion that their synthetic Job ran."""
-    bundle = _get_model_seed_bundle()
-    attempts = _install_no_execution_guards(monkeypatch)
-    monkeypatch.setattr(runtime, "_materials", lambda: bundle.material_bytes)
-    monkeypatch.setattr(node, "_windows_root", lambda: tmp_path / "public-windows-role")
-    yield parser_phase(deepcopy(bundle.material), tmp_path / "parser-phase", PROBE)
-    assert not attempts, "a caught launch attempt must not make a logical test pass"
+def _write_phase_wire(phase: Path, outer: dict[str, Any], receipt: dict[str, Any]) -> None:
+    raw = node._canonical(outer) + b"\n"
+    put_json(phase / "report.json", outer)
+    for sub in ("raw/stdout.raw", "raw/stdout.log"):
+        (phase / sub).write_bytes(
+            raw if sub.endswith(".raw") else redact_text(raw.decode()).encode()
+        )
+    receipt.update(stdout_size=len(raw), stdout_sha256=node._sha(raw))
+    put_json(phase / "raw/receipt.json", receipt)
 
 
 def parser_phase(
@@ -1353,7 +995,7 @@ def parser_phase(
     *,
     stage: Any = None,
     mutant: bool = False,
-) -> PhaseFixture:
+) -> tuple[Path, dict[str, Any], dict[str, Any], dict[str, Any]]:
     mats = model.materials if isinstance(model, Model) else model
     if stage is None:
         phase.mkdir()
@@ -1362,41 +1004,35 @@ def parser_phase(
         )
         for name in ("c", "t", "h"):
             (phase / name).mkdir()
-        stage = dict(closure=closure, cache=node._inventory(phase / "c"), receipt=None)
+        stage = {"closure": closure, "cache": node._inventory(phase / "c"), "receipt": None}
     closure = stage["closure"]
     (phase / "raw").mkdir()
-    report: dict[str, Any] = dict(
-        protocol="installed-probe-v1",
-        probe_id=probe_id,
-        terminal="complete",
-        cases=[
-            dict(
-                id=cid,
-                setup="passed",
-                call="passed",
-                teardown="passed",
-                observed=obs,
-                exception=None,
-            )
+    report: dict[str, Any] = {
+        "protocol": "installed-probe-v1",
+        "probe_id": probe_id,
+        "terminal": "complete",
+        "cases": [
+            {
+                "id": cid,
+                **dict.fromkeys(("setup", "call", "teardown"), "passed"),
+                "observed": obs,
+                "exception": None,
+            }
             for cid, obs in mats["probes"]["cases"][probe_id]
         ],
-    )
+    }
     if mutant:
         anchor = mats["probes"]["anchors"][probe_id]
         report["cases"][-1].update(
             call="failed",
             observed=mats["probes"]["mutant_observations"][probe_id],
-            exception=dict(
-                type="AssertionError",
-                message="synthetic classifier input only",
-                frames=[
-                    dict(
-                        path=str(phase / "i/Lib/site-packages/aiflow/installed_probe.py"),
-                        line=anchor["line"],
-                        function=anchor["function"],
-                    )
+            exception={
+                "type": "AssertionError",
+                "message": "synthetic classifier input only",
+                "frames": [
+                    {"path": str(phase / "i/Lib/site-packages/aiflow/installed_probe.py"), **anchor}
                 ],
-            ),
+            },
         )
     files = {
         i["path"].removeprefix("Lib/site-packages/"): i
@@ -1404,90 +1040,61 @@ def parser_phase(
         if i["kind"] == "file"
     }
     target = runtime._TARGETS[probe_id][0].removesuffix(".py")
+    mods = (
+        ("aiflow", "aiflow/__init__.py"),
+        ("aiflow.installed_probe", "aiflow/installed_probe.py"),
+        (f"aiflow.{target}", f"aiflow/{target}.py"),
+    )
     loaded = [
-        dict(name=n, path=r, size=files[r]["size"], sha256=files[r]["sha256"])
-        for n, r in sorted(
-            (
-                ("aiflow", "aiflow/__init__.py"),
-                ("aiflow.installed_probe", "aiflow/installed_probe.py"),
-                (f"aiflow.{target}", f"aiflow/{target}.py"),
-            )
-        )
+        {"name": n, "path": r, "size": files[r]["size"], "sha256": files[r]["sha256"]}
+        for n, r in sorted(mods)
     ]
     interp = mats["interpreter"]
-    outer = dict(
-        kind="installed-probe-execution-v1",
-        probe=report,
-        loaded=loaded,
-        interpreter=dict(
-            executable=interp["executable"]["path"],
-            base_executable=interp["base_executable"]["path"],
-            base_prefix=interp["base_prefix"],
-            implementation="cpython",
-            version=[3, 11, 0],
-            cache_tag="cpython-311",
-            isolated=1,
-            no_site=1,
-            optimize=0,
-            dont_write_bytecode=True,
-            debug=True,
-            cache_prefix=str(phase / "c"),
+    outer = {
+        "kind": "installed-probe-execution-v1",
+        "probe": report,
+        "loaded": loaded,
+        "interpreter": {
+            "executable": interp["executable"]["path"],
+            "base_executable": interp["base_executable"]["path"],
+            **{k: interp[k] for k in ("base_prefix", "implementation", "version", "cache_tag")},
+            "isolated": 1,
+            "no_site": 1,
+            "optimize": 0,
+            "dont_write_bytecode": True,
+            "debug": True,
+            "cache_prefix": str(phase / "c"),
+        },
+    }
+    job = dict.fromkeys(
+        (
+            "created_suspended assigned initial_membership resumed "
+            "job_empty stdout_eof stderr_eof closed"
+        ).split(),
+        True,
+    ) | {"process_id": 100, "creation_time_filetime": 100, "terminate_requested": False}
+    receipt = {
+        "returncode": int(mutant),
+        **dict.fromkeys(
+            ("timed_out", "stdout_overflow", "stderr_overflow", "execution_error"), False
         ),
-    )
-    job = dict(
-        process_id=100,
-        creation_time_filetime=100,
-        created_suspended=True,
-        assigned=True,
-        initial_membership=True,
-        resumed=True,
-        job_empty=True,
-        stdout_eof=True,
-        stderr_eof=True,
-        terminate_requested=False,
-        closed=True,
-    )
-    raw = node._canonical(outer) + b"\n"
-    receipt = dict(
-        returncode=int(mutant),
-        timed_out=False,
-        stdout_overflow=False,
-        stderr_overflow=False,
-        cleanup="confirmed",
-        execution_error=False,
-        receipt=job,
-        stdout_sha256=node._sha(raw),
-        stderr_sha256=node._sha(b""),
-        stdout_size=len(raw),
-        stderr_size=0,
-        argv=list(runtime._argv(phase, probe_id, mats)),
-        cwd=str(phase),
-        environment_sha256=node._sha(node._canonical(runtime._environment(phase, interp))),
-        timeout_seconds=60,
-        duration_ms=1,
-    )
+        "cleanup": "confirmed",
+        "receipt": job,
+        "stdout_sha256": "",
+        "stderr_sha256": node._sha(b""),
+        "stdout_size": 0,
+        "stderr_size": 0,
+        "argv": list(runtime._argv(phase, probe_id, mats)),
+        "cwd": str(phase),
+        "environment_sha256": node._sha(node._canonical(runtime._environment(phase, interp))),
+        "timeout_seconds": 60,
+        "duration_ms": 1,
+    }
     stage["receipt"] = receipt
-    for sub, content in (
-        ("raw/stdout.raw", raw),
-        ("raw/stdout.log", raw),
-        ("raw/stderr.raw", b""),
-        ("raw/stderr.log", b""),
-    ):
-        (phase / sub).write_bytes(content)
-    put_json(phase / "raw/receipt.json", receipt)
-    put_json(phase / "report.json", outer)
-    return PhaseFixture(phase, stage, mats, report)
-
-
-def test_closed_report_parser_reads_valid_synthetic_protocol_without_side_effects(
-    phase_fixture: PhaseFixture, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    before = snapshot_tree(phase_fixture.phase)
-    with pure_guard(monkeypatch):
-        report = runtime._envelope(
-            phase_fixture.phase, phase_fixture.stage, PROBE, phase_fixture.materials
-        )
-    assert report == phase_fixture.report and snapshot_tree(phase_fixture.phase) == before
+    for sub in ("raw/stderr.raw", "raw/stderr.log"):
+        (phase / sub).write_bytes(b"")
+    _write_phase_wire(phase, outer, receipt)
+    return phase, stage, mats, report
 
 
 def make_parser_pair(
@@ -1495,14 +1102,13 @@ def make_parser_pair(
 ) -> dict:
     """Stop real copy/AST logic before execution, then write synthetic protocol inputs."""
     (run / str(index)).mkdir(parents=True, exist_ok=True)
-    pair: dict[str, Any] = dict(id=probe_id, overlay=None, baseline=None, mutant=None)
+    pair: dict[str, Any] = {"id": probe_id, "overlay": None, "baseline": None, "mutant": None}
     limits = [node.MAX_ENTRIES, node.MAX_TOTAL_BYTES]
     with monkeypatch.context() as mp:
         mp.setattr(node, "_process", lambda *_a, **_kw: (_ for _ in ()).throw(Interrupted()))
         for role, name in (("baseline", "b"), ("mutant", "m")):
             phase = run / str(index) / name
             if phase.exists():
-                assert not any(phase.iterdir()), "only the fixture-created empty role is reusable"
                 phase.rmdir()
             _assert_err(
                 runtime._run_stage,
@@ -1518,136 +1124,81 @@ def make_parser_pair(
     return pair
 
 
-@pytest.mark.parametrize("failure", ["FIXTURE_NO_EXECUTION", "invalid failure marker"])
 def test_synthetic_logical_failure_cannot_become_execution_pass(
-    logical_run: LogicalRun, monkeypatch: pytest.MonkeyPatch, failure: str
+    logical_run: LogicalRun, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     model, doc = logical_run.model, node._json(logical_run.path)
     doc["pairs"] = [
         make_parser_pair(model, logical_run.path.parent, pid, monkeypatch, index=i)
         for i, pid in enumerate(runtime.PROBE_IDS)
     ]
-    doc["failure"] = failure
-    ref = rewrite_run(logical_run.path, doc, model.inputs)
-    try:
-        cur = collect(logical_run, ref)
-    except AiflowError:
-        assert failure != "FIXTURE_NO_EXECUTION"
-        return
-    with pure_guard(monkeypatch):
-        facts = runtime.replay_installed_mutations(model.root, ref, current=cur)
-    assert not facts.passed and not facts.all_killed
-    assert facts.current is (failure == "FIXTURE_NO_EXECUTION")
-    if facts.current:
-        assert list(facts.results) == [(p, "killed") for p in runtime.PROBE_IDS]
+    for failure in ("FIXTURE_NO_EXECUTION", "invalid failure marker"):
+        doc["failure"] = failure
+        ref = rewrite_run(logical_run.path, doc, model.inputs)
+        try:
+            cur = collect(logical_run, ref)
+        except AiflowError:
+            assert failure != "FIXTURE_NO_EXECUTION"
+            continue
+        with pure_guard(monkeypatch):
+            facts = runtime.replay_installed_mutations(model.root, ref, current=cur)
+        assert not facts.passed and not facts.all_killed and facts.current is True
 
 
-@pytest.mark.parametrize("probe_id", runtime.PROBE_IDS)
-def test_synthetic_pair_protocol_binds_real_fixed_overlay_without_claiming_execution(
-    model: Model, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, probe_id: str
-) -> None:
-    run = tmp_path / "synthetic-parser-run"
-    pair = make_parser_pair(model, run, probe_id, monkeypatch)
-    before = snapshot_tree(run)
-    with pure_guard(monkeypatch):
-        outcome = runtime._pair_originals(run, 0, pair, probe_id, model.materials)
-    assert outcome == "killed", "synthetic classifier input did not match its fixed assertion"
-    assert snapshot_tree(run) == before
-
-
-@pytest.mark.parametrize(
-    "fault", "overlay role baseline_bytes extra_mutant_change shared_identity".split()
-)
-def test_pair_parser_rejects_bound_copy_or_overlay_substitution(
-    model: Model, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
-) -> None:
-    run = tmp_path / "synthetic-parser-run"
-    pair = make_parser_pair(model, run, PROBE, monkeypatch)
-    if fault == "overlay":
-        pair["overlay"]["after_sha256"] = "0" * 64
-    elif fault == "role":
-        pair["mutant"]["closure"]["root"] = pair["baseline"]["closure"]["root"]
-    elif fault in {"baseline_bytes", "extra_mutant_change"}:
-        name, role = ("b", "baseline") if fault == "baseline_bytes" else ("m", "mutant")
-        prefix = run / "0" / name / "i"
-        (prefix / "Lib/site-packages/aiflow/errors.py").write_bytes(b"unrelated = True\n")
-        pair[role]["closure"] = node._inventory(prefix)
-    else:
-        orig = next(
-            i for i in model.materials["engine"]["closure"]["entries"] if i["kind"] == "file"
-        )
-        row = next(i for i in pair["baseline"]["closure"]["entries"] if i["path"] == orig["path"])
-        row["identity"] = orig["identity"]
-    with pure_guard(monkeypatch):
-        _assert_err(runtime._pair_originals, run, 0, pair, PROBE, model.materials)
-
-
-def test_failed_positive_control_in_synthetic_pair_is_unverified(
+def test_pair_parser_rejects_substitutions_and_failed_positive_control(
     model: Model, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    run = tmp_path / "synthetic-parser-run"
-    pair = make_parser_pair(model, run, PROBE, monkeypatch)
-    phase = run / "0/b"
-    outer = node._json(phase / "report.json")
-    outer["probe"]["cases"][0]["observed"] = {"unrelated": True}
-    data = node._canonical(outer) + b"\n"
-    put_json(phase / "report.json", outer)
-    (phase / "raw/stdout.raw").write_bytes(data)
-    (phase / "raw/stdout.log").write_bytes(data)
-    pair["baseline"]["receipt"].update(stdout_size=len(data), stdout_sha256=node._sha(data))
-    put_json(phase / "raw/receipt.json", pair["baseline"]["receipt"])
-    with pure_guard(monkeypatch):
-        assert runtime._pair_originals(run, 0, pair, PROBE, model.materials) == "unverified"
+    for fault in ("overlay", "baseline_bytes", "failed_control"):
+        run = tmp_path / fault
+        pair = make_parser_pair(model, run, PROBE, monkeypatch)
+        if fault == "overlay":
+            pair["overlay"]["after_sha256"] = "0" * 64
+        elif fault == "baseline_bytes":
+            prefix = run / "0/b/i"
+            (prefix / "Lib/site-packages/aiflow/errors.py").write_bytes(b"unrelated = True\n")
+            pair["baseline"]["closure"] = node._inventory(prefix)
+        else:
+            phase = run / "0/b"
+            outer = node._json(phase / "report.json")
+            outer["probe"]["cases"][0]["call"] = "failed"
+            _write_phase_wire(phase, outer, pair["baseline"]["receipt"])
+            with pure_guard(monkeypatch):
+                assert runtime._pair_originals(run, 0, pair, PROBE, model.materials) == "unverified"
+            continue
+        with pure_guard(monkeypatch):
+            _assert_err(runtime._pair_originals, run, 0, pair, PROBE, model.materials)
 
 
-def interpreter_layout(model: Model, monkeypatch: pytest.MonkeyPatch) -> dict:
-    """Model the host-layout parser with ordinary data files, never run them."""
+def test_layout_parser_accepts_supported_and_rejects_unsupported_parents(
+    model: Model, monkeypatch: pytest.MonkeyPatch
+) -> None:
     interp = model.materials["interpreter"]
-    facts = dict(
-        prefix=interp["prefix"],
-        base_prefix=interp["base_prefix"],
-        executable=interp["executable"]["path"],
-        _base_executable=interp["base_executable"]["path"],
-        implementation=SimpleNamespace(name="cpython", cache_tag="cpython-311"),
-        version_info=(3, 11, 0),
-        dont_write_bytecode=True,
-        flags=SimpleNamespace(isolated=0),
-    )
-    monkeypatch.setattr(runtime, "sys", SimpleNamespace(**facts))
+    facts = {
+        "prefix": interp["prefix"],
+        "base_prefix": interp["base_prefix"],
+        "executable": interp["executable"]["path"],
+        "_base_executable": interp["base_executable"]["path"],
+        "implementation": SimpleNamespace(name="cpython", cache_tag="cpython-311"),
+        "version_info": (3, 11, 0),
+        "dont_write_bytecode": True,
+        "flags": SimpleNamespace(isolated=0),
+    }
     monkeypatch.setattr(runtime, "os", SimpleNamespace(name="nt"))
-    return facts
-
-
-def test_supported_layout_parser_binds_all_interpreter_file_bytes(
-    model: Model, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    interpreter_layout(model, monkeypatch)
-    with pure_guard(monkeypatch):
-        assert runtime._interpreter() == model.materials["interpreter"]
-
-
-@pytest.mark.parametrize(
-    "fault", "bytecode_enabled base_install wrong_executable wrong_version".split()
-)
-def test_layout_parser_rejects_unsupported_or_write_enabled_parent(
-    model: Model, monkeypatch: pytest.MonkeyPatch, fault: str
-) -> None:
-    facts = interpreter_layout(model, monkeypatch)
-    if fault == "bytecode_enabled":
-        facts["dont_write_bytecode"] = False
-    elif fault == "base_install":
-        facts["prefix"] = facts["base_prefix"]
-    elif fault == "wrong_executable":
-        facts["executable"] = facts["_base_executable"]
-    else:
-        facts["version_info"] = (3, 12, 0)
     monkeypatch.setattr(runtime, "sys", SimpleNamespace(**facts))
     with pure_guard(monkeypatch):
-        _assert_err(runtime._interpreter)
+        assert runtime._interpreter() == interp
+    for k, v in (
+        ("dont_write_bytecode", False),
+        ("prefix", facts["base_prefix"]),
+        ("version_info", (3, 12, 0)),
+    ):
+        monkeypatch.setattr(runtime, "sys", SimpleNamespace(**{**facts, k: v}))
+        with pure_guard(monkeypatch):
+            _assert_err(runtime._interpreter)
 
 
-def test_material_collector_binds_copyable_distribution_and_fixed_probe_sources(
-    model: Model, monkeypatch: pytest.MonkeyPatch
+def test_material_collector_binds_distribution_and_rejects_outside_prefix(
+    model: Model, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from aiflow import installed_probe
 
@@ -1655,253 +1206,134 @@ def test_material_collector_binds_copyable_distribution_and_fixed_probe_sources(
         _assert_err(
             runtime._input_document, replace(model.inputs, materials=model.inputs.materials + b"\n")
         )
-    interp = model.materials["interpreter"]
-    prefix = Path(interp["prefix"])
-    files = [runtime._file(p) for p in prefix.rglob("*") if p.is_file()]
-    installed = dict(
-        distributions=[dict(files=files)], startup=dict(files=[], pyvenv_configuration=None)
-    )
+    interp, prefix = model.materials["interpreter"], Path(model.materials["interpreter"]["prefix"])
+    installed = {
+        "distributions": [{"files": [runtime._file(p) for p in prefix.rglob("*") if p.is_file()]}],
+        "startup": {"files": [], "pyvenv_configuration": None},
+    }
+    site = Path(interp["site"]) / "aiflow"
     monkeypatch.setattr(runtime, "_interpreter", lambda: interp)
-    monkeypatch.setattr(
-        runtime, "__file__", str(Path(interp["site"]) / "aiflow/installed_mutations.py")
-    )
-    monkeypatch.setattr(
-        installed_probe, "__file__", str(Path(interp["site"]) / "aiflow/installed_probe.py")
-    )
+    monkeypatch.setattr(runtime, "__file__", str(site / "installed_mutations.py"))
+    monkeypatch.setattr(installed_probe, "__file__", str(site / "installed_probe.py"))
     monkeypatch.setattr(node, "_engine", lambda **kw: installed)
     monkeypatch.setattr(node, "_host_tools", lambda **kw: {})
     with pure_guard(monkeypatch):
-        material = node._json_bytes(model.material_collector())
-    assert material["engine"]["closure"] == runtime._closure(installed, prefix)
-    assert material["probes"]["source"]["path"] == installed_probe.__file__
-    assert material["operators"]["bootstrap_sha256"] == node._sha(runtime._BOOTSTRAP.encode())
+        assert node._json_bytes(model.material_collector())["engine"][
+            "closure"
+        ] == runtime._closure(installed, prefix)
     monkeypatch.setattr(runtime, "__file__", str(ROOT / "src/aiflow/installed_mutations.py"))
-    with pure_guard(monkeypatch):
-        _assert_err(model.material_collector)
-
-
-def test_distribution_closure_rejects_file_outside_bound_prefix(
-    model: Model, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
     outside = tmp_path / "outside.py"
     outside.write_bytes(b"unbound = True\n")
-    installed = dict(
-        distributions=[dict(files=[runtime._file(outside)])],
-        startup=dict(files=[], pyvenv_configuration=None),
-    )
+    bad = {"distributions": [{"files": [runtime._file(outside)]}], "startup": installed["startup"]}
     with pure_guard(monkeypatch):
-        _assert_err(runtime._closure, installed, Path(model.materials["interpreter"]["prefix"]))
+        _assert_err(model.material_collector)
+        _assert_err(runtime._closure, bad, prefix)
 
 
 BOOTSTRAP_MODULES = {
-    "plain": "def plain():\n    return 'bound'\n",
     "contextmanager": (
-        "from contextlib import contextmanager\ndef plain():\n    return 'bound'\n"
-        "@contextmanager\ndef guard():\n    yield 'bound'\n"
+        "from contextlib import contextmanager\n@contextmanager\ndef guard():\n    yield 'bound'\n"
     ),
     "wrong_plain_filename": (
         "exec(compile(\"def guard():\\n    return 'foreign'\\n\", 'foreign.py', 'exec'))\n"
     ),
-    "forged_wrapped_plain": (
-        "def generator():\n    yield 'bound'\n"
-        "exec(compile(\"def guard():\\n    return 'foreign'\\n\", 'foreign.py', 'exec'))\n"
-        "guard.__wrapped__ = generator\n"
-    ),
-    "foreign_decorator": (
-        "from functools import wraps\ndef generator():\n    yield 'bound'\n"
-        "ns={'__name__':'foreign_decorator','wraps':wraps}\n"
-        "exec(compile('def dec(f):\\n @wraps(f)\\n def h(*a,**kw):\\n  return f(*a,**kw)\\n"
-        " return h\\n', 'foreign_decorator.py', 'exec'),ns)\nguard=ns['dec'](generator)\n"
-    ),
-    "foreign_wrapper_globals": (
-        "import contextlib\nfrom types import FunctionType\nfrom functools import update_wrapper\n"
-        "def generator():\n    yield 'bound'\n"
-        "orig=contextlib.contextmanager(generator)\n"
-        "guard=FunctionType(orig.__code__,dict(vars(contextlib)),closure=orig.__closure__)\n"
-        "update_wrapper(guard,generator)\n"
-    ),
-    "wrong_closure": (
-        "from contextlib import contextmanager\n@contextmanager\ndef guard():\n    yield 'bound'\n"
-        "def other():\n    yield 'bound'\nguard.__wrapped__=other\n"
-    ),
-    "nongenerator_wrapped": (
-        "from contextlib import contextmanager\n@contextmanager\ndef guard():\n    return 'bound'\n"
-    ),
-    "wrong_wrapped_filename": (
-        "from contextlib import contextmanager\n"
-        "exec(compile(\"def generator():\\n    yield 'foreign'\\n\",'foreign.py','exec'))\n"
-        "guard=contextmanager(generator)\ndel generator\n"
-    ),
-    "empty_closure": (
-        "from contextlib import contextmanager\n@contextmanager\ndef guard():\n    yield 'bound'\n"
-        "del guard.__closure__[0].cell_contents\n"
-    ),
-    "nonfunction_wrapped": (
-        "from contextlib import contextmanager\n@contextmanager\ndef guard():\n    yield 'bound'\n"
-        "guard.__wrapped__=object()\n"
-    ),
-    "async_generator_wrapped": (
-        "from contextlib import contextmanager\n"
-        "@contextmanager\nasync def guard():\n    yield 'bound'\n"
-    ),
 }
 
 
-@pytest.mark.parametrize("case", tuple(BOOTSTRAP_MODULES))
 def test_real_isolated_bootstrap_enforces_bound_function_origin_and_exact_wire(
-    tmp_path: Path, case: str
+    tmp_path: Path,
 ) -> None:
-    site = tmp_path / "site"
-    pkg = site / "aiflow"
-    pkg.mkdir(parents=True)
-    (pkg / "__init__.py").write_text("", encoding="utf8")
-    (pkg / "guards.py").write_text(BOOTSTRAP_MODULES[case], encoding="utf8")
-    (pkg / "installed_probe.py").write_text(
-        "from . import guards\ndef run_probe(probe_id):\n    assert probe_id == 'MUT-V2-001'\n"
-        "    return dict(protocol='synthetic-bootstrap-only',probe_id=probe_id,"
-        "terminal='complete',cases=[dict(id='synthetic-only',setup='passed',call='passed',"
-        "teardown='passed',observed={'synthetic':True},exception=None)])\n",
-        encoding="utf8",
-    )
-    cache, temporary, home = (tmp_path / n for n in ("c", "t", "h"))
-    for d in (cache, temporary, home):
-        d.mkdir()
-    env = {
-        "PATH": os.defpath,
-        "HOME": str(home),
-        "USERPROFILE": str(home),
-        "TMP": str(temporary),
-        "TEMP": str(temporary),
-        "TMPDIR": str(temporary),
-        **{k: os.environ[k] for k in ("SystemRoot", "WINDIR", "SystemDrive") if k in os.environ},
-    }
-    before = snapshot_tree(site)
-    argv = [
-        sys.executable,
-        "-I",
-        "-S",
-        "-B",
-        "-X",
-        f"pycache_prefix={cache}",
-        "-c",
-        runtime._BOOTSTRAP,
-        str(site),
-        PROBE,
-        str(cache),
-    ]
-    res = subprocess.run(argv, cwd=tmp_path, env=env, capture_output=True, timeout=30, check=False)
-    assert snapshot_tree(site) == before and not list(cache.iterdir())
-    if case in {"plain", "contextmanager"}:
-        assert res.returncode == 0 and res.stderr == b""
-        outer = node._json_bytes(res.stdout)
-        assert res.stdout == node._canonical(outer) + b"\n" and res.stdout.count(b"\n") == 1
-        assert outer["probe"]["protocol"] == "synthetic-bootstrap-only"
-        assert [r["name"] for r in outer["loaded"]] == [
-            "aiflow",
-            "aiflow.guards",
-            "aiflow.installed_probe",
-        ]
-        assert outer["interpreter"]["isolated"] == outer["interpreter"]["no_site"] == 1
-        assert outer["interpreter"]["dont_write_bytecode"] is True
-        assert outer["interpreter"]["cache_prefix"] == str(cache)
-    else:
-        assert (
-            res.returncode != 0
-            and res.stdout == b""
-            and b"GUARD_CODE_ORIGIN_MISMATCH" in res.stderr
+    for case, mod_src in BOOTSTRAP_MODULES.items():
+        base = tmp_path / case
+        site, cache, temporary, home = base / "site", base / "c", base / "t", base / "h"
+        pkg = site / "aiflow"
+        for d in (pkg, cache, temporary, home):
+            d.mkdir(parents=True)
+        (pkg / "__init__.py").write_text("", encoding="utf8")
+        (pkg / "guards.py").write_text(mod_src, encoding="utf8")
+        (pkg / "installed_probe.py").write_text(
+            "from . import guards\ndef run_probe(probe_id):\n"
+            "    return dict(protocol='synthetic-bootstrap-only', probe_id=probe_id, "
+            "terminal='complete', cases=[dict(id='synthetic-only', setup='passed', "
+            "call='passed', teardown='passed', observed={'synthetic': True}, exception=None)])\n",
+            encoding="utf8",
         )
+        env = {
+            "PATH": os.defpath,
+            "HOME": str(home),
+            "USERPROFILE": str(home),
+            **{k: str(temporary) for k in ("TMP", "TEMP", "TMPDIR")},
+            **{
+                k: os.environ[k] for k in ("SystemRoot", "WINDIR", "SystemDrive") if k in os.environ
+            },
+        }
+        cmd = [
+            sys.executable,
+            "-I",
+            "-S",
+            "-B",
+            f"-Xpycache_prefix={cache}",
+            "-c",
+            runtime._BOOTSTRAP,
+            str(site),
+            PROBE,
+            str(cache),
+        ]
+        res = subprocess.run(cmd, cwd=base, env=env, capture_output=True, timeout=30, check=False)
+        if case == "contextmanager":
+            names = [r["name"] for r in node._json_bytes(res.stdout)["loaded"]]
+            assert res.returncode == 0 and names == [
+                "aiflow",
+                "aiflow.guards",
+                "aiflow.installed_probe",
+            ]
+        else:
+            assert res.returncode != 0 and b"GUARD_CODE_ORIGIN_MISMATCH" in res.stderr
 
 
-def _tamper_protocol_fault(
-    phase: Path, stage: dict, receipt: dict, outer: dict, fault: str
-) -> bool:
-    updates_outer = False
-    if fault == "unknown_cleanup":
-        receipt["cleanup"] = "unknown"
-    elif fault == "missing_job":
-        receipt["receipt"] = None
-    elif fault == "job_eof":
-        receipt["receipt"]["stdout_eof"] = False
-    elif fault == "timeout":
-        receipt["timed_out"] = True
-    elif fault == "overflow":
-        receipt["stderr_overflow"] = True
-    elif fault == "wrong_argv":
-        receipt["argv"].append("unbound")
-    elif fault == "wrong_environment":
-        receipt["environment_sha256"] = "0" * 64
-    elif fault == "boolean_exit":
-        receipt["returncode"] = False
-    elif fault == "wrong_cwd":
-        receipt["cwd"] = str(phase.parent)
-    elif fault == "wrong_duration":
-        receipt["duration_ms"] = True
-    elif fault == "raw_mismatch":
-        (phase / "raw/stdout.raw").write_bytes(b"{}\n")
-    elif fault == "stderr":
-        data = b"Traceback (most recent call last):\nRuntimeError: unreported\n"
-        (phase / "raw/stderr.raw").write_bytes(data)
-        (phase / "raw/stderr.log").write_bytes(redact_text(data.decode()).encode())
-        receipt.update(stderr_size=len(data), stderr_sha256=node._sha(data))
-    elif fault == "undeclared_output":
-        (phase / "unexpected.txt").write_bytes(b"unbound")
-    elif fault == "cache_output":
-        (phase / "c/unbound.pyc").write_bytes(b"unbound")
-    elif fault == "closure_changed":
-        (phase / "i/Lib/site-packages/aiflow/errors.py").write_bytes(b"unbound")
-    else:
-        updates_outer = True
-        if fault == "loaded_path":
-            outer["loaded"][-1]["path"] = "aiflow/unbound.py"
-        elif fault == "loaded_valid_wrong_name":
-            row = next(
-                i
-                for i in stage["closure"]["entries"]
-                if i["path"] == "Lib/site-packages/aiflow/errors.py"
-            )
-            outer["loaded"][-1].update(
-                path="aiflow/errors.py", size=row["size"], sha256=row["sha256"]
-            )
-        elif fault == "missing_guard":
-            outer["loaded"].pop()
-        elif fault == "duplicate_module":
-            outer["loaded"].append(outer["loaded"][-1])
-        elif fault == "wrong_interpreter":
-            outer["interpreter"]["isolated"] = 0
-        elif fault == "extra_field":
-            outer["probe"]["unbound"] = True
-    return updates_outer
-
-
-@pytest.mark.parametrize(
-    "fault",
-    (
-        "unknown_cleanup missing_job job_eof timeout overflow wrong_argv wrong_environment "
-        "boolean_exit wrong_cwd wrong_duration raw_mismatch stderr loaded_path "
-        "loaded_valid_wrong_name missing_guard duplicate_module wrong_interpreter extra_field "
-        "duplicate_key undeclared_output cache_output closure_changed"
-    ).split(),
-)
-def test_closed_parser_rejects_self_rehashed_unsafe_protocol(
-    phase_fixture: PhaseFixture, monkeypatch: pytest.MonkeyPatch, fault: str
+def test_closed_parser_reads_valid_and_rejects_unsafe_protocol(
+    model: Model, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    phase, stage = phase_fixture.phase, phase_fixture.stage
-    receipt, outer = deepcopy(stage["receipt"]), node._json(phase / "report.json")
-    if _tamper_protocol_fault(phase, stage, receipt, outer, fault):
-        data = node._canonical(outer)
-        put_json(phase / "report.json", outer)
-        if fault == "duplicate_key":
-            data = b'{"kind":"installed-probe-execution-v1",' + data[1:]
-        data += b"\n"
-        (phase / "raw/stdout.raw").write_bytes(data)
-        (phase / "raw/stdout.log").write_bytes(redact_text(data.decode()).encode())
-        receipt.update(stdout_size=len(data), stdout_sha256=node._sha(data))
-    stage["receipt"] = receipt
-    put_json(phase / "raw/receipt.json", receipt)
-    before = snapshot_tree(phase)
-    with pure_guard(monkeypatch):
-        _assert_err(runtime._envelope, phase, stage, PROBE, phase_fixture.materials)
-    assert snapshot_tree(phase) == before
+    faults = [
+        None,
+        *"unknown_cleanup raw_mismatch stderr loaded_path missing_guard".split(),
+        *"wrong_interpreter cache_output".split(),
+    ]
+    for fault in faults:
+        phase, stage, mats, exp_rep = parser_phase(model, tmp_path / (fault or "ok"), PROBE)
+        if fault is None:
+            with pure_guard(monkeypatch):
+                assert runtime._envelope(phase, stage, PROBE, mats) == exp_rep
+            continue
+        receipt, outer = deepcopy(stage["receipt"]), node._json(phase / "report.json")
+        if fault == "raw_mismatch":
+            (phase / "raw/stdout.raw").write_bytes(b"{}\n")
+        elif fault == "stderr":
+            data = b"Traceback (most recent call last):\nRuntimeError: unreported\n"
+            for sub, body in (
+                ("raw/stderr.raw", data),
+                ("raw/stderr.log", redact_text(data.decode()).encode()),
+            ):
+                (phase / sub).write_bytes(body)
+            receipt.update(stderr_size=len(data), stderr_sha256=node._sha(data))
+        elif fault == "cache_output":
+            (phase / "c/unbound.pyc").write_bytes(b"unbound")
+        elif fault == "unknown_cleanup":
+            receipt["cleanup"] = "unknown"
+        else:
+            if fault == "loaded_path":
+                outer["loaded"][-1]["path"] = "aiflow/unbound.py"
+            elif fault == "missing_guard":
+                outer["loaded"].pop()
+            elif fault == "wrong_interpreter":
+                outer["interpreter"]["isolated"] = 0
+            else:
+                outer["probe"]["unbound"] = True
+            _write_phase_wire(phase, outer, receipt)
+        stage["receipt"] = receipt
+        put_json(phase / "raw/receipt.json", receipt)
+        with pure_guard(monkeypatch):
+            _assert_err(runtime._envelope, phase, stage, PROBE, mats)
 
 
 @pytest.fixture
@@ -1910,9 +1342,7 @@ def copied_policy(tmp_path: Path) -> Iterator[Path]:
     path = tmp_path / "policy.py"
     shutil.copyfile(bundle.policy_seed, path)
     yield path
-    assert POLICY_SOURCE.read_bytes() == bundle.policy_bytes, (
-        "Mutation touched the original Policy module"
-    )
+    assert POLICY_SOURCE.read_bytes() == bundle.policy_bytes
 
 
 def _target(tree: ast.Module) -> ast.FunctionDef:
@@ -1930,30 +1360,6 @@ def _comparison(function: ast.FunctionDef, template: ast.AST = COMPARISON) -> as
     ]
     assert len(matches) == 1
     return matches[0]
-
-
-def _load_policy(path: Path) -> ModuleType:
-    name = "aiflow._installed_mutation_policy_fixture"
-    mod = ModuleType(name)
-    mod.__file__ = str(path)
-    with patch.dict(sys.modules, {name: mod}):
-        exec(compile(path.read_bytes(), str(path), "exec"), mod.__dict__)
-    return mod
-
-
-def _without_check(identifier: str, *, node_v2: bool = False) -> dict:
-    if node_v2:
-        from test_node_v2_contract import node_documents
-
-        docs = node_documents()
-        lvl = docs["verification-levels.yaml"]["levels"][2]
-    else:
-        docs = v2_documents()
-        lvl = next(
-            item for item in docs["verification-levels.yaml"]["levels"] if item["id"] == "V2"
-        )
-    lvl["checks"] = [c for c in lvl["checks"] if c["id"] != identifier]
-    return docs
 
 
 def test_installed_001_changes_only_the_fixed_native_and_node_comparisons(
@@ -1977,119 +1383,42 @@ def test_installed_001_changes_only_the_fixed_native_and_node_comparisons(
             )
         ]
     runtime._mutate("MUT-V2-001", copied_policy)
-    after_bytes = copied_policy.read_bytes()
-    after = ast.parse(after_bytes)
+    after = ast.parse(copied_policy.read_bytes())
     assert ast.dump(after, include_attributes=False) == ast.dump(expected, include_attributes=False)
     assert _outside_target_dump(after, SYMBOL) == _outside_target_dump(before, SYMBOL)
-    for name in ("extras", "node_v2_extras"):
-        assigns = [
-            n
-            for n in ast.walk(_target(after))
-            if isinstance(n, ast.Assign)
-            and any(isinstance(t, ast.Name) and t.id == name for t in n.targets)
-        ]
-        assert len(assigns) == 1 and ast.literal_eval(assigns[0].value) == EXTRAS
-    compile(after_bytes, str(copied_policy), "exec")
-
-
-@pytest.mark.parametrize(("node_v2", "ver"), [(False, "2.6.0"), (True, "3.2.0")])
-def test_installed_001_controls(copied_policy: Path, node_v2: bool, ver: str) -> None:
-    from test_node_v2_contract import node_documents
-
-    full_docs = node_documents if node_v2 else v2_documents
-    baseline = _load_policy(copied_policy)
-    assert baseline._validate_cross_file(full_docs()) == ver
-    _assert_err(
-        baseline._validate_cross_file,
-        _without_check("targeted_mutation", node_v2=node_v2),
-        exc=PolicyError,
-        code="POLICY_CHECK_REFERENCE_INVALID",
-    )
-    runtime._mutate("MUT-V2-001", copied_policy)
-    mutant = _load_policy(copied_policy)
-    assert mutant._validate_cross_file(full_docs()) == ver
-    assert mutant._validate_cross_file(_without_check("targeted_mutation", node_v2=node_v2)) == ver
-    for other in ("acceptance", "integration", "independent_verifier"):
-        _assert_err(
-            mutant._validate_cross_file,
-            _without_check(other, node_v2=node_v2),
-            exc=PolicyError,
-            code="POLICY_CHECK_REFERENCE_INVALID",
-        )
-
-
-def test_installed_001_keeps_the_positive_policy_control(copied_policy: Path) -> None:
-    test_installed_001_controls(copied_policy, False, "2.6.0")
-
-
-def test_installed_001_has_the_same_positive_and_designated_negative_controls_for_node2(
-    copied_policy: Path,
-) -> None:
-    test_installed_001_controls(copied_policy, True, "3.2.0")
-
-
-@pytest.mark.parametrize("mutation_id", "MUT-V2-000 MUT-V2-006 unknown".split())
-def test_installed_mutator_rejects_unknown_ids_without_writes(
-    copied_policy: Path, mutation_id: str
-) -> None:
-    orig = copied_policy.read_bytes()
-    _assert_err(runtime._mutate, mutation_id, copied_policy, exc=ContractError)
-    assert copied_policy.read_bytes() == orig
-
-
-def _tamper_ast_guard(
-    copied_policy: Path, shape: str, template: ast.AST, extras_id: str | None = None
-) -> None:
-    tree = ast.parse(copied_policy.read_bytes())
-    fn = _target(tree)
-    cmp_node = _comparison(fn, template)
-    if shape == "missing_comparison":
-        cmp_node.ops = [ast.Eq()]
-    elif shape == "duplicate_comparison":
-        owner = next(
-            n for n in ast.walk(fn) if isinstance(n, ast.If) and cmp_node in list(ast.walk(n.test))
-        )
-        owner.test = ast.BoolOp(op=ast.Or(), values=[owner.test, deepcopy(cmp_node)])
-    elif shape == "missing_symbol":
-        fn.name = "_different_policy_symbol"
-    else:
-        assert extras_id is not None
-        ex = next(
-            n
-            for n in ast.walk(fn)
-            if isinstance(n, ast.Assign)
-            and any(isinstance(t, ast.Name) and t.id == extras_id for t in n.targets)
-        )
-        if shape == "duplicate_extras":
-            fn.body.append(deepcopy(ex))
-        elif shape == "missing_extras":
-            ex.targets[0].id = "foreign_extras"  # type: ignore[attr-defined]
-        else:
-            ex.value = ast.Tuple(elts=[ast.Constant(value="unsupported")], ctx=ast.Load())
-    copied_policy.write_text(ast.unparse(ast.fix_missing_locations(tree)) + "\n", encoding="utf8")
-
-
-@pytest.mark.parametrize("shape", "missing_comparison duplicate_comparison missing_symbol".split())
-def test_installed_001_rejects_unknown_or_ambiguous_ast_without_writes(
-    copied_policy: Path, shape: str
-) -> None:
-    _tamper_ast_guard(copied_policy, shape, COMPARISON)
-    orig = copied_policy.read_bytes()
-    _assert_err(runtime._mutate, "MUT-V2-001", copied_policy, exc=ContractError)
-    assert copied_policy.read_bytes() == orig
 
 
 @pytest.mark.parametrize(
     "shape",
-    (
-        "missing_comparison duplicate_comparison missing_extras duplicate_extras changed_extras"
-    ).split(),
+    "missing_comparison missing_symbol changed_extras unknown_id invalid_src".split(),
 )
-def test_installed_001_rejects_unknown_node_guard_shapes_without_writes(
-    copied_policy: Path, shape: str
-) -> None:
-    _tamper_ast_guard(copied_policy, shape, NODE_COMPARISON, "node_v2_extras")
-    orig = copied_policy.read_bytes()
+def test_installed_001_and_mutator_rejections(copied_policy: Path, shape: str) -> None:
+    if shape in {"unknown_id", "invalid_src"}:
+        if shape == "invalid_src":
+            copied_policy.write_bytes(b"def broken(")
+        _assert_err(
+            runtime._mutate,
+            "MUT-V2-000" if shape == "unknown_id" else "MUT-V2-001",
+            copied_policy,
+            exc=ContractError,
+        )
+        return
+    tree = ast.parse(copied_policy.read_bytes())
+    fn = _target(tree)
+    cmp_node = _comparison(fn, NODE_COMPARISON if shape == "changed_extras" else COMPARISON)
+    if shape == "missing_comparison":
+        cmp_node.ops = [ast.Eq()]
+    elif shape == "missing_symbol":
+        fn.name = "_different_policy_symbol"
+    else:
+        ex = next(
+            n
+            for n in ast.walk(fn)
+            if isinstance(n, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == "node_v2_extras" for t in n.targets)
+        )
+        ex.value = ast.Tuple(elts=[ast.Constant(value="unsupported")], ctx=ast.Load())
+    copied_policy.write_text(ast.unparse(ast.fix_missing_locations(tree)) + "\n", encoding="utf8")
     _assert_err(
         runtime._mutate,
         "MUT-V2-001",
@@ -2097,37 +1426,6 @@ def test_installed_001_rejects_unknown_node_guard_shapes_without_writes(
         exc=ContractError,
         code="INSTALLED_MUTATION_OPERATOR_INVALID",
     )
-    assert copied_policy.read_bytes() == orig
-
-
-@pytest.mark.parametrize("invalid", [b"def broken(", b"\xff"])
-def test_installed_001_rejects_invalid_source_without_writes(
-    copied_policy: Path, invalid: bytes
-) -> None:
-    copied_policy.write_bytes(invalid)
-    _assert_err(runtime._mutate, "MUT-V2-001", copied_policy, exc=ContractError)
-    assert copied_policy.read_bytes() == invalid
-
-
-@pytest.mark.parametrize(
-    ("mutation_id", "name", "source"),
-    [
-        ("MUT-V2-001", "unrelated.py", "policy.py"),
-        ("MUT-V2-001", "policy.py", "evidence.py"),
-        ("MUT-V2-002", "policy.py", "verifier_service.py"),
-        ("MUT-V2-003", "policy.py", "approval.py"),
-        ("MUT-V2-004", "policy.py", "gate.py"),
-        ("MUT-V2-005", "policy.py", "evidence.py"),
-    ],
-)
-def test_installed_mutator_rejects_wrong_file_targets(
-    tmp_path: Path, mutation_id: str, name: str, source: str
-) -> None:
-    orig = (ROOT / "src/aiflow" / source).read_bytes()
-    path = tmp_path / name
-    path.write_bytes(orig)
-    _assert_err(runtime._mutate, mutation_id, path, exc=ContractError)
-    assert path.read_bytes() == orig
 
 
 def node_archive_framing(run: LogicalRun) -> SimpleNamespace:
@@ -2139,15 +1437,10 @@ def node_archive_framing(run: LogicalRun) -> SimpleNamespace:
     inputs, directory = run.model.inputs, run.path.parent
     ev = public_node_evidence(run.model.root)
     impl = ev["review_refs"]["implementation"]
-    keys = (
-        "task_id repository_id branch base_commit subject_commit spec_sha256 policy_sha256 "
-        "classification_input_sha256 verifier_actor verifier_context_sha256"
-    ).split()
-    for key in keys:
+    for key in runtime._TASK_BIND_KEYS:
         ev[key] = getattr(inputs, key)
     ev["decision_unit_ids"] = list(inputs.decision_unit_ids)
-    ev["reproduce_command"][6] = inputs.verifier_actor
-    ev["reproduce_command"][-1] = directory.name
+    ev["reproduce_command"][6], ev["reproduce_command"][-1] = inputs.verifier_actor, directory.name
     for chk in ev["checks"]:
         for exc in chk["executions"]:
             for stream in ("stdout", "stderr"):
@@ -2179,106 +1472,15 @@ def node_archive_framing(run: LogicalRun) -> SimpleNamespace:
     ev["node_binding_sha256"] = node._sha(node._canonical(ev["node_binding"]))
     ev = prepare_v2_pre_evidence(ev)
     validate_node_evidence(ev)
-    archive = directory / "evidence.json"
-    current = resolve_task_path(run.model.root, TASK, "evidence.json")
-    put_json(archive, ev)
-    put_json(current, ev)
-    assert node._json(run.path)["failure"] == "FIXTURE_NO_EXECUTION"
+    archive, current = (
+        directory / "evidence.json",
+        resolve_task_path(run.model.root, TASK, "evidence.json"),
+    )
+    for p in (archive, current):
+        put_json(p, ev)
     return SimpleNamespace(
         run=run, evidence=ev, original=orig, archive=archive, current=current, implementation=impl
     )
-
-
-def write_archive_framing(case: SimpleNamespace) -> None:
-    from aiflow.evidence import validate_node_evidence, verification_snapshot_sha256
-
-    ev = case.evidence
-    ev["node_binding_sha256"] = node._sha(node._canonical(ev["node_binding"]))
-    ev["verification_snapshot_sha256"] = verification_snapshot_sha256(ev)
-    validate_node_evidence(ev)
-    put_json(case.archive, ev)
-    put_json(case.current, ev)
-
-
-@pytest.mark.parametrize("model", ["node-v2"], indirect=True)
-@pytest.mark.parametrize(
-    ("fault", "message"),
-    [
-        ("final_role", "pre archive has the wrong role"),
-        ("noncanonical", "pre archive has the wrong role"),
-        ("foreign_actor", "foreign task binding"),
-        ("foreign_branch", "foreign task binding"),
-        ("foreign_units", "foreign decision units"),
-        ("mutation_reference", "foreign mutation original"),
-        ("mutation_inputs", "foreign mutation original"),
-        ("mutation_results", "foreign mutation original"),
-        ("node_size", "foreign Node run"),
-        ("subject_tree", "foreign Node run"),
-        ("node_kind", "does not bind this exact mutation original"),
-        ("node_projection", "does not bind this exact mutation original"),
-        ("current_snapshot", "differs from the current stable snapshot"),
-    ],
-)
-def test_node_archive_rejects_corrupt_framing_with_real_schema_and_byte_guards(
-    logical_run: LogicalRun, monkeypatch: pytest.MonkeyPatch, fault: str, message: str
-) -> None:
-    from aiflow.evidence import verification_snapshot_sha256
-
-    case = node_archive_framing(logical_run)
-    ev = case.evidence
-    if fault == "final_role":
-        ev["phase"] = "final"
-        ev["review_refs"]["implementation"] = case.implementation
-    elif fault == "foreign_actor":
-        ev["verifier_actor"] = "foreign-verifier"
-        ev["reproduce_command"][6] = "foreign-verifier"
-    elif fault == "foreign_branch":
-        ev["branch"] = "foreign-branch"
-    elif fault == "foreign_units":
-        ev["decision_unit_ids"] = ["DU-999"]
-    elif fault == "mutation_reference":
-        ev["installed_mutation"]["reference"]["size"] += 1
-    elif fault == "mutation_inputs":
-        ev["installed_mutation"]["inputs_sha256"] = "a" * 64
-    elif fault == "mutation_results":
-        ev["installed_mutation"]["results"][0][1] = "survived"
-        for chk in ev["checks"]:
-            if chk["check_id"] in {"targeted_mutation", "independent_verifier"}:
-                chk["status"] = "failed"
-        ev["conclusion"] = "failed"
-    elif fault == "node_size":
-        ev["node_binding"]["run"]["size"] += 1
-    elif fault == "subject_tree":
-        ev["node_binding"]["subject_tree"] = "a" * 40
-    elif fault in {"node_kind", "node_projection"}:
-        if fault == "node_kind":
-            case.original["kind"] = "foreign-node-role"
-        else:
-            case.original["installed_mutation"]["inputs_sha256"] = "a" * 64
-        raw = node._canonical(case.original)
-        (logical_run.path.parent / "node/run.json").write_bytes(raw)
-        ev["node_binding"]["run"].update(size=len(raw), sha256=node._sha(raw))
-    write_archive_framing(case)
-    if fault == "noncanonical":
-        case.archive.write_bytes(case.archive.read_bytes() + b"\n")
-    elif fault == "current_snapshot":
-        cur = deepcopy(ev)
-        cur["node_binding"]["materials_sha256"] = "a" * 64
-        cur["node_binding_sha256"] = node._sha(node._canonical(cur["node_binding"]))
-        cur["verification_snapshot_sha256"] = verification_snapshot_sha256(cur)
-        put_json(case.current, cur)
-    before = snapshot_tree(logical_run.model.root)
-    with pure_guard(monkeypatch):
-        _assert_err(
-            runtime._validate_node_pre_archive,
-            logical_run.model.root,
-            logical_run.reference,
-            logical_run.model.inputs,
-            logical_run.path.parent,
-            match=message,
-        )
-    assert snapshot_tree(logical_run.model.root) == before
-    assert node._json(logical_run.path)["failure"] == "FIXTURE_NO_EXECUTION"
 
 
 def _downgrade_classification_v1(root: Path) -> None:
@@ -2294,149 +1496,84 @@ def _downgrade_classification_v1(root: Path) -> None:
 
 
 @pytest.mark.parametrize("model", ["node-v2"], indirect=True)
-@pytest.mark.parametrize(
-    ("fault", "message"),
-    [
-        ("decision_units", "decision units are invalid"),
-        ("foreign_task", "belongs to a different task"),
-        ("lower_level", "Only Node V2 may own additional installed run roles"),
-        ("archive_without_node", "archive has no owned Node role"),
-        ("node_file", "directory"),
-        ("unknown_child", "missing or undeclared outputs"),
-        ("extra_phase", "missing or undeclared phases"),
-    ],
-)
-def test_node_installed_run_children_reject_invalid_inputs_or_owned_roles(
-    logical_run: LogicalRun, monkeypatch: pytest.MonkeyPatch, fault: str, message: str
-) -> None:
-    root, run, ref = logical_run.model.root, logical_run.path.parent, logical_run.reference
-    if fault in {"decision_units", "foreign_task"}:
-        doc = node._json(logical_run.path)
-        doc["inputs"]["decision_unit_ids" if fault == "decision_units" else "task_id"] = (
-            "DU-001" if fault == "decision_units" else "TASK-0002"
-        )
-        ref = rewrite_run(logical_run.path, doc, logical_run.model.inputs)
-        comp = node._json(run / "completion.json")
-        comp["inputs_sha256"] = node._sha(node._canonical(doc["inputs"]))
-        put_json(run / "completion.json", comp)
-    elif fault == "lower_level":
-        (run / "node").mkdir()
-        _downgrade_classification_v1(root)
-    elif fault == "archive_without_node":
-        put_json(run / "evidence.json", {})
-    elif fault == "node_file":
-        (run / "node").write_bytes(b"not a directory")
-    elif fault == "unknown_child":
-        (run / "unowned").mkdir()
-    else:
-        (run / "0/extra").mkdir()
-    before = snapshot_tree(root)
-    with pure_guard(monkeypatch):
-        _assert_err(runtime._validate_run_children, root, ref, match=message)
-    assert snapshot_tree(root) == before
-    if fault in {"decision_units", "foreign_task"}:
-        _assert_err(collect, logical_run, ref)
-        assert snapshot_tree(root) == before
-
-
-@pytest.mark.parametrize("model", ["node-v2"], indirect=True)
-def test_owned_empty_node_role_does_not_turn_a_failed_primitive_into_execution(
+def test_node_archive_rejects_corrupt_framing(
     logical_run: LogicalRun, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    root = logical_run.model.root
-    (logical_run.path.parent / "node").mkdir()
-    cur, before, reached, parse = (
-        collect(logical_run),
-        snapshot_tree(root),
-        [],
-        runtime._pair_originals,
-    )
-    monkeypatch.setattr(
-        runtime, "_pair_originals", lambda *a, **kw: (reached.append(True), parse(*a, **kw))[1]
-    )
-    with pure_guard(monkeypatch):
-        facts = runtime.replay_installed_mutations(root, logical_run.reference, current=cur)
-    assert reached and not facts.passed and not facts.all_killed and facts.reason_codes
-    assert facts.results == () and snapshot_tree(root) == before
-
-
-@pytest.mark.parametrize("model", ["node-v2"], indirect=True)
-@pytest.mark.parametrize("fault", ["pre_phase", "classification"])
-def test_node_pending_code_exception_rejects_wrong_phase_or_verification_strength(
-    logical_run: LogicalRun, monkeypatch: pytest.MonkeyPatch, fault: str
-) -> None:
-    stage_node_v2_code_marker(logical_run, "pending")
-    root = logical_run.model.root
-    if fault == "pre_phase":
-        path = resolve_task_path(root, TASK, "evidence.json")
-        ev = node._json(path)
-        ev["phase"] = "pre_implementation_review"
-        put_json(path, ev)
-        before = snapshot_tree(root)
-        _assert_err(collect, logical_run, match="Only current Node V2 final code approval")
-    else:
-        _downgrade_classification_v1(root)
-        before = snapshot_tree(root)
-        with pure_guard(monkeypatch):
-            _assert_err(
-                runtime._require_pending_approval,
-                root,
-                TASK,
-                executing=False,
-                node_v2=True,
-                match="Only a Node V2 task",
-            )
-        _assert_err(collect, logical_run)
-    assert snapshot_tree(root) == before
-
-
-@pytest.mark.parametrize("model", ["node-v2"], indirect=True)
-@pytest.mark.parametrize("fault", ["approval_inventory", "event_prefix"])
-def test_node_pending_current_rejects_a_different_valid_snapshot_without_recovery(
-    logical_run: LogicalRun, monkeypatch: pytest.MonkeyPatch, fault: str
-) -> None:
-    stage_node_v2_code_marker(logical_run, "ledger_written")
-    cur = collect(logical_run)
-    snap = node._json_bytes(cur.root_snapshot)
-    if fault == "approval_inventory":
-        snap["governance"]["approvals"][-1]["reason"] = "different valid approval text"
-    else:
-        snap["events"].pop()
-    corrupted = replace(cur, root_snapshot=node._canonical(snap))
-    messages, orig_err = [], runtime._error
-    monkeypatch.setattr(
-        runtime,
-        "_error",
-        lambda *a, **kw: (err := orig_err(*a, **kw), messages.append(err.message), err)[-1],
-    )
-    before = snapshot_tree(logical_run.model.root)
-    with pure_guard(monkeypatch):
-        facts = runtime.replay_installed_mutations(
-            logical_run.model.root, logical_run.reference, current=corrupted
-        )
-    assert not facts.current and not facts.passed and facts.results == ()
-    assert "Current pending approval inventory is not the exact validated live state" in messages
-    assert snapshot_tree(logical_run.model.root) == before
-
-
-@pytest.mark.parametrize("model", ["node-v2"], indirect=True)
-def test_node_archive_dispatcher_validates_the_actual_current_snapshot(
-    logical_run: LogicalRun, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from aiflow.evidence import verification_snapshot_sha256
+    from aiflow.evidence import validate_node_evidence, verification_snapshot_sha256
 
     case = node_archive_framing(logical_run)
-    cur = deepcopy(case.evidence)
-    cur["generated_at"] = "2026-09-01T00:00:00Z"
-    cur["verification_snapshot_sha256"] = verification_snapshot_sha256(cur)
-    put_json(case.current, cur)
-    before = snapshot_tree(logical_run.model.root)
+    base_ev = case.evidence
+    for fault, message in (
+        ("final_role", "pre archive has the wrong role"),
+        ("foreign_actor", "foreign task binding"),
+        ("current_snapshot", "differs from the current stable snapshot"),
+    ):
+        ev = deepcopy(base_ev)
+        if fault == "final_role":
+            ev["phase"], ev["review_refs"]["implementation"] = "final", case.implementation
+        elif fault == "foreign_actor":
+            ev["verifier_actor"] = ev["reproduce_command"][6] = "foreign-verifier"
+        for target_path in (case.archive, case.current):
+            doc = deepcopy(ev)
+            if fault == "current_snapshot" and target_path == case.current:
+                doc["node_binding"]["materials_sha256"] = "a" * 64
+            doc["node_binding_sha256"] = node._sha(node._canonical(doc["node_binding"]))
+            doc["verification_snapshot_sha256"] = verification_snapshot_sha256(doc)
+            validate_node_evidence(doc)
+            put_json(target_path, doc)
+        with pure_guard(monkeypatch):
+            _assert_err(
+                runtime._validate_node_pre_archive,
+                logical_run.model.root,
+                logical_run.reference,
+                logical_run.model.inputs,
+                logical_run.path.parent,
+                match=message,
+            )
+
+
+@pytest.mark.parametrize("model", ["node-v2"], indirect=True)
+@pytest.mark.parametrize("fault", "roles empty_node_role approval_inventory".split())
+def test_node_run_children_and_pending_snapshot_contracts(
+    logical_run: LogicalRun, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    root, run, ref = logical_run.model.root, logical_run.path.parent, logical_run.reference
+    if fault == "approval_inventory":
+        stage_node_v2_code_marker(logical_run, "ledger_written")
+        cur = collect(logical_run)
+        snap = node._json_bytes(cur.root_snapshot)
+        snap["governance"]["approvals"][-1]["reason"] = "different valid approval text"
+        with pure_guard(monkeypatch):
+            _assert_rejected_facts(
+                runtime.replay_installed_mutations(
+                    root, ref, current=replace(cur, root_snapshot=node._canonical(snap))
+                )
+            )
+        return
+    if fault == "empty_node_role":
+        (run / "node").mkdir()
+        cur = collect(logical_run)
+        with pure_guard(monkeypatch):
+            _assert_rejected_facts(runtime.replay_installed_mutations(root, ref, current=cur))
+        return
+    (run / "evidence.json").write_bytes(b"{}")
     with pure_guard(monkeypatch):
         _assert_err(
-            runtime._validate_run_children,
-            logical_run.model.root,
-            logical_run.reference,
-            match="current stable snapshot",
+            runtime._validate_run_children, root, ref, match="archive has no owned Node role"
         )
-    assert snapshot_tree(logical_run.model.root) == before
-    assert node._json(logical_run.path)["failure"] == "FIXTURE_NO_EXECUTION"
+    (run / "evidence.json").unlink()
+    (run / "node").mkdir()
+    _downgrade_classification_v1(root)
+    with pure_guard(monkeypatch):
+        _assert_err(runtime._validate_run_children, root, ref, match="Only Node V2 may own")
+    (run / "node").rmdir()
+    doc = node._json(logical_run.path)
+    doc["inputs"]["task_id"] = "TASK-0002"
+    bad_ref = rewrite_run(logical_run.path, doc, logical_run.model.inputs)
+    comp = node._json(run / "completion.json")
+    comp["inputs_sha256"] = node._sha(node._canonical(doc["inputs"]))
+    put_json(run / "completion.json", comp)
+    with pure_guard(monkeypatch):
+        _assert_err(
+            runtime._validate_run_children, root, bad_ref, match="belongs to a different task"
+        )

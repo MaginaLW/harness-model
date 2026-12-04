@@ -15,7 +15,7 @@ from pathlib import Path
 from threading import Lock
 from time import monotonic
 from types import TracebackType
-from typing import Callable
+from typing import Callable, TypeVar
 
 from aiflow.errors import ContractError
 from aiflow.mutation_manifest import (
@@ -35,6 +35,7 @@ from aiflow.mutation_materials import (
 from aiflow.mutation_process import ProcessLifecycle, run_bounded_process
 from aiflow.mutation_protocol import classify_report, parse_report
 
+_T = TypeVar("_T")
 _COMMIT = re.compile(r"^[0-9a-f]{40}$")
 _TIMEOUT_SECONDS = 60
 _OPERATOR_BINDINGS = {
@@ -70,6 +71,20 @@ _RUNNER_AUTHORITY = object()
 _RUNNER_AUTHORIZATIONS: set[object] = set()
 _RUNNER_AUTHORIZATION_LOCK = Lock()
 _ACTION_RECEIPT_NAME = re.compile(r"^action-use-[0-9a-f]{64}\.md$")
+_PhaseOut = tuple[int | None, bool, int, str | None, bytes | None, ProcessLifecycle | None]
+_E_PRE, _E_DRIFT, _E_WS, _E_ACT, _E_SUB, _E_DET, _E_UNK = (
+    "MUTATION_OPERATOR_PRECONDITION_FAILED",
+    "MUTATION_SUBJECT_DRIFT",
+    "MUTATION_WORKSPACE_INVALID",
+    "MUTATION_ACTION_REQUIRED",
+    "MUTATION_SUBJECT_INVALID",
+    "MUTATION_DETECTOR_EXECUTION_FAILED",
+    "MUTATION_PROCESS_CLEANUP_UNKNOWN",
+)
+_AUTH_KWARGS = (
+    "action_sha256 receipt_path action_path decision_unit_id spec_sha256 policy_sha256 "
+    "base_commit classification_input_sha256 receipt_device receipt_inode"
+).split()
 
 
 @dataclass(frozen=True)
@@ -132,8 +147,8 @@ class MutationRunError(Exception):
 _RunFailure = MutationRunError
 
 
-def _contract(message: str, code: str) -> ContractError:
-    return ContractError(message, code=code)
+def _contract(code: str, msg: str = "Mutation error") -> ContractError:
+    return ContractError(msg, code=code)
 
 
 def _issue_runner_authorization(
@@ -152,27 +167,26 @@ def _issue_runner_authorization(
 ) -> _MutationRunnerAuthorization:
     """Issue one fully bound token; the runner independently replays its authority."""
     root = Path(repository_root).resolve()
-    receipt, action = Path(os.path.abspath(receipt_path)), Path(os.path.abspath(action_path))
+    rec, act = Path(os.path.abspath(receipt_path)), Path(os.path.abspath(action_path))
     try:
-        rel, act_rel = receipt.relative_to(root), action.relative_to(root)
-        st = receipt.stat(follow_symlinks=False)
-    except (OSError, ValueError) as error:
-        raise _contract("Runner authorization invalid", "MUTATION_ACTION_REQUIRED") from error
+        rel, act_rel = rec.relative_to(root), act.relative_to(root)
+        st = rec.stat(follow_symlinks=False)
+    except (OSError, ValueError) as err:
+        raise _contract(_E_ACT, "Runner authorization invalid") from err
     bad = (
-        _COMMIT.fullmatch(subject_commit) is None
+        not _COMMIT.fullmatch(subject_commit)
+        or not re.fullmatch(r"TASK-[0-9]{4,}", task_id)
+        or rel.parts[:3] != (".ai", "tasks", task_id)
         or len(rel.parts) != 4
-        or rel.parts[:2] != (".ai", "tasks")
-        or rel.parts[2] != task_id
-        or re.fullmatch(r"TASK-[0-9]{4,}", task_id) is None
         or rel.name != f"action-use-{action_sha256}.md"
-        or _ACTION_RECEIPT_NAME.fullmatch(rel.name) is None
-        or len(act_rel.parts) != 4
+        or not _ACTION_RECEIPT_NAME.fullmatch(rel.name)
         or act_rel.parts[:3] != rel.parts[:3]
-        or re.fullmatch(r"action-v2-targeted-mutation-.+\.json", act_rel.name) is None
+        or len(act_rel.parts) != 4
+        or not re.fullmatch(r"action-v2-targeted-mutation-.+\.json", act_rel.name)
         or not stat.S_ISREG(st.st_mode)
     )
     if bad:
-        raise _contract("Runner authorization invalid", "MUTATION_ACTION_REQUIRED")
+        raise _contract(_E_ACT, "Runner authorization invalid")
     token = object()
     with _RUNNER_AUTHORIZATION_LOCK:
         _RUNNER_AUTHORIZATIONS.add(token)
@@ -183,8 +197,8 @@ def _issue_runner_authorization(
         task_id,
         subject_commit,
         action_sha256,
-        receipt,
-        action,
+        rec,
+        act,
         decision_unit_id,
         spec_sha256,
         policy_sha256,
@@ -195,72 +209,57 @@ def _issue_runner_authorization(
     )
 
 
-def _validate_authoritative_runner_launch(auth: _MutationRunnerAuthorization) -> None:
+def _validate_authoritative_runner_launch(a: _MutationRunnerAuthorization) -> None:
     """Replay current approval/ledger facts and atomically claim the sole launch."""
     from aiflow.mutation_evidence import _authorize_targeted_mutation_runner_launch
 
-    _authorize_targeted_mutation_runner_launch(
-        auth.repository_root,
-        auth.task_id,
-        auth.subject_commit,
-        action_sha256=auth.action_sha256,
-        receipt_path=auth.receipt_path,
-        action_path=auth.action_path,
-        decision_unit_id=auth.decision_unit_id,
-        spec_sha256=auth.spec_sha256,
-        policy_sha256=auth.policy_sha256,
-        base_commit=auth.base_commit,
-        classification_input_sha256=auth.classification_input_sha256,
-        receipt_device=auth.receipt_device,
-        receipt_inode=auth.receipt_inode,
-    )
+    kw = {k: getattr(a, k) for k in _AUTH_KWARGS}
+    _authorize_targeted_mutation_runner_launch(a.repository_root, a.task_id, a.subject_commit, **kw)
 
 
 def _consume_runner_authorization(
-    root: Path, subject_commit: str, authorization: _MutationRunnerAuthorization | None
+    root: Path, subject: str, auth: _MutationRunnerAuthorization | None
 ) -> None:
-    if not (
-        isinstance(authorization, _MutationRunnerAuthorization)
-        and authorization.authority is _RUNNER_AUTHORITY
-    ):
-        raise _contract("Runner requires authorization", "MUTATION_ACTION_REQUIRED")
+    if not (isinstance(auth, _MutationRunnerAuthorization) and auth.authority is _RUNNER_AUTHORITY):
+        raise _contract(_E_ACT, "Runner requires authorization")
     with _RUNNER_AUTHORIZATION_LOCK:
-        if authorization.token not in _RUNNER_AUTHORIZATIONS:
-            raise _contract("Runner authorization already used", "MUTATION_ACTION_REQUIRED")
-        _RUNNER_AUTHORIZATIONS.remove(authorization.token)
+        if auth.token not in _RUNNER_AUTHORIZATIONS:
+            raise _contract(_E_ACT, "Runner authorization already used")
+        _RUNNER_AUTHORIZATIONS.remove(auth.token)
     try:
-        st = authorization.receipt_path.stat(follow_symlinks=False)
-    except OSError as error:
-        raise _contract("Runner authorization changed", "MUTATION_ACTION_REQUIRED") from error
-    pending = authorization.receipt_path.parent / "approval_pending.json"
-    if (
-        authorization.repository_root != root
-        or authorization.subject_commit != subject_commit
+        st = auth.receipt_path.stat(follow_symlinks=False)
+    except OSError as err:
+        raise _contract(_E_ACT, "Runner authorization changed") from err
+    pending = auth.receipt_path.parent / "approval_pending.json"
+    bad = (
+        auth.repository_root != root
+        or auth.subject_commit != subject
         or pending.exists()
         or pending.is_symlink()
         or not stat.S_ISREG(st.st_mode)
-        or (st.st_dev, st.st_ino) != (authorization.receipt_device, authorization.receipt_inode)
-    ):
-        raise _contract("Runner authorization changed", "MUTATION_ACTION_REQUIRED")
-    _validate_authoritative_runner_launch(authorization)
+        or (st.st_dev, st.st_ino) != (auth.receipt_device, auth.receipt_inode)
+    )
+    if bad:
+        raise _contract(_E_ACT, "Runner authorization changed")
+    _validate_authoritative_runner_launch(auth)
 
 
-def _within(candidate: Path, parent: Path, *, direct: bool = False) -> bool:
+def _within(cand: Path, parent: Path, *, direct: bool = False) -> bool:
     try:
-        rel = candidate.relative_to(parent)
+        rel = cand.relative_to(parent)
     except ValueError:
         return False
     return bool(rel.parts) and (not direct or len(rel.parts) == 1)
 
 
 def _git(
-    root: Path, hooks: Path, *arguments: str, check: bool = True, input_bytes: bytes | None = None
+    root: Path, hooks: Path, *args: str, check: bool = True, input_bytes: bytes | None = None
 ) -> subprocess.CompletedProcess[bytes]:
     """Run a fixed Git command with hooks disabled and no shell."""
     if not hooks.is_dir() or any(hooks.iterdir()):
-        raise _contract("Mutation hooks directory invalid", "MUTATION_WORKSPACE_INVALID")
+        raise _contract(_E_WS)
     return subprocess.run(
-        ["git", "-c", f"core.hooksPath={hooks}", *arguments],
+        ["git", "-c", f"core.hooksPath={hooks}", *args],
         cwd=root,
         env=git_environment(),
         input=input_bytes,
@@ -272,31 +271,17 @@ def _git(
     )
 
 
-def _validate_subject(root: Path, hooks: Path, subject_commit: str) -> None:
-    if not _COMMIT.fullmatch(subject_commit):
-        raise _contract("Mutation subject must be full SHA", "MUTATION_SUBJECT_INVALID")
+def _validate_subject(root: Path, hooks: Path, subject: str) -> None:
+    if not _COMMIT.fullmatch(subject):
+        raise _contract(_E_SUB)
     try:
-        res = _git(
-            root, hooks, "rev-parse", "--verify", f"{subject_commit}^{{commit}}"
-        ).stdout.strip()
-        head = _git(root, hooks, "rev-parse", "HEAD").stdout.strip()
-        anc = _git(
-            root,
-            hooks,
-            "merge-base",
-            "--is-ancestor",
-            subject_commit,
-            head.decode("ascii"),
-            check=False,
-        )
-    except (OSError, UnicodeDecodeError, subprocess.SubprocessError) as error:
-        raise _contract("Mutation subject unreadable", "MUTATION_SUBJECT_INVALID") from error
-    if (
-        res.decode("ascii", "replace") != subject_commit
-        or _COMMIT.fullmatch(head.decode("ascii", "replace")) is None
-        or anc.returncode != 0
-    ):
-        raise _contract("Mutation subject not ancestor of HEAD", "MUTATION_SUBJECT_INVALID")
+        res = _git(root, hooks, "rev-parse", "--verify", f"{subject}^{{commit}}").stdout.strip()
+        head = _git(root, hooks, "rev-parse", "HEAD").stdout.strip().decode("ascii", "replace")
+        anc = _git(root, hooks, "merge-base", "--is-ancestor", subject, head, check=False)
+    except (OSError, UnicodeDecodeError, subprocess.SubprocessError) as err:
+        raise _contract(_E_SUB) from err
+    if res.decode("ascii", "replace") != subject or not _COMMIT.fullmatch(head) or anc.returncode:
+        raise _contract(_E_SUB)
 
 
 def _controlled_paths(manifest: MutationManifest) -> tuple[str, ...]:
@@ -307,19 +292,15 @@ def _controlled_paths(manifest: MutationManifest) -> tuple[str, ...]:
 
 
 def _assert_controlled_paths_at_subject(
-    root: Path, hooks: Path, subject: str, paths: tuple[str, ...]
+    root: Path, hooks: Path, sub: str, paths: tuple[str, ...]
 ) -> None:
     try:
-        changed = _git(
-            root, hooks, "status", "--porcelain=v1", "--untracked-files=all", "--", *paths
-        ).stdout
-        diff_rc = _git(
-            root, hooks, "diff", "--quiet", subject, "--", *paths, check=False
-        ).returncode
-    except (OSError, subprocess.SubprocessError) as error:
-        raise _contract("Controlled paths check failed", "MUTATION_SUBJECT_INVALID") from error
-    if changed or diff_rc != 0:
-        raise _contract("Controlled paths drift from subject", "MUTATION_SUBJECT_DRIFT")
+        dirty = _git(root, hooks, "status", "--porcelain=v1", "--untracked-files=all", "--", *paths)
+        diff = _git(root, hooks, "diff", "--quiet", sub, "--", *paths, check=False)
+    except (OSError, subprocess.SubprocessError) as err:
+        raise _contract(_E_SUB) from err
+    if dirty.stdout or diff.returncode:
+        raise _contract(_E_DRIFT)
 
 
 def assert_no_checkout_filters(
@@ -337,10 +318,10 @@ def assert_no_checkout_filters(
         if (
             b"" in names
             or len(names) != len(tracked)
-            or any(p.encode("utf-8") not in names for p in paths)
+            or any(p.encode() not in names for p in paths)
         ):
             raise ValueError
-        fields = _git(
+        chk = _git(
             root,
             hooks,
             "check-attr",
@@ -349,7 +330,8 @@ def assert_no_checkout_filters(
             "--stdin",
             "filter",
             input_bytes=tree,
-        ).stdout.split(b"\0")
+        )
+        fields = chk.stdout.split(b"\0")
         if fields.pop() or len(fields) != 3 * len(tracked):
             raise ValueError
         for idx, pb in enumerate(tracked):
@@ -357,19 +339,12 @@ def assert_no_checkout_filters(
             if name != pb or attr != b"filter" or val not in (b"unspecified", b"unset"):
                 raise ValueError
         states = "|".join(sorted({v.decode("ascii") for v in fields[2::3]}))
-        drv = _git(
-            root,
-            hooks,
-            "config",
-            "--name-only",
-            "--get-regexp",
-            rf"^filter\.({states})\.(clean|smudge|process|required)$",
-            check=False,
-        )
+        pat = rf"^filter\.({states})\.(clean|smudge|process|required)$"
+        drv = _git(root, hooks, "config", "--name-only", "--get-regexp", pat, check=False)
         if drv.returncode != 1 or drv.stdout or drv.stderr:
             raise ValueError
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
-        raise _contract("Checkout filters invalid", "MUTATION_WORKSPACE_INVALID") from error
+    except (OSError, ValueError, subprocess.SubprocessError) as err:
+        raise _contract(_E_WS) from err
 
 
 def _digest(path: Path) -> str:
@@ -378,18 +353,16 @@ def _digest(path: Path) -> str:
 
 def _snapshot_main_tree(root: Path, hooks: Path, paths: tuple[str, ...]) -> _MainSnapshot:
     try:
-        return _MainSnapshot(
-            _git(root, hooks, "status", "--porcelain=v1", "--untracked-files=all").stdout,
-            _git(root, hooks, "worktree", "list", "--porcelain").stdout,
-            tuple((p, _digest(root / p)) for p in paths),
-        )
-    except (OSError, subprocess.SubprocessError) as error:
-        raise _contract("Main worktree snapshot failed", "MUTATION_SUBJECT_INVALID") from error
+        st = _git(root, hooks, "status", "--porcelain=v1", "--untracked-files=all").stdout
+        wt = _git(root, hooks, "worktree", "list", "--porcelain").stdout
+        return _MainSnapshot(st, wt, tuple((p, _digest(root / p)) for p in paths))
+    except (OSError, subprocess.SubprocessError) as err:
+        raise _contract(_E_SUB) from err
 
 
-def _main_tree_unchanged(root: Path, hooks: Path, snapshot: _MainSnapshot) -> bool:
+def _main_tree_unchanged(root: Path, hooks: Path, snap: _MainSnapshot) -> bool:
     try:
-        return _snapshot_main_tree(root, hooks, tuple(p for p, _ in snapshot.digests)) == snapshot
+        return _snapshot_main_tree(root, hooks, tuple(p for p, _ in snap.digests)) == snap
     except (ContractError, OSError):
         return False
 
@@ -398,10 +371,10 @@ def _create_workspace_root() -> Path:
     sys_temp = Path(tempfile.gettempdir()).resolve()
     try:
         root = Path(tempfile.mkdtemp(prefix="aiflow-mutation-", dir=sys_temp)).resolve()
-    except OSError as error:
-        raise MutationRunError("MUTATION_WORKSPACE_INVALID") from error
+    except OSError as err:
+        raise MutationRunError(_E_WS) from err
     if not _within(root, sys_temp, direct=True) or not root.name.startswith("aiflow-mutation-"):
-        raise MutationRunError("MUTATION_WORKSPACE_INVALID")
+        raise MutationRunError(_E_WS)
     return root
 
 
@@ -414,53 +387,39 @@ def _validated_child(root: Path, name: str) -> Path:
     return cand
 
 
-def _create_detached_worktree(repository_root: Path, hooks: Path, path: Path, subject: str) -> None:
+def _create_detached_worktree(root: Path, hooks: Path, path: Path, subject: str) -> None:
     try:
-        _git(
-            repository_root,
-            hooks,
-            "worktree",
-            "add",
-            "--detach",
-            "--no-checkout",
-            str(path),
-            subject,
-        )
+        _git(root, hooks, "worktree", "add", "--detach", "--no-checkout", str(path), subject)
         assert_no_checkout_filters(path, hooks, subject, ())
         _git(path, hooks, "checkout", "--detach", subject)
-    except (OSError, subprocess.SubprocessError) as error:
-        raise MutationRunError("MUTATION_WORKTREE_CREATE_FAILED") from error
+    except (OSError, subprocess.SubprocessError) as err:
+        raise MutationRunError("MUTATION_WORKTREE_CREATE_FAILED") from err
 
 
 def _retry_remove_child(parent: Path, path: Path, action: Callable[[Path, Path], bool]) -> bool:
     try:
-        resolved_parent = parent.resolve()
+        r_parent = parent.resolve()
     except OSError:
         return False
     deadline = monotonic() + 1
     for _ in range(3):
         try:
             cand = path.resolve()
-        except OSError:
-            return False
-        if not _within(cand, resolved_parent, direct=True):
-            return False
-        try:
-            return action(resolved_parent, cand)
+            if not _within(cand, r_parent, direct=True):
+                return False
+            return action(r_parent, cand)
         except (OSError, subprocess.SubprocessError):
             if monotonic() >= deadline:
                 break
     return False
 
 
-def _remove_worktree_with_retry(
-    repository_root: Path, hooks: Path, root: Path, worktree: Path
-) -> bool:
+def _remove_worktree_with_retry(root: Path, hooks: Path, ws: Path, wt: Path) -> bool:
     def remove(parent: Path, cand: Path) -> bool:
-        _git(repository_root, hooks, "worktree", "remove", "--force", str(cand))
+        _git(root, hooks, "worktree", "remove", "--force", str(cand))
         return _remove_tree_with_retry(parent, cand)
 
-    return _retry_remove_child(root, worktree, remove)
+    return _retry_remove_child(ws, wt, remove)
 
 
 def _remove_tree_with_retry(parent: Path, path: Path) -> bool:
@@ -468,9 +427,8 @@ def _remove_tree_with_retry(parent: Path, path: Path) -> bool:
 
     def remove(_parent: Path, cand: Path) -> bool:
         if cand.exists():
-            shutil.rmtree(
-                cand, onerror=lambda fn, fp, err: _clear_readonly_and_retry(cand, fn, fp, err)
-            )
+            on_err = lambda fn, fp, err: _clear_readonly_and_retry(cand, fn, fp, err)  # noqa: E731
+            shutil.rmtree(cand, onerror=on_err)
         return not cand.exists()
 
     return _retry_remove_child(parent, path, remove)
@@ -478,12 +436,12 @@ def _remove_tree_with_retry(parent: Path, path: Path) -> bool:
 
 def _clear_readonly_and_retry(
     root: Path,
-    function: Callable[[str], object],
+    fn: Callable[[str], object],
     failed_path: str,
-    error: tuple[type[BaseException], BaseException, TracebackType],
+    err: tuple[type[BaseException], BaseException, TracebackType],
 ) -> None:
     """Retry one Windows read-only removal without escaping the validated root."""
-    failure = error[1]
+    failure = err[1]
     if not isinstance(failure, PermissionError):
         raise failure
     try:
@@ -493,7 +451,7 @@ def _clear_readonly_and_retry(
     if cand != root and not _within(cand, root):
         raise failure
     os.chmod(cand, cand.stat().st_mode | stat.S_IWRITE)
-    function(failed_path)
+    fn(failed_path)
 
 
 def _replace_guard(function: ast.AST, predicate: Callable[[ast.If], bool]) -> bool:
@@ -537,6 +495,20 @@ def _outside_target_dump(tree: ast.Module, symbol: str) -> tuple[str, ...]:
     )
 
 
+def _one(items: list[_T]) -> _T:
+    if len(items) != 1:
+        raise MutationRunError(_E_PRE)
+    return items[0]
+
+
+def _str_tuple(node: ast.expr) -> tuple[str, ...] | None:
+    if not isinstance(node, ast.Tuple) or not all(
+        isinstance(e, ast.Constant) and isinstance(e.value, str) for e in node.elts
+    ):
+        return None
+    return tuple(str(e.value) for e in node.elts if isinstance(e, ast.Constant))
+
+
 def mutation_bytes(declaration: MutationDeclaration, original: bytes) -> bytes:
     """Derive the fixed transformation without executing or writing target code."""
     if _OPERATOR_BINDINGS.get(declaration.operator) != (
@@ -546,85 +518,66 @@ def mutation_bytes(declaration: MutationDeclaration, original: bytes) -> bytes:
         raise MutationRunError("MUTATION_OPERATOR_UNSUPPORTED")
     try:
         tree = ast.parse(original.decode("utf-8", "strict"), filename=declaration.target)
-    except (UnicodeDecodeError, SyntaxError) as error:
-        raise MutationRunError("MUTATION_OPERATOR_PRECONDITION_FAILED") from error
-    fns = [
-        n
-        for n in tree.body
-        if isinstance(n, ast.FunctionDef) and n.name == declaration.target_symbol
-    ]
-    if len(fns) != 1:
-        raise MutationRunError("MUTATION_OPERATOR_PRECONDITION_FAILED")
-    outside_before, fn = _outside_target_dump(tree, declaration.target_symbol), fns[0]
-    key, changed = (declaration.operator, declaration.target_symbol), False
+    except (UnicodeDecodeError, SyntaxError) as err:
+        raise MutationRunError(_E_PRE) from err
+    sym = declaration.target_symbol
+    fn = _one([n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == sym])
+    outside_before, key, changed = (
+        _outside_target_dump(tree, sym),
+        (declaration.operator, sym),
+        False,
+    )
     if key == ("drop_targeted_mutation_required_check", "_validate_cross_file"):
         exp = ("acceptance", "integration", "targeted_mutation", "independent_verifier")
-        assigns = [
-            n
-            for n in ast.walk(fn)
-            if isinstance(n, ast.Assign)
-            and len(n.targets) == 1
-            and isinstance(n.targets[0], ast.Name)
-            and n.targets[0].id == "extras"
-            and isinstance(n.value, ast.Tuple)
-            and len(n.value.elts) == 4
-            and tuple(
-                i.value
-                for i in n.value.elts
-                if isinstance(i, ast.Constant) and isinstance(i.value, str)
-            )
-            == exp
-        ]
-        if len(assigns) == 1 and isinstance(assigns[0].value, ast.Tuple):
-            assigns[0].value.elts = [
-                i
-                for i in assigns[0].value.elts
-                if not (isinstance(i, ast.Constant) and i.value == "targeted_mutation")
+        node_assign = _one(
+            [
+                n
+                for n in ast.walk(fn)
+                if isinstance(n, ast.Assign)
+                and len(n.targets) == 1
+                and isinstance(n.targets[0], ast.Name)
+                and n.targets[0].id == "extras"
+                and _str_tuple(n.value) == exp
             ]
-            changed = True
+        )
+        assert isinstance(node_assign.value, ast.Tuple)
+        node_assign.value.elts = [
+            i
+            for i in node_assign.value.elts
+            if not (isinstance(i, ast.Constant) and i.value == "targeted_mutation")
+        ]
+        changed = True
     elif key in _GUARD_SPECS:
         expr, code = _GUARD_SPECS[key]
-        changed = _replace_guard(
-            fn,
-            lambda n: (
-                ast.unparse(n.test) == expr
-                and (
-                    _returns_literal_false(n)
-                    if code is None
-                    else (
-                        (
-                            code != "VERIFIER_ACTOR_NOT_INDEPENDENT"
-                            or isinstance(n.test, ast.Compare)
-                        )
-                        and _raises_contract_code(n, code)
-                    )
-                )
-            ),
-        )
+
+        def pred(n: ast.If) -> bool:
+            if ast.unparse(n.test) != expr:
+                return False
+            if code is None:
+                return _returns_literal_false(n)
+            return (
+                code != "VERIFIER_ACTOR_NOT_INDEPENDENT" or isinstance(n.test, ast.Compare)
+            ) and _raises_contract_code(n, code)
+
+        changed = _replace_guard(fn, pred)
     elif key == ("accept_non_killed_mutation", "_v2_gate_facts"):
-        assigns = [
-            n
-            for n in ast.walk(fn)
-            if isinstance(n, ast.Assign)
-            and ast.unparse(n.value) == "mutation_facts.passed"
-            and any(ast.unparse(t) == "result['v2_mutation_killed']" for t in n.targets)
-        ]
-        if len(assigns) == 1:
-            assigns[0].value = ast.Constant(value=True)
-            changed = True
-    else:
-        raise MutationRunError("MUTATION_OPERATOR_UNSUPPORTED")
-    if (
-        not changed
-        or _outside_target_dump(ast.fix_missing_locations(tree), declaration.target_symbol)
-        != outside_before
-    ):
-        raise MutationRunError("MUTATION_OPERATOR_PRECONDITION_FAILED")
+        node_assign = _one(
+            [
+                n
+                for n in ast.walk(fn)
+                if isinstance(n, ast.Assign)
+                and ast.unparse(n.value) == "mutation_facts.passed"
+                and any(ast.unparse(t) == "result['v2_mutation_killed']" for t in n.targets)
+            ]
+        )
+        node_assign.value, changed = ast.Constant(value=True), True
+    if not changed or _outside_target_dump(ast.fix_missing_locations(tree), sym) != outside_before:
+        raise MutationRunError(_E_PRE)
     try:
         source = ast.unparse(tree)
         compile(source, declaration.target, "exec")
-    except (SyntaxError, ValueError, TypeError) as error:
-        raise MutationRunError("MUTATION_OPERATOR_PRECONDITION_FAILED") from error
+    except (SyntaxError, ValueError, TypeError) as err:
+        raise MutationRunError(_E_PRE) from err
     return (source + "\n").encode("utf-8")
 
 
@@ -632,15 +585,15 @@ def _apply_mutation(declaration: MutationDeclaration, path: Path) -> None:
     """Write the deterministic transformation to the isolated worktree only."""
     try:
         path.write_bytes(mutation_bytes(declaration, path.read_bytes()))
-    except OSError as error:
-        raise MutationRunError("MUTATION_PATCH_WRITE_FAILED") from error
+    except OSError as err:
+        raise MutationRunError("MUTATION_PATCH_WRITE_FAILED") from err
 
 
 def detector_environment(worktree: Path, scratch: Path) -> dict[str, str]:
     git = shutil.which("git")
     gp = Path(git).resolve() if git is not None else None
     if gp is None or not gp.is_file() or gp.name.lower() not in {"git", "git.exe"}:
-        raise MutationRunError("MUTATION_DETECTOR_EXECUTION_FAILED")
+        raise MutationRunError(_E_DET)
     parts = [str(Path(sys.executable).resolve().parent), str(gp.parent)]
     env = {
         "TMP": str(scratch),
@@ -660,68 +613,58 @@ def detector_environment(worktree: Path, scratch: Path) -> dict[str, str]:
 
 def _windows_system_root() -> Path:
     value = os.environ.get("SystemRoot")
-    if not value:
-        raise MutationRunError("MUTATION_DETECTOR_EXECUTION_FAILED")
     try:
-        root = Path(value).resolve()
-    except OSError as error:
-        raise MutationRunError("MUTATION_DETECTOR_EXECUTION_FAILED") from error
-    if not root.is_absolute() or not root.is_dir() or not (root / "System32").is_dir():
-        raise MutationRunError("MUTATION_DETECTOR_EXECUTION_FAILED")
+        root = Path(value).resolve() if value else None
+    except OSError as err:
+        raise MutationRunError(_E_DET) from err
+    if (
+        root is None
+        or not root.is_absolute()
+        or not root.is_dir()
+        or not (root / "System32").is_dir()
+    ):
+        raise MutationRunError(_E_DET)
     return root
 
 
-def _run_detector(
-    worktree: Path, scratch: Path, mutation_id: str, target_sha256: str
-) -> tuple[int | None, bool, int, str | None, bytes | None, ProcessLifecycle | None]:
+def _run_detector(wt: Path, scratch: Path, mid: str, sha: str) -> _PhaseOut:
     """Run the controlled reporter with a bounded pipe and verified process cleanup."""
+
+    def fail(code: str, rc: int | None = None, to: bool = False, dur: int = 0) -> _PhaseOut:
+        return rc, to, dur, code, None, None
+
     argv = [
         sys.executable,
         "-I",
         "-B",
-        str(worktree / "src/aiflow/mutation_reporter.py"),
-        mutation_id,
-        str(worktree),
-        target_sha256,
+        str(wt / "src/aiflow/mutation_reporter.py"),
+        mid,
+        str(wt),
+        sha,
     ]
     try:
         r = run_bounded_process(
             argv,
-            cwd=worktree,
-            env=detector_environment(worktree, scratch),
+            cwd=wt,
+            env=detector_environment(wt, scratch),
             timeout_seconds=_TIMEOUT_SECONDS,
             max_output_bytes=16384,
         )
     except MutationRunError:
-        return None, False, 0, "MUTATION_DETECTOR_EXECUTION_FAILED", None, None
+        return fail(_E_DET)
     except BaseException:
-        return None, False, 0, "MUTATION_PROCESS_CLEANUP_UNKNOWN", None, None
-    if r.cleanup_unknown:
-        return (
-            r.returncode,
-            r.reason == "timeout",
-            r.duration_ms,
-            "MUTATION_PROCESS_CLEANUP_UNKNOWN",
-            None,
-            None,
-        )
-    if r.reason is not None:
-        return (
-            r.returncode,
-            r.reason == "timeout",
-            r.duration_ms,
-            _REASON_MAP.get(r.reason, "MUTATION_DETECTOR_EXECUTION_FAILED"),
-            None,
-            None,
-        )
+        return fail(_E_UNK)
+    if r.cleanup_unknown or r.reason is not None:
+        code = _E_UNK if r.cleanup_unknown else _REASON_MAP.get(r.reason or "", _E_DET)
+        return fail(code, r.returncode, r.reason == "timeout", r.duration_ms)
     if r.returncode not in {0, 1} or r.report is None:
-        return r.returncode, False, r.duration_ms, "MUTATION_DETECTOR_INFRA_FAILURE", None, None
+        return fail("MUTATION_DETECTOR_INFRA_FAILURE", r.returncode, dur=r.duration_ms)
     if r.lifecycle is None or not r.lifecycle.matches_observation(r.report, r.returncode):
-        return r.returncode, False, r.duration_ms, "MUTATION_PROCESS_CLEANUP_UNKNOWN", None, None
+        return fail(_E_UNK, r.returncode, dur=r.duration_ms)
     try:
-        parse_report(r.report, mutation_id, target_sha256)
+        parse_report(r.report, mid, sha)
     except (ValueError, TypeError):
-        return r.returncode, False, r.duration_ms, "MUTATION_DETECTOR_REPORT_INVALID", None, None
+        return fail("MUTATION_DETECTOR_REPORT_INVALID", r.returncode, dur=r.duration_ms)
     return r.returncode, False, r.duration_ms, None, r.report, r.lifecycle
 
 
@@ -732,41 +675,32 @@ def _not_executed(declarations: tuple[MutationDeclaration, ...]) -> list[Mutatio
     ]
 
 
-def _cleanup_workspace_root(workspace: Path | None) -> bool:
-    if workspace is None:
+def _cleanup_workspace_root(ws: Path | None) -> bool:
+    if ws is None:
         return True
     try:
-        return _remove_tree_with_retry(Path(tempfile.gettempdir()).resolve(), workspace)
+        return _remove_tree_with_retry(Path(tempfile.gettempdir()).resolve(), ws)
     except OSError:
         return False
 
 
 def _run_phase(
-    worktree: Path,
-    scratch: Path,
-    mutation_id: str,
-    target_sha256: str,
-    materials: dict[str, bytes],
-    *,
-    baseline: bool,
-) -> tuple[int | None, bool, int, str | None, bytes | None, ProcessLifecycle | None]:
-    code, to, dur, reason, rep, lc = _run_detector(worktree, scratch, mutation_id, target_sha256)
+    wt: Path, scratch: Path, mid: str, sha: str, mats: dict[str, bytes], *, baseline: bool
+) -> _PhaseOut:
+    code, to, dur, reason, rep, lc = _run_detector(wt, scratch, mid, sha)
     if reason is None and (rep is None or code is None):
         reason = "MUTATION_DETECTOR_REPORT_INVALID"
     if reason is None and rep is not None and code is not None:
+        parsed = parse_report(rep, mid, sha)
         out = classify_report(
-            parse_report(rep, mutation_id, target_sha256),
-            mutation_id=mutation_id,
-            target_sha256=target_sha256,
-            exit_code=code,
-            baseline=baseline,
+            parsed, mutation_id=mid, target_sha256=sha, exit_code=code, baseline=baseline
         )
         if baseline and out != "passed":
             reason = "MUTATION_BASELINE_FAILED"
         elif not baseline and out not in {"killed", "survived"}:
             reason = "MUTATION_DETECTOR_REPORT_INVALID"
-    if reason is None and not checkout_matches_materials(worktree, materials):
-        reason = "MUTATION_SUBJECT_DRIFT"
+    if reason is None and not checkout_matches_materials(wt, mats):
+        reason = _E_DRIFT
     return code, to, dur, reason, rep, lc
 
 
@@ -781,8 +715,9 @@ def _run_one_mutation(
 ) -> tuple[MutationProbe, str | None, bool, bool]:
     wt: Path | None = None
     scratch: Path | None = None
-    base_rc, dur, cleanup_unknown, cleanup_failed = None, 0, False, False
-    result: tuple[MutationProbe, str | None, bool]
+    base_rc = mut_rc = None
+    to, dur, reason, c_unk, c_fail = False, 0, None, False, False
+    b_rep = m_rep = b_sha = m_sha = b_lc = m_lc = None
     try:
         wt, scratch = (
             _validated_child(ws, decl.mutation_id),
@@ -790,51 +725,43 @@ def _run_one_mutation(
         )
         try:
             scratch.mkdir()
-        except OSError as error:
-            raise MutationRunError("MUTATION_WORKSPACE_INVALID") from error
+        except OSError as err:
+            raise MutationRunError(_E_WS) from err
         _create_detached_worktree(root, hooks, wt, sub)
-        if not checkout_matches_materials(wt, mats):
-            raise MutationRunError("MUTATION_SUBJECT_DRIFT")
         try:
-            if load_mutation_manifest(wt) != manifest:
-                raise MutationRunError("MUTATION_SUBJECT_DRIFT")
-        except (ContractError, OSError, UnicodeError) as error:
-            raise MutationRunError("MUTATION_SUBJECT_DRIFT") from error
+            if not checkout_matches_materials(wt, mats) or load_mutation_manifest(wt) != manifest:
+                raise MutationRunError(_E_DRIFT)
+        except (ContractError, OSError, UnicodeError) as err:
+            raise MutationRunError(_E_DRIFT) from err
         b_sha = _digest(wt / decl.target)
         base_rc, to, dur, reason, b_rep, b_lc = _run_phase(
             wt, scratch, decl.mutation_id, b_sha, mats, baseline=True
         )
-        if reason is not None:
-            cleanup_unknown = reason == "MUTATION_PROCESS_CLEANUP_UNKNOWN"
-            probe = MutationProbe(
-                decl.mutation_id, base_rc, None, to, dur, reason, b_rep, None, b_sha, None, b_lc
-            )
-            result = (probe, reason, cleanup_unknown)
-        else:
+        if reason is None:
             _apply_mutation(decl, wt / decl.target)
             m_sha = _digest(wt / decl.target)
             m_mats = {**mats, decl.target: mutation_bytes(decl, mats[decl.target])}
             if not checkout_matches_materials(wt, m_mats):
-                raise MutationRunError("MUTATION_SUBJECT_DRIFT")
+                raise MutationRunError(_E_DRIFT)
             mut_rc, to, m_dur, reason, m_rep, m_lc = _run_phase(
                 wt, scratch, decl.mutation_id, m_sha, m_mats, baseline=False
             )
-            cleanup_unknown = reason == "MUTATION_PROCESS_CLEANUP_UNKNOWN"
-            probe = MutationProbe(
-                decl.mutation_id,
-                base_rc,
-                mut_rc,
-                to,
-                dur + m_dur,
-                reason,
-                b_rep,
-                m_rep,
-                b_sha,
-                m_sha,
-                b_lc,
-                m_lc,
-            )
-            result = (probe, reason, cleanup_unknown)
+            dur += m_dur
+        c_unk = reason == _E_UNK
+        probe = MutationProbe(
+            decl.mutation_id,
+            base_rc,
+            mut_rc,
+            to,
+            dur,
+            reason,
+            b_rep,
+            m_rep,
+            b_sha,
+            m_sha,
+            b_lc,
+            m_lc,
+        )
     except (
         MutationRunError,
         ContractError,
@@ -842,32 +769,19 @@ def _run_one_mutation(
         ValueError,
         TypeError,
         subprocess.SubprocessError,
-    ) as error:
-        code = error.code if isinstance(error, MutationRunError) else "MUTATION_WORKSPACE_INVALID"
-        result = (
-            MutationProbe(decl.mutation_id, base_rc, None, False, dur, code),
-            code,
-            cleanup_unknown,
-        )
+    ) as err:
+        reason = err.code if isinstance(err, MutationRunError) else _E_WS
+        probe = MutationProbe(decl.mutation_id, base_rc, None, False, dur, reason)
     finally:
-        try:
-            if (
-                not cleanup_unknown
-                and wt is not None
-                and wt.exists()
-                and not _remove_worktree_with_retry(root, hooks, ws, wt)
-            ):
-                cleanup_failed = True
-            if (
-                not cleanup_unknown
-                and scratch is not None
-                and scratch.exists()
-                and not _remove_tree_with_retry(ws, scratch)
-            ):
-                cleanup_failed = True
-        except (ContractError, OSError, subprocess.SubprocessError):
-            cleanup_failed = True
-    return (*result, cleanup_failed)
+        if not c_unk:
+            try:
+                if wt and wt.exists() and not _remove_worktree_with_retry(root, hooks, ws, wt):
+                    c_fail = True
+                if scratch and scratch.exists() and not _remove_tree_with_retry(ws, scratch):
+                    c_fail = True
+            except (ContractError, OSError, subprocess.SubprocessError):
+                c_fail = True
+    return probe, reason, c_unk, c_fail
 
 
 def run_targeted_mutations(
@@ -887,32 +801,33 @@ def run_targeted_mutations(
         hooks = _validated_child(ws, "hooks")
         hooks.mkdir()
         if not hooks.is_dir() or any(hooks.iterdir()):
-            raise MutationRunError("MUTATION_WORKSPACE_INVALID")
+            raise MutationRunError(_E_WS)
         _validate_subject(root, hooks, subject_commit)
-        declared = _controlled_paths(manifest)
-        mats = subject_materials(root, subject_commit)
+        declared, mats = _controlled_paths(manifest), subject_materials(root, subject_commit)
         paths = tuple(sorted(mats))
         if not loaded_engine_matches(root, mats) or not set(declared).issubset(mats):
-            raise MutationRunError("MUTATION_SUBJECT_DRIFT")
+            raise MutationRunError(_E_DRIFT)
         assert_no_checkout_filters(root, hooks, subject_commit, paths)
         _assert_controlled_paths_at_subject(root, hooks, subject_commit, paths)
         if not all(material_file_matches(root, p, mats[p]) for p in paths):
-            raise MutationRunError("MUTATION_SUBJECT_DRIFT")
+            raise MutationRunError(_E_DRIFT)
         snapshot = _snapshot_main_tree(root, hooks, paths)
-    except (MutationRunError, ContractError, OSError) as error:
+    except (MutationRunError, ContractError, OSError) as err:
         if not _cleanup_workspace_root(ws):
-            raise _contract(
-                "Preflight cleanup failed", "MUTATION_WORKTREE_CLEANUP_FAILED"
-            ) from error
-        if isinstance(error, ContractError):
+            raise _contract("MUTATION_WORKTREE_CLEANUP_FAILED", "Preflight cleanup failed") from err
+        if isinstance(err, ContractError):
             raise
         raise _contract(
-            "Workspace invalid",
-            error.code if isinstance(error, MutationRunError) else "MUTATION_WORKSPACE_INVALID",
-        ) from error
+            err.code if isinstance(err, MutationRunError) else _E_WS, "Workspace invalid"
+        ) from err
     assert ws is not None and hooks is not None
-    probes = _not_executed(manifest.mutations)
-    cleanup_failed, cleanup_unknown, run_reason, unchanged = False, False, None, False
+    probes, cleanup_failed, cleanup_unknown, run_reason, unchanged = (
+        _not_executed(manifest.mutations),
+        False,
+        False,
+        None,
+        False,
+    )
     try:
         for idx, decl in enumerate(manifest.mutations):
             probe, reason, c_unk, c_fail = _run_one_mutation(
@@ -920,10 +835,8 @@ def run_targeted_mutations(
             )
             probes[idx] = probe
             cleanup_unknown, cleanup_failed = cleanup_unknown or c_unk, cleanup_failed or c_fail
-            if reason is not None:
+            if reason is not None or cleanup_failed:
                 run_reason = reason
-                break
-            if cleanup_failed:
                 break
     finally:
         try:
@@ -933,7 +846,7 @@ def run_targeted_mutations(
         if not cleanup_unknown and not _cleanup_workspace_root(ws):
             cleanup_failed = True
     if cleanup_unknown:
-        run_reason = "MUTATION_PROCESS_CLEANUP_UNKNOWN"
+        run_reason = _E_UNK
     elif not unchanged:
         run_reason = "MUTATION_MAIN_TREE_CHANGED"
     elif cleanup_failed:
