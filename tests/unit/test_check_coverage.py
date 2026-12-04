@@ -17,54 +17,40 @@ BASE = "a" * 40
 
 @pytest.fixture
 def setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    repository = tmp_path / "repository"
-    path = repository / "src/aiflow/example.py"
+    repo = tmp_path / "repository"
+    path = repo / "src/aiflow/example.py"
     path.parent.mkdir(parents=True)
     path.write_text("value = 1\n", encoding="utf-8")
-    files = [path.resolve()]
     run_dir = tmp_path / "run"
     run_dir.mkdir()
     (run_dir / ".coverage").write_bytes(b"fixture")
-    coverage = Mock()
-    coverage.get_data.return_value.measured_files.return_value = {str(item) for item in files}
-    coverage.get_data.return_value.has_arcs.return_value = True
-    coverage.report.side_effect = [100.0]
-    factory = Mock(return_value=coverage)
+    cov = Mock()
+    cov.get_data.return_value.measured_files.return_value = {str(path.resolve())}
+    cov.get_data.return_value.has_arcs.return_value = True
+    cov.report.side_effect = [100.0]
+    factory = Mock(return_value=cov)
     run = Mock(return_value=subprocess.CompletedProcess([], 0))
     monkeypatch.setattr(checker, "Coverage", factory)
     monkeypatch.setattr(checker.subprocess, "run", run)
-    monkeypatch.chdir(repository)
-    return repository, run_dir, coverage, factory, run
+    monkeypatch.chdir(repo)
+    return repo, run_dir, cov, factory, run
 
 
-def test_fixed_domain_includes_unmeasured_nested_files_and_writes_core_report(setup) -> None:
-    repository, run_dir, coverage, factory, run = setup
-    unmeasured = repository / "src/aiflow/nested/unimported.py"
+def test_fixed_domain_includes_unmeasured_nested_files_and_resolves_relative(setup) -> None:
+    repo, run_dir, cov, factory, run = setup
+    unmeasured = repo / "src/aiflow/nested/unimported.py"
     unmeasured.parent.mkdir()
     unmeasured.write_text("not_executed = 1\n", encoding="utf-8")
 
-    assert checker.check_coverage(repository, run_dir, BASE) == 0
-
+    assert checker.check_coverage(repo, run_dir, BASE) == 0
     factory.assert_called_once_with(data_file=str(run_dir / ".coverage"), config_file=False)
-    coverage.load.assert_called_once_with()
-    assert len(checker.DOMAINS) == 1
-    name, relative = checker.DOMAINS[0]
-    assert (name, relative) == ("core", "src/aiflow")
-    expected = sorted(str(path.resolve()) for path in (repository / relative).rglob("*.py"))
-    assert coverage.report.call_args_list[0].kwargs == {
-        "morfs": expected,
-        "include": [],
-        "omit": [],
-        "ignore_errors": False,
-    }
-    xml = run_dir / f"coverage-{name}.xml"
-    assert coverage.xml_report.call_args_list[0].kwargs == {
-        "morfs": expected,
-        "outfile": str(xml),
-        "include": [],
-        "omit": [],
-        "ignore_errors": False,
-    }
+    cov.load.assert_called_once_with()
+    assert checker.DOMAINS == (("core", "src/aiflow"),)
+    expected = sorted(str(p.resolve()) for p in (repo / "src/aiflow").rglob("*.py"))
+    kw = {"morfs": expected, "include": [], "omit": [], "ignore_errors": False}
+    assert cov.report.call_args_list[0].kwargs == kw
+    xml = run_dir / "coverage-core.xml"
+    assert cov.xml_report.call_args_list[0].kwargs == {**kw, "outfile": str(xml)}
     assert run.call_args_list[0].args == (
         [
             sys.executable,
@@ -77,140 +63,126 @@ def test_fixed_domain_includes_unmeasured_nested_files_and_writes_core_report(se
         ],
     )
     assert run.call_args_list[0].kwargs == {
-        "cwd": repository.resolve(),
+        "cwd": repo.resolve(),
         "shell": False,
         "check": False,
         "timeout": 45,
     }
 
+    cov.report.side_effect = [100.0]
+    cov.get_data.return_value.measured_files.return_value = {"src/aiflow/example.py"}
+    assert checker.check_coverage(repo, run_dir, BASE) == 0
+
 
 @pytest.mark.parametrize(
-    ("totals", "expected"),
+    "total,rc,expected",
     [
-        ([85.0], 0),
-        ([84.9999999], 1),
-        ([float("nan")], 1),
-        ([float("inf")], 1),
+        (85.0, 0, 0),
+        (84.9999999, 0, 1),
+        (float("nan"), 0, 1),
+        (float("inf"), 0, 1),
+        (100.0, 1, 1),
+        (100.0, 2, 1),
     ],
 )
-def test_raw_total_thresholds_cannot_round_up(setup, totals, expected) -> None:
-    repository, run_dir, coverage, _, run = setup
-    coverage.report.side_effect = totals
-    assert checker.check_coverage(repository, run_dir, BASE) == expected
-    assert coverage.report.call_count == run.call_count == 1
-
-
-@pytest.mark.parametrize("code", [1, 2])
-def test_diff_failure_fails_closed(setup, code) -> None:
-    repository, run_dir, _, _, run = setup
-    run.side_effect = [subprocess.CompletedProcess([], code)]
-    assert checker.check_coverage(repository, run_dir, BASE) == 1
-    assert run.call_count == 1
+def test_thresholds_and_diff_rc_fail_closed(setup, total: float, rc: int, expected: int) -> None:
+    repo, run_dir, cov, _, run = setup
+    cov.report.side_effect = [total]
+    run.side_effect = [subprocess.CompletedProcess([], rc)]
+    assert checker.check_coverage(repo, run_dir, BASE) == expected
+    assert cov.report.call_count == run.call_count == 1
 
 
 @pytest.mark.parametrize("base", ["main", "a" * 39, "A" * 40, "g" * 40, "--help", ""])
-def test_non_commit_base_is_rejected_before_reading_data(setup, base: str) -> None:
-    repository, run_dir, _, factory, run = setup
+def test_non_commit_base_rejected(setup, base: str) -> None:
+    repo, run_dir, _, factory, run = setup
     with pytest.raises(ValueError, match="complete lowercase Git commit SHA"):
-        checker.check_coverage(repository, run_dir, base)
+        checker.check_coverage(repo, run_dir, base)
     factory.assert_not_called()
     run.assert_not_called()
 
 
 @pytest.mark.parametrize("missing", ["directory", "database"])
 def test_missing_database_fails(setup, missing: str) -> None:
-    repository, run_dir, _, factory, run = setup
+    repo, run_dir, _, factory, run = setup
     (run_dir / ".coverage").unlink()
     if missing == "directory":
         run_dir.rmdir()
     with pytest.raises(ValueError, match="database is missing"):
-        checker.check_coverage(repository, run_dir, BASE)
+        checker.check_coverage(repo, run_dir, BASE)
     factory.assert_not_called()
     run.assert_not_called()
 
 
-@pytest.mark.parametrize("invalid", ["empty", "statement_only", "unmeasured_core"])
-def test_missing_measurements_and_non_branch_data_fail(setup, invalid: str) -> None:
-    repository, run_dir, coverage, _, run = setup
-    data = coverage.get_data.return_value
-    if invalid == "empty":
+@pytest.mark.parametrize(
+    ("kind", "pattern"),
+    [
+        ("empty", "branch coverage|no measured source"),
+        ("statement_only", "branch coverage"),
+        ("unmeasured_core", "no measured source"),
+        ("no_inventory", "inventory is empty"),
+    ],
+)
+def test_invalid_measurements_and_inventory_fail(setup, kind: str, pattern: str) -> None:
+    repo, run_dir, cov, _, run = setup
+    data = cov.get_data.return_value
+    if kind == "empty":
         data.measured_files.return_value = set()
-    elif invalid == "statement_only":
+    elif kind == "statement_only":
         data.has_arcs.return_value = False
+    elif kind == "unmeasured_core":
+        data.measured_files.return_value = {str(repo / "tests/example_test.py")}
     else:
-        data.measured_files.return_value = {str(repository / "tests/example_test.py")}
-    with pytest.raises(ValueError, match="branch coverage|no measured source"):
-        checker.check_coverage(repository, run_dir, BASE)
-    coverage.report.assert_not_called()
+        (repo / "src/aiflow/example.py").unlink()
+    with pytest.raises(ValueError, match=pattern):
+        checker.check_coverage(repo, run_dir, BASE)
+    cov.report.assert_not_called()
     run.assert_not_called()
 
 
-def test_missing_domain_inventory_fails(setup) -> None:
-    repository, run_dir, coverage, _, run = setup
-    (repository / "src/aiflow/example.py").unlink()
-    with pytest.raises(ValueError, match="inventory is empty"):
-        checker.check_coverage(repository, run_dir, BASE)
-    coverage.report.assert_not_called()
-    run.assert_not_called()
-
-
-@pytest.mark.parametrize("failure", ["load", "report", "xml", "tool", "timeout", "unexpected"])
-def test_cli_fails_closed_for_database_report_and_subprocess_errors(setup, capsys, failure) -> None:
-    _, run_dir, coverage, _, run = setup
-    if failure == "load":
-        coverage.load.side_effect = ValueError("invalid database")
-    elif failure == "report":
-        coverage.report.side_effect = OSError("unreadable source")
-    elif failure == "xml":
-        coverage.xml_report.side_effect = OSError("report unavailable")
-    elif failure == "tool":
-        run.side_effect = FileNotFoundError("tool unavailable")
-    elif failure == "timeout":
-        run.side_effect = subprocess.TimeoutExpired("diff-cover", 45)
-    else:
-        coverage.report.side_effect = RuntimeError("unexpected report failure")
-
+@pytest.mark.parametrize(
+    ("attr", "exc"),
+    [
+        ("load", ValueError("invalid database")),
+        ("report", OSError("unreadable")),
+        ("xml_report", OSError("report unavailable")),
+        ("run_fn", FileNotFoundError("tool unavailable")),
+        ("run_fn", subprocess.TimeoutExpired("diff-cover", 45)),
+        ("report", RuntimeError("unexpected")),
+    ],
+)
+def test_cli_fails_closed_on_errors(setup, capsys, attr: str, exc: BaseException) -> None:
+    _, run_dir, cov, _, run = setup
+    setattr(run if attr == "run_fn" else getattr(cov, attr), "side_effect", exc)
     assert checker.main(["--run-dir", str(run_dir), "--base", BASE]) == 1
     assert "Coverage check failed:" in capsys.readouterr().err
 
 
-def test_relative_measurements_are_resolved_against_repository(setup) -> None:
-    repository, run_dir, coverage, _, _ = setup
-    coverage.get_data.return_value.measured_files.return_value = {"src/aiflow/example.py"}
-    assert checker.check_coverage(repository, run_dir, BASE) == 0
-
-
-def test_direct_api_rejects_a_different_working_directory(setup, monkeypatch) -> None:
-    repository, run_dir, _, factory, _ = setup
-    monkeypatch.chdir(repository.parent)
+def test_wrong_cwd_and_threshold_override(setup, monkeypatch) -> None:
+    repo, run_dir, _, factory, _ = setup
+    monkeypatch.chdir(repo.parent)
     with pytest.raises(ValueError, match="repository root"):
-        checker.check_coverage(repository, run_dir, BASE)
+        checker.check_coverage(repo, run_dir, BASE)
     factory.assert_not_called()
+    monkeypatch.chdir(repo)
+
+    with pytest.raises(SystemExit) as err:
+        checker.main(["--run-dir", str(run_dir), "--base", BASE, "--fail-under", "0"])
+    assert err.value.code == 2
 
 
 @pytest.mark.parametrize("kind", ["invalid", "statement_only"])
-def test_real_database_rejection_preserves_input(setup, monkeypatch, capsys, kind) -> None:
-    repository, run_dir, _, _, run = setup
+def test_real_database_rejection_preserves_input(setup, monkeypatch, capsys, kind: str) -> None:
+    repo, run_dir, _, _, run = setup
     data_file = run_dir / ".coverage"
     if kind == "statement_only":
         data_file.unlink()
         data = CoverageData(basename=str(data_file))
-        data.add_lines({str(repository / "src/aiflow/example.py"): {1}})
+        data.add_lines({str(repo / "src/aiflow/example.py"): {1}})
         data.write()
     original = data_file.read_bytes()
     monkeypatch.setattr(checker, "Coverage", Coverage)
-
     assert checker.main(["--run-dir", str(run_dir), "--base", BASE]) == 1
-
     assert "Coverage check failed:" in capsys.readouterr().err
-    assert data_file.read_bytes() == original
-    assert not list(run_dir.glob("*.xml"))
+    assert data_file.read_bytes() == original and not list(run_dir.glob("*.xml"))
     run.assert_not_called()
-
-
-def test_cli_rejects_threshold_overrides(setup) -> None:
-    _, run_dir, _, factory, _ = setup
-    with pytest.raises(SystemExit) as error:
-        checker.main(["--run-dir", str(run_dir), "--base", BASE, "--fail-under", "0"])
-    assert error.value.code == 2
-    factory.assert_not_called()

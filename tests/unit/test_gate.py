@@ -11,14 +11,21 @@ BASELINE = {
     "route": "AUTO",
     "verification_level": "V1",
 }
+_V2_FALSE = {
+    "v2_final_evidence": False,
+    "v2_snapshot_current": False,
+    "v2_verifier_independent": False,
+    "v2_context_current": False,
+    "v2_reviews_current": False,
+    "v2_checks_current": False,
+    "v2_mutation_killed": False,
+}
 
 
 @pytest.mark.parametrize(
     "row",
     json.loads(
-        (Path(__file__).parents[1] / "fixtures" / "gate" / "decision-table.json").read_text(
-            encoding="utf-8"
-        )
+        (Path(__file__).parents[1] / "fixtures/gate/decision-table.json").read_text("utf-8")
     ),
     ids=lambda row: row["name"],
 )
@@ -32,9 +39,7 @@ def test_gate_decision_table(row: dict[str, object]) -> None:
     if decision.passed:
         assert decision.recovery_argv == ()
     else:
-        assert all(
-            "TASK-0001" in command or command[0] == "git" for command in decision.recovery_argv
-        )
+        assert all("TASK-0001" in cmd or cmd[0] == "git" for cmd in decision.recovery_argv)
 
 
 def test_gate_json_is_stable_and_has_no_dynamic_time() -> None:
@@ -44,25 +49,10 @@ def test_gate_json_is_stable_and_has_no_dynamic_time() -> None:
 
 
 def test_v2_gate_requires_final_evidence_and_all_final_bindings() -> None:
-    facts = GateFacts(**{**BASELINE, "verification_level": "V2"})  # type: ignore[arg-type]
-    assert evaluate_gate_facts(facts).passed is True
-
+    assert evaluate_gate_facts(GateFacts(**{**BASELINE, "verification_level": "V2"})).passed is True  # type: ignore[arg-type]
     decision = evaluate_gate_facts(
-        GateFacts(
-            **{
-                **BASELINE,
-                "verification_level": "V2",
-                "v2_final_evidence": False,
-                "v2_snapshot_current": False,
-                "v2_verifier_independent": False,
-                "v2_context_current": False,
-                "v2_reviews_current": False,
-                "v2_checks_current": False,
-                "v2_mutation_killed": False,
-            }
-        )  # type: ignore[arg-type]
-    )
-
+        GateFacts(**{**BASELINE, "verification_level": "V2", **_V2_FALSE})
+    )  # type: ignore[arg-type]
     assert decision.reason_codes == (
         "GATE_V2_EVIDENCE_NOT_FINAL",
         "GATE_V2_SNAPSHOT_STALE",
@@ -75,18 +65,4 @@ def test_v2_gate_requires_final_evidence_and_all_final_bindings() -> None:
 
 
 def test_v2_final_predicates_do_not_change_v1_gate_parity() -> None:
-    decision = evaluate_gate_facts(
-        GateFacts(
-            **{
-                **BASELINE,
-                "v2_final_evidence": False,
-                "v2_snapshot_current": False,
-                "v2_verifier_independent": False,
-                "v2_context_current": False,
-                "v2_reviews_current": False,
-                "v2_checks_current": False,
-                "v2_mutation_killed": False,
-            }
-        )  # type: ignore[arg-type]
-    )
-    assert decision.passed is True
+    assert evaluate_gate_facts(GateFacts(**{**BASELINE, **_V2_FALSE})).passed is True  # type: ignore[arg-type]
