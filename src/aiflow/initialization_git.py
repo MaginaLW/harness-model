@@ -50,10 +50,8 @@ def _fail(
     *,
     details: Mapping[str, Any] | None = None,
 ) -> AiflowError:
-    message = "Initialization Git facts are unavailable or unsafe"
-    if detail:
-        message = f"{message}: {detail}"
-    return AiflowError(message, code=code, details=details)
+    msg = "Initialization Git facts are unavailable or unsafe"
+    return AiflowError(f"{msg}: {detail}" if detail else msg, code=code, details=details)
 
 
 def _remaining(deadline: float) -> float:
@@ -63,7 +61,8 @@ def _remaining(deadline: float) -> float:
     return remaining
 
 
-def _is_reparse(info: os.stat_result) -> bool:
+def is_reparse_stat(info: os.stat_result) -> bool:
+    """Return whether ``info`` describes a symlink or Windows reparse point."""
     return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400)
 
 
@@ -72,7 +71,7 @@ def _directory_identity(path: Path) -> dict[str, int]:
         info = path.lstat()
     except (OSError, ValueError) as error:
         raise _fail("INIT_PATH_INVALID") from error
-    if _is_reparse(info) or not stat.S_ISDIR(info.st_mode) or info.st_ino <= 0:
+    if is_reparse_stat(info) or not stat.S_ISDIR(info.st_mode) or info.st_ino <= 0:
         raise _fail("INIT_PATH_INVALID")
     return {"device": info.st_dev, "inode": info.st_ino}
 
@@ -89,43 +88,42 @@ def _absolute_directory(path: Path) -> Path:
         raise _fail("INIT_PATH_INVALID") from error
 
 
+def _ancestor_identities(root: Path) -> list[dict[str, Any]]:
+    return [
+        {"path": p.as_posix(), **_directory_identity(p)} for p in reversed((root, *root.parents))
+    ]
+
+
 def _git_program(root: Path) -> Path:
     found = shutil.which("git")
     if found is None:
         raise _fail("INIT_GIT_UNAVAILABLE")
     try:
-        repository_roots = (
-            root,
-            *(ancestor for ancestor in root.parents if os.path.lexists(ancestor / ".git")),
-        )
-        original = Path(found).absolute()
-        _absolute_directory(original.parent)
-        original_info = original.lstat()
-        program = original.resolve(strict=True)
-        _absolute_directory(program.parent)
-        program_info = program.lstat()
+        roots = (root, *(a for a in root.parents if os.path.lexists(a / ".git")))
+        orig = Path(found).absolute()
+        _absolute_directory(orig.parent)
+        orig_info = orig.lstat()
+        prog = orig.resolve(strict=True)
+        _absolute_directory(prog.parent)
+        prog_info = prog.lstat()
         if (
-            original.name.casefold() not in {"git", "git.exe"}
-            or program.name.casefold() not in {"git", "git.exe"}
-            or _is_reparse(original_info)
-            or _is_reparse(program_info)
-            or not stat.S_ISREG(original_info.st_mode)
-            or not stat.S_ISREG(program_info.st_mode)
-            or any(
-                original.is_relative_to(repository_root) or program.is_relative_to(repository_root)
-                for repository_root in repository_roots
-            )
-            or (original_info.st_dev, original_info.st_ino)
-            != (program_info.st_dev, program_info.st_ino)
+            orig.name.casefold() not in {"git", "git.exe"}
+            or prog.name.casefold() not in {"git", "git.exe"}
+            or is_reparse_stat(orig_info)
+            or is_reparse_stat(prog_info)
+            or not stat.S_ISREG(orig_info.st_mode)
+            or not stat.S_ISREG(prog_info.st_mode)
+            or any(orig.is_relative_to(r) or prog.is_relative_to(r) for r in roots)
+            or (orig_info.st_dev, orig_info.st_ino) != (prog_info.st_dev, prog_info.st_ino)
         ):
             raise _fail("INIT_GIT_UNAVAILABLE")
-        return program
+        return prog
     except (OSError, ValueError, AiflowError) as error:
         raise _fail("INIT_GIT_UNAVAILABLE") from error
 
 
 def _environment(program: Path) -> dict[str, str]:
-    environment = {
+    env = {
         "PATH": str(program.parent),
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": os.devnull,
@@ -137,8 +135,8 @@ def _environment(program: Path) -> dict[str, str]:
         system_root = os.environ.get("SystemRoot")
         if not system_root:
             raise _fail("INIT_GIT_UNAVAILABLE")
-        environment["SystemRoot"] = system_root
-    return environment
+        env["SystemRoot"] = system_root
+    return env
 
 
 def _run_git(
@@ -177,10 +175,12 @@ def _run_git(
     except OSError as error:
         raise _fail("INIT_GIT_UNAVAILABLE") from error
     assert process.stdout is not None and process.stderr is not None
-    buffers = [bytearray(), bytearray()]
-    failed = threading.Event()
-    lock = threading.Lock()
-    total = 0
+    buffers, failed, lock, total = (
+        [bytearray(), bytearray()],
+        threading.Event(),
+        threading.Lock(),
+        0,
+    )
 
     def drain(index: int) -> None:
         nonlocal total
@@ -194,20 +194,18 @@ def _run_git(
                 if not chunk:
                     return
                 with lock:
-                    remaining = max(0, MAX_GIT_OUTPUT_BYTES + 1 - total)
-                    buffers[index].extend(chunk[:remaining])
+                    buffers[index].extend(chunk[: max(0, MAX_GIT_OUTPUT_BYTES + 1 - total)])
                     total += len(chunk)
                     if total > MAX_GIT_OUTPUT_BYTES:
                         failed.set()
         except (OSError, ValueError):
             failed.set()
 
-    readers = [threading.Thread(target=drain, args=(index,), daemon=True) for index in (0, 1)]
+    readers = [threading.Thread(target=drain, args=(i,), daemon=True) for i in (0, 1)]
     for reader in readers:
         reader.start()
-    finish = monotonic() + timeout
-    reason: str | None = None
-    while process.poll() is None or any(reader.is_alive() for reader in readers):
+    finish, reason = monotonic() + timeout, None
+    while process.poll() is None or any(r.is_alive() for r in readers):
         if failed.is_set():
             reason = "INIT_GIT_OUTPUT_LIMIT"
             break
@@ -225,12 +223,10 @@ def _run_git(
             reason = "INIT_GIT_CLEANUP_UNCONFIRMED"
         for reader in readers:
             reader.join(timeout=0.1)
-    complete = not any(reader.is_alive() for reader in readers)
-    if complete:
-        process.stdout.close()
-        process.stderr.close()
-    if not complete:
+    if any(r.is_alive() for r in readers):
         raise _fail("INIT_GIT_CLEANUP_UNCONFIRMED")
+    process.stdout.close()
+    process.stderr.close()
     if reason is not None or failed.is_set():
         raise _fail(reason or "INIT_GIT_OUTPUT_LIMIT")
     if process.returncode not in allowed_returncodes:
@@ -247,10 +243,7 @@ def _text(data: bytes) -> str:
 
 def _marker_root(target: Path) -> Path:
     """Locate the physical worktree boundary before selecting a Git executable."""
-    marker_root = next(
-        (path for path in (target, *target.parents) if os.path.lexists(path / ".git")),
-        None,
-    )
+    marker_root = next((p for p in (target, *target.parents) if os.path.lexists(p / ".git")), None)
     if marker_root is None:
         raise _fail(
             detail="no .git directory found in target or ancestors; run git init and commit first",
@@ -336,7 +329,7 @@ def _file_facts(
     try:
         before = path.lstat()
         if (
-            _is_reparse(before)
+            is_reparse_stat(before)
             or not stat.S_ISREG(before.st_mode)
             or before.st_nlink != 1
             or before.st_ino <= 0
@@ -358,8 +351,7 @@ def _file_facts(
                 f"worktree scan exceeded the {MAX_TOTAL_BYTES} byte total limit at '{label}'",
                 details={"path": label, "limit": MAX_TOTAL_BYTES, "reason": "total_bytes_limit"},
             )
-        digest = hashlib.sha256()
-        size = 0
+        digest, size = hashlib.sha256(), 0
         flags = (
             os.O_RDONLY
             | getattr(os, "O_BINARY", 0)
@@ -372,9 +364,11 @@ def _file_facts(
                 raise _fail("INIT_GIT_CHANGED")
             while True:
                 _remaining(deadline)
-                maximum = limit - size
-                if total_remaining is not None:
-                    maximum = min(maximum, total_remaining - size)
+                maximum = (
+                    limit - size
+                    if total_remaining is None
+                    else min(limit - size, total_remaining - size)
+                )
                 data = stream.read(min(_READ_CHUNK, maximum + 1))
                 if not data:
                     break
@@ -390,11 +384,9 @@ def _file_facts(
                     _content.extend(data)
             after = os.fstat(stream.fileno())
         current = path.lstat()
-        attributes = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns", "st_nlink")
+        attrs = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns", "st_nlink")
         if any(
-            getattr(before, name) != getattr(other, name)
-            for name in attributes
-            for other in (opened, after, current)
+            getattr(before, a) != getattr(o, a) for a in attrs for o in (opened, after, current)
         ):
             raise _fail("INIT_GIT_CHANGED")
         return digest.hexdigest(), size, stat.S_IMODE(before.st_mode)
@@ -405,8 +397,7 @@ def _file_facts(
 def _configuration_facts(git_dir: Path, deadline: float) -> dict[str, str | None]:
     result: dict[str, str | None] = {}
     for name in ("config", "config.worktree"):
-        path = git_dir / name
-        rel = f".git/{name}"
+        path, rel = git_dir / name, f".git/{name}"
         if not os.path.lexists(path):
             result[name] = None
             continue
@@ -415,8 +406,6 @@ def _configuration_facts(git_dir: Path, deadline: float) -> dict[str, str | None
             path, MAX_FILE_BYTES, deadline, _content=content, display_path=rel
         )[0]
         normalized = bytes(content).removeprefix(b"\xef\xbb\xbf").replace(b"\r\n", b"\n")
-        # This is a deliberately narrow input subset, not a Git config parser.
-        # Refuse continuation/escaped section syntax rather than overlooking includes.
         if b"\\\n" in normalized or b"\r" in normalized:
             raise _fail(
                 "INIT_GIT_CONFIG_UNSUPPORTED",
@@ -428,8 +417,7 @@ def _configuration_facts(git_dir: Path, deadline: float) -> dict[str, str | None
             if not header.startswith(b"["):
                 continue
             match = re.fullmatch(
-                rb'\[([A-Za-z0-9][A-Za-z0-9.-]*)(?:[ \t]+"[^"\\\r\n]*")?\]'
-                rb"[ \t]*(?:[#;].*)?",
+                rb'\[([A-Za-z0-9][A-Za-z0-9.-]*)(?:[ \t]+"[^"\\\r\n]*")?\][ \t]*(?:[#;].*)?',
                 header,
             )
             if match is None:
@@ -488,69 +476,77 @@ def observe_initialization_target(
     requested = _absolute_directory(target)
     program = _git_program(_marker_root(requested))
     root = _resolve_root(requested, program, deadline)
-    paths: list[Path] = []
-    for arguments in (("rev-parse", "--absolute-git-dir"), ("rev-parse", "--git-common-dir")):
-        _, output = _run_git(root, arguments, deadline=deadline, program=program)
-        path = Path(_text(output))
-        paths.append(_absolute_directory(path if path.is_absolute() else root / path))
-    git_dir, common_dir = paths
+    git_dir, common_dir = (
+        _absolute_directory(p if p.is_absolute() else root / p)
+        for arg in ("--absolute-git-dir", "--git-common-dir")
+        for p in [
+            Path(_text(_run_git(root, ("rev-parse", arg), deadline=deadline, program=program)[1]))
+        ]
+    )
     if git_dir != root / ".git" or common_dir != git_dir:
         raise _fail("INIT_LINKED_WORKTREE_UNSUPPORTED")
-    ancestors = [
-        {"path": path.as_posix(), **_directory_identity(path)}
-        for path in reversed((root, *root.parents))
-    ]
-    root_identity = _directory_identity(root)
-    git_identity = _directory_identity(git_dir)
+    ancestors, root_id, git_id = (
+        _ancestor_identities(root),
+        _directory_identity(root),
+        _directory_identity(git_dir),
+    )
     configuration = _configuration_facts(git_dir, deadline)
     head, branch = _head_and_branch(root, program, deadline)
     index = git_dir / "index"
-    index_digest, _, _ = _file_facts(index, MAX_INDEX_BYTES, deadline, display_path=".git/index")
-    _, listing = _run_git(
-        root, ("ls-tree", "-r", "-z", "--name-only", "HEAD"), deadline=deadline, program=program
-    )
-    head_paths = [_relative_path(record) for record in _records(listing)]
-    _, listing = _run_git(root, ("ls-files", "--stage", "-z"), deadline=deadline, program=program)
+    index_digest = _file_facts(index, MAX_INDEX_BYTES, deadline, display_path=".git/index")[0]
+    head_paths = [
+        _relative_path(r)
+        for r in _records(
+            _run_git(
+                root,
+                ("ls-tree", "-r", "-z", "--name-only", "HEAD"),
+                deadline=deadline,
+                program=program,
+            )[1]
+        )
+    ]
     tracked: dict[str, str] = {}
-    for record in _records(listing):
-        header, separator, raw_path = record.partition(b"\t")
+    for record in _records(
+        _run_git(root, ("ls-files", "--stage", "-z"), deadline=deadline, program=program)[1]
+    ):
+        header, sep, raw_path = record.partition(b"\t")
         fields = header.split()
         if (
-            not separator
+            not sep
             or len(fields) != 3
             or fields[0] not in {b"100644", b"100755"}
             or not _COMMIT.fullmatch(fields[1].decode("ascii", "replace"))
             or fields[2] != b"0"
         ):
             raise _fail()
-        relative_path = _relative_path(raw_path)
-        if relative_path in tracked:
+        rel_path = _relative_path(raw_path)
+        if rel_path in tracked:
             raise _fail()
-        tracked[relative_path] = fields[0].decode("ascii")
-    if any(path.split("/", 1)[0].casefold() == ".ai" for path in (*head_paths, *tracked)):
+        tracked[rel_path] = fields[0].decode("ascii")
+    if any(p.split("/", 1)[0].casefold() == ".ai" for p in (*head_paths, *tracked)):
         raise _fail(
             "INIT_EXISTING_IDENTITY",
             "target Git index or HEAD already tracks .ai/",
             details={"path": ".ai", "reason": "tracked_ai"},
         )
-    _, listing = _run_git(
-        root,
-        ("ls-files", "--others", "--exclude-standard", "-z"),
-        deadline=deadline,
-        program=program,
-    )
     untracked = [
-        _relative_path(record)
-        for record in _records(listing, allow_initialization=exclude_initialization)
+        _relative_path(r)
+        for r in _records(
+            _run_git(
+                root,
+                ("ls-files", "--others", "--exclude-standard", "-z"),
+                deadline=deadline,
+                program=program,
+            )[1],
+            allow_initialization=exclude_initialization,
+        )
     ]
     if len(set(untracked)) != len(untracked) or set(untracked).intersection(tracked):
         raise _fail()
-    entries = {**{path: ("tracked", mode) for path, mode in tracked.items()}}
-    entries.update({path: ("untracked", "") for path in untracked})
+    entries: dict[str, tuple[str, str]] = {p: ("tracked", m) for p, m in tracked.items()}
+    entries.update({p: ("untracked", "") for p in untracked})
     if exclude_initialization:
-        entries = {
-            path: entry for path, entry in entries.items() if path not in _INITIALIZATION_PATHS
-        }
+        entries = {p: e for p, e in entries.items() if p not in _INITIALIZATION_PATHS}
     if len(entries) > MAX_FILES:
         raise _fail(
             "INIT_GIT_FILE_LIMIT",
@@ -558,14 +554,12 @@ def observe_initialization_target(
             details={"count": len(entries), "limit": MAX_FILES, "reason": "file_count_limit"},
         )
     rows: list[tuple[object, ...]] = []
-    total = 0
-    python_sources = 0
+    total = python_sources = 0
     for relative, (kind, mode) in sorted(entries.items()):
         _remaining(deadline)
-        path = root / relative
-        missing = False
+        path, missing = root / relative, False
         for directory in (
-            *(root / ancestor for ancestor in reversed(path.parent.relative_to(root).parents)),
+            *(root / a for a in reversed(path.parent.relative_to(root).parents)),
             path.parent,
         ):
             if not os.path.lexists(directory):
@@ -591,14 +585,10 @@ def observe_initialization_target(
         _head_and_branch(root, program, deadline) != (head, branch)
         or _file_facts(index, MAX_INDEX_BYTES, deadline, display_path=".git/index")[0]
         != index_digest
-        or _directory_identity(root) != root_identity
-        or _directory_identity(git_dir) != git_identity
+        or _directory_identity(root) != root_id
+        or _directory_identity(git_dir) != git_id
         or _configuration_facts(git_dir, deadline) != configuration
-        or ancestors
-        != [
-            {"path": path.as_posix(), **_directory_identity(path)}
-            for path in reversed((root, *root.parents))
-        ]
+        or ancestors != _ancestor_identities(root)
     ):
         raise _fail("INIT_GIT_CHANGED")
     payload = json.dumps(rows, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -609,17 +599,17 @@ def observe_initialization_target(
         "common_dir": common_dir.as_posix(),
         "head": head,
         "branch": branch,
-        "root_identity": root_identity,
-        "git_dir_identity": git_identity,
-        "common_dir_identity": dict(git_identity),
+        "root_identity": root_id,
+        "git_dir_identity": git_id,
+        "common_dir_identity": dict(git_id),
         "ancestors": ancestors,
         "index_sha256": index_digest,
         "git_config_sha256": hashlib.sha256(
             json.dumps(configuration, sort_keys=True).encode("utf-8")
         ).hexdigest(),
         "worktree_sha256": hashlib.sha256(payload).hexdigest(),
-        "tracked_count": sum(entry[0] == "tracked" for entry in entries.values()),
-        "untracked_count": sum(entry[0] == "untracked" for entry in entries.values()),
+        "tracked_count": sum(e[0] == "tracked" for e in entries.values()),
+        "untracked_count": sum(e[0] == "untracked" for e in entries.values()),
         "file_count": len(rows),
         "python_source_count": python_sources,
     }

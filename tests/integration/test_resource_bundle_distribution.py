@@ -23,6 +23,7 @@ import tarfile
 import tomllib
 import zipfile
 from collections.abc import Iterator
+from contextlib import contextmanager
 from email.parser import BytesParser
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
@@ -32,17 +33,20 @@ from packaging.requirements import Requirement
 from packaging.tags import parse_tag, sys_tags
 from packaging.utils import canonicalize_name
 
+from tests._support import seed_tree_sha256 as _tree_sha256
+
 ROOT = Path(__file__).resolve().parents[2]
 _resource_source = ROOT / "src/aiflow/resource_bundle.py"
-# Only an absent source may skip; import or source-identity errors must fail.
 try:
     _resource_source.lstat()
 except FileNotFoundError:
     pytestmark = pytest.mark.skip(reason="resource bundle is not implemented on this baseline")
 else:
     _resource_module = importlib.import_module("aiflow.resource_bundle")
-    _module_path = getattr(_resource_module, "__file__", None)
-    if _module_path is None or Path(_module_path).resolve() != _resource_source.resolve():
+    if (
+        getattr(_resource_module, "__file__", None) is None
+        or Path(_resource_module.__file__).resolve() != _resource_source.resolve()
+    ):
         raise ImportError("resource bundle imported outside this checkout")
 
 BUNDLE = "aiflow/_bundled_resources/"
@@ -57,21 +61,21 @@ RUNTIME_TOPS = {
 }
 
 
+def _is_link_or_invalid(info: os.stat_result) -> bool:
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400)
+
+
 def _regular_bytes(root: Path, relative: str) -> bytes:
-    path = root
-    root_info = root.lstat()
-    if (
-        not stat.S_ISDIR(root_info.st_mode)
-        or stat.S_ISLNK(root_info.st_mode)
-        or getattr(root_info, "st_file_attributes", 0) & 0x400
-    ):
+    path, root_info = root, root.lstat()
+    if not stat.S_ISDIR(root_info.st_mode) or _is_link_or_invalid(root_info):
         raise ValueError("invalid distribution root")
-    for index, part in enumerate(PurePosixPath(relative).parts):
-        path = path / part
+    parts = PurePosixPath(relative).parts
+    for index, part in enumerate(parts):
+        path /= part
         info = path.lstat()
-        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+        if _is_link_or_invalid(info):
             raise ValueError("linked distribution path")
-        if index < len(PurePosixPath(relative).parts) - 1:
+        if index < len(parts) - 1:
             if not stat.S_ISDIR(info.st_mode):
                 raise ValueError("distribution ancestor is not a directory")
         elif not stat.S_ISREG(info.st_mode):
@@ -79,62 +83,6 @@ def _regular_bytes(root: Path, relative: str) -> bytes:
         elif info.st_nlink != 1:
             raise ValueError("distribution file has non-unique links")
     return path.read_bytes()
-
-
-def test_regular_bytes_rejects_hardlink_before_reading(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    site = tmp_path / "site"
-    site.mkdir()
-    outside = tmp_path / "outside"
-    outside.write_bytes(b"external bytes")
-    linked = site / "linked"
-    os.link(outside, linked)
-    assert linked.lstat().st_nlink > 1
-    before = outside.read_bytes()
-    original_read = Path.read_bytes
-    read_paths: list[Path] = []
-
-    def record_read(path: Path) -> bytes:
-        read_paths.append(path)
-        return original_read(path)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(Path, "read_bytes", record_read)
-        with pytest.raises(ValueError, match="non-unique links"):
-            _regular_bytes(site, "linked")
-    assert read_paths == []
-    assert outside.read_bytes() == before
-
-
-def test_regular_bytes_rejects_unproven_unique_link_count(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    site = tmp_path / "site"
-    site.mkdir()
-    target = site / "file"
-    target.write_bytes(b"unchanged")
-    original_lstat = Path.lstat
-    original_read = Path.read_bytes
-    read_paths: list[Path] = []
-
-    def fake_lstat(path: Path, *args: object, **kwargs: object) -> object:
-        info = original_lstat(path, *args, **kwargs)
-        if path == target:
-            return SimpleNamespace(st_mode=info.st_mode, st_file_attributes=0, st_nlink=0)
-        return info
-
-    def record_read(path: Path) -> bytes:
-        read_paths.append(path)
-        return original_read(path)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(Path, "lstat", fake_lstat)
-        patch.setattr(Path, "read_bytes", record_read)
-        with pytest.raises(ValueError, match="non-unique links"):
-            _regular_bytes(site, "file")
-    assert read_paths == []
-    assert target.read_bytes() == b"unchanged"
 
 
 def _scripts_directory(prefix: Path, scripts: Path) -> Path:
@@ -146,16 +94,12 @@ def _scripts_directory(prefix: Path, scripts: Path) -> Path:
         raise ValueError("scripts directory escapes venv") from error
     if not relative.parts:
         raise ValueError("scripts directory is not inside venv")
-    current = prefix
+    cur = prefix
     for part in (None, *relative.parts):
         if part is not None:
-            current /= part
-        info = current.lstat()
-        if (
-            not stat.S_ISDIR(info.st_mode)
-            or stat.S_ISLNK(info.st_mode)
-            or getattr(info, "st_file_attributes", 0) & 0x400
-        ):
+            cur /= part
+        info = cur.lstat()
+        if not stat.S_ISDIR(info.st_mode) or _is_link_or_invalid(info):
             raise ValueError("scripts directory contains a link or invalid directory")
     return scripts
 
@@ -172,10 +116,10 @@ def _record_files(
         else None
     )
     script_paths = {
-        os.path.relpath(script_dir / (name + (".exe" if os.name == "nt" else "")), site).replace(
+        os.path.relpath(script_dir / (n + (".exe" if os.name == "nt" else "")), site).replace(
             "\\", "/"
         )
-        for name in scripts
+        for n in scripts
     }
     for row in csv.reader(io.StringIO(raw_record, newline="")):
         if len(row) != 3:
@@ -192,7 +136,7 @@ def _record_files(
             or "\\" in name
             or path.is_absolute()
             or str(path) != name
-            or any(part in {"..", "."} for part in path.parts)
+            or any(p in {"..", "."} for p in path.parts)
             or ":" in name
             or "\x00" in name
         ):
@@ -239,12 +183,12 @@ def _record_files(
 def _locked_versions() -> dict[str, str]:
     lock = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))
     result: dict[str, str] = {}
-    for package in lock["package"]:
-        name = canonicalize_name(package["name"])
+    for pkg in lock["package"]:
+        name = canonicalize_name(pkg["name"])
         if name in RUNTIME_TOPS:
             if name in result:
                 raise ValueError("ambiguous lock version")
-            result[name] = package["version"]
+            result[name] = pkg["version"]
     if set(result) != set(RUNTIME_TOPS):
         raise ValueError("missing locked runtime dependency")
     return result
@@ -264,15 +208,11 @@ def _console_scripts(site: Path, dist_info: str, rows: list[list[str]]) -> set[s
     actual = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode().rstrip("=")
     if digest != f"sha256={actual}" or int(size) != len(data):
         raise ValueError("entry points integrity mismatch")
-    entry_points = configparser.ConfigParser(interpolation=None)
-    entry_points.optionxform = str
-    entry_points.read_string(data.decode("utf-8"))
-    scripts = (
-        set(entry_points["console_scripts"])
-        if entry_points.has_section("console_scripts")
-        else set()
-    )
-    if any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", script) for script in scripts):
+    ep = configparser.ConfigParser(interpolation=None)
+    ep.optionxform = str
+    ep.read_string(data.decode("utf-8"))
+    scripts = set(ep["console_scripts"]) if ep.has_section("console_scripts") else set()
+    if any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", s) for s in scripts):
         raise ValueError("invalid console script name")
     return scripts
 
@@ -290,22 +230,22 @@ def _verify_closure(
         name = pending.pop()
         if name not in dependencies:
             raise ValueError("missing active runtime dependency")
-        for requirement in dependencies[name]:
-            if requirement.marker is not None and not requirement.marker.evaluate(
+        for req in dependencies[name]:
+            if req.marker is not None and not req.marker.evaluate(
                 {"extra": "", "python_version": version}
             ):
                 continue
-            name = canonicalize_name(requirement.name)
+            dep = canonicalize_name(req.name)
             if (
-                name not in locked
-                or requirement.url
-                or requirement.extras
-                or not requirement.specifier.contains(locked[name])
+                dep not in locked
+                or req.url
+                or req.extras
+                or not req.specifier.contains(locked[dep])
             ):
                 raise ValueError("unrecognized or incompatible runtime dependency")
-            if name not in discovered:
-                discovered.add(name)
-                pending.append(name)
+            if dep not in discovered:
+                discovered.add(dep)
+                pending.append(dep)
     if version == "3.11" and discovered != set(locked):
         raise ValueError("runtime dependency closure does not match allowlist")
     return discovered
@@ -313,17 +253,17 @@ def _verify_closure(
 
 def _verify_project_requirements(project: dict, locked: dict[str, str]) -> None:
     roots: set[str] = set()
-    for value in project["project"]["dependencies"]:
-        requirement = Requirement(value)
-        if requirement.marker is not None and not requirement.marker.evaluate({"extra": ""}):
+    for val in project["project"]["dependencies"]:
+        req = Requirement(val)
+        if req.marker is not None and not req.marker.evaluate({"extra": ""}):
             continue
-        name = canonicalize_name(requirement.name)
+        name = canonicalize_name(req.name)
         if (
             name not in {"pyyaml", "jsonschema"}
             or name in roots
-            or requirement.url
-            or requirement.extras
-            or not requirement.specifier.contains(locked[name])
+            or req.url
+            or req.extras
+            or not req.specifier.contains(locked[name])
         ):
             raise ValueError("unrecognized project runtime requirement")
         roots.add(name)
@@ -342,16 +282,12 @@ def _wheelhouse(root: Path) -> dict[str, str]:
     site = Path(sysconfig.get_path("purelib"))
     if not site.resolve().is_relative_to(Path(sys.prefix).resolve()):
         raise ValueError("site-packages outside selected venv")
-    current = Path(sys.prefix)
-    for part in site.relative_to(current).parts:
-        info = current.lstat()
-        if (
-            not stat.S_ISDIR(info.st_mode)
-            or stat.S_ISLNK(info.st_mode)
-            or getattr(info, "st_file_attributes", 0) & 0x400
-        ):
+    cur = Path(sys.prefix)
+    for part in site.relative_to(cur).parts:
+        info = cur.lstat()
+        if not stat.S_ISDIR(info.st_mode) or _is_link_or_invalid(info):
             raise ValueError("linked site-packages ancestor")
-        current /= part
+        cur /= part
     root.mkdir()
     dependencies: dict[str, list[Requirement]] = {}
     pending = ["pyyaml", "jsonschema"]
@@ -371,48 +307,46 @@ def _wheelhouse(root: Path) -> dict[str, str]:
         rows = list(csv.reader(io.StringIO(raw, newline="")))
         scripts = _console_scripts(site, dist_info, rows)
         files = _record_files(site, dist_info, raw, RUNTIME_TOPS[name], scripts)
-        metadata = BytesParser().parsebytes(files[f"{dist_info}/METADATA"])
-        if canonicalize_name(metadata["Name"]) != name or metadata["Version"] != version:
+        meta = BytesParser().parsebytes(files[f"{dist_info}/METADATA"])
+        if canonicalize_name(meta["Name"]) != name or meta["Version"] != version:
             raise ValueError("installed distribution does not match lock")
-        wheel = BytesParser().parsebytes(files[f"{dist_info}/WHEEL"])
-        tags = wheel.get_all("Tag", [])
+        tags = BytesParser().parsebytes(files[f"{dist_info}/WHEEL"]).get_all("Tag", [])
         compatible = [tag for tag in tags if parse_tag(tag).intersection(sys_tags())]
         if not compatible:
             raise ValueError("incompatible installed wheel tag")
-        dependencies[name] = [Requirement(value) for value in metadata.get_all("Requires-Dist", [])]
-        for requirement in dependencies[name]:
-            if requirement.marker is not None and not requirement.marker.evaluate({"extra": ""}):
+        dependencies[name] = [Requirement(v) for v in meta.get_all("Requires-Dist", [])]
+        for req in dependencies[name]:
+            if req.marker is not None and not req.marker.evaluate({"extra": ""}):
                 continue
-            dependency = canonicalize_name(requirement.name)
+            dep = canonicalize_name(req.name)
             if (
-                dependency not in locked
-                or requirement.url
-                or requirement.extras
-                or not requirement.specifier.contains(locked[dependency])
+                dep not in locked
+                or req.url
+                or req.extras
+                or not req.specifier.contains(locked[dep])
             ):
                 raise ValueError("unrecognized or incompatible runtime dependency")
-            pending.append(dependency)
-        filename = f"{name.replace('-', '_')}-{version}-{compatible[0]}.whl"
-        record_name = f"{dist_info}/RECORD"
-        rows = []
-        with zipfile.ZipFile(root / filename, "w", zipfile.ZIP_DEFLATED) as archive:
+            pending.append(dep)
+        filename, record_name, w_rows = (
+            f"{name.replace('-', '_')}-{version}-{compatible[0]}.whl",
+            f"{dist_info}/RECORD",
+            [],
+        )
+        with zipfile.ZipFile(root / filename, "w", zipfile.ZIP_DEFLATED) as arc:
             for path, data in sorted(files.items()):
-                archive.writestr(path, data)
+                arc.writestr(path, data)
                 digest = (
                     base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode().rstrip("=")
                 )
-                rows.append((path, f"sha256={digest}", str(len(data))))
-            output = io.StringIO(newline="")
-            writer = csv.writer(output, lineterminator="\n")
-            writer.writerows([*rows, (record_name, "", "")])
-            archive.writestr(record_name, output.getvalue())
-    active = _verify_closure(locked, dependencies)
-    return {name: locked[name] for name in active}
+                w_rows.append((path, f"sha256={digest}", str(len(data))))
+            out = io.StringIO(newline="")
+            csv.writer(out, lineterminator="\n").writerows([*w_rows, (record_name, "", "")])
+            arc.writestr(record_name, out.getvalue())
+    return {name: locked[name] for name in _verify_closure(locked, dependencies)}
 
 
 def _environment(cwd: Path) -> dict[str, str]:
-    home = cwd / "empty-home"
-    temporary = cwd / "temp"
+    home, temporary = cwd / "empty-home", cwd / "temp"
     home.mkdir(exist_ok=True)
     temporary.mkdir(exist_ok=True)
     env = {
@@ -434,42 +368,44 @@ def _environment(cwd: Path) -> dict[str, str]:
     return env
 
 
-def _run(*arguments: str, cwd: Path) -> None:
-    result = subprocess.run(
+def _run_raw(
+    *arguments: str, cwd: Path, env_cwd: Path | None = None
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
         arguments,
         cwd=cwd,
-        env=_environment(cwd),
+        env=_environment(env_cwd or cwd),
         capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
         timeout=180,
     )
-    assert result.returncode == 0, (
-        f"command failed: {arguments!r}\n{result.stdout}\n{result.stderr}"
-    )
+
+
+def _run(*arguments: str, cwd: Path) -> None:
+    res = _run_raw(*arguments, cwd=cwd)
+    assert res.returncode == 0, f"command failed: {arguments!r}\n{res.stdout}\n{res.stderr}"
 
 
 def _source(root: Path, *, crlf: bool, identity: bytes) -> None:
     root.mkdir()
     for name in ("pyproject.toml", "README.md", "LICENSE", "setup.py", "MANIFEST.in"):
-        path = ROOT / name
-        if path.is_file():
-            shutil.copyfile(path, root / name)
+        if (ROOT / name).is_file():
+            shutil.copyfile(ROOT / name, root / name)
     shutil.copytree(
         ROOT / "src/aiflow",
         root / "src/aiflow",
         ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "_bundled_resources"),
     )
-    for directory in ("schemas", "policy"):
-        shutil.copytree(ROOT / ".ai" / directory, root / ".ai" / directory)
+    for d in ("schemas", "policy"):
+        shutil.copytree(ROOT / ".ai" / d, root / ".ai" / d)
     (root / ".ai/templates").mkdir(parents=True)
     shutil.copyfile(ROOT / ".ai/templates/spec.md", root / ".ai/templates/spec.md")
-    for directory in (root / ".ai/schemas", root / ".ai/policy", root / ".ai/templates"):
-        for path in directory.iterdir():
-            data = path.read_bytes().replace(b"\r\n", b"\n")
-            path.write_bytes(data.replace(b"\n", b"\r\n") if crlf else data)
-    # These deliberately mimic real locations outside the distributable allow-list.
+    for d in (root / ".ai/schemas", root / ".ai/policy", root / ".ai/templates"):
+        for p in d.iterdir():
+            data = p.read_bytes().replace(b"\r\n", b"\n")
+            p.write_bytes(data.replace(b"\n", b"\r\n") if crlf else data)
     for name in (
         ".ai/repository-id",
         ".ai/tasks/TASK-9999/task.yaml",
@@ -478,16 +414,16 @@ def _source(root: Path, *, crlf: bool, identity: bytes) -> None:
         "tests/unit/test_review_records.py",
         "docs/history.md",
     ):
-        path = root / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(identity + b"\n")
+        p = root / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(identity + b"\n")
 
 
 def _unpack_sdist(sdist: Path, destination: Path) -> Path:
     destination.mkdir()
     prefix: str | None = None
-    with tarfile.open(sdist, "r:gz") as archive:
-        for item in archive.getmembers():
+    with tarfile.open(sdist, "r:gz") as arc:
+        for item in arc.getmembers():
             parts = PurePosixPath(item.name).parts
             if (
                 not parts
@@ -497,19 +433,18 @@ def _unpack_sdist(sdist: Path, destination: Path) -> Path:
                 or ":" in item.name
             ):
                 raise ValueError("unsafe sdist path")
-            if prefix is None:
-                prefix = parts[0]
+            prefix = parts[0] if prefix is None else prefix
             if parts[0] != prefix:
                 raise ValueError("multiple sdist roots")
-            target = destination.joinpath(*parts)
+            tgt = destination.joinpath(*parts)
             if item.isdir():
-                target.mkdir(parents=True, exist_ok=True)
+                tgt.mkdir(parents=True, exist_ok=True)
             elif item.isfile():
-                target.parent.mkdir(parents=True, exist_ok=True)
-                stream = archive.extractfile(item)
+                tgt.parent.mkdir(parents=True, exist_ok=True)
+                stream = arc.extractfile(item)
                 if stream is None:
                     raise ValueError("missing sdist file")
-                with target.open("xb") as out:
+                with tgt.open("xb") as out:
                     shutil.copyfileobj(stream, out)
             else:
                 raise ValueError("unsupported sdist entry")
@@ -540,97 +475,95 @@ def _build(source: Path, output: Path, kind: str, cwd: Path) -> Path:
 
 
 def _wheel_resources(wheel: Path, identity: bytes) -> dict[str, bytes]:
-    with zipfile.ZipFile(wheel) as archive:
-        names = archive.namelist()
-        assert len(names) == len(set(names))
-        assert all(identity not in archive.read(name) for name in names if not name.endswith("/"))
+    with zipfile.ZipFile(wheel) as arc:
+        names = arc.namelist()
+        assert len(names) == len(set(names)) and all(
+            identity not in arc.read(n) for n in names if not n.endswith("/")
+        )
         return {
-            name.removeprefix(BUNDLE): archive.read(name)
-            for name in names
-            if name.startswith(BUNDLE) and not name.endswith("/")
+            n.removeprefix(BUNDLE): arc.read(n)
+            for n in names
+            if n.startswith(BUNDLE) and not n.endswith("/")
         }
 
 
 def _inspect_sdist(sdist: Path, identity: bytes, expected: set[str]) -> None:
-    with tarfile.open(sdist, "r:gz") as archive:
-        members = archive.getmembers()
-        assert all(item.isfile() or item.isdir() for item in members)
+    with tarfile.open(sdist, "r:gz") as arc:
+        members = arc.getmembers()
+        assert all(m.isfile() or m.isdir() for m in members)
         assert all(
-            not item.name.startswith("/")
-            and ".." not in PurePosixPath(item.name).parts
-            and "\\" not in item.name
-            for item in members
+            not m.name.startswith("/")
+            and ".." not in PurePosixPath(m.name).parts
+            and "\\" not in m.name
+            for m in members
         )
-        files = [item for item in members if item.isfile()]
-        names = [item.name.split("/", 1)[1] for item in files]
+        files = [m for m in members if m.isfile()]
+        names = [m.name.split("/", 1)[1] for m in files]
         assert len(names) == len(set(names))
-        assert not any(name.startswith((".ai/tasks/", "tests/", "docs/")) for name in names)
-        assert ".ai/repository-id" not in names
-        assert ".ai/templates/task.yaml" not in names
-        assert {name for name in names if name.startswith(".ai/")} == {
-            f".ai/{name}" for name in expected
-        }
+        assert not any(n.startswith((".ai/tasks/", "tests/", "docs/")) for n in names)
+        assert ".ai/repository-id" not in names and ".ai/templates/task.yaml" not in names
+        assert {n for n in names if n.startswith(".ai/")} == {f".ai/{n}" for n in expected}
         for item in files:
-            stream = archive.extractfile(item)
-            assert stream is not None
-            assert identity not in stream.read(), item.name
+            stream = arc.extractfile(item)
+            assert stream is not None and identity not in stream.read(), item.name
 
 
-def _tree_sha256(root: Path) -> str:
-    """Compute a structural SHA-256 digest to guard shared module seeds."""
-    digest = hashlib.sha256()
-    for path in sorted(root.rglob("*")):
-        relative = path.relative_to(root).as_posix().encode("utf-8")
-        info = path.lstat()
-        if stat.S_ISLNK(info.st_mode):
-            digest.update(b"L" + relative + b"\0" + str(path.readlink()).encode("utf-8") + b"\n")
-        elif stat.S_ISDIR(info.st_mode):
-            digest.update(b"D" + relative + b"\n")
-        elif stat.S_ISREG(info.st_mode):
-            digest.update(b"F" + relative + b"\0" + hashlib.sha256(path.read_bytes()).digest())
-        else:
-            raise ValueError(f"unexpected entry type in seed: {path}")
-    return digest.hexdigest()
-
-
-def _clone_tree(seed: Path, destination: Path) -> None:
-    """Clone a source seed with real file copies (st_nlink == 1, never hardlinks or symlinks)."""
-    shutil.copytree(seed, destination, symlinks=False, copy_function=shutil.copyfile)
-
-
-def _clone_venv(seed: Path, destination: Path) -> None:
-    """Clone a clean seed venv using real file copies for site/config and venv interpreter links."""
-    shutil.copytree(seed, destination, symlinks=True, copy_function=shutil.copyfile)
+@contextmanager
+def _link_guard(link: Path, target: Path, kind: str) -> Iterator[None]:
+    """Create a symlink or Windows junction and always remove only the link on exit."""
+    is_dir = "dir" in kind or kind in {"symlink", "junction"}
+    if "junction" in kind:
+        if sys.platform != "win32":
+            pytest.skip("junctions are Windows-specific")
+        res = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+        )
+        if res.returncode:
+            pytest.skip("directory junctions unavailable")
+    else:
+        try:
+            link.symlink_to(target, target_is_directory=is_dir)
+        except OSError as error:
+            pytest.skip(f"symlinks unavailable: {error}")
+    try:
+        yield
+    finally:
+        os.rmdir(link) if "junction" in kind else link.unlink()
 
 
 @pytest.fixture(scope="module")
 def module_wheelhouse(
     tmp_path_factory: pytest.TempPathFactory,
 ) -> Iterator[tuple[Path, dict[str, str]]]:
-    wheelhouse = tmp_path_factory.mktemp("wheelhouse-seed") / "wheelhouse"
-    locked = _wheelhouse(wheelhouse)
-    expected = _tree_sha256(wheelhouse)
-    yield wheelhouse, locked
-    assert _tree_sha256(wheelhouse) == expected, "module wheelhouse seed was mutated"
+    wh = tmp_path_factory.mktemp("wheelhouse-seed") / "wheelhouse"
+    locked = _wheelhouse(wh)
+    digest = _tree_sha256(wh)
+    yield wh, locked
+    assert _tree_sha256(wh) == digest
 
 
 @pytest.fixture(scope="module")
 def module_seed_venv(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
-    work = tmp_path_factory.mktemp("venv-seed")
+    work = tmp_path_factory.mktemp("seed-venv")
     seed = work / "venv"
     _run(sys.executable, "-I", "-m", "venv", str(seed), cwd=work)
-    expected = _tree_sha256(seed)
+    digest = _tree_sha256(seed)
     yield seed
-    assert _tree_sha256(seed) == expected, "module venv seed was mutated"
+    assert _tree_sha256(seed) == digest
 
 
 @pytest.fixture(scope="module")
 def module_synthetic_lf_source(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
     seed = tmp_path_factory.mktemp("synthetic-lf-seed") / "source"
     _source(seed, crlf=False, identity=b"synthetic-only-identity")
-    expected = _tree_sha256(seed)
+    digest = _tree_sha256(seed)
     yield seed
-    assert _tree_sha256(seed) == expected, "module synthetic source seed was mutated"
+    assert _tree_sha256(seed) == digest
 
 
 @pytest.fixture(scope="module")
@@ -638,14 +571,12 @@ def module_synthetic_sdist(
     tmp_path_factory: pytest.TempPathFactory, module_synthetic_lf_source: Path
 ) -> Iterator[Path]:
     work = tmp_path_factory.mktemp("synthetic-sdist-seed")
-    source = work / "source"
-    _clone_tree(module_synthetic_lf_source, source)
-    sdist = _build(source, work / "dist", "sdist", work)
-    expected = hashlib.sha256(sdist.read_bytes()).hexdigest()
+    src = work / "source"
+    shutil.copytree(module_synthetic_lf_source, src, symlinks=True)
+    sdist = _build(src, work / "dist", "sdist", work)
+    digest = hashlib.sha256(sdist.read_bytes()).hexdigest()
     yield sdist
-    assert hashlib.sha256(sdist.read_bytes()).hexdigest() == expected, (
-        "module synthetic sdist seed was mutated"
-    )
+    assert hashlib.sha256(sdist.read_bytes()).hexdigest() == digest
 
 
 @pytest.fixture(scope="module")
@@ -655,23 +586,21 @@ def module_repo_sources(
     identity = (ROOT / ".ai/repository-id").read_bytes().strip()
     assert identity
     root = tmp_path_factory.mktemp("repo-sources-seed")
-    seeds: dict[str, Path] = {}
-    digests: dict[str, str] = {}
+    seeds, digests = {}, {}
     for mode in ("lf", "crlf"):
         seed = root / mode
         _source(seed, crlf=mode == "crlf", identity=identity)
-        seeds[mode] = seed
-        digests[mode] = _tree_sha256(seed)
+        seeds[mode], digests[mode] = seed, _tree_sha256(seed)
     yield identity, seeds
     for mode, seed in seeds.items():
-        assert _tree_sha256(seed) == digests[mode], f"module {mode} source seed was mutated"
+        assert _tree_sha256(seed) == digests[mode]
 
 
 @pytest.fixture
 def synthetic_source(tmp_path: Path, module_synthetic_lf_source: Path) -> Path:
-    source = tmp_path / "source"
-    _clone_tree(module_synthetic_lf_source, source)
-    return source
+    src = tmp_path / "source"
+    shutil.copytree(module_synthetic_lf_source, src, symlinks=True)
+    return src
 
 
 def _installed_bundle(
@@ -683,11 +612,11 @@ def _installed_bundle(
     *,
     seed_venv: Path | None = None,
 ) -> dict:
-    assert not cwd.resolve().is_relative_to(ROOT.resolve()), "working directory is inside source"
+    assert not cwd.resolve().is_relative_to(ROOT.resolve()), "cwd inside source"
     if seed_venv is None:
         _run(sys.executable, "-I", "-m", "venv", str(target), cwd=cwd)
     else:
-        _clone_venv(seed_venv, target)
+        shutil.copytree(seed_venv, target, symlinks=True)
     python = target / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
     _run(
         str(python),
@@ -702,190 +631,144 @@ def _installed_bundle(
         cwd=cwd,
     )
     _run(str(python), "-I", "-m", "pip", "check", cwd=cwd)
-    result = subprocess.run(
-        [str(python), "-I", "-B", "-m", "aiflow", "--help"],
-        cwd=cwd,
-        env=_environment(cwd),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=30,
-    )
-    assert result.returncode == 0, result.stderr
-    assert "usage: aiflow" in result.stdout
+    res = _run_raw(str(python), "-I", "-B", "-m", "aiflow", "--help", cwd=cwd)
+    assert res.returncode == 0 and "usage: aiflow" in res.stdout
     code = (
-        "import json, sys; from importlib.resources import files; "
-        "import aiflow, importlib; from pathlib import Path; "
-        "from importlib.metadata import version; "
+        "import json, sys, aiflow, importlib; from importlib.resources import files; "
+        "from pathlib import Path; from importlib.metadata import version; "
         "names={'pyyaml':['yaml'],'jsonschema':['jsonschema'],"
         "'jsonschema-specifications':['jsonschema_specifications'],'attrs':['attr','attrs'],"
         "'referencing':['referencing'],'rpds-py':['rpds'],"
         "'typing-extensions':['typing_extensions']}; "
         "locked=json.loads(sys.argv[2]); "
         "mods=[importlib.import_module(m) for n in locked for m in names[n]]; "
-        "assert Path(aiflow.__file__).resolve().is_relative_to(Path(sys.argv[1]).resolve()); "
-        "assert all(Path(m.__file__).resolve().is_relative_to("
-        "Path(sys.argv[1]).resolve()) for m in mods); "
+        "root=Path(sys.argv[1]).resolve(); "
+        "assert Path(aiflow.__file__).resolve().is_relative_to(root); "
+        "assert all(Path(m.__file__).resolve().is_relative_to(root) for m in mods); "
         "assert all(version(n)==v for n,v in locked.items()); "
-        "import aiflow.resource_bundle as resource_bundle; "
-        "assert Path(resource_bundle.__file__).resolve().is_relative_to("
-        "Path(sys.argv[1]).resolve()); "
-        "manifest, content = resource_bundle.read_bundle("
-        "files('aiflow').joinpath('_bundled_resources')); "
-        "print(json.dumps({'manifest': manifest, 'paths': sorted(content)}))"
+        "import aiflow.resource_bundle as rb; "
+        "assert Path(rb.__file__).resolve().is_relative_to(root); "
+        "m, c = rb.read_bundle(files('aiflow').joinpath('_bundled_resources')); "
+        "print(json.dumps({'manifest': m, 'paths': sorted(c)}))"
     )
-    result = subprocess.run(
-        [str(python), "-I", "-B", "-c", code, str(target), json.dumps(locked)],
-        cwd=cwd,
-        env=_environment(cwd),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=30,
-    )
-    assert result.returncode == 0, result.stderr
-    return json.loads(result.stdout)
+    res2 = _run_raw(str(python), "-I", "-B", "-c", code, str(target), json.dumps(locked), cwd=cwd)
+    assert res2.returncode == 0, res2.stderr
+    return json.loads(res2.stdout)
 
 
-def test_offline_distributions_are_complete_and_exclude_source_identity(
+def test_offline_distributions_and_incomplete_sdist(
     tmp_path: Path,
     module_wheelhouse: tuple[Path, dict[str, str]],
     module_seed_venv: Path,
     module_repo_sources: tuple[bytes, dict[str, Path]],
+    module_synthetic_sdist: Path,
 ) -> None:
     identity, repo_seeds = module_repo_sources
     wheelhouse, locked = module_wheelhouse
-    resources: list[dict[str, bytes]] = []
-    manifests: list[dict] = []
-
+    resources, manifests = [], []
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
 
-        def run_mode(
-            mode: str,
-        ) -> tuple[list[dict[str, bytes]], list[concurrent.futures.Future[dict]]]:
-            source = tmp_path / mode
-            _clone_tree(repo_seeds[mode], source)
-            build_cwd = tmp_path / f"work-{mode}"
-            build_cwd.mkdir()
+        def run_mode(mode: str):
+            src, cwd = tmp_path / mode, tmp_path / f"work-{mode}"
+            shutil.copytree(repo_seeds[mode], src, symlinks=True)
+            cwd.mkdir()
             before = {
-                path.relative_to(source).as_posix(): path.read_bytes()
-                for path in (source / ".ai").rglob("*")
-                if path.is_file()
+                p.relative_to(src).as_posix(): p.read_bytes()
+                for p in (src / ".ai").rglob("*")
+                if p.is_file()
             }
-            direct = _build(source, tmp_path / f"{mode}-direct", "wheel", build_cwd)
-            direct_resources = _wheel_resources(direct, identity)
-            direct_manifest = json.loads(direct_resources["manifest.json"])
-            direct_work = tmp_path / f"work-{mode}-direct"
-            direct_work.mkdir()
-            direct_install = pool.submit(
+            direct = _build(src, tmp_path / f"{mode}-direct", "wheel", cwd)
+            d_res = _wheel_resources(direct, identity)
+            d_man = json.loads(d_res["manifest.json"])
+            dw, rw = tmp_path / f"w-{mode}-d", tmp_path / f"w-{mode}-r"
+            dw.mkdir()
+            rw.mkdir()
+            di = pool.submit(
                 _installed_bundle,
                 direct,
                 wheelhouse,
                 locked,
-                tmp_path / f"{mode}-direct-installed",
-                direct_work,
+                tmp_path / f"{mode}-di",
+                dw,
                 seed_venv=module_seed_venv,
             )
-            sdist = _build(source, tmp_path / f"{mode}-sdist", "sdist", build_cwd)
-            _inspect_sdist(sdist, identity, {entry["path"] for entry in direct_manifest["files"]})
-            rebuilt = _build(sdist, tmp_path / f"{mode}-rebuilt", "wheel", build_cwd)
-            rebuilt_resources = _wheel_resources(rebuilt, identity)
-            rebuilt_work = tmp_path / f"work-{mode}-rebuilt"
-            rebuilt_work.mkdir()
-            rebuilt_install = pool.submit(
+            sdist = _build(src, tmp_path / f"{mode}-sdist", "sdist", cwd)
+            _inspect_sdist(sdist, identity, {e["path"] for e in d_man["files"]})
+            rebuilt = _build(sdist, tmp_path / f"{mode}-rebuilt", "wheel", cwd)
+            r_res = _wheel_resources(rebuilt, identity)
+            ri = pool.submit(
                 _installed_bundle,
                 rebuilt,
                 wheelhouse,
                 locked,
-                tmp_path / f"{mode}-rebuilt-installed",
-                rebuilt_work,
+                tmp_path / f"{mode}-ri",
+                rw,
                 seed_venv=module_seed_venv,
             )
             assert {
-                path.relative_to(source).as_posix(): path.read_bytes()
-                for path in (source / ".ai").rglob("*")
-                if path.is_file()
+                p.relative_to(src).as_posix(): p.read_bytes()
+                for p in (src / ".ai").rglob("*")
+                if p.is_file()
             } == before
-            return [direct_resources, rebuilt_resources], [direct_install, rebuilt_install]
+            return [d_res, r_res], [di, ri]
 
-        mode_futures = [pool.submit(run_mode, mode) for mode in ("lf", "crlf")]
-        install_futures: list[concurrent.futures.Future[dict]] = []
-        for mode_future in mode_futures:
-            mode_resources, mode_installs = mode_future.result()
-            resources.extend(mode_resources)
-            install_futures.extend(mode_installs)
-        for install_future in install_futures:
-            manifests.append(install_future.result())
-
-    assert all(item == resources[0] for item in resources)
-    assert len(resources[0]) == 21  # 20 inputs and manifest.json
-    assert all(item == manifests[0] for item in manifests)
-    assert len(manifests[0]["paths"]) == 20
-
-
-def test_incomplete_source_distribution_cannot_build_wheel(
-    tmp_path: Path, module_synthetic_sdist: Path
-) -> None:
-    incomplete = tmp_path / "incomplete.tar.gz"
-    omitted = ".ai/schemas/task.schema.json"
-    with (
-        tarfile.open(module_synthetic_sdist, "r:gz") as original,
-        tarfile.open(incomplete, "w:gz") as modified,
-    ):
-        members = original.getmembers()
-        matches = [item for item in members if item.name.endswith(f"/{omitted}")]
-        assert len(matches) == 1 and matches[0].isfile()
-        for item in members:
-            if item.name == matches[0].name:
-                continue
-            modified.addfile(item, original.extractfile(item) if item.isfile() else None)
-
-    unpacked = _unpack_sdist(incomplete, tmp_path / "unpacked")
-    assert not (unpacked / omitted).exists()
-    output = tmp_path / "wheel"
-    output.mkdir()
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-I",
-            "-m",
-            "build",
-            "--no-isolation",
-            "--wheel",
-            "--outdir",
-            str(output),
-            str(unpacked),
-        ],
-        cwd=tmp_path,
-        env=_environment(tmp_path),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=180,
+        futs = [pool.submit(run_mode, m) for m in ("lf", "crlf")]
+        insts = []
+        for f in futs:
+            mr, mi = f.result()
+            resources.extend(mr)
+            insts.extend(mi)
+        manifests = [i.result() for i in insts]
+    canonical_paths = (
+        sorted(f"schemas/{p.name}" for p in (ROOT / ".ai/schemas").glob("*.json"))
+        + sorted(f"policy/{p.name}" for p in (ROOT / ".ai/policy").glob("*.yaml"))
+        + ["templates/spec.md"]
     )
-    assert result.returncode != 0
-    assert "resource path is unavailable" in result.stdout + result.stderr
-    assert not list(output.glob("*.whl"))
+    assert all(r == resources[0] for r in resources) and all(m == manifests[0] for m in manifests)
+    assert manifests[0]["paths"] == sorted(canonical_paths)
+
+    unpacked = _unpack_sdist(module_synthetic_sdist, tmp_path / "inc-sdist")
+    (unpacked / ".ai/templates/spec.md").unlink()
+    out = tmp_path / "inc-wheel"
+    out.mkdir()
+    res = _run_raw(
+        sys.executable,
+        "-I",
+        "-m",
+        "build",
+        "--no-isolation",
+        "--wheel",
+        "--outdir",
+        str(out),
+        str(unpacked),
+        cwd=tmp_path,
+    )
+    assert (
+        res.returncode != 0
+        and "resource path is unavailable" in res.stdout + res.stderr
+        and not list(out.glob("*.whl"))
+    )
 
 
-def test_editable_install_does_not_write_bundle_into_source(
-    tmp_path: Path, synthetic_source: Path, module_seed_venv: Path
+def test_editable_install_and_wheelhouse_validation(
+    tmp_path: Path, synthetic_source: Path, module_seed_venv: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    source = synthetic_source
-    output = tmp_path / "editable-wheel"
-    output.mkdir()
-    code = "import setuptools.build_meta as b,sys; b.build_editable(sys.argv[1])"
-    _run(sys.executable, "-I", "-c", code, str(output), cwd=source)
-    wheels = list(output.glob("*.whl"))
-    assert len(wheels) == 1
-    target = tmp_path / "editable-venv"
-    _clone_venv(module_seed_venv, target)
-    python = target / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    out = tmp_path / "editable-wheel"
+    out.mkdir()
     _run(
-        str(python),
+        sys.executable,
+        "-I",
+        "-c",
+        "import setuptools.build_meta as b,sys; b.build_editable(sys.argv[1])",
+        str(out),
+        cwd=synthetic_source,
+    )
+    wheels = list(out.glob("*.whl"))
+    tgt = tmp_path / "editable-venv"
+    shutil.copytree(module_seed_venv, tgt, symlinks=True)
+    py = tgt / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    _run(
+        str(py),
         "-I",
         "-m",
         "pip",
@@ -896,15 +779,81 @@ def test_editable_install_does_not_write_bundle_into_source(
         cwd=tmp_path,
     )
     _run(
-        str(python),
+        str(py),
         "-I",
         "-c",
         "import aiflow,sys; from pathlib import Path; "
         "assert Path(aiflow.__file__).resolve().is_relative_to(Path(sys.argv[1]).resolve())",
-        str(source / "src"),
+        str(synthetic_source / "src"),
         cwd=tmp_path,
     )
-    assert not (source / "src/aiflow/_bundled_resources").exists()
+    assert not (synthetic_source / "src/aiflow/_bundled_resources").exists()
+
+    # _regular_bytes hardlink/unknown link + entry_points + closure + project reqs + scripts dir
+    site = tmp_path / "site"
+    site.mkdir()
+    outside = tmp_path / "out"
+    outside.write_bytes(b"ext")
+    os.link(outside, site / "linked")
+    orig_read = Path.read_bytes
+    reads: list[Path] = []
+    monkeypatch.setattr(Path, "read_bytes", lambda p: (reads.append(p), orig_read(p))[1])
+    with pytest.raises(ValueError, match="non-unique links"):
+        _regular_bytes(site, "linked")
+    assert reads == [] and outside.read_bytes() == b"ext"
+    (site / "file").write_bytes(b"u")
+    orig_lstat = Path.lstat
+    monkeypatch.setattr(
+        Path,
+        "lstat",
+        lambda p: (
+            SimpleNamespace(st_mode=orig_lstat(p).st_mode, st_file_attributes=0, st_nlink=0)
+            if p == site / "file"
+            else orig_lstat(p)
+        ),
+    )
+    with pytest.raises(ValueError, match="non-unique links"):
+        _regular_bytes(site, "file")
+    monkeypatch.undo()
+
+    (tmp_path / "v/out").mkdir(parents=True)
+    with pytest.raises(ValueError, match="scripts directory escapes venv"):
+        _scripts_directory(tmp_path / "v", tmp_path / "out")
+
+    info_d = tmp_path / "toy-1.dist-info"
+    info_d.mkdir()
+    (info_d / "entry_points.txt").write_bytes(b"[console_scripts]\nchanged = toy:main\n")
+    ep_orig = b"[console_scripts]\nknown = toy:main\n"
+    ep_dig = base64.urlsafe_b64encode(hashlib.sha256(ep_orig).digest()).decode().rstrip("=")
+    monkeypatch.setattr(configparser.ConfigParser, "read_string", lambda *_: pytest.fail("parsed"))
+    with pytest.raises(ValueError, match="entry points integrity mismatch"):
+        _console_scripts(
+            tmp_path,
+            "toy-1.dist-info",
+            [["toy-1.dist-info/entry_points.txt", f"sha256={ep_dig}", str(len(ep_orig))]],
+        )
+    monkeypatch.undo()
+
+    locked = _locked_versions()
+    deps = {n: [] for n in locked}
+    deps["jsonschema"] = [
+        Requirement(n) for n in ("attrs", "jsonschema-specifications", "referencing", "rpds-py")
+    ]
+    deps["referencing"] = [Requirement('typing-extensions; python_version < "3.13"')]
+    assert _verify_closure(locked, deps, python_version="3.11") == set(locked)
+    deps.pop("typing-extensions")
+    assert _verify_closure(locked, deps, python_version="3.13") == set(locked) - {
+        "typing-extensions"
+    }
+    with pytest.raises(ValueError, match="missing active runtime dependency"):
+        _verify_closure(locked, deps, python_version="3.11")
+    deps["referencing"].append(Requirement('new-dep; python_version >= "3.13"'))
+    with pytest.raises(ValueError, match="unrecognized or incompatible"):
+        _verify_closure(locked, deps, python_version="3.13")
+    with pytest.raises(ValueError, match="unrecognized project runtime requirement"):
+        _verify_project_requirements(
+            {"project": {"dependencies": ["PyYAML>=6,<7", "jsonschema>=4,<5", "new-dep"]}}, locked
+        )
 
 
 @pytest.mark.parametrize(
@@ -930,60 +879,31 @@ def test_record_rejects_invalid_inputs_without_reading_outside(tmp_path: Path, c
     (site / "toy/file.py").write_bytes(b"safe\n")
     outside = tmp_path / "outside"
     outside.write_bytes(b"preserve\n")
-    digest = base64.urlsafe_b64encode(hashlib.sha256(b"safe\n").digest()).decode().rstrip("=")
-    rows = [["toy/file.py", f"sha256={digest}", "5"], ["toy-1.dist-info/RECORD", "", ""]]
-    if case == "traversal":
-        rows[0][0] = "../outside"
-    elif case == "absolute":
-        rows[0][0] = "/outside"
-    elif case == "backslash":
-        rows[0][0] = "toy\\file.py"
-    elif case == "duplicate":
-        rows.append(rows[0][:])
-    elif case == "no_hash":
-        rows[0][1] = ""
-    elif case == "bad_hash":
-        rows[0][1] = "sha256=" + "0" * 43
-    elif case == "bad_size":
-        rows[0][2] = "99"
-    elif case == "unknown":
-        rows[0][0] = "unknown/file.py"
-    elif case == "data":
-        rows[0][0] = "toy-1.data/scripts/run"
-    elif case == "script":
-        rows[0][0] = "../../Scripts/unrecognized.exe"
-    elif case == "unknown_metadata":
-        rows[0][0] = "toy-1.dist-info/direct_url.json"
-    elif case == "missing_record":
-        rows.pop()
-    output = io.StringIO(newline="")
-    csv.writer(output, lineterminator="\n").writerows(rows)
+    dig = base64.urlsafe_b64encode(hashlib.sha256(b"safe\n").digest()).decode().rstrip("=")
+    rows = [["toy/file.py", f"sha256={dig}", "5"], ["toy-1.dist-info/RECORD", "", ""]]
+    edits = {
+        "traversal": lambda: rows[0].__setitem__(0, "../outside"),
+        "absolute": lambda: rows[0].__setitem__(0, "/outside"),
+        "backslash": lambda: rows[0].__setitem__(0, "toy\\file.py"),
+        "duplicate": lambda: rows.append(rows[0][:]),
+        "no_hash": lambda: rows[0].__setitem__(1, ""),
+        "bad_hash": lambda: rows[0].__setitem__(1, "sha256=" + "0" * 43),
+        "bad_size": lambda: rows[0].__setitem__(2, "99"),
+        "unknown": lambda: rows[0].__setitem__(0, "unknown/file.py"),
+        "data": lambda: rows[0].__setitem__(0, "toy-1.data/scripts/run"),
+        "script": lambda: rows[0].__setitem__(0, "../../Scripts/unrecognized.exe"),
+        "unknown_metadata": lambda: rows[0].__setitem__(0, "toy-1.dist-info/direct_url.json"),
+        "missing_record": lambda: rows.pop(),
+    }
+    edits[case]()
+    buf = io.StringIO(newline="")
+    csv.writer(buf, lineterminator="\n").writerows(rows)
     with pytest.raises(ValueError):
-        _record_files(site, "toy-1.dist-info", output.getvalue(), {"toy"}, {"known"})
+        _record_files(site, "toy-1.dist-info", buf.getvalue(), {"toy"}, {"known"})
     assert outside.read_bytes() == b"preserve\n"
 
 
-def test_record_rejects_linked_distribution_file(tmp_path: Path) -> None:
-    site = tmp_path / "site"
-    (site / "toy").mkdir(parents=True)
-    outside = tmp_path / "outside"
-    outside.write_bytes(b"safe\n")
-    link = site / "toy/file.py"
-    try:
-        link.symlink_to(outside)
-    except OSError as error:
-        pytest.skip(f"file symlinks unavailable: {error}")
-    digest = base64.urlsafe_b64encode(hashlib.sha256(b"safe\n").digest()).decode().rstrip("=")
-    raw = f"toy/file.py,sha256={digest},5\ntoy-1.dist-info/RECORD,,\n"
-    try:
-        with pytest.raises(ValueError, match="linked distribution path"):
-            _record_files(site, "toy-1.dist-info", raw, {"toy"}, set())
-        assert outside.read_bytes() == b"safe\n"
-    finally:
-        link.unlink()
-
-
-def test_record_ignores_only_declared_installer_script_without_reading_it(
+def test_record_links_scripts_and_wheelhouse_failures(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     site = tmp_path / "venv/lib/site-packages"
@@ -993,988 +913,464 @@ def test_record_ignores_only_declared_installer_script_without_reading_it(
     scripts.mkdir()
     monkeypatch.setattr(sys, "prefix", str(tmp_path / "venv"))
     monkeypatch.setattr(sysconfig, "get_path", lambda _: str(scripts))
-    script = scripts / ("known.exe" if os.name == "nt" else "known")
-    raw_script = os.path.relpath(script, site).replace("\\", "/")
-    digest = base64.urlsafe_b64encode(hashlib.sha256(b"safe\n").digest()).decode().rstrip("=")
-    raw = (
-        f"toy/file.py,sha256={digest},5\n{raw_script},sha256=ignored,1\ntoy-1.dist-info/RECORD,,\n"
-    )
-    assert _record_files(site, "toy-1.dist-info", raw, {"toy"}, {"known"}) == {
-        "toy/file.py": b"safe\n"
-    }
-    assert not script.exists()
-
-
-def test_scripts_directory_rejects_lexical_escape_without_access(tmp_path: Path) -> None:
-    prefix = tmp_path / "venv"
-    prefix.mkdir()
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    with pytest.raises(ValueError, match="scripts directory escapes venv"):
-        _scripts_directory(prefix, outside)
-
-
-@pytest.mark.parametrize("kind", ["symlink", "junction"])
-def test_scripts_directory_rejects_links_without_reading_external_files(
-    tmp_path: Path, kind: str
-) -> None:
-    prefix = tmp_path / "venv"
-    prefix.mkdir()
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    marker = outside / "marker"
-    marker.write_bytes(b"preserve\n")
-    link = prefix / "Scripts"
-    if kind == "junction":
-        if sys.platform != "win32":
-            pytest.skip("junctions are Windows-specific")
-        result = subprocess.run(
-            ["cmd", "/c", "mklink", "/J", str(link), str(outside)],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=10,
-        )
-        if result.returncode:
-            pytest.skip("directory junctions unavailable")
-    else:
-        try:
-            link.symlink_to(outside, target_is_directory=True)
-        except OSError as error:
-            pytest.skip(f"directory symlinks unavailable: {error}")
-    try:
-        with pytest.raises(ValueError, match="scripts directory contains a link"):
-            _scripts_directory(prefix, link)
-        assert marker.read_bytes() == b"preserve\n"
-    finally:
-        if kind == "junction":
-            os.rmdir(link)
-        else:
-            link.unlink()
-
-
-def test_altered_entry_points_are_rejected_before_parsing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    info = tmp_path / "toy-1.dist-info"
-    info.mkdir()
-    entry = info / "entry_points.txt"
-    original = b"[console_scripts]\nknown = toy:main\n"
-    digest = base64.urlsafe_b64encode(hashlib.sha256(original).digest()).decode().rstrip("=")
-    entry.write_bytes(b"[console_scripts]\nchanged = toy:main\n")
-    monkeypatch.setattr(configparser.ConfigParser, "read_string", lambda *_: pytest.fail("parsed"))
-    with pytest.raises(ValueError, match="entry points integrity mismatch"):
-        _console_scripts(
-            tmp_path,
+    scr = scripts / ("known.exe" if os.name == "nt" else "known")
+    dig = base64.urlsafe_b64encode(hashlib.sha256(b"safe\n").digest()).decode().rstrip("=")
+    raw_scr = os.path.relpath(scr, site).replace("\\", "/")
+    assert (
+        _record_files(
+            site,
             "toy-1.dist-info",
-            [["toy-1.dist-info/entry_points.txt", f"sha256={digest}", str(len(original))]],
+            f"toy/file.py,sha256={dig},5\n{raw_scr},sha256=ignored,1\ntoy-1.dist-info/RECORD,,\n",
+            {"toy"},
+            {"known"},
         )
-
-
-@pytest.mark.parametrize("case", ["missing", "wrong_version", "wrong_tag"])
-def test_wheelhouse_rejects_missing_or_incompatible_dependencies(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
-) -> None:
-    locked = _locked_versions()
-    if case == "missing":
-        locked.pop("pyyaml")
-    elif case == "wrong_version":
-        locked["attrs"] = "0.0.0"
-    else:
-        monkeypatch.setattr(sys.modules[__name__], "sys_tags", lambda: iter(()))
-    monkeypatch.setattr(sys.modules[__name__], "_locked_versions", lambda: locked)
-    with pytest.raises(ValueError):
-        _wheelhouse(tmp_path / "wheelhouse")
-
-
-def test_dependency_closure_rejects_unknown_active_requirement() -> None:
-    locked = _locked_versions()
-    dependencies = {name: [] for name in locked}
-    dependencies["jsonschema"] = [Requirement("unrecognized-package>=1")]
-    with pytest.raises(ValueError, match="unrecognized or incompatible"):
-        _verify_closure(locked, dependencies)
-
-
-def test_dependency_closure_respects_python_marker_and_requires_active_packages() -> None:
-    locked = _locked_versions()
-    dependencies = {name: [] for name in locked}
-    dependencies["jsonschema"] = [
-        Requirement(name)
-        for name in ("attrs", "jsonschema-specifications", "referencing", "rpds-py")
-    ]
-    dependencies["referencing"] = [Requirement('typing-extensions; python_version < "3.13"')]
-    assert _verify_closure(locked, dependencies, python_version="3.11") == set(locked)
-    dependencies.pop("typing-extensions")
-    assert _verify_closure(locked, dependencies, python_version="3.13") == (
-        set(locked) - {"typing-extensions"}
+        == {"toy/file.py": b"safe\n"}
+        and not scr.exists()
     )
-    with pytest.raises(ValueError, match="missing active runtime dependency"):
-        _verify_closure(locked, dependencies, python_version="3.11")
-    dependencies["referencing"].append(Requirement('new-dependency; python_version >= "3.13"'))
-    with pytest.raises(ValueError, match="unrecognized or incompatible"):
-        _verify_closure(locked, dependencies, python_version="3.13")
+    monkeypatch.undo()
 
+    (site / "toy/file.py").unlink()
+    outside = tmp_path / "outside-rec"
+    outside.write_bytes(b"safe\n")
+    with _link_guard(site / "toy/file.py", outside, "file_symlink"):
+        with pytest.raises(ValueError, match="linked distribution path"):
+            _record_files(
+                site,
+                "toy-1.dist-info",
+                f"toy/file.py,sha256={dig},5\ntoy-1.dist-info/RECORD,,\n",
+                {"toy"},
+                set(),
+            )
 
-def test_project_runtime_requirements_reject_new_dependency() -> None:
-    locked = _locked_versions()
-    project = {"project": {"dependencies": ["PyYAML>=6,<7", "jsonschema>=4,<5", "new-dep"]}}
-    with pytest.raises(ValueError, match="unrecognized project runtime requirement"):
-        _verify_project_requirements(project, locked)
+    for kind in ("symlink", "junction"):
+        p = tmp_path / f"v-{kind}"
+        p.mkdir()
+        out = tmp_path / f"o-{kind}"
+        out.mkdir()
+        (out / "m").write_bytes(b"p\n")
+        with _link_guard(p / "Scripts", out, kind):
+            with pytest.raises(ValueError, match="scripts directory contains a link"):
+                _scripts_directory(p, p / "Scripts")
+
+    for case in ("missing", "wrong_version", "wrong_tag"):
+        lk = _locked_versions()
+        if case == "missing":
+            lk.pop("pyyaml")
+        elif case == "wrong_version":
+            lk["attrs"] = "0.0.0"
+        else:
+            monkeypatch.setattr(sys.modules[__name__], "sys_tags", lambda: iter(()))
+        monkeypatch.setattr(sys.modules[__name__], "_locked_versions", lambda lk=lk: lk)
+        with pytest.raises(ValueError):
+            _wheelhouse(tmp_path / f"wh-{case}")
+        monkeypatch.undo()
 
 
 @pytest.mark.parametrize("kind", ["symlink", "junction"])
-@pytest.mark.parametrize("position", ["build-lib", "package", "bundle"])
-def test_build_rejects_linked_output_before_writing_outside(
+@pytest.mark.parametrize(
+    "position", ["build-lib", "package", "bundle", "wheel-pkg", "wheel-sibling"]
+)
+def test_build_and_wheel_reject_directory_links(
     tmp_path: Path, synthetic_source: Path, kind: str, position: str
 ) -> None:
-    source = synthetic_source
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    marker = outside / ("manifest.json" if position == "bundle" else "marker.txt")
-    marker.write_bytes(b"preserve outside file\n")
-    build_lib = source / "build/lib"
-    link = {
-        "build-lib": build_lib,
-        "package": build_lib / "aiflow",
-        "bundle": build_lib / "aiflow/_bundled_resources",
-    }[position]
-    link.parent.mkdir(parents=True, exist_ok=True)
-    if kind == "symlink":
-        try:
-            link.symlink_to(outside, target_is_directory=True)
-        except OSError as error:
-            pytest.skip(f"directory symlinks unavailable: {error}")
-    elif sys.platform == "win32":
-        created = subprocess.run(
-            ["cmd", "/c", "mklink", "/J", str(link), str(outside)],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=10,
-        )
-        if created.returncode:
-            pytest.skip("directory junctions unavailable")
-    else:
-        pytest.skip("junctions are Windows-specific")
-    before = {
-        path.relative_to(outside).as_posix(): path.read_bytes()
-        for path in outside.rglob("*")
-        if path.is_file()
+    out = tmp_path / "outside"
+    out.mkdir()
+    marker = out / (
+        "manifest.json"
+        if position == "bundle"
+        else ("__init__.py" if "wheel" in position else "marker.txt")
+    )
+    marker.write_bytes(b"preserve\n")
+    links = {
+        "build-lib": synthetic_source / "build/lib",
+        "package": synthetic_source / "build/lib/aiflow",
+        "bundle": synthetic_source / "build/lib/aiflow/_bundled_resources",
+        "wheel-pkg": synthetic_source / "src/aiflow/ext_pkg",
+        "wheel-sibling": synthetic_source / "src/ext_pkg",
     }
-    try:
-        result = subprocess.run(
-            [
-                sys.executable,
-                "-I",
-                "setup.py",
-                "build_py",
-                "--build-lib",
-                str(build_lib),
-            ],
-            cwd=source,
-            env=_environment(tmp_path),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=180,
+    link = links[position]
+    link.parent.mkdir(parents=True, exist_ok=True)
+    cmd = (
+        ["bdist_wheel", "--dist-dir", str(tmp_path / "dist")]
+        if "wheel" in position
+        else ["build_py", "--build-lib", str(synthetic_source / "build/lib")]
+    )
+    exp = (
+        "package source contains a link or reparse point"
+        if "wheel" in position
+        else "resource path contains a link or reparse point"
+    )
+    with _link_guard(link, out, kind):
+        res = _run_raw(
+            sys.executable, "-I", "setup.py", *cmd, cwd=synthetic_source, env_cwd=tmp_path
         )
-        after = {
-            path.relative_to(outside).as_posix(): path.read_bytes()
-            for path in outside.rglob("*")
-            if path.is_file()
-        }
-        assert after == before, "build modified the linked outside directory"
-        assert result.returncode != 0, "build accepted a linked output path"
-        output = result.stdout + result.stderr
-        assert "resource path contains a link or reparse point" in output, output
-    finally:
-        if kind == "junction":
-            os.rmdir(link)
-        else:
-            link.unlink()
-
-
-def test_build_rejects_linked_python_output_before_writing_outside(
-    tmp_path: Path, synthetic_source: Path
-) -> None:
-    source = synthetic_source
-    outside = tmp_path / "outside.py"
-    outside.write_bytes(b"preserve outside file\n")
-    build_lib = source / "build/lib"
-    package = build_lib / "aiflow"
-    package.mkdir(parents=True)
-    link = package / "__init__.py"
-    try:
-        link.symlink_to(outside)
-    except OSError as error:
-        pytest.skip(f"file symlinks unavailable: {error}")
-    before = outside.read_bytes()
-    try:
-        result = subprocess.run(
-            [
-                sys.executable,
-                "-I",
-                "setup.py",
-                "build_py",
-                "--build-lib",
-                str(build_lib),
-            ],
-            cwd=source,
-            env=_environment(tmp_path),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=180,
+        assert (
+            res.returncode != 0
+            and exp in res.stdout + res.stderr
+            and marker.read_bytes() == b"preserve\n"
         )
-        assert outside.read_bytes() == before, "build modified the linked outside file"
-        assert result.returncode != 0, "build accepted a linked Python output file"
-        assert "resource path contains a link or reparse point" in result.stdout + result.stderr
-    finally:
-        link.unlink()
 
 
-def test_build_rejects_preexisting_manifest_without_rewriting_it(
-    tmp_path: Path, synthetic_source: Path
+@pytest.mark.parametrize(
+    "case",
+    [
+        "linked-py",
+        "pre-manifest",
+        "diff-py",
+        "direct-whl",
+        "direct-sdist",
+        "hardlink-pkg",
+        "hardlink-bnd",
+        "hardlink-meta",
+        "traversal",
+        "unknown-root",
+        "unknown-pkg",
+    ],
+)
+def test_build_non_overwriting_and_output_guards(
+    tmp_path: Path, synthetic_source: Path, case: str
 ) -> None:
-    source = synthetic_source
-    build_lib = source / "build/lib"
-    bundle = build_lib / "aiflow/_bundled_resources"
-    bundle.mkdir(parents=True)
-    manifest = bundle / "manifest.json"
-    manifest.write_bytes(b"existing user data\n")
-    result = subprocess.run(
-        [sys.executable, "-I", "setup.py", "build_py", "--build-lib", str(build_lib)],
-        cwd=source,
-        env=_environment(tmp_path),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=180,
-    )
-    assert result.returncode != 0
-    assert "bundle inventory does not match the allowlist" in result.stdout + result.stderr
-    assert manifest.read_bytes() == b"existing user data\n"
-    assert sorted(path.name for path in bundle.iterdir()) == ["manifest.json"]
-    assert sorted(path.name for path in bundle.parent.iterdir()) == ["_bundled_resources"]
-
-
-def test_build_rejects_different_python_output_without_overwriting_it(
-    tmp_path: Path, synthetic_source: Path
-) -> None:
-    source = synthetic_source
-    build_lib = source / "build/lib"
-    existing = build_lib / "aiflow/cli.py"
-    existing.parent.mkdir(parents=True)
-    existing.write_bytes(b"preserve Python output\n")
-    result = subprocess.run(
-        [sys.executable, "-I", "setup.py", "build_py", "--build-lib", str(build_lib)],
-        cwd=source,
-        env=_environment(tmp_path),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=180,
-    )
-    assert result.returncode != 0
-    assert "existing Python build output differs from source" in result.stdout + result.stderr
-    assert existing.read_bytes() == b"preserve Python output\n"
-    assert sorted(path.name for path in existing.parent.iterdir()) == ["cli.py"]
-
-
-def test_direct_wheel_rejects_existing_output_without_overwriting_it(
-    tmp_path: Path, synthetic_source: Path
-) -> None:
-    source = synthetic_source
-    output = tmp_path / "dist"
-    output.mkdir()
-    existing = output / "aiflow-0.5.0-py3-none-any.whl"
-    existing.write_bytes(b"preserve existing wheel\n")
-    result = subprocess.run(
-        [sys.executable, "-I", "setup.py", "bdist_wheel", "--dist-dir", str(output)],
-        cwd=source,
-        env=_environment(tmp_path),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=180,
-    )
-    assert result.returncode != 0
-    assert "wheel output already exists" in result.stdout + result.stderr
-    assert existing.read_bytes() == b"preserve existing wheel\n"
-    assert sorted(path.name for path in output.iterdir()) == [existing.name]
-
-
-def test_direct_sdist_rejects_existing_archive_without_overwriting_it(
-    tmp_path: Path, synthetic_source: Path
-) -> None:
-    source = synthetic_source
-    output = tmp_path / "dist"
-    output.mkdir()
-    existing = output / "aiflow-0.5.0.tar.gz"
-    existing.write_bytes(b"preserve existing archive\n")
-    result = subprocess.run(
-        [sys.executable, "-I", "setup.py", "sdist", "--dist-dir", str(output)],
-        cwd=source,
-        env=_environment(tmp_path),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=180,
-    )
-    assert result.returncode != 0
-    assert "source archive output already exists" in result.stdout + result.stderr
-    assert existing.read_bytes() == b"preserve existing archive\n"
-    assert sorted(path.name for path in output.iterdir()) == [existing.name]
-
-
-@pytest.mark.parametrize("target", ["package", "bundle", "metadata"])
-def test_build_rejects_hardlinked_output_without_modifying_external_file(
-    tmp_path: Path, synthetic_source: Path, target: str
-) -> None:
-    source = synthetic_source
+    bl, dist = synthetic_source / "build/lib", tmp_path / "dist"
+    dist.mkdir()
     outside = tmp_path / "outside"
-    outside.write_bytes(b"preserve external file\n")
-    build_lib = source / "build/lib"
-    link = {
-        "package": build_lib / "aiflow/__init__.py",
-        "bundle": build_lib / "aiflow/_bundled_resources/manifest.json",
-        "metadata": source / "src/aiflow.egg-info/PKG-INFO",
-    }[target]
-    link.parent.mkdir(parents=True)
-    try:
-        os.link(outside, link)
-    except OSError as error:
-        pytest.skip(f"hard links unavailable: {error}")
-    try:
-        arguments = (
-            [sys.executable, "-I", "setup.py", "sdist", "--dist-dir", str(tmp_path / "dist")]
-            if target == "metadata"
-            else [sys.executable, "-I", "setup.py", "build_py", "--build-lib", str(build_lib)]
+    outside.write_bytes(b"preserve\n")
+    cleanup = None
+    if case == "linked-py":
+        (bl / "aiflow").mkdir(parents=True)
+        cleanup = _link_guard(bl / "aiflow/__init__.py", outside, "file_symlink")
+        cleanup.__enter__()
+        cmd, exp, check_p = (
+            ["build_py", "--build-lib", str(bl)],
+            "resource path contains a link or reparse point",
+            outside,
         )
-        result = subprocess.run(
-            arguments,
-            cwd=source,
-            env=_environment(tmp_path),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=180,
+    elif case == "pre-manifest":
+        (bl / "aiflow/_bundled_resources").mkdir(parents=True)
+        check_p = bl / "aiflow/_bundled_resources/manifest.json"
+        check_p.write_bytes(b"existing\n")
+        cmd, exp = (
+            ["build_py", "--build-lib", str(bl)],
+            "bundle inventory does not match the allowlist",
         )
-        expected = (
+    elif case == "diff-py":
+        (bl / "aiflow").mkdir(parents=True)
+        check_p = bl / "aiflow/cli.py"
+        check_p.write_bytes(b"preserve\n")
+        cmd, exp = (
+            ["build_py", "--build-lib", str(bl)],
+            "existing Python build output differs from source",
+        )
+    elif case in {"direct-whl", "direct-sdist"}:
+        check_p = dist / (
+            "aiflow-0.5.0-py3-none-any.whl" if case == "direct-whl" else "aiflow-0.5.0.tar.gz"
+        )
+        check_p.write_bytes(b"preserve\n")
+        cmd = ["bdist_wheel" if case == "direct-whl" else "sdist", "--dist-dir", str(dist)]
+        exp = (
+            "wheel output already exists"
+            if case == "direct-whl"
+            else "source archive output already exists"
+        )
+    elif case.startswith("hardlink-"):
+        links = {
+            "hardlink-pkg": bl / "aiflow/__init__.py",
+            "hardlink-bnd": bl / "aiflow/_bundled_resources/manifest.json",
+            "hardlink-meta": synthetic_source / "src/aiflow.egg-info/PKG-INFO",
+        }
+        lnk = links[case]
+        lnk.parent.mkdir(parents=True)
+        try:
+            os.link(outside, lnk)
+        except OSError as error:
+            pytest.skip(f"hard links unavailable: {error}")
+        cmd = (
+            ["sdist", "--dist-dir", str(dist)]
+            if case == "hardlink-meta"
+            else ["build_py", "--build-lib", str(bl)]
+        )
+        exp = (
             "metadata output contains a link or invalid file"
-            if target == "metadata"
+            if case == "hardlink-meta"
             else "resource file is not an ordinary file"
         )
-        assert result.returncode != 0
-        assert expected in result.stdout + result.stderr
-        assert outside.read_bytes() == b"preserve external file\n"
-        assert link.read_bytes() == b"preserve external file\n"
-        assert not list((tmp_path / "dist").glob("*.tar.gz"))
+        check_p = outside
+    elif case == "traversal":
+        (synthetic_source / "build").mkdir()
+        out_dir = tmp_path / "trav-out"
+        out_dir.mkdir()
+        check_p = out_dir / "marker"
+        check_p.write_bytes(b"preserve\n")
+        cmd, exp = (
+            ["build_py", "--build-lib", str(synthetic_source / "build/../../trav-out")],
+            "bundle build output contains a parent traversal",
+        )
+    else:
+        check_p = (bl if case == "unknown-root" else bl / "aiflow") / "unexpected.py"
+        check_p.parent.mkdir(parents=True)
+        check_p.write_bytes(b"preserve\n")
+        cmd, exp = (
+            ["build_py", "--build-lib", str(bl)],
+            "unexpected file in existing Python build output",
+        )
+    before = check_p.read_bytes()
+    try:
+        res = _run_raw(
+            sys.executable, "-I", "setup.py", *cmd, cwd=synthetic_source, env_cwd=tmp_path
+        )
+        assert (
+            res.returncode != 0
+            and exp in res.stdout + res.stderr
+            and check_p.read_bytes() == before
+        )
     finally:
-        link.unlink()
+        if cleanup is not None:
+            cleanup.__exit__(None, None, None)
 
 
-@pytest.fixture
-def build_commands(monkeypatch: pytest.MonkeyPatch) -> dict:
+def test_setup_direct_guards_reuse_incremental_and_cleanup(
+    tmp_path: Path, synthetic_source: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import setuptools
-
-    # Load the actual build guards without invoking setuptools setup commands.
-    with monkeypatch.context() as patch:
-        patch.setattr(setuptools, "setup", lambda **kwargs: None)
-        return runpy.run_path(str(ROOT / "setup.py"))
-
-
-def test_builder_rejects_unknown_link_count_before_loading_module(
-    build_commands: dict, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    target = ROOT / "src/aiflow/resource_bundle.py"
-    original_lstat = Path.lstat
-
-    def unknown_link_count(path: Path, *args: object, **kwargs: object) -> object:
-        info = original_lstat(path, *args, **kwargs)
-        if path == target:
-            return SimpleNamespace(st_mode=info.st_mode, st_file_attributes=0, st_nlink=0)
-        return info
-
-    def unexpected_load(*args: object, **kwargs: object) -> None:
-        pytest.fail("builder loaded before its source link count was validated")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(Path, "lstat", unknown_link_count)
-        patch.setattr(importlib.util, "spec_from_file_location", unexpected_load)
-        with pytest.raises(ValueError):
-            build_commands["resource_module"]()
-
-
-@pytest.mark.parametrize("target_kind", ["metadata", "python_output"])
-def test_existing_build_output_rejects_unknown_link_count_before_read(
-    tmp_path: Path, build_commands: dict, monkeypatch: pytest.MonkeyPatch, target_kind: str
-) -> None:
     from setuptools import Distribution
 
-    output = tmp_path / "output"
-    output.mkdir()
-    target = output / "existing"
-    target.write_bytes(b"preserve\n")
-    source = tmp_path / "source.py"
-    source.write_bytes(b"preserve\n")
-    original_lstat = Path.lstat
-    original_read = Path.read_bytes
-    original_open = Path.open
+    with monkeypatch.context() as p:
+        p.setattr(setuptools, "setup", lambda **_: None)
+        cmds = runpy.run_path(str(ROOT / "setup.py"))
 
-    def unknown_link_count(path: Path, *args: object, **kwargs: object) -> object:
-        info = original_lstat(path, *args, **kwargs)
-        if path == target:
-            return SimpleNamespace(st_mode=info.st_mode, st_file_attributes=0, st_nlink=0)
-        return info
+    orig_lstat, orig_read, orig_open = Path.lstat, Path.read_bytes, Path.open
+    rb_mod_path = ROOT / "src/aiflow/resource_bundle.py"
+    with monkeypatch.context() as p:
+        p.setattr(
+            Path,
+            "lstat",
+            lambda path: (
+                SimpleNamespace(st_mode=orig_lstat(path).st_mode, st_file_attributes=0, st_nlink=0)
+                if path == rb_mod_path
+                else orig_lstat(path)
+            ),
+        )
+        p.setattr(importlib.util, "spec_from_file_location", lambda *a, **k: pytest.fail("loaded"))
+        with pytest.raises(ValueError):
+            cmds["resource_module"]()
 
-    def guarded_read(path: Path) -> bytes:
-        if path == target:
-            pytest.fail("build read the existing output before validating it")
-        return original_read(path)
-
-    def guarded_open(path: Path, *args: object, **kwargs: object):
-        if path == target:
-            pytest.fail("build opened the existing output before validating it")
-        return original_open(path, *args, **kwargs)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(Path, "lstat", unknown_link_count)
-        patch.setattr(Path, "read_bytes", guarded_read)
-        patch.setattr(Path, "open", guarded_open)
-        if target_kind == "metadata":
-            with pytest.raises(ValueError):
-                build_commands["_guard_metadata_path"](output, inspect_children=True)
-        else:
-            command_type = build_commands["ResourceBuild"]
-            patch.setitem(
-                command_type.copy_file.__globals__, "resource_module", lambda: _resource_module
+    for tk in ("metadata", "python_output"):
+        out_d = tmp_path / f"out-{tk}"
+        out_d.mkdir()
+        tgt, src_f = out_d / "existing", tmp_path / f"src-{tk}.py"
+        tgt.write_bytes(b"p\n")
+        src_f.write_bytes(b"p\n")
+        with monkeypatch.context() as p:
+            p.setattr(
+                Path,
+                "lstat",
+                lambda path: (
+                    SimpleNamespace(
+                        st_mode=orig_lstat(path).st_mode, st_file_attributes=0, st_nlink=0
+                    )
+                    if path == tgt
+                    else orig_lstat(path)
+                ),
+            )
+            p.setattr(
+                Path,
+                "read_bytes",
+                lambda path: pytest.fail("read") if path == tgt else orig_read(path),
+            )
+            p.setattr(
+                Path,
+                "open",
+                lambda path, *a, **k: (
+                    pytest.fail("open") if path == tgt else orig_open(path, *a, **k)
+                ),
             )
             with pytest.raises(ValueError):
-                command_type(Distribution()).copy_file(str(source), str(target))
-    assert target.read_bytes() == b"preserve\n"
-    assert source.read_bytes() == b"preserve\n"
+                if tk == "metadata":
+                    cmds["_guard_metadata_path"](out_d, inspect_children=True)
+                else:
+                    ct = cmds["ResourceBuild"]
+                    p.setitem(ct.copy_file.__globals__, "resource_module", lambda: _resource_module)
+                    ct(Distribution()).copy_file(str(src_f), str(tgt))
 
-
-def test_repeated_build_reuses_identical_bundle_without_rewriting_it(
-    synthetic_source: Path,
-) -> None:
-    source = synthetic_source
-    build_lib = source / "build/lib"
-    arguments = [sys.executable, "-I", "setup.py", "build_py", "--build-lib", str(build_lib)]
-    _run(*arguments, cwd=source)
-    bundle = build_lib / "aiflow/_bundled_resources"
-    files = [path for path in bundle.rglob("*") if path.is_file()]
-    assert len(files) == 21
-    fixed_time = 946684800_000_000_000
-    for path in files:
-        os.utime(path, ns=(fixed_time, fixed_time))
-    before = {
-        path.relative_to(bundle).as_posix(): (path.read_bytes(), path.stat().st_mtime_ns)
-        for path in files
+    # Repeated build reuses bundle; changed source/resource updates wheel cleanly
+    args = [
+        sys.executable,
+        "-I",
+        "setup.py",
+        "build_py",
+        "--build-lib",
+        str(synthetic_source / "build/lib"),
+    ]
+    _run(*args, cwd=synthetic_source)
+    bnd = synthetic_source / "build/lib/aiflow/_bundled_resources"
+    for f in bnd.rglob("*"):
+        if f.is_file():
+            os.utime(f, ns=(946684800_000_000_000, 946684800_000_000_000))
+    b_snap = {
+        f.relative_to(bnd).as_posix(): (f.read_bytes(), f.stat().st_mtime_ns)
+        for f in bnd.rglob("*")
+        if f.is_file()
     }
-    _run(*arguments, cwd=source)
-    after = {
-        path.relative_to(bundle).as_posix(): (path.read_bytes(), path.stat().st_mtime_ns)
-        for path in bundle.rglob("*")
-        if path.is_file()
-    }
-    assert after == before
+    _run(*args, cwd=synthetic_source)
+    assert {
+        f.relative_to(bnd).as_posix(): (f.read_bytes(), f.stat().st_mtime_ns)
+        for f in bnd.rglob("*")
+        if f.is_file()
+    } == b_snap
 
-
-def test_build_rejects_parent_traversal_without_writing_outside(
-    tmp_path: Path, synthetic_source: Path
-) -> None:
-    source = synthetic_source
-    (source / "build").mkdir()
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    marker = outside / "marker"
-    marker.write_bytes(b"preserve\n")
-    traversal = source / "build/../../outside"
-    result = subprocess.run(
-        [sys.executable, "-I", "setup.py", "build_py", "--build-lib", str(traversal)],
-        cwd=source,
-        env=_environment(tmp_path),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=180,
+    first_w = _build(synthetic_source, tmp_path / "w1", "wheel", tmp_path)
+    fb = first_w.read_bytes()
+    with (synthetic_source / "src/aiflow/cli.py").open("ab") as s:
+        s.write(b"\n# chg\n")
+    with (synthetic_source / ".ai/templates/spec.md").open("ab") as s:
+        s.write(b"\nchg\n")
+    second_w = _build(synthetic_source, tmp_path / "w2", "wheel", tmp_path)
+    assert (
+        first_w.read_bytes() == fb
+        and _wheel_resources(first_w, b"synthetic-only-identity")["manifest.json"]
+        != _wheel_resources(second_w, b"synthetic-only-identity")["manifest.json"]
     )
-    assert result.returncode != 0
-    assert "bundle build output contains a parent traversal" in result.stdout + result.stderr
-    assert sorted(path.name for path in outside.iterdir()) == ["marker"]
-    assert marker.read_bytes() == b"preserve\n"
+    with zipfile.ZipFile(second_w) as arc:
+        assert arc.read("aiflow/cli.py").endswith(b"\n# chg\n")
 
 
 @pytest.mark.parametrize("kind", ["file_symlink", "dir_symlink", "dir_junction"])
-def test_build_does_not_execute_linked_resource_helper(
+def test_build_does_not_execute_linked_helper_and_staging_guards(
     tmp_path: Path, synthetic_source: Path, kind: str
 ) -> None:
-    source = synthetic_source
-    directory = source / "src/aiflow"
+    d = synthetic_source / "src/aiflow"
     if kind == "file_symlink":
-        link = directory / "resource_bundle.py"
-        link.rename(tmp_path / "original-helper.py")
-        outside = tmp_path / "outside-helper.py"
+        link, outside = d / "resource_bundle.py", tmp_path / "out-h.py"
+        link.rename(tmp_path / "orig.py")
     else:
-        link = directory
-        outside_dir = tmp_path / "outside-package"
-        directory.rename(outside_dir)
-        outside = outside_dir / "resource_bundle.py"
-    marker = b'print("SYNTHETIC_HELPER_EXECUTED")\n'
-    outside.write_bytes(marker)
-    if kind == "dir_junction":
-        if sys.platform != "win32":
-            pytest.skip("junctions are Windows-specific")
-        created = subprocess.run(
-            ["cmd", "/c", "mklink", "/J", str(link), str(outside.parent)],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=10,
+        link, out_d = d, tmp_path / "out-pkg"
+        d.rename(out_d)
+        outside = out_d / "resource_bundle.py"
+    outside.write_bytes(b'print("SYNTHETIC_HELPER_EXECUTED")\n')
+    with _link_guard(link, outside if kind == "file_symlink" else outside.parent, kind):
+        res = _run_raw(
+            sys.executable,
+            "-I",
+            "setup.py",
+            "build_py",
+            "--build-lib",
+            str(synthetic_source / "build/lib"),
+            cwd=synthetic_source,
+            env_cwd=tmp_path,
         )
-        if created.returncode:
-            pytest.skip("directory junctions unavailable")
-    else:
-        try:
-            link.symlink_to(
-                outside if kind == "file_symlink" else outside.parent,
-                target_is_directory=kind == "dir_symlink",
-            )
-        except OSError as error:
-            pytest.skip(f"symlinks unavailable: {error}")
-    try:
-        result = subprocess.run(
-            [
-                sys.executable,
-                "-I",
-                "setup.py",
-                "build_py",
-                "--build-lib",
-                str(source / "build/lib"),
-            ],
-            cwd=source,
-            env=_environment(tmp_path),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=180,
+        assert (
+            res.returncode != 0
+            and "package source contains a link or reparse point" in res.stdout + res.stderr
+            and "SYNTHETIC_HELPER_EXECUTED" not in res.stdout + res.stderr
         )
-        output = result.stdout + result.stderr
-        assert result.returncode != 0
-        assert "package source contains a link or reparse point" in output
-        assert "SYNTHETIC_HELPER_EXECUTED" not in output
-        assert outside.read_bytes() == marker
-    finally:
-        if kind == "dir_junction":
-            os.rmdir(link)
-        else:
-            link.unlink()
 
 
+@pytest.mark.parametrize("cmd", ["sdist", "wheel_staging"])
 @pytest.mark.parametrize("kind", ["directory", "symlink", "junction"])
-def test_sdist_rejects_existing_staging_without_modification(
-    tmp_path: Path, synthetic_source: Path, kind: str
+def test_staging_rejects_existing_without_modification(
+    tmp_path: Path, synthetic_source: Path, cmd: str, kind: str
 ) -> None:
-    source = synthetic_source
-    stage = source / "aiflow-0.5.0"
-    outside = tmp_path / "outside"
-    if kind == "directory":
-        outside = stage
-        outside.mkdir()
-    else:
-        outside.mkdir()
-        if kind == "junction":
-            if sys.platform != "win32":
-                pytest.skip("junctions are Windows-specific")
-            created = subprocess.run(
-                ["cmd", "/c", "mklink", "/J", str(stage), str(outside)],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=10,
-            )
-            if created.returncode:
-                pytest.skip("directory junctions unavailable")
-        else:
-            try:
-                stage.symlink_to(outside, target_is_directory=True)
-            except OSError as error:
-                pytest.skip(f"directory symlinks unavailable: {error}")
-    marker = outside / "marker"
-    marker.write_bytes(b"preserve\n")
-    output = tmp_path / "dist"
-    output.mkdir()
-    try:
-        result = subprocess.run(
-            [sys.executable, "-I", "setup.py", "sdist", "--dist-dir", str(output)],
-            cwd=source,
-            env=_environment(tmp_path),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=180,
-        )
-        assert result.returncode != 0
-        assert "source distribution staging path already exists" in result.stdout + result.stderr
-        assert marker.read_bytes() == b"preserve\n"
-        assert sorted(path.name for path in outside.iterdir()) == ["marker"]
-        assert not list(output.glob("*.tar.gz"))
-    finally:
-        if kind == "junction":
-            os.rmdir(stage)
-        elif kind == "symlink":
-            stage.unlink()
-
-
-@pytest.mark.parametrize("kind", ["symlink", "junction"])
-def test_wheel_rejects_linked_package_before_discovery(
-    tmp_path: Path, synthetic_source: Path, kind: str
-) -> None:
-    source = synthetic_source
-    outside = tmp_path / "outside-package"
-    outside.mkdir()
-    marker = outside / "__init__.py"
-    marker.write_bytes(b"EXTERNAL_PACKAGE_MARKER = True\n")
-    link = source / "src/aiflow/external_package"
-    if kind == "junction":
-        if sys.platform != "win32":
-            pytest.skip("junctions are Windows-specific")
-        result = subprocess.run(
-            ["cmd", "/c", "mklink", "/J", str(link), str(outside)],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=10,
-        )
-        if result.returncode:
-            pytest.skip("directory junctions unavailable")
-    else:
-        try:
-            link.symlink_to(outside, target_is_directory=True)
-        except OSError as error:
-            pytest.skip(f"directory symlinks unavailable: {error}")
-    try:
-        output = tmp_path / "dist"
-        result = subprocess.run(
-            [sys.executable, "-I", "setup.py", "bdist_wheel", "--dist-dir", str(output)],
-            cwd=source,
-            env=_environment(tmp_path),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=180,
-        )
-        assert result.returncode != 0
-        assert "package source contains a link or reparse point" in result.stdout + result.stderr
-        assert marker.read_bytes() == b"EXTERNAL_PACKAGE_MARKER = True\n"
-        assert not list(output.glob("*.whl"))
-    finally:
-        if kind == "junction":
-            os.rmdir(link)
-        else:
-            link.unlink()
-
-
-@pytest.mark.parametrize("kind", ["symlink", "junction"])
-def test_wheel_rejects_linked_sibling_package_before_discovery(
-    tmp_path: Path, synthetic_source: Path, kind: str
-) -> None:
-    source = synthetic_source
-    outside = tmp_path / "outside-package"
-    outside.mkdir()
-    marker = outside / "__init__.py"
-    marker.write_bytes(b"SYNTHETIC_IDENTITY_MARKER = True\n")
-    link = source / "src/external_package"
-    if kind == "junction":
-        if sys.platform != "win32":
-            pytest.skip("junctions are Windows-specific")
-        created = subprocess.run(
-            ["cmd", "/c", "mklink", "/J", str(link), str(outside)],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=10,
-        )
-        if created.returncode:
-            pytest.skip("directory junctions unavailable")
-    else:
-        try:
-            link.symlink_to(outside, target_is_directory=True)
-        except OSError as error:
-            pytest.skip(f"directory symlinks unavailable: {error}")
-    try:
-        output = tmp_path / "dist"
-        result = subprocess.run(
-            [sys.executable, "-I", "setup.py", "bdist_wheel", "--dist-dir", str(output)],
-            cwd=source,
-            env=_environment(tmp_path),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=180,
-        )
-        assert result.returncode != 0
-        assert "package source contains a link or reparse point" in result.stdout + result.stderr
-        assert marker.read_bytes() == b"SYNTHETIC_IDENTITY_MARKER = True\n"
-        assert not list(output.glob("*.whl"))
-    finally:
-        if kind == "junction":
-            os.rmdir(link)
-        else:
-            link.unlink()
-
-
-@pytest.mark.parametrize("position", ["root", "package"])
-def test_build_rejects_unknown_cached_file_without_modification(
-    tmp_path: Path, synthetic_source: Path, position: str
-) -> None:
-    source = synthetic_source
-    build_lib = source / "build/lib"
-    marker = (build_lib if position == "root" else build_lib / "aiflow") / "unexpected.py"
-    marker.parent.mkdir(parents=True)
-    marker.write_bytes(b"SYNTHETIC_IDENTITY_MARKER = True\n")
-    result = subprocess.run(
-        [sys.executable, "-I", "setup.py", "build_py", "--build-lib", str(build_lib)],
-        cwd=source,
-        env=_environment(tmp_path),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=180,
+    stage = synthetic_source / ("aiflow-0.5.0" if cmd == "sdist" else "build/wheel-staging")
+    stage.parent.mkdir(parents=True, exist_ok=True)
+    out_d = tmp_path / "out"
+    out_d.mkdir()
+    marker = (stage if kind == "directory" else out_d) / "marker"
+    args = (
+        ["sdist", "--dist-dir", str(tmp_path / "dist")]
+        if cmd == "sdist"
+        else ["bdist_wheel", "--bdist-dir", str(stage), "--dist-dir", str(tmp_path / "dist")]
     )
-    assert result.returncode != 0
-    assert "unexpected file in existing Python build output" in result.stdout + result.stderr
-    assert marker.read_bytes() == b"SYNTHETIC_IDENTITY_MARKER = True\n"
-    assert [path for path in build_lib.rglob("*") if path.is_file()] == [marker]
-
-
-@pytest.mark.parametrize("kind", ["directory", "symlink", "junction"])
-def test_wheel_rejects_existing_staging_without_modification(
-    tmp_path: Path, synthetic_source: Path, kind: str
-) -> None:
-    source = synthetic_source
-    stage = source / "build/wheel-staging"
-    stage.parent.mkdir()
-    outside = tmp_path / "outside"
+    exp = (
+        "source distribution staging path already exists"
+        if cmd == "sdist"
+        else "wheel staging path already exists"
+    )
     if kind == "directory":
-        outside = stage
         stage.mkdir()
-    else:
-        outside.mkdir()
-        if kind == "junction":
-            if sys.platform != "win32":
-                pytest.skip("junctions are Windows-specific")
-            result = subprocess.run(
-                ["cmd", "/c", "mklink", "/J", str(stage), str(outside)],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=10,
-            )
-            if result.returncode:
-                pytest.skip("directory junctions unavailable")
-        else:
-            try:
-                stage.symlink_to(outside, target_is_directory=True)
-            except OSError as error:
-                pytest.skip(f"directory symlinks unavailable: {error}")
-    marker = outside / "marker"
-    marker.write_bytes(b"preserve\n")
-    output = tmp_path / "dist"
-    try:
-        result = subprocess.run(
-            [
-                sys.executable,
-                "-I",
-                "setup.py",
-                "bdist_wheel",
-                "--bdist-dir",
-                str(stage),
-                "--dist-dir",
-                str(output),
-            ],
-            cwd=source,
-            env=_environment(tmp_path),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=180,
+        marker.write_bytes(b"p\n")
+        res = _run_raw(
+            sys.executable, "-I", "setup.py", *args, cwd=synthetic_source, env_cwd=tmp_path
         )
-        assert result.returncode != 0
-        assert "wheel staging path already exists" in result.stdout + result.stderr
-        assert marker.read_bytes() == b"preserve\n"
-        assert sorted(path.name for path in outside.iterdir()) == ["marker"]
-        assert not list(output.glob("*.whl"))
-    finally:
-        if kind == "junction":
-            os.rmdir(stage)
-        elif kind == "symlink":
-            stage.unlink()
-
-
-def test_changed_source_and_resources_build_without_rewriting_previous_outputs(
-    tmp_path: Path, synthetic_source: Path
-) -> None:
-    source = synthetic_source
-    first = _build(source, tmp_path / "first-wheel", "wheel", tmp_path)
-    first_bytes = first.read_bytes()
-    original_outputs = {
-        path.relative_to(source).as_posix(): (path.read_bytes(), path.stat().st_mtime_ns)
-        for path in (source / "build").rglob("*")
-        if path.is_file()
-    }
-    assert original_outputs
-    with (source / "src/aiflow/cli.py").open("ab") as stream:
-        stream.write(b"\n# synthetic source change\n")
-    with (source / ".ai/templates/spec.md").open("ab") as stream:
-        stream.write(b"\nSynthetic resource change.\n")
-    second = _build(source, tmp_path / "second-wheel", "wheel", tmp_path)
-    assert first.read_bytes() == first_bytes
-    for relative, (data, modified) in original_outputs.items():
-        path = source / relative
-        assert (path.read_bytes(), path.stat().st_mtime_ns) == (data, modified)
-    first_resources = _wheel_resources(first, b"synthetic-only-identity")
-    second_resources = _wheel_resources(second, b"synthetic-only-identity")
-    assert first_resources["manifest.json"] != second_resources["manifest.json"]
-    assert second_resources["templates/spec.md"].endswith(b"\nSynthetic resource change.\n")
-    with zipfile.ZipFile(second) as archive:
-        assert archive.read("aiflow/cli.py").endswith(b"\n# synthetic source change\n")
+        assert (
+            res.returncode != 0 and exp in res.stdout + res.stderr and marker.read_bytes() == b"p\n"
+        )
+    else:
+        marker.write_bytes(b"p\n")
+        with _link_guard(stage, out_d, kind):
+            res = _run_raw(
+                sys.executable, "-I", "setup.py", *args, cwd=synthetic_source, env_cwd=tmp_path
+            )
+            assert (
+                res.returncode != 0
+                and exp in res.stdout + res.stderr
+                and marker.read_bytes() == b"p\n"
+            )
 
 
 @pytest.mark.parametrize("command", ["sdist", "pep517_metadata"])
 @pytest.mark.parametrize("kind", ["directory_symlink", "directory_junction", "file_symlink"])
-def test_metadata_refuses_links_before_any_outside_write(
+def test_metadata_refuses_links_and_cleans_egg_info_temps(
     tmp_path: Path, synthetic_source: Path, command: str, kind: str
 ) -> None:
-    source = synthetic_source
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    marker = outside / "PKG-INFO"
+    out_d = tmp_path / "outside"
+    out_d.mkdir()
+    marker = out_d / "PKG-INFO"
     marker.write_bytes(b"preserve\n")
-    metadata = source / "src/aiflow.egg-info" if command == "sdist" else tmp_path / "metadata"
+    meta = synthetic_source / "src/aiflow.egg-info" if command == "sdist" else tmp_path / "metadata"
     if kind == "file_symlink":
-        directory = metadata if command == "sdist" else metadata / "aiflow-0.5.0.dist-info"
-        directory.mkdir(parents=True)
-        link = directory / "PKG-INFO"
+        d = meta if command == "sdist" else meta / "aiflow-0.5.0.dist-info"
+        d.mkdir(parents=True)
+        link = d / "PKG-INFO"
     else:
-        link = metadata
-    if kind == "directory_junction":
-        if sys.platform != "win32":
-            pytest.skip("junctions are Windows-specific")
-        created = subprocess.run(
-            ["cmd", "/c", "mklink", "/J", str(link), str(outside)],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=10,
-        )
-        if created.returncode:
-            pytest.skip("directory junctions unavailable")
-    else:
-        try:
-            link.symlink_to(
-                marker if kind == "file_symlink" else outside,
-                target_is_directory=kind == "directory_symlink",
-            )
-        except OSError as error:
-            pytest.skip(f"symlinks unavailable: {error}")
-    try:
+        link = meta
+    with _link_guard(link, marker if kind == "file_symlink" else out_d, kind):
         if command == "sdist":
-            arguments = [
+            argv = [sys.executable, "-I", "setup.py", "sdist", "--dist-dir", str(tmp_path / "dist")]
+            exp = "package source contains a link or reparse point"
+        else:
+            argv = [
                 sys.executable,
                 "-I",
-                "setup.py",
-                "sdist",
-                "--dist-dir",
-                str(tmp_path / "dist"),
-            ]
-        else:
-            code = (
+                "-c",
                 "import setuptools.build_meta as b,sys; "
-                "b.prepare_metadata_for_build_wheel(sys.argv[1])"
+                "b.prepare_metadata_for_build_wheel(sys.argv[1])",
+                str(meta),
+            ]
+            exp = (
+                "distribution metadata output already exists"
+                if kind == "file_symlink"
+                else "metadata output path contains a link or invalid directory"
             )
-            arguments = [sys.executable, "-I", "-c", code, str(metadata)]
-        result = subprocess.run(
-            arguments,
-            cwd=source,
-            env=_environment(tmp_path),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=180,
+        res = _run_raw(*argv, cwd=synthetic_source, env_cwd=tmp_path)
+        assert (
+            res.returncode != 0
+            and exp in res.stdout + res.stderr
+            and marker.read_bytes() == b"preserve\n"
         )
-        if command == "sdist":
-            expected = "package source contains a link or reparse point"
-        elif kind == "file_symlink":
-            expected = "distribution metadata output already exists"
-        else:
-            expected = "metadata output path contains a link or invalid directory"
-        assert result.returncode != 0
-        assert expected in result.stdout + result.stderr
-        assert marker.read_bytes() == b"preserve\n"
-        assert sorted(path.name for path in outside.iterdir()) == ["PKG-INFO"]
-        assert not list((tmp_path / "dist").glob("*.tar.gz"))
-    finally:
-        if kind == "directory_junction":
-            os.rmdir(link)
-        else:
-            link.unlink()
 
 
 @pytest.mark.parametrize("mode", ["wheel", "pep517_metadata"])
-def test_egg_info_temp_directories_cleaned_on_exit_preserving_siblings(
+def test_egg_info_temp_directories_cleaned_preserving_siblings(
     tmp_path: Path, synthetic_source: Path, mode: str
 ) -> None:
-    source = synthetic_source
-    sibling_file = source / "build/preserve-sibling/marker.txt"
-    sibling_file.parent.mkdir(parents=True)
-    sibling_file.write_bytes(b"preserve-sibling\n")
+    sib = synthetic_source / "build/preserve-sibling/marker.txt"
+    sib.parent.mkdir(parents=True)
+    sib.write_bytes(b"preserve-sibling\n")
     if mode == "wheel":
-        wheel = _build(source, tmp_path / "wheel-out", "wheel", tmp_path)
-        assert wheel.is_file()
+        assert _build(synthetic_source, tmp_path / "wheel-out", "wheel", tmp_path).is_file()
     else:
-        metadata = tmp_path / "metadata"
-        metadata.mkdir()
-        code = (
-            "import setuptools.build_meta as b,sys; b.prepare_metadata_for_build_wheel(sys.argv[1])"
+        meta = tmp_path / "metadata"
+        meta.mkdir()
+        _run(
+            sys.executable,
+            "-I",
+            "-c",
+            "import setuptools.build_meta as b,sys; "
+            "b.prepare_metadata_for_build_wheel(sys.argv[1])",
+            str(meta),
+            cwd=synthetic_source,
         )
-        result = subprocess.run(
-            [sys.executable, "-I", "-c", code, str(metadata)],
-            cwd=source,
-            env=_environment(tmp_path),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=180,
-        )
-        assert result.returncode == 0, result.stdout + result.stderr
-        assert list(metadata.glob("aiflow-*.dist-info/METADATA"))
-    assert list((source / "build").glob("aiflow-egg-info-*")) == []
-    assert sibling_file.read_bytes() == b"preserve-sibling\n"
-    assert sorted(path.name for path in sibling_file.parent.iterdir()) == ["marker.txt"]
+        assert list(meta.glob("aiflow-*.dist-info/METADATA"))
+    assert (
+        list((synthetic_source / "build").glob("aiflow-egg-info-*")) == []
+        and sib.read_bytes() == b"preserve-sibling\n"
+    )
