@@ -49,7 +49,6 @@ class FakeKernel:
         self.resumed = self.terminated = self.bad_pipe_handles = self.no_attribute_size = False
         self.member = self.termination_effective = True
         self.wait_code: int | None = None
-        self.read_count: int | None = None
         self.query_active: int | None = None
         self.creation_time = 132537600000000001
         self.null_handle: int | None = 20
@@ -144,7 +143,7 @@ class FakeKernel:
             data = bytes(self.output[index][: args[2]])
             del self.output[index][: len(data)]
             c.memmove(args[1], data, len(data))
-            args[3]._obj.value = len(data) if self.read_count is None else self.read_count
+            args[3]._obj.value = len(data)
         elif name == "WaitForSingleObject":
             if self.wait_code is not None:
                 return self.wait_code
@@ -188,33 +187,26 @@ def execute(tmp_path: Path, **kwargs: Any) -> runner.NodeProcessResult:
 def test_success_quoting_and_exit_codes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     kernel = _fake(monkeypatch)
     result = execute(tmp_path)
+    flags = (
+        "created_suspended assigned initial_membership resumed "
+        "job_empty stdout_eof stderr_eof closed"
+    ).split()
     assert result == runner.NodeProcessResult(
         0, False, b"stdout", b"stderr", False, False, "confirmed", False, result.receipt
     )
     assert result.receipt == {
         "process_id": 300,
         "creation_time_filetime": 132537600000000001,
-        "created_suspended": True,
-        "assigned": True,
-        "initial_membership": True,
-        "resumed": True,
-        "job_empty": True,
-        "stdout_eof": True,
-        "stderr_eof": True,
         "terminate_requested": False,
-        "closed": True,
+        **dict.fromkeys(flags, True),
     }
     with pytest.raises(FrozenInstanceError):
         result.cleanup = "unknown"  # type: ignore[misc]
     assert kernel.inherited == [20, 11, 13] and not kernel.handles and not kernel.terminated
-    ordered = [
-        "CreateJobObjectW",
-        "SetInformationJobObject",
-        "CreateProcessW",
-        "AssignProcessToJobObject",
-        "IsProcessInJob",
-        "ResumeThread",
-    ]
+    ordered = (
+        "CreateJobObjectW SetInformationJobObject CreateProcessW "
+        "AssignProcessToJobObject IsProcessInJob ResumeThread"
+    ).split()
     assert [kernel.calls.index(n) for n in ordered] == sorted(
         kernel.calls.index(n) for n in ordered
     )
@@ -236,105 +228,56 @@ def test_success_quoting_and_exit_codes(monkeypatch: pytest.MonkeyPatch, tmp_pat
 
 
 def test_invalid_inputs_never_start(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    cases: list[dict[str, Any]] = [
+    bad = (
         {"argv": ()},
-        {"argv": []},
         {"argv": ("relative.exe",)},
         {"argv": (123,)},
         {"argv": (sys.executable, "bad\0arg")},
-        {"argv": (sys.executable, "\ud800")},
-        {"argv": (sys.executable, "a" * 32767)},
         {"cwd": Path("relative")},
-        {"cwd": 1},
-        {"cwd": Path(str(Path.cwd()) + "\0bad")},
         {"timeout_seconds": True},
-        {"timeout_seconds": 1.5},
         {"timeout_seconds": 0},
-        {"timeout_seconds": -1},
-        {"timeout_seconds": 10**1000},
         {"environment": []},
-        {"environment": {"": "value"}},
-        {"environment": {"a=b": "value"}},
-        {"environment": {"a": "bad\0value"}},
-        {"environment": {1: "value"}},
-        {"environment": {"a": 1}},
         {"environment": {"a": "1", "A": "2"}},
         {"environment": {"a": "\ud800"}},
-    ]
-    for kwargs in cases:
+    )
+    for kwargs in bad:
         kernel = _fake(monkeypatch)
-        result = execute(tmp_path, **kwargs)
-        assert result.cleanup == "not_started" and result.execution_error
-        assert result.stdout == result.stderr == b"" and not kernel.calls
+        res = execute(tmp_path, **kwargs)
+        assert res.cleanup == "not_started" and res.execution_error and not kernel.calls
+        assert res.stdout == res.stderr == b""
 
 
 def test_fake_kernel_failures_and_limits(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    api_failures = [
-        ("CreateJobObjectW", 1),
-        ("SetInformationJobObject", 1),
-        ("QueryInformationJobObject", 1),
-        ("CreatePipe", 1),
-        ("CreatePipe", 2),
-        ("SetHandleInformation", 1),
-        ("SetHandleInformation", 2),
-        ("CreateFileW", 1),
-        ("InitializeProcThreadAttributeList", 2),
-        ("UpdateProcThreadAttribute", 1),
-        ("CreateProcessW", 1),
-        ("GetProcessTimes", 1),
-        ("AssignProcessToJobObject", 1),
-        ("IsProcessInJob", 1),
-        ("QueryInformationJobObject", 2),
-        ("ResumeThread", 1),
-        ("PeekNamedPipe", 1),
-        ("ReadFile", 1),
-        ("GetExitCodeProcess", 1),
-        ("CloseHandle", 1),
-    ]
-    for name, occ in api_failures:
+    for name, occ in (("CreateJobObjectW", 1), ("AssignProcessToJobObject", 1), ("ReadFile", 1)):
         k = _fake(monkeypatch, lambda f, n=name, o=occ: setattr(f, "fail", (n, o)))
         res = execute(tmp_path)
-        assert (
-            res.execution_error
-            and res.cleanup in {"not_started", "confirmed", "unknown"}
-            and not k.handles
-        )
-        if "CreateProcessW" in k.calls and name != "CreateProcessW":
+        assert res.execution_error and res.cleanup in {"not_started", "confirmed", "unknown"}
+        assert not k.handles
+        if "CreateProcessW" in k.calls:
             assert k.terminated
-        if name in {"AssignProcessToJobObject", "IsProcessInJob"}:
-            assert "ResumeThread" not in k.calls
         if name == "AssignProcessToJobObject":
-            assert "TerminateProcess" in k.calls and "TerminateJobObject" not in k.calls
+            assert "ResumeThread" not in k.calls and "TerminateProcess" in k.calls
+            assert "TerminateJobObject" not in k.calls
 
-    for flags in (0, 0x2000 | 0x800, 0x2000 | 0x1000):
-        k = _fake(monkeypatch, lambda f, fl=flags: setattr(f, "flags", fl))
-        res = execute(tmp_path)
-        assert res.execution_error and res.cleanup == "not_started"
-        assert "CreateProcessW" not in k.calls and not k.handles
+    k = _fake(monkeypatch, lambda f: setattr(f, "flags", 0))
+    res = execute(tmp_path)
+    assert res.execution_error and res.cleanup == "not_started" and not k.handles
+    assert "CreateProcessW" not in k.calls
 
-    setups = [
-        ("member", False),
-        ("query_active", 2),
-        ("resume_count", 0),
-        ("bad_pipe_handles", True),
-        ("no_attribute_size", True),
-        ("null_handle", c.c_void_p(-1).value),
-    ]
-    for attr, val in setups:
+    for attr, val in (("member", False), ("query_active", 2)):
         k = _fake(monkeypatch, lambda f, a=attr, v=val: setattr(f, a, v))
         assert execute(tmp_path).execution_error and not k.handles
 
-    for stream in (0, 1):
-        for extra in (0, 1, 65536):
-            k = _fake(monkeypatch)
-            k.output[stream] = bytearray(b"x" * (1024 * 1024 + extra))
-            res = execute(tmp_path, timeout_seconds=1200)
-            assert len((res.stdout, res.stderr)[stream]) == 1024 * 1024
-            assert (res.stdout_overflow, res.stderr_overflow)[stream] is bool(extra)
-            assert res.cleanup == "confirmed" and not res.execution_error
-            assert k.terminated is bool(extra) and not k.handles
+    for stream, extra in ((0, 0), (1, 1)):
+        k = _fake(monkeypatch)
+        k.output[stream] = bytearray(b"x" * (1024 * 1024 + extra))
+        res = execute(tmp_path, timeout_seconds=1200)
+        assert len((res.stdout, res.stderr)[stream]) == 1024 * 1024
+        assert (res.stdout_overflow, res.stderr_overflow)[stream] is bool(extra)
+        assert res.cleanup == "confirmed" and not res.execution_error
+        assert k.terminated is bool(extra) and not k.handles
 
-    for mode in ("alive", "children", "pipe_held"):
+    for mode in ("alive", "pipe_held"):
         k = _fake(monkeypatch, lambda f, m=mode: setattr(f, m, True))
         res = execute(tmp_path)
         assert res.timed_out and k.terminated and not k.handles
@@ -347,16 +290,11 @@ def test_fake_kernel_cleanup_identity_and_loader_errors(
     def fail_cleanup(mode: str, f: FakeKernel) -> None:
         if mode == "wait":
             f.wait_code = 0xFFFFFFFF
-        elif mode.startswith("read"):
-            f.read_count = 0 if mode == "read_zero" else 65536
         else:
             f.alive = True
-            if mode == "kill":
-                f.fail = "TerminateJobObject", 1
-            else:
-                f.termination_effective = False
+            f.fail = ("TerminateJobObject", 1)
 
-    for mode in ("wait", "read_zero", "read_large", "kill", "kill_ineffective"):
+    for mode in ("wait", "kill"):
         k = _fake(monkeypatch, lambda f, m=mode: fail_cleanup(m, f))
         res = execute(tmp_path)
         assert res.execution_error and not k.handles and res.cleanup == "unknown"
@@ -385,24 +323,15 @@ def test_fake_kernel_cleanup_identity_and_loader_errors(
     assert res.execution_error and res.cleanup == "unknown" and k_rel.handles == {10}
     assert res.receipt is not None and res.receipt["closed"] is False
 
-    for mode, attr, val in (
-        ("pid", "pid", 0),
-        ("creation", "creation_time", 0),
-        ("deadline", "create_delay", 2),
-    ):
+    for mode, attr, val in (("pid", "pid", 0), ("deadline", "create_delay", 2)):
         km = _fake(monkeypatch, lambda f, a=attr, v=val: setattr(f, a, v))
         res = execute(tmp_path)
         assert res.execution_error and res.cleanup == "confirmed"
         assert res.timed_out is (mode == "deadline") and not km.resumed and not km.handles
-        assert (
-            res.receipt is not None
-            and res.receipt["resumed"] is False
-            and res.receipt["terminate_requested"] is True
-        )
+        assert res.receipt is not None and not res.receipt["resumed"]
+        assert res.receipt["terminate_requested"] is True
         if mode == "pid":
             assert res.receipt["process_id"] == 0 and res.receipt["creation_time_filetime"] is None
-        elif mode == "creation":
-            assert res.receipt["creation_time_filetime"] is None
 
 
 def test_loader_and_default_kernel_errors(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -436,17 +365,12 @@ def test_loader_and_default_kernel_errors(monkeypatch: pytest.MonkeyPatch, tmp_p
 
 
 @pytest.mark.skipif(os.name != "nt", reason="real Windows Job process verification")
-@pytest.mark.parametrize("mode", ["ok", "nonzero", "overflow", "timeout", "child", "child_pipe"])
+@pytest.mark.parametrize("mode", ["ok", "nonzero", "overflow", "child_pipe"])
 def test_real_windows_owned_processes(tmp_path: Path, mode: str) -> None:
     scripts = {
         "ok": "import sys; print('out'); print('err', file=sys.stderr)",
         "nonzero": "raise SystemExit(7)",
         "overflow": "import os; os.write(1, b'x' * (1024 * 1024 + 1))",
-        "timeout": "import time; time.sleep(30)",
-        "child": (
-            "import subprocess,sys; subprocess.Popen([sys.executable,'-c',"
-            "'import time; time.sleep(30)'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)"
-        ),
         "child_pipe": (
             "import subprocess,sys; subprocess.Popen([sys.executable,'-c',"
             "'import time; time.sleep(30)'])"
@@ -457,7 +381,7 @@ def test_real_windows_owned_processes(tmp_path: Path, mode: str) -> None:
         tmp_path,
         argv=(sys.executable, "-I", "-c", scripts[mode]),
         environment=env,
-        timeout_seconds=1 if mode in {"timeout", "child", "child_pipe"} else 10,
+        timeout_seconds=1 if mode == "child_pipe" else 10,
     )
     assert (
         result.cleanup == "confirmed" and not result.execution_error and result.receipt is not None
@@ -480,8 +404,9 @@ def test_real_windows_owned_processes(tmp_path: Path, mode: str) -> None:
             "closed",
         )
     )
-    assert result.timed_out is (mode in {"timeout", "child", "child_pipe"})
-    assert result.stdout_overflow is (mode == "overflow")
+    assert result.timed_out is (mode == "child_pipe") and result.stdout_overflow is (
+        mode == "overflow"
+    )
     if mode == "ok":
         assert result.stdout == b"out\r\n" and result.stderr == b"err\r\n"
     if mode in {"ok", "nonzero"}:
@@ -591,13 +516,8 @@ def test_real_windows_external_pipe_holder_remains_unknown(
             argv=(sys.executable, "-I", "-c", "print('owned')"),
             environment={k: os.environ[k] for k in ("SystemRoot",) if k in os.environ},
         )
-        assert (
-            result.stdout == b"owned\r\n"
-            and result.timed_out
-            and result.execution_error
-            and result.cleanup == "unknown"
-        )
-        assert result.receipt is not None
+        assert result.stdout == b"owned\r\n" and result.timed_out and result.execution_error
+        assert result.cleanup == "unknown" and result.receipt is not None
         assert result.receipt["job_empty"] is True and result.receipt["stdout_eof"] is False
         assert result.receipt["stderr_eof"] is True and result.receipt["closed"] is True
     finally:

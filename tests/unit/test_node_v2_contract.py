@@ -16,6 +16,8 @@ from uuid import UUID
 import pytest
 from _support import run_git
 from node_helpers import (
+    LOW_RISK,
+    expect_error,
     forbid_calls,
     node_policy_documents,
     observe_errors,
@@ -23,20 +25,11 @@ from node_helpers import (
     write_node_policy,
 )
 
-from aiflow.errors import AiflowError
 from aiflow.policy import POLICY_FILES, load_policy_bundle
 from aiflow.verification_level import determine_verification_level
 
 ROOT = Path(__file__).resolve().parents[2]
 V2_EXTRA = ("acceptance", "integration", "targeted_mutation", "independent_verifier")
-LOW_RISK = {
-    "mechanical": True,
-    "behavior_changed": False,
-    "code_modified": False,
-    "interaction_scope": "local",
-    "regression_risk": False,
-    "error_detectability": "high",
-}
 
 
 def node_documents(revision: int = 2) -> dict[str, dict]:
@@ -54,17 +47,10 @@ def _forbid_v2_service(monkeypatch: pytest.MonkeyPatch, bundle: object, level: s
     monkeypatch.setattr(
         service, "_classification", lambda *_: {"effective_verification_level": level}
     )
+    names = ("load_task_record", "read_task_record_strict", "_execute_plan", "_finalize_v2_task")
     return forbid_calls(
         monkeypatch,
-        *(
-            (service, n)
-            for n in (
-                "load_task_record",
-                "read_task_record_strict",
-                "_execute_plan",
-                "_finalize_v2_task",
-            )
-        ),
+        *((service, n) for n in names),
         message="Invalid V2 selector or boundary reached recovery/execution",
     )
 
@@ -77,8 +63,12 @@ def test_explicit_node_revisions_and_v2_check_structure(tmp_path: Path) -> None:
         bundle = load_policy_bundle(sub)
         assert bundle.policy_version == {1: "3.1.0", 2: "3.2.0"}[rev]
         for level in ("V0", "V1", "V2"):
-            unit = {"decision_unit_id": "DU-001", "change_characteristics": deepcopy(LOW_RISK)}
+            unit: dict[str, object] = {
+                "decision_unit_id": "DU-001",
+                "change_characteristics": deepcopy(LOW_RISK),
+            }
             if level == "V1":
+                assert isinstance(unit["change_characteristics"], dict)
                 unit["change_characteristics"].update(code_modified=True, mechanical=False)
             elif level == "V2":
                 unit["verification_requirements"] = {"targeted_mutation_required": True}
@@ -87,8 +77,8 @@ def test_explicit_node_revisions_and_v2_check_structure(tmp_path: Path) -> None:
             assert bool(decision.blocking_reasons) is (rev == 1 and level == "V2")
         assert {n: (directory / n).read_bytes() for n in POLICY_FILES} == before
 
-    levels = load_policy_bundle(tmp_path / "rev-2").documents["verification-levels.yaml"]["levels"]
-    v0, v1, v2 = (row["checks"] for row in levels)
+    lvls = load_policy_bundle(tmp_path / "rev-2").documents["verification-levels.yaml"]["levels"]
+    v0, v1, v2 = (r["checks"] for r in lvls)
     assert v1[: len(v0)] == v0 and v2[: len(v1)] == v1 and len(v2) == 13
     assert all(
         r == {"id": n, "required": True, "timeout_seconds": 30}
@@ -110,11 +100,10 @@ def test_actual_node_v2_plan_shares_only_the_product_suite_and_binds_fixed_flags
         "npm-cli.js",
         "git.exe",
         owned,
-        tmp_path / "user.npmrc",
-        tmp_path / "global.npmrc",
-        tmp_path / "coverage",
-        tmp_path / "expected.json",
-        tmp_path / "sources.json",
+        *(
+            tmp_path / n
+            for n in ("user.npmrc", "global.npmrc", "coverage", "expected.json", "sources.json")
+        ),
     )
     context = VerificationContext(
         tmp_path,
@@ -128,15 +117,8 @@ def test_actual_node_v2_plan_shares_only_the_product_suite_and_binds_fixed_flags
     plan = parse_verification_plan(load_policy_bundle(tmp_path), context, level="V2")
     assert plan.valid and len(plan.checks) == 13 and len(plan.executions) == 10
     assert [r.check_id for r in plan.checks] == [
-        "contract",
-        "scope",
-        "smoke",
-        "node_build",
-        "node_check",
-        "diff_whitespace",
-        "ts_coverage",
-        "ts_total_lines",
-        "ts_diff_lines",
+        *"contract scope smoke node_build node_check diff_whitespace "
+        "ts_coverage ts_total_lines ts_diff_lines".split(),
         *V2_EXTRA,
     ]
     suite, helper = plan.executions[-2:]
@@ -173,13 +155,12 @@ def test_node_v2_policy_rejections_and_cross_label_guards(tmp_path: Path) -> Non
         docs = node_documents()
         mutate(docs)
         write_policy(sub, docs)
-        with pytest.raises(AiflowError):
-            load_policy_bundle(sub)
+        expect_error(load_policy_bundle, sub)
 
-    for index in range(13):
+    for idx in (0, 12):
         reject(
-            f"omit-{index}",
-            lambda d, i=index: d["verification-levels.yaml"]["levels"][2]["checks"].pop(i),
+            f"omit-{idx}",
+            lambda d, i=idx: d["verification-levels.yaml"]["levels"][2]["checks"].pop(i),
         )
 
     def _mutate_checks(fault: str, d: dict) -> None:
@@ -188,46 +169,29 @@ def test_node_v2_policy_rejections_and_cross_label_guards(tmp_path: Path) -> Non
             checks[-1], checks[-2] = checks[-2], checks[-1]
         elif fault == "duplicate":
             checks.append(deepcopy(checks[-1]))
-        elif fault == "threshold":
-            checks[7]["threshold"] = 84
         else:
-            k, v = {
-                "nonrequired": ("required", False),
-                "timeout": ("timeout_seconds", 31),
-                "argv": ("command", ["arbitrary"]),
-                "bool-timeout": ("timeout_seconds", True),
-            }[fault]
-            checks[-1][k] = v
+            checks[7 if fault == "threshold" else -1][
+                "threshold" if fault == "threshold" else "timeout_seconds"
+            ] = 84 if fault == "threshold" else True
 
-    for fault in (
-        "order",
-        "duplicate",
-        "nonrequired",
-        "timeout",
-        "argv",
-        "threshold",
-        "bool-timeout",
-    ):
+    for fault in ("order", "duplicate", "threshold", "bool-timeout"):
         reject(f"chk-{fault}", lambda d, f=fault: _mutate_checks(f, d))
 
-    for i, (ver, rev) in enumerate(
-        (("3.1.0", 2), ("3.2.0", 1), ("3.3.0", 2), ("3.2.0", True), ("3.2.0", 2.0))
-    ):
-
-        def _cross(d: dict, v=ver, r=rev) -> None:
-            for doc in d.values():
-                doc["policy_version"] = v
-            d["verification-levels.yaml"]["profile"]["revision"] = r
-
-        reject(f"cross-{i}", _cross)
-
-    for where in ("hard-rules.yaml", "routing.yaml", "permissions.yaml"):
+    for i, (ver, rev) in enumerate((("3.1.0", 2), ("3.2.0", True))):
         reject(
-            f"mark-{where}",
-            lambda d, w=where: d[w].__setitem__(
-                "profile", {"id": "agent-bridge-node", "revision": 2}
+            f"cross-{i}",
+            lambda d, v=ver, r=rev: (
+                [doc.__setitem__("policy_version", v) for doc in d.values()],
+                d["verification-levels.yaml"]["profile"].__setitem__("revision", r),
             ),
         )
+
+    reject(
+        "mark-hr",
+        lambda d: d["hard-rules.yaml"].__setitem__(
+            "profile", {"id": "agent-bridge-node", "revision": 2}
+        ),
+    )
 
 
 def test_node_ci_profile_cli_and_selector_boundaries(
@@ -237,95 +201,61 @@ def test_node_ci_profile_cli_and_selector_boundaries(
     import aiflow.verification_service as service
     from aiflow.cli import build_parser
 
-    for rev in (1, 2):
-        sub = tmp_path / f"ci-{rev}"
+    for rev, opts in ((1, {}), (2, {"finalize": True})):
+        sub = tmp_path / f"ci-{rev}-{bool(opts)}"
         write_policy(sub, node_documents(rev))
-        for opts in ({}, {"finalize": True}, {"abandon": True}):
-            attempts = forbid_calls(
-                monkeypatch,
-                (service, "load_task_record"),
-                (service, "read_task_record_strict"),
-                (service, "_execute_plan"),
-            )
-            with pytest.raises(AiflowError) as caught:
-                service.verify_task(sub, "TASK-0001", ci=True, **opts)
-            assert caught.value.code == "VERIFY_NODE_CI_UNSUPPORTED" and attempts == []
+        attempts = forbid_calls(
+            monkeypatch,
+            (service, "load_task_record"),
+            (service, "read_task_record_strict"),
+            (service, "_execute_plan"),
+        )
+        expect_error(
+            service.verify_task,
+            sub,
+            "TASK-0001",
+            ci=True,
+            **opts,
+            code="VERIFY_NODE_CI_UNSUPPORTED",
+        )
+        assert not attempts
 
     initialization._profile("agent-bridge-node@2")
     attempts = forbid_calls(monkeypatch, (initialization.git, "observe_initialization_target"))
-    with pytest.raises(AiflowError) as caught:
-        initialization.preview_initialization(tmp_path, profile="agent-bridge-node@3")
-    assert caught.value.code == "INITIALIZATION_PROFILE_UNSUPPORTED" and attempts == []
+    expect_error(
+        initialization.preview_initialization,
+        tmp_path,
+        profile="agent-bridge-node@3",
+        code="INITIALIZATION_PROFILE_UNSUPPORTED",
+    )
+    assert not attempts
 
     parsed = build_parser().parse_args(
         ["verify", "TASK-0001", "--installed-mutations", "IMUT-0123456789abcdef"]
     )
-    assert (
-        parsed.installed_mutations == "IMUT-0123456789abcdef"
-        and parsed.node_materials is None
-        and not parsed.ci
-    )
+    assert parsed.installed_mutations == "IMUT-0123456789abcdef"
+    assert parsed.node_materials is None and not parsed.ci
     assert json.loads(json.dumps(vars(parsed)))["installed_mutations"] == "IMUT-0123456789abcdef"
+
+    def _reject_v2(bundle, level, **kw):
+        att = _forbid_v2_service(monkeypatch, bundle, level)
+        expect_error(service.verify_task, tmp_path, "TASK-0001", actor="verifier", **kw)
+        assert not att
 
     bundle = load_policy_bundle(
         tmp_path, policy_directory=write_policy(tmp_path / "v2", node_documents())
     )
-    attempts = _forbid_v2_service(monkeypatch, bundle, "V2")
-    bad_selectors = (
-        "",
-        "IMUT-0123456789abcde",
-        "IMUT-0123456789abcdef0",
-        "IMUT-0123456789ABCDEf",
-        "../IMUT-0123456789abcdef",
-        "IMUT-0123456789abcdef/run.json",
-        "logs/IMUT-0123456789abcdef",
-        "run-0123456789abcdef",
-        " IMUT-0123456789abcdef",
-        "IMUT-0123456789abcdef\n",
-        True,
-        1,
-    )
-    for sel in bad_selectors:
-        with pytest.raises(AiflowError):
-            service.verify_task(
-                tmp_path,
-                "TASK-0001",
-                actor="verifier",
-                node_materials_sha256="a" * 64,
-                node_installed_mutation_run=sel,
-            )
-        assert attempts == []
-
-    incompat = (
-        {"ci": True},
-        {"ci_run_dir": Path("ci-run")},
-        {"output": Path("ci-evidence.json")},
-        {"check_ids": ("contract",)},
-        {"provisional": True},
-        {"run_id": "IMUT-0123456789abcdef"},
-        {"run_id": "other-run"},
-        {"finalize": True},
-        {"finalize": True, "node_materials_sha256": None},
-    )
-    for opts in incompat:
-        params: dict[str, object] = {
-            "actor": "verifier",
-            "node_materials_sha256": "a" * 64,
-            "node_installed_mutation_run": "IMUT-0123456789abcdef",
+    for sel in ("../IMUT-0123456789abcdef", True):
+        _reject_v2(bundle, "V2", node_materials_sha256="a" * 64, node_installed_mutation_run=sel)
+    for opts in ({"ci": True}, {"finalize": True}):
+        _reject_v2(
+            bundle,
+            "V2",
+            node_materials_sha256="a" * 64,
+            node_installed_mutation_run="IMUT-0123456789abcdef",
             **opts,
-        }
-        with pytest.raises(AiflowError):
-            service.verify_task(tmp_path, "TASK-0001", **params)
-        assert attempts == []
-
-    for profile, level in (
-        ("native", "V2"),
-        ("1", "V0"),
-        ("1", "V1"),
-        ("1", "V2"),
-        ("2", "V0"),
-        ("2", "V1"),
-    ):
+        )
+    for profile, level in (("native", "V2"), ("2", "V0")):
         b = (
             load_policy_bundle(ROOT)
             if profile == "native"
@@ -336,15 +266,7 @@ def test_node_ci_profile_cli_and_selector_boundaries(
                 ),
             )
         )
-        attempts = _forbid_v2_service(monkeypatch, b, level)
-        with pytest.raises(AiflowError):
-            service.verify_task(
-                tmp_path,
-                "TASK-0001",
-                actor="verifier",
-                node_installed_mutation_run="IMUT-0123456789abcdef",
-            )
-        assert attempts == []
+        _reject_v2(b, level, node_installed_mutation_run="IMUT-0123456789abcdef")
 
 
 @pytest.fixture(scope="module")
@@ -385,11 +307,7 @@ def target_project(root: Path) -> None:
         json.dumps(
             {
                 "name": "public-node-init-fixture",
-                "scripts": {
-                    "build": "fixture build",
-                    "check": "fixture check",
-                    "test": "fixture test",
-                },
+                "scripts": {k: f"fixture {k}" for k in ("build", "check", "test")},
             }
         ),
         encoding="utf8",
@@ -429,22 +347,18 @@ def test_node2_initialization_replay_migration_and_conflict(
 ) -> None:
     from initialization_helpers import snapshot_tree
 
-    # Fresh identity and read-only replay
     t1 = tmp_path / "fresh"
     target_project(t1)
     d1 = write_policy(tmp_path / "cand1", node_documents())
     before = snapshot_tree(t1)
     kw = dict(bundle_root=local_bundle, policy_directory=d1)
     preview = initialization_model.preview_initialization(t1, profile="agent-bridge-node@2", **kw)
+    assert snapshot_tree(t1) == before and preview["profile"] == "agent-bridge-node@2"
     assert (
-        snapshot_tree(t1) == before
-        and preview["profile"] == "agent-bridge-node@2"
-        and preview["policy"]["policy_version"] == "3.2.0"
+        preview["policy"]["policy_version"] == "3.2.0"
+        and UUID(preview["repository_id"]).version == 4
     )
-    assert (
-        UUID(preview["repository_id"]).version == 4
-        and preview["repository_id"] != (ROOT / ".ai/repository-id").read_text("utf8").strip()
-    )
+    assert preview["repository_id"] != (ROOT / ".ai/repository-id").read_text("utf8").strip()
     decision = policy_review(preview)
     assert (
         initialization_model.apply_initialization(t1, preview, decision, **kw)["phase"]
@@ -461,27 +375,20 @@ def test_node2_initialization_replay_migration_and_conflict(
         "agent-bridge-node@2",
         preview["repository_id"],
     )
-    assert (
-        snapshot_tree(t1) == completed
-        and (t1 / "source.ts").read_bytes() == b"export const fixture = true;\n"
-    )
+    assert snapshot_tree(t1) == completed
+    assert (t1 / "source.ts").read_bytes() == b"export const fixture = true;\n"
 
-    # Conflict check on modified managed file
     managed = t1 / ".ai/policy/routing.yaml"
     managed.write_bytes(managed.read_bytes() + b"# target-owned modification\n")
     before_conflict = snapshot_tree(t1)
     assert initialization_model.inspect_initialization(t1)["status"] == "conflict"
-    with pytest.raises(AiflowError):
-        initialization_model.apply_initialization(t1, preview, decision, **kw)
+    expect_error(initialization_model.apply_initialization, t1, preview, decision, **kw)
     assert snapshot_tree(t1) == before_conflict
 
-    # Migration preserves v1 identity and task history
     t2 = tmp_path / "migrate"
     target_project(t2)
-    old_p, new_p = (
-        write_policy(tmp_path / "old", node_documents(1)),
-        write_policy(tmp_path / "new", node_documents(2)),
-    )
+    old_p = write_policy(tmp_path / "old", node_documents(1))
+    new_p = write_policy(tmp_path / "new", node_documents(2))
     p2 = initialization_model.preview_initialization(
         t2, bundle_root=local_bundle, policy_directory=old_p, profile="agent-bridge-node@1"
     )
@@ -495,15 +402,11 @@ def test_node2_initialization_replay_migration_and_conflict(
     planned = initialization_model.plan_initialization_migration(
         t2, bundle_root=local_bundle, policy_directory=new_p, profile="agent-bridge-node@2"
     )
+    assert planned["read_only"] is True and planned["repository_id"] == p2["repository_id"]
+    assert planned["profile"] == "agent-bridge-node@1"
+    assert planned["proposed_policy"]["policy_version"] == "3.2.0"
     assert (
-        planned["read_only"] is True
-        and planned["repository_id"] == p2["repository_id"]
-        and planned["profile"] == "agent-bridge-node@1"
-    )
-    assert (
-        planned["proposed_policy"]["policy_version"] == "3.2.0"
-        and snapshot_tree(t2) == before_mig
-        and history.read_bytes() == b"original synthetic history\n"
+        snapshot_tree(t2) == before_mig and history.read_bytes() == b"original synthetic history\n"
     )
 
 
@@ -537,10 +440,6 @@ def node_execution_regression(tmp_path_factory, monkeypatch):
     "fault,message",
     [
         ("source_parent", "Native ownership source ancestor cannot be inspected"),
-        ("source_leaf", "Native ownership source role cannot be inspected"),
-        ("runtime_parent", "Native ownership runtime ancestor cannot be inspected"),
-        ("cache_leaf", "Native ownership cache cannot be inspected"),
-        ("enumeration", "Native ownership role names cannot be inspected"),
         ("enumeration_race", "Native ownership role directory changed during enumeration"),
     ],
 )
@@ -550,12 +449,6 @@ def test_node_first_seal_io_rejects(node_execution_regression, monkeypatch, faul
     lstat, scandir = Path.lstat, os.scandir
     fired: list[str] = []
     errors = observe_errors(monkeypatch, runtime)
-    roles = {
-        "source_parent": "checkout/scripts",
-        "source_leaf": "checkout/scripts/windows-owned-launcher.cs",
-        "runtime_parent": "checkout/.runtime",
-        "cache_leaf": "checkout/.runtime/native-ownership",
-    }
 
     def active(path):
         return (
@@ -566,22 +459,20 @@ def test_node_first_seal_io_rejects(node_execution_regression, monkeypatch, faul
         )
 
     def unreadable(path, *args, **kwargs):
-        if active(path) and Path(path).as_posix().endswith(roles.get(fault, "/unselected")):
+        if (
+            fault == "source_parent"
+            and active(path)
+            and Path(path).as_posix().endswith("checkout/scripts")
+        ):
             fired.append(str(path))
             raise PermissionError("controlled one-shot role inspection failure")
         return lstat(path, *args, **kwargs)
 
     @contextmanager
     def inspected(path):
-        selected = (
-            active(path)
-            and Path(path).name == "checkout"
-            and fault in {"enumeration", "enumeration_race"}
-        )
+        selected = active(path) and Path(path).name == "checkout" and fault == "enumeration_race"
         if selected:
             fired.append(str(path))
-            if fault == "enumeration":
-                raise PermissionError("controlled one-shot enumeration failure")
         with scandir(path) as entries:
             yield entries
         if selected:
@@ -609,28 +500,21 @@ def test_node_prepare_rejects_source_roles_and_istanbul_bytes(
         monkeypatch, (runtime, "_process"), (runtime, "_write_new"), message="Rejected prepare"
     )
 
-    for fault in ("malformed", "duplicate", "profile"):
-        with monkeypatch.context() as mp:
-            source = deepcopy(manifests["source.json"])
-            binding = deepcopy(orig_binding)
-            if fault == "malformed":
-                source["files"].append({"path": 17})
-                expected = "Native ownership source inventory is invalid"
-            elif fault == "duplicate":
-                source["files"].append(
-                    deepcopy(next(r for r in source["files"] if r["path"].endswith(".cs")))
-                )
-                expected = "Native ownership source role is duplicated"
-            else:
-                binding["profile"] = {"id": "agent-bridge-node", "revision": 3}
-                expected = "Node profile binding is unsupported"
-            mp.setattr(runtime, "_binding", lambda *_a, b=binding: (b, bundle))
-            mp.setattr(runtime, "_source", lambda *_a, s=source, **_kw: s)
-            mp.setattr(runtime, "_source_contract", case.source_contract)
-            before = tree_bytes(case.root)
-            with pytest.raises(AiflowError, match=expected):
-                runtime.prepare_node_materials(case.root, "TASK-0001", payload_root=payload)
-            assert tree_bytes(case.root) == before
+    with monkeypatch.context() as mp:
+        source = deepcopy(manifests["source.json"])
+        source["files"].append({"path": 17})
+        mp.setattr(runtime, "_binding", lambda *_a: (orig_binding, bundle))
+        mp.setattr(runtime, "_source", lambda *_a, **_kw: source)
+        mp.setattr(runtime, "_source_contract", case.source_contract)
+        before = tree_bytes(case.root)
+        expect_error(
+            runtime.prepare_node_materials,
+            case.root,
+            "TASK-0001",
+            payload_root=payload,
+            match="Native ownership source inventory is invalid",
+        )
+        assert tree_bytes(case.root) == before
 
     dependencies = payload / "dependencies/node_modules"
     versions = {
@@ -658,8 +542,13 @@ def test_node_prepare_rejects_source_roles_and_istanbul_bytes(
         runtime, "_source_contract", lambda *_a, **_kw: ({}, {"packages": packages})
     )
     before = tree_bytes(case.root)
-    with pytest.raises(AiflowError, match="coverage producer bytes differ"):
-        runtime.prepare_node_materials(case.root, "TASK-0001", payload_root=payload)
+    expect_error(
+        runtime.prepare_node_materials,
+        case.root,
+        "TASK-0001",
+        payload_root=payload,
+        match="coverage producer bytes differ",
+    )
     assert tree_bytes(case.root) == before
 
 

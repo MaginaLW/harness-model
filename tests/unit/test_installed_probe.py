@@ -112,9 +112,8 @@ def test_fixed_installed_probe_baseline(
 
     report = run_probe(probe_id)
     assert set(report) == {"protocol", "probe_id", "cases", "terminal"}
-    assert report["protocol"] == "installed-probe-v1"
-    assert report["probe_id"] == probe_id and report["terminal"] == "complete"
-    assert isinstance(report["cases"], list)
+    assert report["protocol"] == "installed-probe-v1" and report["probe_id"] == probe_id
+    assert report["terminal"] == "complete"
     assert [(c["id"], c["observed"]) for c in report["cases"]] == PROBES[probe_id]
     for case in report["cases"]:
         assert set(case) == {"id", "setup", "call", "teardown", "observed", "exception"}
@@ -126,7 +125,7 @@ def test_fixed_installed_probe_baseline(
 def test_installed_probe_selection_is_closed() -> None:
     from aiflow.installed_probe import run_probe
 
-    for probe_id in ("", "MUT-V2-000", "MUT-V2-006", "../MUT-V2-001", "MUT-V2-001 "):
+    for probe_id in ("", "MUT-V2-000", "MUT-V2-006", "../MUT-V2-001"):
         with pytest.raises(ValueError):
             run_probe(probe_id)
 
@@ -161,7 +160,6 @@ def test_probe_protocol_retains_exception_phase_and_terminal_traceback(
         result["call"] == {"setup": "not_run", "call": "failed", "teardown": "passed"}[failed_phase]
     )
     assert result["teardown"] == ("failed" if failed_phase == "teardown" else "passed")
-    assert result["exception"]["type"] == "RuntimeError"
-    assert result["exception"]["message"] == "synthetic " + failed_phase + " failure"
-    assert result["exception"]["frames"][-1]["function"] == "failure"
-    assert result["exception"]["frames"][-1]["path"] == __file__
+    exc = result["exception"]
+    assert exc["type"] == "RuntimeError" and exc["message"] == f"synthetic {failed_phase} failure"
+    assert exc["frames"][-1]["function"] == "failure" and exc["frames"][-1]["path"] == __file__

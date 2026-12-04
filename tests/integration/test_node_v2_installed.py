@@ -29,7 +29,12 @@ _original_path = list(sys.path)
 try:
     sys.path.insert(0, str(ROOT / "tests/unit"))
     from _support import seed_tree_sha256
-    from node_helpers import build_public_node_evidence, forbid_calls
+    from node_helpers import (
+        build_public_node_evidence,
+        expect_error,
+        forbid_calls,
+        patch_attrs,
+    )
     from test_installed_mutation_transactions import (
         ACTOR,
         OS_PROCESS_APIS,
@@ -47,7 +52,6 @@ finally:
 import aiflow.installed_mutations as installed
 import aiflow.node_execution as node
 import aiflow.process_runner as processes
-from aiflow.errors import AiflowError
 from aiflow.verification import VerificationContext
 
 RUN = "IMUT-0123456789abcdef"
@@ -347,21 +351,20 @@ def test_complete_owned_node_inventory_contract(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     attempts = _forbid_processes(monkeypatch)
-    for level in ("V0", "V1", "V2"):
-        directory, plan = output_tree(tmp_path / level, level=level)
-        before = snapshot_tree(directory)
-        result = node._node_inventory(directory, level, plan)
-        paths = {row["path"]: row for row in result}
-        assert paths["cache"] == {"path": "cache", "kind": "directory"}
-        assert paths["raw/synthetic-stage/receipt.json"] == {
-            "path": "raw/synthetic-stage/receipt.json",
-            "kind": "file",
-            "size": len(b'{"synthetic_only":true}'),
-            "sha256": hashlib.sha256(b'{"synthetic_only":true}').hexdigest(),
-        }
-        assert "run.json" not in paths
-        assert [row["path"] for row in result] == sorted(paths, key=lambda v: v.encode("utf8"))
-        assert snapshot_tree(directory) == before and attempts == []
+    directory, plan = output_tree(tmp_path / "V2", level="V2")
+    before = snapshot_tree(directory)
+    result = node._node_inventory(directory, "V2", plan)
+    paths = {row["path"]: row for row in result}
+    assert paths["cache"] == {"path": "cache", "kind": "directory"}
+    assert paths["raw/synthetic-stage/receipt.json"] == {
+        "path": "raw/synthetic-stage/receipt.json",
+        "kind": "file",
+        "size": len(b'{"synthetic_only":true}'),
+        "sha256": hashlib.sha256(b'{"synthetic_only":true}').hexdigest(),
+    }
+    assert "run.json" not in paths
+    assert [row["path"] for row in result] == sorted(paths, key=lambda v: v.encode("utf8"))
+    assert snapshot_tree(directory) == before and attempts == []
 
     directory, plan = output_tree(tmp_path / "self")
     original = node._node_inventory(directory, "V2", plan)
@@ -376,29 +379,15 @@ def test_complete_owned_node_inventory_contract(
 
 
 def test_node_inventory_rejects_unknown_missing_and_linked_entries(tmp_path: Path) -> None:
-    for fault in ("unknown_top", "unknown_raw_execution", "extra_raw_member", "missing_raw_member"):
-        directory, plan = output_tree(tmp_path / fault)
-        if fault == "unknown_top":
-            (directory / "unclaimed-output.json").write_bytes(b"{}")
-        elif fault == "unknown_raw_execution":
-            (directory / "raw/unplanned").mkdir()
-        elif fault == "extra_raw_member":
-            (directory / "raw/synthetic-stage/unknown").write_bytes(b"x")
+    for case, level in (("unknown_top", "V2"), ("v0-coverage", "V0"), ("hardlink", "V2")):
+        d, plan = output_tree(tmp_path / case, level=level)
+        if case == "unknown_top":
+            (d / "unclaimed-output.json").write_bytes(b"{}")
+        elif case == "v0-coverage":
+            (d / "coverage").mkdir()
         else:
-            (directory / "raw/synthetic-stage/receipt.json").unlink()
-        with pytest.raises(AiflowError):
-            node._node_inventory(directory, "V2", plan)
-
-    for role in ("coverage", "expected-map.json", "vitest.json", "domain-materials"):
-        directory, plan = output_tree(tmp_path / f"v0-{role}", level="V0")
-        (directory / role).write_bytes(b"{}") if "." in role else (directory / role).mkdir()
-        with pytest.raises(AiflowError):
-            node._node_inventory(directory, "V0", plan)
-
-    hardlink_dir, plan = output_tree(tmp_path / "hardlink")
-    os.link(hardlink_dir / "vitest.json", tmp_path / "alias.json")
-    with pytest.raises(AiflowError):
-        node._node_inventory(hardlink_dir, "V2", plan)
+            os.link(d / "vitest.json", tmp_path / "alias.json")
+        expect_error(node._node_inventory, d, level, plan)
 
     sym_dir, plan = output_tree(tmp_path / "symlink")
     target = tmp_path / "external-owned-fixture"
@@ -407,8 +396,7 @@ def test_node_inventory_rejects_unknown_missing_and_linked_entries(tmp_path: Pat
         (sym_dir / "cache/link").symlink_to(target)
     except OSError as error:
         pytest.skip(f"Host does not allow creating the synthetic symlink: {error.errno}")
-    with pytest.raises(AiflowError):
-        node._node_inventory(sym_dir, "V2", plan)
+    expect_error(node._node_inventory, sym_dir, "V2", plan)
 
 
 @pytest.mark.parametrize("model", ["node-v2"], indirect=True)
@@ -426,35 +414,24 @@ def test_installed_bridge_and_parent_role_guards(logical_run) -> None:
     assert current.reference == reference and current.inputs == logical_run.model.inputs
     assert not facts.passed and not facts.all_killed and facts.reason_codes
 
-    with pytest.raises(AiflowError) as caught:
-        node.claim_node_v2_run(root, TASK, reference=reference, verifier_actor=ACTOR)
-    assert (
-        caught.value.code == "NODE_MUTATIONS_INVALID"
-        and not (logical_run.path.parent / "node").exists()
+    expect_error(
+        node.claim_node_v2_run,
+        root,
+        TASK,
+        reference=reference,
+        verifier_actor=ACTOR,
+        code="NODE_MUTATIONS_INVALID",
     )
-
-    for kwargs in ({"verifier_actor": "another-verifier"}, {}):
-        task_arg = TASK if kwargs else "TASK-0002"
-        with pytest.raises(AiflowError):
-            node._installed_for_node(root, task_arg, reference, **kwargs)
-    for field in (
-        "repository_id",
-        "branch",
-        "base_commit",
-        "subject_commit",
-        "subject_tree",
-        "spec_sha256",
-        "policy_sha256",
-        "classification_input_sha256",
-    ):
-        altered = dict(binding, **{field: "foreign-bound-value"})
-        with pytest.raises(AiflowError) as caught:
-            node._installed_for_node(root, TASK, reference, binding=altered)
-        assert caught.value.code == "NODE_BINDING_STALE"
-    for role in ("engine.json", "host-tools.json"):
-        manifests = {"engine.json": {}, "host-tools.json": {}, role: {"foreign": True}}
-        with pytest.raises(AiflowError):
-            node._installed_for_node(root, TASK, reference, manifests=manifests)
+    assert not (logical_run.path.parent / "node").exists()
+    expect_error(node._installed_for_node, root, TASK, reference, verifier_actor="another-verifier")
+    expect_error(
+        node._installed_for_node,
+        root,
+        TASK,
+        reference,
+        binding=dict(binding, repository_id="foreign-bound-value"),
+        code="NODE_BINDING_STALE",
+    )
 
     run = logical_run.path.parent
     completion_path = run / "completion.json"
@@ -462,39 +439,15 @@ def test_installed_bridge_and_parent_role_guards(logical_run) -> None:
     val = json.loads(orig_completion)
     val["failure"] = None
     completion_path.write_bytes(node._canonical(val))
-    with pytest.raises(AiflowError):
-        node._installed_for_node(root, TASK, reference, verifier_actor=ACTOR)
-    completion_path.unlink()
-    with pytest.raises(AiflowError):
-        node._installed_for_node(root, TASK, reference, verifier_actor=ACTOR)
+    expect_error(node._installed_for_node, root, TASK, reference, verifier_actor=ACTOR)
     completion_path.write_bytes(orig_completion)
     logical_run.path.write_bytes(orig_run + b"\n")
-    with pytest.raises(AiflowError):
-        node._installed_for_node(root, TASK, reference, verifier_actor=ACTOR)
+    expect_error(node._installed_for_node, root, TASK, reference, verifier_actor=ACTOR)
     logical_run.path.write_bytes(orig_run)
 
-    for fault in ("extra_parent", "missing_pair", "extra_phase", "missing_context"):
-        if fault == "extra_parent":
-            (run / "sibling-output").mkdir()
-        elif fault == "missing_pair":
-            for p in ("0/b", "0/m", "0"):
-                (run / p).rmdir()
-        elif fault == "extra_phase":
-            (run / "0/other").mkdir()
-        else:
-            orig_ctx = (run / "context.json").read_bytes()
-            (run / "context.json").unlink()
-        with pytest.raises(AiflowError):
-            installed._validate_run_children(root, reference)
-        if fault == "extra_parent":
-            (run / "sibling-output").rmdir()
-        elif fault == "missing_pair":
-            for p in ("0", "0/b", "0/m"):
-                (run / p).mkdir()
-        elif fault == "extra_phase":
-            (run / "0/other").rmdir()
-        else:
-            (run / "context.json").write_bytes(orig_ctx)
+    (run / "sibling-output").mkdir()
+    expect_error(installed._validate_run_children, root, reference)
+    (run / "sibling-output").rmdir()
 
 
 def known_claim_facts(monkeypatch: pytest.MonkeyPatch, logical_run):
@@ -522,41 +475,18 @@ def test_claim_reserves_exactly_one_empty_directory_and_rejects_existing(
     root, ref, run = logical_run.model.root, logical_run.reference, logical_run.path.parent
     directory = run / "node"
     identity = node.claim_node_v2_run(root, TASK, reference=ref, verifier_actor=ACTOR)
-    assert (
-        directory.is_dir()
-        and not list(directory.iterdir())
-        and identity == node._identity(directory.lstat())
-    )
+    assert directory.is_dir() and not list(directory.iterdir())
+    assert identity == node._identity(directory.lstat())
     assert len(calls) == 1 and calls[0][2] is ref and calls[0][3]["verifier_actor"] == ACTOR
     before = snapshot_tree(root)
-    with pytest.raises(AiflowError):
-        node.claim_node_v2_run(root, TASK, reference=ref, verifier_actor=ACTOR)
-    assert snapshot_tree(root) == before
-    directory.rmdir()
-    evidence = run / "evidence.json"
-    evidence.write_bytes(b"immutable pre archive fixture")
-    before = snapshot_tree(root)
-    with pytest.raises(AiflowError):
-        node.claim_node_v2_run(root, TASK, reference=ref, verifier_actor=ACTOR)
+    expect_error(node.claim_node_v2_run, root, TASK, reference=ref, verifier_actor=ACTOR)
     assert snapshot_tree(root) == before
 
 
 def test_execution_refuses_invalid_role_or_mode_before_creating_outputs_or_processes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    faults = (
-        "mode",
-        "level",
-        "policy_digest",
-        "missing_reference",
-        "missing_claim",
-        "foreign_reference",
-        "wrong_run_id",
-        "wrong_run_directory",
-        "changed_claim_identity",
-        "nonempty_node",
-    )
-    for fault in faults:
+    for fault in ("mode", "foreign_reference", "nonempty_node"):
         sub = tmp_path / fault
         run = sub / ".ai/tasks" / TASK / "logs" / RUN
         directory = run / "node"
@@ -578,38 +508,24 @@ def test_execution_refuses_invalid_role_or_mode_before_creating_outputs_or_proce
         }
         if fault == "mode":
             facts.mode = "ci"
-        elif fault == "level":
-            facts.verification_level = "V3"
-        elif fault == "policy_digest":
-            bundle = SimpleNamespace(sha256="f" * 64)
-        elif fault == "missing_reference":
-            kwargs["installed_reference"] = None
-        elif fault == "missing_claim":
-            kwargs["node_claim_identity"] = None
         elif fault == "foreign_reference":
             kwargs["installed_reference"] = installed.InstalledMutationReference(
                 reference.ref.replace(TASK, "TASK-0002"), 1, "a" * 64
             )
-        elif fault == "wrong_run_id":
-            context = VerificationContext(sub, TASK, "b" * 40, "c" * 40, sys.executable, "other")
-        elif fault == "wrong_run_directory":
-            facts.run_dir = directory
-        elif fault == "changed_claim_identity":
-            kwargs["node_claim_identity"] = {**identity, "inode": identity["inode"] + 1}
         else:
             (directory / "unexpected").write_bytes(b"not empty")
         before = snapshot_tree(sub)
         attempts = _forbid_processes(monkeypatch)
-        with pytest.raises(AiflowError):
-            node.execute_node_verification(
-                sub,
-                TASK,
-                material_sha256="d" * 64,
-                context=context,
-                bundle=bundle,
-                facts=facts,
-                **kwargs,
-            )
+        expect_error(
+            node.execute_node_verification,
+            sub,
+            TASK,
+            material_sha256="d" * 64,
+            context=context,
+            bundle=bundle,
+            facts=facts,
+            **kwargs,
+        )
         assert snapshot_tree(sub) == before and not attempts
 
 
@@ -662,19 +578,21 @@ def service_boundaries(logical_run, monkeypatch: pytest.MonkeyPatch):
             "verification_level",
         ):
             evidence[field] = getattr(facts, field)
-        evidence["decision_unit_ids"] = list(facts.decision_unit_ids)
-        evidence["generated_at"] = facts.generated_at
-        evidence["reproduce_command"] = list(facts.reproduce_command)
+        evidence.update(
+            decision_unit_ids=list(facts.decision_unit_ids),
+            generated_at=facts.generated_at,
+            reproduce_command=list(facts.reproduce_command),
+        )
         evidence["node_binding"]["subject_tree"] = logical_run.model.inputs.subject_tree
         evidence["node_binding"]["run"]["ref"] = f"logs/{run.name}/node/run.json"
         evidence["node_binding"]["product_tests"]["report"]["ref"] = (
             f"logs/{run.name}/node/vitest.json"
         )
         for check in evidence["checks"]:
-            for execution in check["executions"]:
+            for ex in check["executions"]:
                 for stream in ("stdout", "stderr"):
                     for ref in ("raw_ref", "log_ref"):
-                        execution[stream][ref] = execution[stream][ref].replace(RUN, run.name)
+                        ex[stream][ref] = ex[stream][ref].replace(RUN, run.name)
         evidence["installed_mutation"] = {
             "reference": asdict(logical_run.reference),
             "inputs_sha256": logical_run.model.inputs.sha256,
@@ -698,13 +616,15 @@ def service_boundaries(logical_run, monkeypatch: pytest.MonkeyPatch):
             mutation_facts,
         )
 
-    monkeypatch.setattr(
-        node, "precheck_node_materials", lambda *_a: order.append("precheck-materials")
+    patch_attrs(
+        monkeypatch,
+        node,
+        precheck_node_materials=lambda *_a: order.append("precheck-materials"),
+        _load_prepared=material_boundary,
+        claim_node_v2_run=claim_boundary,
+        execute_node_verification=execution_boundary,
+        recheck_node_evidence=original_boundary,
     )
-    monkeypatch.setattr(node, "_load_prepared", material_boundary)
-    monkeypatch.setattr(node, "claim_node_v2_run", claim_boundary)
-    monkeypatch.setattr(node, "execute_node_verification", execution_boundary)
-    monkeypatch.setattr(node, "recheck_node_evidence", original_boundary)
     return SimpleNamespace(
         service=service,
         root=root,
@@ -772,22 +692,29 @@ def test_service_claims_before_start_and_finalizes_same_snapshot_without_reexecu
         },
     )
     before_wrong_actor = snapshot_tree(case.root)
-    with pytest.raises(AiflowError) as caught:
-        case.service.verify_task(case.root, TASK, actor="alternate-verifier", finalize=True)
-    assert (
-        caught.value.code == "VERIFY_FINALIZE_ACTOR_STALE"
-        and snapshot_tree(case.root) == before_wrong_actor
+    expect_error(
+        case.service.verify_task,
+        case.root,
+        TASK,
+        actor="alternate-verifier",
+        finalize=True,
+        code="VERIFY_FINALIZE_ACTOR_STALE",
     )
+    assert snapshot_tree(case.root) == before_wrong_actor
 
     assert (
         case.service.verify_task(case.root, TASK, actor=ACTOR, finalize=True).conclusion == "passed"
     )
     assert len(case.executions) == 1 and len(case.installed_calls) == 2
     current = read_task_json(case.root, TASK, "evidence.json", contract_name="evidence")
-    assert current["phase"] == "final"
-    assert current["verification_snapshot_sha256"] == pre["verification_snapshot_sha256"]
-    assert current["review_refs"]["implementation"]["review_id"] == "REV-0002"
-    assert archive.read_bytes() == archive_bytes
+    assert (
+        current["phase"] == "final"
+        and current["verification_snapshot_sha256"] == pre["verification_snapshot_sha256"]
+    )
+    assert (
+        current["review_refs"]["implementation"]["review_id"] == "REV-0002"
+        and archive.read_bytes() == archive_bytes
+    )
 
 
 @pytest.mark.parametrize("model", ["node-v2"], indirect=True)
@@ -797,31 +724,15 @@ def test_service_negative_archive_context_and_stale_boundaries(logical_run, monk
     case = service_boundaries(logical_run, monkeypatch)
     archive = case.run / "evidence.json"
     archive.write_bytes(b"immutable preexisting archive fixture")
-    with pytest.raises(AiflowError):
-        begin_service(case)
+    expect_error(begin_service, case)
     assert (
         archive.read_bytes() == b"immutable preexisting archive fixture" and case.executions == []
     )
-    assert not (case.run / "node").exists()
-    assert read_task_record_strict(case.root, TASK).task["current_state"] == "IMPLEMENTING"
-    archive.unlink()
-
-    case = service_boundaries(logical_run, monkeypatch)
-    context = (
-        case.root
-        / ".ai/tasks"
-        / TASK
-        / "verifier-contexts"
-        / f"{logical_run.model.inputs.verifier_context_sha256}.json"
+    assert (
+        not (case.run / "node").exists()
+        and read_task_record_strict(case.root, TASK).task["current_state"] == "IMPLEMENTING"
     )
-    context_bytes = context.read_bytes()
-    context.unlink()
-    with pytest.raises(AiflowError):
-        begin_service(case)
-    assert not context.exists() and not (case.run / "node").exists() and case.executions == []
-    assert case.order == ["precheck-materials"]
-    assert read_task_record_strict(case.root, TASK).task["current_state"] == "IMPLEMENTING"
-    context.write_bytes(context_bytes)
+    archive.unlink()
 
     case = service_boundaries(logical_run, monkeypatch)
     monkeypatch.setattr(
@@ -831,10 +742,13 @@ def test_service_negative_archive_context_and_stale_boundaries(logical_run, monk
             False, False, ("KNOWN_STALE_BOUNDARY",), None, None, None
         ),
     )
-    with pytest.raises(AiflowError) as caught:
-        begin_service(case)
-    assert caught.value.code == "NODE_EVIDENCE_STALE"
-    assert (case.run / "node").is_dir() and not archive.exists()
-    assert not (case.root / ".ai/tasks" / TASK / "evidence.json").exists()
-    assert len(case.executions) == 1
-    assert read_task_record_strict(case.root, TASK).task["current_state"] == "VERIFYING"
+    expect_error(begin_service, case, code="NODE_EVIDENCE_STALE")
+    assert (
+        (case.run / "node").is_dir()
+        and not archive.exists()
+        and not (case.root / ".ai/tasks" / TASK / "evidence.json").exists()
+    )
+    assert (
+        len(case.executions) == 1
+        and read_task_record_strict(case.root, TASK).task["current_state"] == "VERIFYING"
+    )

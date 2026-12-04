@@ -214,6 +214,24 @@ def _expect_dict(
     return value
 
 
+def _task_dir(root: Path, task_id: str, *parts: str) -> Path:
+    return root.joinpath(".ai/tasks", task_id, *parts)
+
+
+def _check_dir_names(
+    directory: Path, expected: set[str], message: str, *, subset: bool = False
+) -> None:
+    names = {child.name for child in directory.iterdir()}
+    if (not names.issubset(expected)) if subset else (names != expected):
+        raise _error(message)
+
+
+def _kernel32() -> Any:
+    import ctypes
+
+    return getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)
+
+
 def _sha(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
 
@@ -397,7 +415,7 @@ def _windows_root() -> Path:
     import ctypes
     from ctypes import wintypes
 
-    kernel = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)
+    kernel = _kernel32()
     kernel.GetWindowsDirectoryW.argtypes = (wintypes.LPWSTR, wintypes.UINT)
     kernel.GetWindowsDirectoryW.restype = wintypes.UINT
     buffer = ctypes.create_unicode_buffer(32768)
@@ -597,21 +615,17 @@ def _environment(node: Path, checkout: Path, run: Path, git: Path) -> dict[str, 
     system = _windows_root() if os.name == "nt" else Path("/unsupported-windows-host")
     base_env, git_dirs = _base_git_env(system, git)
     home, temporary = run / "home", run / "tmp"
+    path_dirs = (
+        node.parent,
+        checkout / "node_modules/.bin",
+        *git_dirs,
+        system / "System32",
+        system / "System32/WindowsPowerShell/v1.0",
+        system / "Microsoft.NET/Framework64/v4.0.30319",
+    )
     return {
         **base_env,
-        "PATH": os.pathsep.join(
-            map(
-                str,
-                (
-                    node.parent,
-                    checkout / "node_modules/.bin",
-                    *git_dirs,
-                    system / "System32",
-                    system / "System32/WindowsPowerShell/v1.0",
-                    system / "Microsoft.NET/Framework64/v4.0.30319",
-                ),
-            )
-        ),
+        "PATH": os.pathsep.join(map(str, path_dirs)),
         "COMSPEC": str(system / "System32/cmd.exe"),
         "HOME": str(home),
         "USERPROFILE": str(home),
@@ -756,18 +770,14 @@ def _binding(root: Path, task_id: str) -> tuple[dict[str, Any], PolicyBundle]:
     _ancestors(root)
     git_marker = root / ".git"
     _safe_info(git_marker, directory=git_marker.is_dir())
-    for arguments in (
-        ("--absolute-git-dir",),
-        ("--path-format=absolute", "--git-common-dir"),
-    ):
+    for arguments in (("--absolute-git-dir",), ("--path-format=absolute", "--git-common-dir")):
         directory = _git_rev_path(root, *arguments)
         _ancestors(directory)
         if arguments[-1] == "--git-common-dir":
             _ancestors(directory / "objects")
-    if (
-        _git(root, "rev-parse", "--abbrev-ref", "HEAD").decode("utf-8").strip() != task["branch"]
-        or _read(root / ".ai/repository-id").decode("utf-8").strip() != task["repository_id"]
-    ):
+    head_branch = _git(root, "rev-parse", "--abbrev-ref", "HEAD").decode("utf-8").strip()
+    repo_id = _read(root / ".ai/repository-id").decode("utf-8").strip()
+    if head_branch != task["branch"] or repo_id != task["repository_id"]:
         raise _error(
             "Current repository identity or branch differs from the task", "NODE_BINDING_STALE"
         )
@@ -786,7 +796,7 @@ def _binding(root: Path, task_id: str) -> tuple[dict[str, Any], PolicyBundle]:
     digest, _ = current_classification_input_digest(
         task, parse_decision_units(task), classification, record.events
     )
-    spec = specification_digest(_read(root / ".ai/tasks" / task_id / "spec.md").decode("utf-8"))
+    spec = specification_digest(_read(_task_dir(root, task_id, "spec.md")).decode("utf-8"))
     if (
         spec != task.get("frozen_spec_sha256")
         or classification.get("policy_sha256") != bundle.sha256
@@ -832,10 +842,51 @@ def _engine_site_facts() -> dict[str, Any]:
     }
 
 
+def _check_site_root(
+    root: Path, installation: Path, budget: list[int], files: list[dict[str, Any]]
+) -> bool:
+    _ancestors(root)
+    _take_budget(budget)
+    found_setuptools = False
+    for child in root.iterdir():
+        if child.name.split(".", 1)[0].casefold() in {"sitecustomize", "usercustomize"}:
+            raise _error("Custom site startup code is outside the fixed installed engine")
+        if not child.name.casefold().endswith(".pth"):
+            continue
+        if root != installation or child.name != "distutils-precedence.pth":
+            raise _error("Unknown site startup hook is outside the fixed installed engine")
+        _take_budget(budget, _safe_info(child).st_size)
+        data = _read(child, limit=len(_DISTUTILS_PTH) + 2)
+        if data.replace(b"\r\n", b"\n").removesuffix(b"\n") != _DISTUTILS_PTH:
+            raise _error("The setuptools startup hook has unknown executable bytes")
+        try:
+            distribution = importlib.metadata.distribution("setuptools")
+        except importlib.metadata.PackageNotFoundError as error:
+            raise _error("The installed startup hook has no distribution owner") from error
+        record = next((item for item in distribution.files or () if str(item) == child.name), None)
+        digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode().rstrip("=")
+        if (
+            record is None
+            or record.hash is None
+            or record.hash.mode != "sha256"
+            or record.hash.value != digest
+            or type(record.size) is not int
+            or record.size != len(data)
+            or Path(str(distribution.locate_file(""))).resolve() != installation
+        ):
+            raise _error("The setuptools startup hook is not bound by ordinary-wheel RECORD")
+        files.append(_file_record(child, data))
+        found_setuptools = True
+    cache = root / "__pycache__"
+    if cache.exists():
+        _safe_info(cache, directory=True)
+        if any(c.name.startswith(("sitecustomize.", "usercustomize.")) for c in cache.iterdir()):
+            raise _error("Custom site startup bytecode is outside the fixed installed engine")
+    return found_setuptools
+
+
 def _engine_startup(installation: Path, budget: list[int]) -> dict[str, Any]:
     """Accept only the one ordinary-wheel startup hook with a closed payload."""
-    files: list[dict[str, Any]] = []
-    setuptools = False
     if "sitecustomize" in sys.modules or "usercustomize" in sys.modules:
         raise _error("Custom site startup code is outside the fixed installed engine")
     facts = _engine_site_facts()
@@ -860,73 +911,32 @@ def _engine_startup(installation: Path, budget: list[int]) -> dict[str, Any]:
             ]
         except UnicodeError as error:
             raise _error("Python environment configuration is not UTF-8") from error
-        includes = [
-            value.strip().lower()
-            for key, value in settings
-            if key.strip().lower() == "include-system-site-packages"
-        ]
-        if includes != ["false"]:
+        if [
+            v.strip().lower()
+            for k, v in settings
+            if k.strip().lower() == "include-system-site-packages"
+        ] != ["false"]:
             raise _error("Python environment enables additional startup sites")
         config = _file_record(configuration, data)
     allowed = {prefix, installation}
-    roots = facts.get("site_roots")
-    active = facts.get("active_site_roots")
+    roots, active = facts.get("site_roots"), facts.get("active_site_roots")
     if (
         not isinstance(roots, list)
         or not isinstance(active, list)
-        or not all(isinstance(path, str) and Path(path).is_absolute() for path in (*roots, *active))
+        or not all(isinstance(p, str) and Path(p).is_absolute() for p in (*roots, *active))
         or not roots
-        or installation not in {Path(path) for path in roots}
-        or any(Path(path) not in allowed for path in (*roots, *active))
-        or len({Path(path) for path in roots}) != len(roots)
+        or installation not in {Path(p) for p in roots}
+        or any(Path(p) not in allowed for p in (*roots, *active))
+        or len({Path(p) for p in roots}) != len(roots)
     ):
         raise _error("The installed engine has an additional third-party startup site")
-    root_facts = []
-    for root in sorted({Path(path) for path in roots}, key=lambda path: str(path).encode("utf-8")):
-        _ancestors(root)
-        _take_budget(budget)
+    files: list[dict[str, Any]] = []
+    root_facts, setuptools = [], False
+    for root in sorted({Path(p) for p in roots}, key=lambda p: str(p).encode("utf-8")):
+        setuptools = _check_site_root(root, installation, budget, files) or setuptools
         root_facts.append(
             {"path": str(root), "identity": _identity(_safe_info(root, directory=True))}
         )
-        for child in root.iterdir():
-            if child.name.split(".", 1)[0].casefold() in {"sitecustomize", "usercustomize"}:
-                raise _error("Custom site startup code is outside the fixed installed engine")
-            if not child.name.casefold().endswith(".pth"):
-                continue
-            if root != installation or child.name != "distutils-precedence.pth":
-                raise _error("Unknown site startup hook is outside the fixed installed engine")
-            _take_budget(budget, _safe_info(child).st_size)
-            data = _read(child, limit=len(_DISTUTILS_PTH) + 2)
-            if data.replace(b"\r\n", b"\n").removesuffix(b"\n") != _DISTUTILS_PTH:
-                raise _error("The setuptools startup hook has unknown executable bytes")
-            try:
-                distribution = importlib.metadata.distribution("setuptools")
-            except importlib.metadata.PackageNotFoundError as error:
-                raise _error("The installed startup hook has no distribution owner") from error
-            record = next(
-                (item for item in distribution.files or () if str(item) == child.name), None
-            )
-            digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode().rstrip("=")
-            if (
-                record is None
-                or record.hash is None
-                or record.hash.mode != "sha256"
-                or record.hash.value != digest
-                or type(record.size) is not int
-                or record.size != len(data)
-                or Path(str(distribution.locate_file(""))).resolve() != installation
-            ):
-                raise _error("The setuptools startup hook is not bound by ordinary-wheel RECORD")
-            files.append(_file_record(child, data))
-            setuptools = True
-        cache = root / "__pycache__"
-        if cache.exists():
-            _safe_info(cache, directory=True)
-            if any(
-                child.name.startswith(("sitecustomize.", "usercustomize."))
-                for child in cache.iterdir()
-            ):
-                raise _error("Custom site startup bytecode is outside the fixed installed engine")
     return {
         "files": files,
         "setuptools": setuptools,
@@ -944,8 +954,7 @@ def _engine(*, budget: list[int] | None = None) -> dict[str, Any]:
         raise _error("The ordinary installed engine is unavailable")
     origin = Path(aiflow.__file__).resolve()
     installation = Path(str(distribution.locate_file(""))).resolve()
-    if budget is None:
-        budget = [MAX_ENTRIES, MAX_TOTAL_BYTES]
+    budget = [MAX_ENTRIES, MAX_TOTAL_BYTES] if budget is None else budget
     if (
         "site-packages" not in origin.parts
         or origin.parent.parent != installation
@@ -956,17 +965,15 @@ def _engine(*, budget: list[int] | None = None) -> dict[str, Any]:
         )
     direct = distribution.read_text("direct_url.json")
     if direct:
-        source_metadata = _json_bytes(direct.encode())
-        if not isinstance(source_metadata, dict) or not isinstance(
-            source_metadata.get("dir_info", {}), dict
-        ):
+        meta = _json_bytes(direct.encode())
+        if not isinstance(meta, dict) or not isinstance(meta.get("dir_info", {}), dict):
             raise _error("Installed engine origin metadata is invalid")
-        if source_metadata.get("dir_info", {}).get("editable"):
+        if meta.get("dir_info", {}).get("editable"):
             raise _error("Editable engine installations are unsupported")
     startup = _engine_startup(installation, budget)
     startup_paths = {item["path"] for item in startup["files"]}
     rows: list[dict[str, Any]] = []
-    distributions_to_bind = (
+    dists: tuple[str, ...] = (
         "aiflow",
         "PyYAML",
         "jsonschema",
@@ -975,8 +982,16 @@ def _engine(*, budget: list[int] | None = None) -> dict[str, Any]:
         "jsonschema-specifications",
         "rpds-py",
         "typing_extensions",
-    ) + (("setuptools",) if startup["setuptools"] else ())
-    for name in distributions_to_bind:
+    )
+    if startup["setuptools"]:
+        dists = (*dists, "setuptools")
+    aliases = {
+        "PyYAML": "yaml",
+        "rpds-py": "rpds",
+        "jsonschema-specifications": "jsonschema_specifications",
+        "setuptools": "_distutils_hack",
+    }
+    for name in dists:
         try:
             installed = importlib.metadata.distribution(name)
         except importlib.metadata.PackageNotFoundError:
@@ -987,8 +1002,7 @@ def _engine(*, budget: list[int] | None = None) -> dict[str, Any]:
             raise _error("Installed engine metadata lacks a file inventory")
         if Path(str(installed.locate_file(""))).resolve() != installation:
             raise _error("Engine runtime dependencies belong to a different installation")
-        files = []
-        package_roots: set[Path] = set()
+        files, package_roots = [], set()
         for relative in installed.files:
             path = Path(str(installed.locate_file(relative))).absolute()
             if str(path) not in startup_paths:
@@ -997,16 +1011,9 @@ def _engine(*, budget: list[int] | None = None) -> dict[str, Any]:
                 anchor = Path(str(installed.locate_file(relative.parts[0]))).absolute()
                 if anchor.is_dir():
                     package_roots.add(anchor)
-            data = _read(path)
-            files.append(_file_record(path, data))
+            files.append(_file_record(path, _read(path)))
         expected_files = {file["path"] for file in files}
-        module_name = {
-            "PyYAML": "yaml",
-            "rpds-py": "rpds",
-            "jsonschema-specifications": "jsonschema_specifications",
-            "setuptools": "_distutils_hack",
-        }.get(name, name)
-        loaded = importlib.import_module(module_name)
+        loaded = importlib.import_module(aliases.get(name, name))
         if (
             loaded.__file__ is None
             or str(Path(loaded.__file__).absolute()) not in expected_files
@@ -1019,15 +1026,14 @@ def _engine(*, budget: list[int] | None = None) -> dict[str, Any]:
             _ancestors(anchor)
             _take_budget(budget)
             for directory, names, children in os.walk(anchor, followlinks=False):
-                for name in tuple(names):
-                    child = Path(directory) / name
-                    _safe_info(child, directory=True)
+                for sub in tuple(names):
+                    _safe_info(Path(directory) / sub, directory=True)
                     _take_budget(budget)
-                for name in children:
+                for child_name in children:
                     count += 1
                     if count > MAX_ENTRIES:
                         raise _error("Engine installed tree exceeds its entry limit")
-                    path = Path(directory) / name
+                    path = Path(directory) / child_name
                     _safe_info(path)
                     if str(path) not in expected_files:
                         raise _error("Engine installation contains an unrecorded file")
@@ -1049,19 +1055,20 @@ def _host_tools(*, budget: list[int] | None = None) -> dict[str, Any]:
     git = shutil.which("git")
     if not git:
         raise _error("Bound Git is unavailable")
+    os_paths = _os_tool_paths()
     roles = {
         "python": Path(sys.executable).resolve(),
         **_git_role_paths(Path(git).absolute()),
-        **_os_tool_paths(),
+        **os_paths,
     }
     rows: dict[str, Any] = {}
-    if budget is None:
-        budget = [MAX_ENTRIES, MAX_TOTAL_BYTES]
+    budget = [MAX_ENTRIES, MAX_TOTAL_BYTES] if budget is None else budget
     counted: set[Path] = set()
     for role, path in roles.items():
-        os_role = role if role in _os_tool_paths() else None
-        if role.endswith("_config") and (
-            _optional_lstat(path, "A fixed host OS configuration cannot be inspected") is None
+        os_role = role if role in os_paths else None
+        if (
+            role.endswith("_config")
+            and _optional_lstat(path, "A fixed host OS configuration cannot be inspected") is None
         ):
             rows[role] = None
             continue
@@ -1072,6 +1079,16 @@ def _host_tools(*, budget: list[int] | None = None) -> dict[str, Any]:
     return rows
 
 
+_FORBIDDEN_GIT_CFG = tuple(
+    "include. includeif. filter. diff.external= core.hookspath= core.attributesfile= "
+    "core.sshcommand= remote.origin.promisor= extensions.partialclone= core.sparsecheckout=".split()
+)
+_REQUIRED_SOURCE_FILES = tuple(
+    "package.json package-lock.json tsconfig.json tsconfig.tests.json "
+    "vitest.config.ts agent-commands.json".split()
+)
+
+
 def _source_contract(
     root: Path, source: Mapping[str, Any], *, revision: int = 1
 ) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -1079,29 +1096,18 @@ def _source_contract(
     if revision == 2:
         _native_ownership_applicable(root, source)
     files = {row["path"]: row for row in source["files"]}
-    configuration = _git(root, "config", "--local", "--list", "--no-includes").decode("utf-8")
-    forbidden = (
-        "include.",
-        "includeif.",
-        "filter.",
-        "diff.external=",
-        "core.hookspath=",
-        "core.attributesfile=",
-        "core.sshcommand=",
-        "remote.origin.promisor=",
-        "extensions.partialclone=",
-        "core.sparsecheckout=",
+    cfg_lines = (
+        _git(root, "config", "--local", "--list", "--no-includes").decode("utf-8").splitlines()
     )
-    if any(line.casefold().startswith(forbidden) for line in configuration.splitlines()):
+    if any(line.casefold().startswith(_FORBIDDEN_GIT_CFG) for line in cfg_lines):
         raise _error("Undeclared Git execution inputs are forbidden")
     if any(
         line.casefold().startswith("core.fsmonitor=")
         and line.split("=", 1)[1].lower() not in {"false", "0", "no", "off"}
-        for line in configuration.splitlines()
+        for line in cfg_lines
     ):
         raise _error("Git fsmonitor execution is outside the fixed source contract")
-    common = _git_rev_path(root, "--path-format=absolute", "--git-common-dir")
-    hooks = common / "hooks"
+    hooks = _git_rev_path(root, "--path-format=absolute", "--git-common-dir") / "hooks"
     if _optional_lstat(hooks, "Git source hooks cannot be inspected") is not None:
         _ancestors(hooks)
         with os.scandir(hooks) as entries:
@@ -1110,22 +1116,13 @@ def _source_contract(
                     raise _error("Active or unknown Git source hooks are forbidden")
                 _safe_info(Path(entry.path))
     for name, row in files.items():
-        if Path(name).name == ".gitattributes":
-            attributes = _git(root, "cat-file", "blob", row["blob"]).decode("utf-8")
-            if re.search(
-                r"(?:^|\s)(?:filter|working-tree-encoding|ident|eol=crlf)(?:=|\s|$)", attributes
-            ):
-                raise _error("Git attributes introduce an unsupported checkout transform")
-    required = (
-        "package.json",
-        "package-lock.json",
-        "tsconfig.json",
-        "tsconfig.tests.json",
-        "vitest.config.ts",
-        "agent-commands.json",
-    )
-    if any(name not in files for name in required) or any(
-        Path(name).name.casefold() == ".npmrc" for name in files
+        if Path(name).name == ".gitattributes" and re.search(
+            r"(?:^|\s)(?:filter|working-tree-encoding|ident|eol=crlf)(?:=|\s|$)",
+            _git(root, "cat-file", "blob", row["blob"]).decode("utf-8"),
+        ):
+            raise _error("Git attributes introduce an unsupported checkout transform")
+    if any(n not in files for n in _REQUIRED_SOURCE_FILES) or any(
+        Path(n).name.casefold() == ".npmrc" for n in files
     ):
         raise _error("Fixed Node source inputs are missing or contain npm configuration")
     if revision == 2 and files["vitest.config.ts"]["sha256"] != NODE_V2_CONFIG_SHA256:
@@ -1136,8 +1133,8 @@ def _source_contract(
         raise _error("Fixed package and lock inputs must be JSON objects")
     scripts = package.get("scripts")
     if not isinstance(scripts, dict) or not all(
-        isinstance(scripts.get(name), str) and scripts[name]
-        for name in ("build", "check", "test", "typecheck", "docs:check", "clean")
+        isinstance(scripts.get(n), str) and scripts[n]
+        for n in ("build", "check", "test", "typecheck", "docs:check", "clean")
     ):
         raise _error("Fixed Node scripts are incomplete")
     if scripts["test"] != SEMANTIC_CONTRACT["test_script"]:
@@ -1400,12 +1397,27 @@ def _preflight_specs(payload: Path) -> tuple[tuple[str, tuple[str, ...], str], .
     )
 
 
+def _npm_manifest(runtime: Mapping[str, Any], npm_package: Any) -> dict[str, Any]:
+    return {
+        "runtime_sha256": _sha(_canonical(runtime)),
+        "entry": "node_modules/npm/bin/npm-cli.js",
+        "shim": "npm.cmd",
+        "package": npm_package,
+    }
+
+
+def _preflight_env(payload: Path, preflight_root: Path, git_path: str) -> dict[str, str]:
+    return _environment(
+        payload / "node/node.exe", payload / "dependencies", preflight_root, Path(git_path)
+    )
+
+
 def prepare_node_materials(root: Path, task_id: str, *, payload_root: Path) -> str:
     """Bind explicit, already prepared ordinary materials without installing anything."""
     root = root.absolute()
     binding, _bundle = _binding(root, task_id)
     payload = payload_root.absolute()
-    parent = root / ".ai/tasks" / task_id / "logs/node-payload"
+    parent = _task_dir(root, task_id, "logs/node-payload")
     if payload.parent != parent or not _RUN.fullmatch(payload.name):
         raise _error("Payload must be one explicit preparation directory under this task")
     _ancestors(payload)
@@ -1427,10 +1439,7 @@ def prepare_node_materials(root: Path, task_id: str, *, payload_root: Path) -> s
     preflight_root.mkdir()
     for name in ("home", "tmp", "cache"):
         (preflight_root / name).mkdir()
-    node = payload / "node/node.exe"
-    environment = _environment(
-        node, payload / "dependencies", preflight_root, Path(host["git"]["path"])
-    )
+    environment = _preflight_env(payload, preflight_root, host["git"]["path"])
     preflight = {}
     for name, argv, expected in _preflight_specs(payload):
         receipt = _process(
@@ -1451,12 +1460,7 @@ def prepare_node_materials(root: Path, task_id: str, *, payload_root: Path) -> s
     manifests = {
         "source.json": source,
         "node.json": {"runtime": runtime, "selected": "node.exe"},
-        "npm.json": {
-            "runtime_sha256": _sha(_canonical(runtime)),
-            "entry": "node_modules/npm/bin/npm-cli.js",
-            "shim": "npm.cmd",
-            "package": npm_package,
-        },
+        "npm.json": _npm_manifest(runtime, npm_package),
         "dependencies.json": dependencies,
         "engine.json": engine,
         "host-tools.json": host,
@@ -1486,19 +1490,28 @@ def prepare_node_materials(root: Path, task_id: str, *, payload_root: Path) -> s
     if len(data) > MAX_PREPARED_BYTES:
         raise _error("Prepared selector exceeds its byte limit")
     digest = _sha(data)
-    destination = root / ".ai/tasks" / task_id / "logs/node-prepared" / digest
+    destination = _task_dir(root, task_id, "logs/node-prepared", digest)
     destination.parent.mkdir(exist_ok=True)
+    all_files = {**encoded, "prepared.json": data}
     if destination.exists():
-        if {child.name for child in destination.iterdir()} != {*MANIFEST_NAMES, "prepared.json"}:
-            raise _error("Existing prepared directory has unknown content")
-        for name, value in {**encoded, "prepared.json": data}.items():
+        _check_dir_names(
+            destination,
+            {*MANIFEST_NAMES, "prepared.json"},
+            "Existing prepared directory has unknown content",
+        )
+        for name, value in all_files.items():
             if _read(destination / name) != value:
                 raise _error("An immutable prepared selection already differs")
     else:
         destination.mkdir()
-        for name, value in {**encoded, "prepared.json": data}.items():
+        for name, value in all_files.items():
             _write_new(destination / name, value)
     return digest
+
+
+_PREPARED_FIELDS = set(
+    "schema_version kind binding payload manifests versions semantic_contract_sha256".split()
+)
 
 
 def _load_prepared(
@@ -1506,23 +1519,14 @@ def _load_prepared(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     if not _SHA.fullmatch(digest):
         raise _error("Node material selector must be a lowercase SHA-256")
-    directory = root / ".ai/tasks" / task_id / "logs/node-prepared" / digest
+    directory = _task_dir(root, task_id, "logs/node-prepared", digest)
     data = _read(directory / "prepared.json", limit=MAX_PREPARED_BYTES)
     if _sha(data) != digest:
         raise _error("Prepared selector does not match its immutable bytes")
     prepared = _json_bytes(data)
-    fields = {
-        "schema_version",
-        "kind",
-        "binding",
-        "payload",
-        "manifests",
-        "versions",
-        "semantic_contract_sha256",
-    }
     if (
         not isinstance(prepared, dict)
-        or set(prepared) != fields
+        or set(prepared) != _PREPARED_FIELDS
         or prepared["schema_version"] != "1.0"
         or prepared["kind"] != f"aiflow-node-prepared-3.{_profile_revision(binding)}"
         or _canonical(prepared["binding"]) != _canonical(binding)
@@ -1531,8 +1535,9 @@ def _load_prepared(
         or _canonical(prepared) != data
     ):
         raise _error("Prepared material binding is stale or invalid", "NODE_BINDING_STALE")
-    if {child.name for child in directory.iterdir()} != {*MANIFEST_NAMES, "prepared.json"}:
-        raise _error("Prepared directory contains unknown entries")
+    _check_dir_names(
+        directory, {*MANIFEST_NAMES, "prepared.json"}, "Prepared directory contains unknown entries"
+    )
     refs = prepared["manifests"]
     if not isinstance(refs, list) or len(refs) != len(MANIFEST_NAMES):
         raise _error("Prepared manifest references are incomplete")
@@ -1554,18 +1559,32 @@ def _load_prepared(
         if _canonical(document) != raw:
             raise _error("Prepared manifest is not canonical JSON")
         manifests[name] = document
-    payload = prepared["payload"]
-    expected_parent = root / ".ai/tasks" / task_id / "logs/node-payload"
-    if (
-        not isinstance(payload, dict)
-        or set(payload) != {"path", "identity"}
-        or Path(payload["path"]).parent != expected_parent
-        or not _RUN.fullmatch(Path(payload["path"]).name)
-        or _canonical(_identity(_safe_info(Path(payload["path"]), directory=True)))
-        != _canonical(payload["identity"])
+    payload = _expect_dict(
+        prepared["payload"], {"path", "identity"}, "Prepared payload identity changed"
+    )
+    p_path = Path(payload["path"])
+    if p_path.parent != _task_dir(root, task_id, "logs/node-payload") or not _RUN.fullmatch(
+        p_path.name
     ):
         raise _error("Prepared payload identity changed")
+    _require_same(
+        _identity(_safe_info(p_path, directory=True)),
+        payload["identity"],
+        "Prepared payload identity changed",
+    )
     return prepared, manifests
+
+
+_RECEIPT_FIELDS = set(
+    (
+        "returncode timed_out stdout_overflow stderr_overflow cleanup execution_error receipt "
+        "stdout_sha256 stderr_sha256 stdout_size stderr_size argv cwd environment_sha256 "
+        "timeout_seconds duration_ms"
+    ).split()
+)
+_RECEIPT_TRUE_FLAGS = (
+    "created_suspended assigned initial_membership resumed job_empty stdout_eof stderr_eof closed"
+).split()
 
 
 def _validate_receipt(
@@ -1576,29 +1595,15 @@ def _validate_receipt(
     cwd: Path | None = None,
     environment: Mapping[str, str] | None = None,
 ) -> None:
-    receipt = _json(directory / "receipt.json")
-    receipt_fields = {
-        "returncode",
-        "timed_out",
-        "stdout_overflow",
-        "stderr_overflow",
-        "cleanup",
-        "execution_error",
-        "receipt",
-        "stdout_sha256",
-        "stderr_sha256",
-        "stdout_size",
-        "stderr_size",
-        "argv",
-        "cwd",
-        "environment_sha256",
-        "timeout_seconds",
-        "duration_ms",
-    }
-    if not isinstance(receipt, dict) or set(receipt) != receipt_fields:
-        raise _error("Process receipt has unknown fields", "NODE_RECEIPT_INVALID")
-    if _canonical(receipt) != _canonical(expected):
-        raise _error("Process receipt differs from its bound original", "NODE_RECEIPT_INVALID")
+    receipt = _expect_dict(
+        _json(directory / "receipt.json"),
+        _RECEIPT_FIELDS,
+        "Process receipt has unknown fields",
+        "NODE_RECEIPT_INVALID",
+    )
+    _require_same(
+        receipt, expected, "Process receipt differs from its bound original", "NODE_RECEIPT_INVALID"
+    )
     if (
         any(
             not _is_int(receipt.get(k))
@@ -1622,23 +1627,13 @@ def _validate_receipt(
     if not _successful(receipt):
         raise _error("Process did not finish with verified cleanup", "NODE_PROCESS_FAILED")
     observed = receipt.get("receipt")
-    true_flags = (
-        "created_suspended",
-        "assigned",
-        "initial_membership",
-        "resumed",
-        "job_empty",
-        "stdout_eof",
-        "stderr_eof",
-        "closed",
-    )
     if (
         not isinstance(observed, dict)
         or set(observed)
-        != {"process_id", "creation_time_filetime", "terminate_requested", *true_flags}
+        != {"process_id", "creation_time_filetime", "terminate_requested", *_RECEIPT_TRUE_FLAGS}
         or not _is_int(observed.get("process_id"), 1)
         or not _is_int(observed.get("creation_time_filetime"), 1)
-        or any(observed.get(k) is not True for k in true_flags)
+        or any(observed.get(k) is not True for k in _RECEIPT_TRUE_FLAGS)
         or type(observed.get("terminate_requested")) is not bool
     ):
         raise _error("Runner ownership or EOF observations are incomplete", "NODE_RECEIPT_INVALID")
@@ -1664,26 +1659,24 @@ def _validate_receipt(
 def _check_materials(root: Path, prepared: Mapping[str, Any], manifests: Mapping[str, Any]) -> None:
     payload = Path(prepared["payload"]["path"])
     _validate_payload_roots(payload, "Prepared payload has unknown or missing role roots")
-    node_manifest, npm_manifest = manifests["node.json"], manifests["npm.json"]
+    node_manifest = _expect_dict(
+        manifests["node.json"],
+        {"runtime", "selected"},
+        "Prepared material role is outside its fixed owned payload directory",
+    )
     if (
-        not isinstance(node_manifest, dict)
-        or set(node_manifest) != {"runtime", "selected"}
-        or node_manifest["selected"] != "node.exe"
+        node_manifest["selected"] != "node.exe"
         or Path(node_manifest["runtime"]["root"]) != payload / "node"
         or Path(manifests["dependencies.json"]["root"]) != payload / "dependencies/node_modules"
     ):
         raise _error("Prepared material role is outside its fixed owned payload directory")
     runtime = node_manifest["runtime"]
     npm_package = _validate_node_runtime(payload / "node", runtime)
-    if (
-        not isinstance(npm_manifest, dict)
-        or set(npm_manifest) != {"runtime_sha256", "entry", "shim", "package"}
-        or npm_manifest["runtime_sha256"] != _sha(_canonical(runtime))
-        or npm_manifest["entry"] != "node_modules/npm/bin/npm-cli.js"
-        or npm_manifest["shim"] != "npm.cmd"
-        or _canonical(npm_manifest["package"]) != _canonical(npm_package)
-    ):
-        raise _error("Prepared npm role differs from the complete official nested package")
+    _require_same(
+        manifests["npm.json"],
+        _npm_manifest(runtime, npm_package),
+        "Prepared npm role differs from the complete official nested package",
+    )
     if not {"node.exe", "npm.cmd", "node_modules/npm/bin/npm-cli.js"}.issubset(
         {row["path"] for row in runtime["entries"] if row["kind"] == "file"}
     ):
@@ -1720,26 +1713,24 @@ def _check_materials(root: Path, prepared: Mapping[str, Any], manifests: Mapping
         "Host tool material changed",
         "NODE_MATERIALS_DRIFT",
     )
-    preflights = manifests["preflight.json"]
-    if not isinstance(preflights, dict) or set(preflights) != {"node", "npm"}:
-        raise _error("The fixed preflight inventory is incomplete")
+    preflights = _expect_dict(
+        manifests["preflight.json"], {"node", "npm"}, "The fixed preflight inventory is incomplete"
+    )
     preflight_root = payload.parent.parent / ("node-preflight-" + payload.name)
-    environment = _environment(
-        payload / "node/node.exe",
-        payload / "dependencies",
-        preflight_root,
-        Path(manifests["host-tools.json"]["git"]["path"]),
+    environment = _preflight_env(
+        payload, preflight_root, manifests["host-tools.json"]["git"]["path"]
     )
     for name, argv, expected in _preflight_specs(payload):
-        preflight = preflights[name]
         directory = preflight_root / name
+        preflight = _expect_dict(
+            preflights[name],
+            {"directory", "receipt", "expected"},
+            "Preflight binding differs from the fixed material roles",
+        )
         if (
-            not isinstance(preflight, dict)
-            or set(preflight) != {"directory", "receipt", "expected"}
-            or preflight["directory"] != str(directory)
+            preflight["directory"] != str(directory)
             or preflight["expected"] != expected
-            or preflight["receipt"].get("timeout_seconds") != 30
-            or type(preflight["receipt"].get("timeout_seconds")) is not int
+            or not _is_int(preflight["receipt"].get("timeout_seconds"), 30, 30)
         ):
             raise _error("Preflight binding differs from the fixed material roles")
         _validate_receipt(
@@ -1824,79 +1815,67 @@ def _metadata_identity(path: Path) -> dict[str, int]:
 
     class Basic(ctypes.Structure):
         _fields_ = [
-            ("creation", ctypes.c_int64),
-            ("access", ctypes.c_int64),
-            ("write", ctypes.c_int64),
-            ("change", ctypes.c_int64),
+            *[(n, ctypes.c_int64) for n in ("creation", "access", "write", "change")],
             ("attributes", wintypes.DWORD),
         ]
 
-    class Information(ctypes.Structure):
-        _fields_ = [
-            (n, wintypes.DWORD)
-            for n in (
-                "attributes",
-                "creation_low",
-                "creation_high",
-                "access_low",
-                "access_high",
-                "write_low",
-                "write_high",
-                "volume",
-                "size_high",
-                "size_low",
-                "links",
-                "index_high",
-                "index_low",
-            )
-        ]
+    _info_fields = (
+        "attributes creation_low creation_high access_low access_high write_low write_high "
+        "volume size_high size_low links index_high index_low"
+    ).split()
 
-    kernel = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)
-    kernel.CreateFileW.argtypes = (
-        wintypes.LPCWSTR,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        ctypes.c_void_p,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        ctypes.c_void_p,
-    )
-    kernel.CreateFileW.restype = wintypes.HANDLE
-    kernel.GetFileInformationByHandle.argtypes = (wintypes.HANDLE, ctypes.c_void_p)
-    kernel.GetFileInformationByHandle.restype = wintypes.BOOL
-    kernel.GetFileInformationByHandleEx.argtypes = (
-        wintypes.HANDLE,
-        ctypes.c_int,
-        ctypes.c_void_p,
-        wintypes.DWORD,
-    )
-    kernel.GetFileInformationByHandleEx.restype = wintypes.BOOL
-    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
-    kernel.CloseHandle.restype = wintypes.BOOL
-    # READ_ATTRIBUTES; share read/write/delete; OPEN_EXISTING; no reparse following.
+    class Information(ctypes.Structure):
+        _fields_ = [(n, wintypes.DWORD) for n in _info_fields]
+
+    kernel = _kernel32()
+    for fn, args, res in (
+        (
+            "CreateFileW",
+            (
+                wintypes.LPCWSTR,
+                wintypes.DWORD,
+                wintypes.DWORD,
+                ctypes.c_void_p,
+                wintypes.DWORD,
+                wintypes.DWORD,
+                ctypes.c_void_p,
+            ),
+            wintypes.HANDLE,
+        ),
+        ("GetFileInformationByHandle", (wintypes.HANDLE, ctypes.c_void_p), wintypes.BOOL),
+        (
+            "GetFileInformationByHandleEx",
+            (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD),
+            wintypes.BOOL,
+        ),
+        ("CloseHandle", (wintypes.HANDLE,), wintypes.BOOL),
+    ):
+        proc = getattr(kernel, fn)
+        proc.argtypes, proc.restype = args, res
     handle = kernel.CreateFileW(str(path), 0x80, 7, None, 3, 0x02200000, None)
     if handle in {None, ctypes.c_void_p(-1).value}:
         raise _error("Original-root attributes cannot be opened", "NODE_ROOT_DRIFT")
     try:
         basic, held = Basic(), Information()
-        if not kernel.GetFileInformationByHandle(handle, ctypes.byref(held)) or not (
-            kernel.GetFileInformationByHandleEx(
-                handle, 0, ctypes.byref(basic), ctypes.sizeof(basic)
-            )
+        if not kernel.GetFileInformationByHandle(
+            handle, ctypes.byref(held)
+        ) or not kernel.GetFileInformationByHandleEx(
+            handle, 0, ctypes.byref(basic), ctypes.sizeof(basic)
         ):
             raise _error("Original-root native attributes are unavailable", "NODE_ROOT_DRIFT")
-        held_identity = {
+        epoch = 116444736000000000
+        held_id = {
             "device": held.volume,
             "inode": (held.index_high << 32) | held.index_low,
             "nlink": held.links,
             "size": (held.size_high << 32) | held.size_low,
             "attributes": held.attributes,
-            "mtime_ns": (((held.write_high << 32) | held.write_low) - 116444736000000000) * 100,
-            "ctime_ns": (((held.creation_high << 32) | held.creation_low) - 116444736000000000)
-            * 100,
+            "mtime_ns": (((held.write_high << 32) | held.write_low) - epoch) * 100,
+            "ctime_ns": (((held.creation_high << 32) | held.creation_low) - epoch) * 100,
         }
-        if any(before[key] != value for key, value in held_identity.items()) or (
-            _identity(_safe_info(path, directory=directory)) != before
+        if (
+            any(before[k] != v for k, v in held_id.items())
+            or _identity(_safe_info(path, directory=directory)) != before
             or bool(held.attributes & 0x10) != directory
         ):
             raise _error("Original-root object changed while opening", "NODE_ROOT_DRIFT")
@@ -1904,8 +1883,8 @@ def _metadata_identity(path: Path) -> dict[str, int]:
         if not kernel.GetFileInformationByHandleEx(
             handle, 0, ctypes.byref(final), ctypes.sizeof(final)
         ) or any(
-            getattr(final, key) != getattr(basic, key)
-            for key in ("creation", "write", "change", "attributes")
+            getattr(final, k) != getattr(basic, k)
+            for k in ("creation", "write", "change", "attributes")
         ):
             raise _error("Original-root native attributes changed", "NODE_ROOT_DRIFT")
         return {**before, "change_time_ns": int(basic.change) * 100}
@@ -2034,8 +2013,8 @@ def _governance_snapshot(
 
     prefix = f".ai/tasks/{task_id}/"
     paths = {
-        prefix + name
-        for name in (
+        prefix + n
+        for n in (
             "task.yaml",
             "events.jsonl",
             "evidence.json",
@@ -2043,7 +2022,7 @@ def _governance_snapshot(
             "review-package.md",
         )
     }
-    immutable = {}
+    immutable: dict[str, str] = {}
     registered_reviews: dict[tuple[str, int], tuple[dict[str, Any], dict[str, Any]]] = {}
     for event in events:
         if event["event_type"] not in {"review_recorded", "review_finding_resolved"}:
@@ -2053,8 +2032,7 @@ def _governance_snapshot(
         if (
             not isinstance(review_id, str)
             or not re.fullmatch(r"REV-\d{4,}", review_id)
-            or type(revision) is not int
-            or revision < 1
+            or not _is_int(revision, 1)
         ):
             raise _error("Task review event has an invalid audit reference")
         review_path = prefix + f"reviews/{review_id}-r{revision:04d}.json"
@@ -2076,24 +2054,20 @@ def _governance_snapshot(
         context = _json(root / context_path)
         require_valid_contract("review-context", context)
         validate_review_record(review, context)
+        ctx_body = {k: v for k, v in context.items() if k != "context_sha256"}
         if (
             review.get("review_id") != review_id
-            or type(review.get("revision")) is not int
-            or review["revision"] != revision
+            or review.get("revision") != revision
+            or not _is_int(revision, 1)
             or (
                 event["event_type"] == "review_recorded"
                 and review.get("review_stage") != payload.get("review_stage")
             )
-            or review.get("task_id") != task_id
-            or review.get("context_sha256") != digest
-            or context.get("task_id") != task_id
-            or context.get("context_sha256") != digest
-            or _sha(
-                _canonical(
-                    {key: value for key, value in context.items() if key != "context_sha256"}
-                )
+            or any(
+                obj.get("task_id") != task_id or obj.get("context_sha256") != digest
+                for obj in (review, context)
             )
-            != digest
+            or _sha(_canonical(ctx_body)) != digest
         ):
             raise _error("Task review audit original differs from its event")
         for path in (review_path, context_path):
@@ -2111,23 +2085,20 @@ def _governance_snapshot(
         from aiflow.task_service import read_task_record_strict
 
         marker = _json(marker_path)
-        pending_event = marker.get("event") if isinstance(marker, dict) else None
-        pending_payload = pending_event.get("payload") if isinstance(pending_event, dict) else None
-        reference = (
-            pending_payload.get("structured_review") if isinstance(pending_payload, dict) else None
-        )
+        ev = marker.get("event") if isinstance(marker, dict) else None
+        pl = ev.get("payload") if isinstance(ev, dict) else None
+        ref = pl.get("structured_review") if isinstance(pl, dict) else None
         if (
-            not isinstance(reference, dict)
-            or set(reference) != {"review_id", "revision", "review_stage", "context_sha256"}
-            or not isinstance(reference["review_id"], str)
-            or type(reference["revision"]) is not int
-            or reference["revision"] < 1
-            or reference["review_stage"] != "implementation"
+            not isinstance(ref, dict)
+            or set(ref) != {"review_id", "revision", "review_stage", "context_sha256"}
+            or not isinstance(ref["review_id"], str)
+            or not _is_int(ref["revision"], 1)
+            or ref["review_stage"] != "implementation"
         ):
             raise _error(
                 "Pending Node approval review role is invalid", "APPROVAL_RECOVERY_INVALID"
             )
-        reviewed = registered_reviews.get((reference["review_id"], reference["revision"]))
+        reviewed = registered_reviews.get((ref["review_id"], ref["revision"]))
         if reviewed is None:
             raise _error(
                 "Pending Node approval review is not registered", "APPROVAL_RECOVERY_INVALID"
@@ -2137,6 +2108,14 @@ def _governance_snapshot(
         require_valid_contract("classification", classification)
         evidence = _json(root / prefix / "evidence.json")
         require_valid_contract("evidence", evidence)
+        is_v2 = (
+            evidence.get("schema_version") == "3.2" and evidence.get("verification_level") == "V2"
+        )
+        extra = (
+            {"verification_snapshot_sha256": evidence["verification_snapshot_sha256"]}
+            if is_v2
+            else {}
+        )
         validate_node_code_approval_marker(
             marker,
             task_id=task_id,
@@ -2149,16 +2128,11 @@ def _governance_snapshot(
             implementation_review=reviewed[0],
             review_context=reviewed[1],
             review_unit_ids={
-                entry["decision_unit_id"]
-                for entry in classification["classifications"]
-                if entry["route"] == "REVIEW"
+                e["decision_unit_id"]
+                for e in classification["classifications"]
+                if e["route"] == "REVIEW"
             },
-            **(
-                {"verification_snapshot_sha256": evidence["verification_snapshot_sha256"]}
-                if evidence.get("schema_version") == "3.2"
-                and evidence.get("verification_level") == "V2"
-                else {}
-            ),
+            **extra,
         )
         paths.add(prefix + "approval_pending.json")
     return {"paths": sorted(paths), "immutable": immutable, "approvals": approvals}
@@ -2177,17 +2151,14 @@ def _git_audit_delta(root: Path, before: Mapping[str, Any], after: Mapping[str, 
         if (
             not isinstance(prefix, dict)
             or set(prefix) != {"size", "sha256"}
-            or type(prefix["size"]) is not int
-            or not 0 <= prefix["size"] <= MAX_JSON_BYTES
+            or not _is_int(prefix["size"], 0, MAX_JSON_BYTES)
             or not isinstance(prefix["sha256"], str)
             or not _SHA.fullmatch(prefix["sha256"])
         ):
             raise _error("Original-root Git reflog prefix is invalid", "NODE_ROOT_DRIFT")
-    if any(old[key] != current[key] for key in ("git", "common", "ref")):
+    if any(old[k] != current[k] for k in ("git", "common", "ref")):
         raise _error("Original-root Git administration moved", "NODE_ROOT_DRIFT")
     if _canonical(before["git"]) == _canonical(after["git"]):
-        # Normal status queries may replace an identical index or remove its
-        # temporary lock. Its bytes are unchanged; keep this exact mutable role.
         return {Path(current["git"]) / "index"}
     git, common = Path(current["git"]), Path(current["common"])
     old_head, new_head = before["git"]["head"], after["git"]["head"]
@@ -2203,37 +2174,20 @@ def _git_audit_delta(root: Path, before: Mapping[str, Any], after: Mapping[str, 
     allowed.update((git / "HEAD", common / ref))
     commits = set(_git(root, "rev-list", f"{old_head}..{new_head}").decode().splitlines())
     governance_paths = set(after["governance"]["paths"])
+    diff_flags = (
+        "diff-tree --root --no-commit-id --name-only -r -m -z "
+        "--no-ext-diff --no-textconv --no-renames"
+    ).split()
     for commit_id in commits:
-        # -m compares every merge parent; --root also checks newly joined roots.
-        changed = (
-            _git(
-                root,
-                "diff-tree",
-                "--root",
-                "--no-commit-id",
-                "--name-only",
-                "-r",
-                "-m",
-                "-z",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--no-renames",
-                commit_id,
-                "--",
-            )
-            .decode("utf-8")
-            .split("\0")
-        )
+        changed = _git(root, *diff_flags, commit_id, "--").decode("utf-8").split("\0")
         if any(path and path not in governance_paths for path in changed):
             raise _error("Git commit history changed a non-governance path", "NODE_ROOT_DRIFT")
     for name, prefix in old["logs"].items():
         path = Path(name)
-        data = _read(path, limit=MAX_JSON_BYTES)
-        size = prefix["size"]
+        data, size = _read(path, limit=MAX_JSON_BYTES), prefix["size"]
         if type(size) is not int or size < 0 or _sha(data[:size]) != prefix["sha256"]:
             raise _error("Git reflog history was rewritten", "NODE_ROOT_DRIFT")
-        tail = data[size:]
-        previous = old_head.encode()
+        tail, previous = data[size:], old_head.encode()
         if not tail or not tail.endswith(b"\n"):
             raise _error("Git reflog lacks the complete advancement", "NODE_ROOT_DRIFT")
         for line in tail.splitlines():
@@ -2247,7 +2201,7 @@ def _git_audit_delta(root: Path, before: Mapping[str, Any], after: Mapping[str, 
     commit = _git(root, "cat-file", "commit", new_head)
     if (
         b"\n\n" not in commit
-        or _read(git / "COMMIT_EDITMSG", limit=MAX_JSON_BYTES) != (commit.split(b"\n\n", 1)[1])
+        or _read(git / "COMMIT_EDITMSG", limit=MAX_JSON_BYTES) != commit.split(b"\n\n", 1)[1]
     ):
         raise _error("Git commit message differs from current commit", "NODE_ROOT_DRIFT")
     allowed.add(git / "COMMIT_EDITMSG")
@@ -2296,20 +2250,25 @@ def _check_root(
     root: Path, task_id: str, before: Mapping[str, Any], owned_run: Path | None = None
 ) -> None:
     if owned_run is not None:
-        prefix = root / ".ai/tasks" / task_id / "logs"
+        prefix = _task_dir(root, task_id, "logs")
         if owned_run.parent != prefix or not _RUN.fullmatch(owned_run.name):
             raise _error("Original-root owned run is not its fixed role", "NODE_ROOT_DRIFT")
     after = _root_snapshot(root, task_id, owned_run)
     for key in ("identity", "files", "task"):
-        if _canonical(after[key]) != _canonical(before[key]):
-            raise _error("Protected task worktree input changed", "NODE_ROOT_DRIFT")
+        _require_same(
+            after[key], before[key], "Protected task worktree input changed", "NODE_ROOT_DRIFT"
+        )
     previous_governance, governance = before["governance"], after["governance"]
     for path, digest in previous_governance["immutable"].items():
         if governance["immutable"].get(path) != digest:
             raise _error("An existing task review original changed", "NODE_ROOT_DRIFT")
     old_approvals = previous_governance["approvals"]
-    if _canonical(governance["approvals"][: len(old_approvals)]) != _canonical(old_approvals):
-        raise _error("Task approval ledger was rewritten", "NODE_ROOT_DRIFT")
+    _require_same(
+        governance["approvals"][: len(old_approvals)],
+        old_approvals,
+        "Task approval ledger was rewritten",
+        "NODE_ROOT_DRIFT",
+    )
     if _canonical(after["git"]) != _canonical(before["git"]):
         old_head, new_head = before["git"]["head"], after["git"]["head"]
         if old_head != new_head:
@@ -2321,23 +2280,17 @@ def _check_root(
             changed = _git(root, *args).decode("utf-8").split("\0")
             if any(path and path not in governance["paths"] for path in changed):
                 raise _error("Git advancement changed a non-governance path", "NODE_ROOT_DRIFT")
-    events = after["events"]
-    prefix = before["events"]
-    if _canonical(events[: len(prefix)]) != _canonical(prefix):
-        raise _error("Task event history was rewritten", "NODE_ROOT_DRIFT")
-    for event in events[len(prefix) :]:
-        if event.get("event_type") not in {
-            "verification_passed",
-            "evidence_generated",
-            "final_review_required",
-            "merge_approved_automatically",
-            "code_approved",
-            "merge_recorded",
-            "review_recorded",
-            "approval_recorded",
-            "review_finding_resolved",
-        }:
-            raise _error("Unexpected task governance advancement", "NODE_ROOT_DRIFT")
+    events, prefix = after["events"], before["events"]
+    _require_same(
+        events[: len(prefix)], prefix, "Task event history was rewritten", "NODE_ROOT_DRIFT"
+    )
+    allowed_events = set(
+        "verification_passed evidence_generated final_review_required "
+        "merge_approved_automatically code_approved merge_recorded review_recorded "
+        "approval_recorded review_finding_resolved".split()
+    )
+    if any(event.get("event_type") not in allowed_events for event in events[len(prefix) :]):
+        raise _error("Unexpected task governance advancement", "NODE_ROOT_DRIFT")
     allowed = {root / path for path in governance["paths"]}
     allowed.update(_git_audit_delta(root, before, after))
     for path in allowed:
@@ -2457,52 +2410,44 @@ import { createRequire } from 'node:module';
 import { createHash } from 'node:crypto';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-const input = JSON.parse(await readFile(process.argv[1], 'utf8'));
-const require = createRequire(join(input.root, 'package.json'));
-const { transformWithOxc, parseAstAsync } = await import(
-  pathToFileURL(require.resolve('vite')).href);
-const { convert } = await import(pathToFileURL(require.resolve('ast-v8-to-istanbul')).href);
-const { default: coverage } = await import(
-  pathToFileURL(require.resolve('istanbul-lib-coverage')).href);
+const input = JSON.parse(await readFile(process.argv[1], 'utf8')),
+  require = createRequire(join(input.root, 'package.json')),
+  load = async p => import(pathToFileURL(require.resolve(p)).href);
+const { transformWithOxc, parseAstAsync } = await load('vite'),
+  { convert } = await load('ast-v8-to-istanbul'),
+  { default: coverage } = await load('istanbul-lib-coverage');
 if (require('vite/package.json').version !== '8.2.1') throw Error('VITE_VERSION');
-const canonical = (filename) => resolve(filename).replaceAll('\\', '/').toLowerCase();
-const files = {};
+const canonical = f => resolve(f).replaceAll('\\', '/').toLowerCase(), files = {};
 for (const item of input.files) {
-  const filename = resolve(input.root, item.path);
-  const bytes = await readFile(filename);
-  const source = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  const filename = resolve(input.root, item.path), bytes = await readFile(filename),
+    source = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
   if (createHash('sha256').update(bytes).digest('hex') !== item.sha256) throw Error('SOURCE_BYTES');
   if (/(?:istanbul|v8|c8)\s+ignore/i.test(source)) throw Error('COVERAGE_IGNORE');
-  const transformed = await transformWithOxc(source, filename,
-    { sourcemap: true, target: 'es2024' });
+  const transformed = await transformWithOxc(
+    source, filename, { sourcemap: true, target: 'es2024' });
   if (transformed.map == null) throw Error('SOURCE_MAP_MISSING');
-  const ast = await parseAstAsync(transformed.code);
-  const map = typeof transformed.map === 'string' ? JSON.parse(transformed.map) : transformed.map;
-  if (map.version !== 3 || !Array.isArray(map.sources) || typeof map.mappings !== 'string') {
+  const ast = await parseAstAsync(transformed.code),
+    map = typeof transformed.map === 'string' ? JSON.parse(transformed.map) : transformed.map;
+  if (map.version !== 3 || !Array.isArray(map.sources) || typeof map.mappings !== 'string')
     throw Error('SOURCE_MAP_INVALID');
-  }
-  const sources = map.sources.map((value) => canonical(value.startsWith('file:')
-    ? fileURLToPath(value) : isAbsolute(value) ? value : resolve(dirname(filename), value)));
-  if (sources.length !== 1 || sources[0] !== canonical(filename)
-      || map.sourcesContent?.length !== 1 || map.sourcesContent[0] !== source) {
+  const sources = map.sources.map(v => canonical(v.startsWith('file:') ? fileURLToPath(v) :
+    isAbsolute(v) ? v : resolve(dirname(filename), v)));
+  if (sources.length !== 1 || sources[0] !== canonical(filename) ||
+    map.sourcesContent?.length !== 1 || map.sourcesContent[0] !== source)
     throw Error('SOURCE_IDENTITY');
-  }
-  const result = await convert({ code: transformed.code, ast, sourceMap: map,
-    coverage: { url: pathToFileURL(filename).href, functions: [] } });
-  const keys = Object.keys(result);
+  const res = await convert({ code: transformed.code, ast, sourceMap: map,
+    coverage: { url: pathToFileURL(filename).href, functions: [] } }), keys = Object.keys(res);
   if (keys.length !== 1 || canonical(keys[0]) !== canonical(filename)) throw Error('MAP_INVENTORY');
-  const entry = result[keys[0]];
-  if (Object.values(entry.s).some((value) => value !== 0)) throw Error('MAP_NOT_ZERO');
+  const entry = res[keys[0]];
+  if (Object.values(entry.s).some(v => v !== 0)) throw Error('MAP_NOT_ZERO');
   const lines = Object.keys(coverage.createFileCoverage(entry).getLineCoverage())
     .map(Number).sort((a, b) => a - b);
   if (lines.length && !map.mappings.length) throw Error('EXECUTABLE_SOURCE_UNMAPPED');
   files[item.path] = { sha256: item.sha256, lines };
 }
-const output = { schema_version: '1.0',
-  method: 'vite-8.2.1-oxc-es2024-ast-v8-to-istanbul-zero-hit-v1', files };
-await writeFile(process.argv[2], JSON.stringify(output), { flag: 'wx' });
+await writeFile(process.argv[2], JSON.stringify({ schema_version: '1.0',
+  method: 'vite-8.2.1-oxc-es2024-ast-v8-to-istanbul-zero-hit-v1', files }), { flag: 'wx' });
 """.strip()
-
 
 NODE_ISTANBUL_HELPER = r"""
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
@@ -2514,186 +2459,149 @@ const manifest = JSON.parse(await readFile(process.argv[1], 'utf8'));
 if (Object.keys(manifest).sort().join(',') !== 'files,root' || typeof manifest.root !== 'string' ||
   !isAbsolute(manifest.root) || !Array.isArray(manifest.files) || !manifest.files.length ||
   manifest.files.length > 20000) throw Error('SOURCE_MANIFEST');
-const outputFile = resolve(process.argv[2]);
-const outputRoot = join(dirname(outputFile), 'domain-materials');
-const root = resolve(manifest.root).replaceAll('\\', '/');
+const outputFile = resolve(process.argv[2]), root = resolve(manifest.root).replaceAll('\\', '/'),
+  outputRoot = join(dirname(outputFile), 'domain-materials');
 await mkdir(outputRoot);
-const require = createRequire(join(root, 'package.json')), { parse } = require('@babel/parser');
-const providerModule = await import(
-  pathToFileURL(require.resolve('@vitest/coverage-istanbul')).href);
-const { transformWithOxc } = await import(pathToFileURL(require.resolve('vite')).href);
-const versions = {
-  '@vitest/coverage-istanbul': '4.1.10', 'vitest': '4.1.10', 'vite': '8.2.1',
-  '@babel/core': '7.29.7', '@babel/parser': '7.29.12', '@jridgewell/trace-mapping': '0.3.31',
-  'istanbul-lib-coverage': '3.2.2', '@istanbuljs/schema': '0.1.6'
-};
+const require = createRequire(join(root, 'package.json')), { parse } = require('@babel/parser'),
+  load = async p => import(pathToFileURL(require.resolve(p)).href),
+  providerModule = await load('@vitest/coverage-istanbul'),
+  { transformWithOxc } = await load('vite'),
+  versions = { '@vitest/coverage-istanbul': '4.1.10', 'vitest': '4.1.10', 'vite': '8.2.1',
+    '@babel/core': '7.29.7', '@babel/parser': '7.29.12', '@jridgewell/trace-mapping': '0.3.31',
+    'istanbul-lib-coverage': '3.2.2', '@istanbuljs/schema': '0.1.6' };
 for (const [name, version] of Object.entries(versions)) {
   const pkg = JSON.parse(await readFile(join(root, 'node_modules', name, 'package.json'), 'utf8'));
   if (pkg.version !== version) throw Error('PRODUCER_VERSION');
-  const resolved = resolve(require.resolve(name)).replaceAll('\\', '/').toLowerCase();
-  const base = resolve(root, 'node_modules', name).replaceAll('\\', '/').toLowerCase() + '/';
+  const resolved = resolve(require.resolve(name)).replaceAll('\\', '/').toLowerCase(),
+    base = resolve(root, 'node_modules', name).replaceAll('\\', '/').toLowerCase() + '/';
   if (!resolved.startsWith(base)) throw Error('PRODUCER_ROLE');
 }
 const provider = await providerModule.default.getProvider();
-provider.initialize({
-  version: '4.1.10', config: { root, project: [] },
-  _coverageOptions: {
-    include: ['src/local/**/*.ts'], exclude: [],
-    reportsDirectory: join(outputRoot, 'materials'), cleanOnRerun: true
-  },
+provider.initialize({ version: '4.1.10', config: { root, project: [] },
+  _coverageOptions: { include: ['src/local/**/*.ts'], exclude: [],
+    reportsDirectory: join(outputRoot, 'materials'), cleanOnRerun: true },
   getProjectByName: () => ({ config: { root } }),
-  logger: { warn: message => { throw Error(message); }, log: () => {} }
-});
-const expectedOptions = {
-  produceSourceMap: true, autoWrap: false, esModules: true, compact: false,
+  logger: { warn: m => { throw Error(m); }, log: () => {} } });
+const expectedOptions = { produceSourceMap: true, autoWrap: false, esModules: true, compact: false,
   coverageVariable: '__VITEST_COVERAGE__', coverageGlobalScope: 'globalThis',
   coverageGlobalScopeFunc: false, ignoreClassMethods: [],
-  generatorOpts: { importAttributesKeyword: 'with' }, ignoreLines: true
-};
+  generatorOpts: { importAttributesKeyword: 'with' }, ignoreLines: true };
 for (const [key, value] of Object.entries(expectedOptions))
   if (JSON.stringify(provider.instrumenter.opts[key]) !== JSON.stringify(value))
     throw Error('INSTRUMENTER_OPTIONS');
-const parserPlugins = [
-  'asyncGenerators', 'bigInt', 'classProperties', 'classPrivateProperties',
-  'classPrivateMethods', 'dynamicImport', 'importMeta', 'numericSeparator',
-  'objectRestSpread', 'optionalCatchBinding', 'topLevelAwait',
-  ['importAttributes', { deprecatedAssertSyntax: true }]
-];
+const parserPlugins = ['asyncGenerators', 'bigInt', 'classProperties', 'classPrivateProperties',
+  'classPrivateMethods', 'dynamicImport', 'importMeta', 'numericSeparator', 'objectRestSpread',
+  'optionalCatchBinding', 'topLevelAwait', ['importAttributes', { deprecatedAssertSyntax: true }]];
 if (JSON.stringify(provider.instrumenter.opts.parserPlugins) !== JSON.stringify(parserPlugins))
   throw Error('INSTRUMENTER_PARSER');
 await mkdir(provider.coverageFilesDirectory, { recursive: true });
-const initial = provider.createCoverageMap(), sources = new Map(), originals = new Map();
-const skipKeys = new Set([
-  'loc', 'comments', 'leadingComments', 'trailingComments', 'innerComments', 'extra', 'tokens'
-]);
-const walk = (node, visit) => {
-  if (!node || typeof node !== 'object') return;
-  if (Array.isArray(node)) { for (const item of node) walk(item, visit); return; }
-  if (typeof node.type === 'string') visit(node);
-  for (const [k, v] of Object.entries(node)) if (!skipKeys.has(k)) walk(v, visit);
-};
-const keyFor = point => `${point.line}:${point.column}`;
+const initial = provider.createCoverageMap(), sources = new Map(), originals = new Map(),
+  skipKeys = new Set(
+    'loc comments leadingComments trailingComments innerComments extra tokens'.split(' ')),
+  walk = (node, visit) => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) { for (const item of node) walk(item, visit); return; }
+    if (typeof node.type === 'string') visit(node);
+    for (const [k, v] of Object.entries(node)) if (!skipKeys.has(k)) walk(v, visit);
+  },
+  keyFor = p => `${p.line}:${p.column}`, foldedPaths = new Set();
 let previousPath = null;
-const foldedPaths = new Set();
 for (const item of manifest.files) {
   if (Object.keys(item).sort().join(',') !== 'path,sha256' || typeof item.path !== 'string' ||
     !item.path.startsWith('src/local/') || !item.path.endsWith('.ts') ||
     item.path.split('/').some(x => !x || x === '.' || x === '..') ||
     /[\\:\x00-\x1f]/.test(item.path) || typeof item.sha256 !== 'string' ||
     !/^[0-9a-f]{64}$/.test(item.sha256)) throw Error('SOURCE_ENTRY');
-  if (
-    previousPath !== null
-    && Buffer.compare(Buffer.from(previousPath), Buffer.from(item.path)) >= 0
-    || foldedPaths.has(item.path.toLowerCase())
-  ) throw Error('SOURCE_ORDER');
-  previousPath = item.path;
-  foldedPaths.add(item.path.toLowerCase());
-  const filename = resolve(root, item.path).replaceAll('\\', '/');
-  const bytes = await readFile(filename);
-  const text = new TextDecoder('utf8', { fatal: true }).decode(bytes);
+  if (previousPath !== null && Buffer.compare(Buffer.from(previousPath),
+    Buffer.from(item.path)) >= 0 || foldedPaths.has(item.path.toLowerCase()))
+    throw Error('SOURCE_ORDER');
+  previousPath = item.path; foldedPaths.add(item.path.toLowerCase());
+  const filename = resolve(root, item.path).replaceAll('\\', '/'),
+    bytes = await readFile(filename), text = new TextDecoder('utf8', { fatal: true }).decode(bytes);
   if (createHash('sha256').update(bytes).digest('hex') !== item.sha256) throw Error('SOURCE_BYTES');
   if (/(?:istanbul|v8|c8)\s+ignore/i.test(text)) throw Error('COVERAGE_IGNORE');
-  const ast = parse(text, {
-    sourceType: 'module', plugins: ['typescript', 'importAttributes'], tokens: true
-  });
-  const noElse = new Map();
-  walk(ast.program, node => {
-    if (node.type === 'IfStatement' && node.alternate == null) {
-      const key = keyFor(node.loc.start);
-      if (noElse.has(key)) throw Error('AMBIGUOUS_IF');
-      noElse.set(key, node);
-    }
-  });
+  const ast = parse(text,
+    { sourceType: 'module', plugins: ['typescript', 'importAttributes'], tokens: true }),
+    noElse = new Map();
+  walk(ast.program, n => { if (n.type === 'IfStatement' && n.alternate == null) {
+    const k = keyFor(n.loc.start);
+    if (noElse.has(k)) throw Error('AMBIGUOUS_IF');
+    noElse.set(k, n); } });
   sources.set(item.path, { text, ast, noElse, sha256: item.sha256 });
-  const transformed = await transformWithOxc(text, filename, { sourcemap: true, target: 'es2024' });
-  const map = typeof transformed.map === 'string' ? JSON.parse(transformed.map) : transformed.map;
+  const transformed = await transformWithOxc(text, filename, { sourcemap: true, target: 'es2024' }),
+    map = typeof transformed.map === 'string' ? JSON.parse(transformed.map) : transformed.map;
   if (!map || map.version !== 3 || typeof map.mappings !== 'string' ||
-    !Array.isArray(map.sources) || map.sources.length !== 1 ||
-    !Array.isArray(map.sourcesContent) || map.sourcesContent.length !== 1 ||
-    map.sourcesContent[0] !== text) throw Error('SOURCE_MAP');
+    !Array.isArray(map.sources) || map.sources.length !== 1 || !Array.isArray(map.sourcesContent) ||
+    map.sourcesContent.length !== 1 || map.sourcesContent[0] !== text) throw Error('SOURCE_MAP');
   const mapped = map.sources[0];
   if (typeof mapped !== 'string') throw Error('SOURCE_MAP_IDENTITY');
   const mappedPath = resolve(mapped.startsWith('file:') ? fileURLToPath(mapped) :
     isAbsolute(mapped) ? mapped : resolve(dirname(filename), mapped)).replaceAll('\\', '/');
   if (mappedPath.toLowerCase() !== filename.toLowerCase()) throw Error('SOURCE_MAP_IDENTITY');
-  const result = provider.onFileTransform(
-    transformed.code, filename + '?vitest-uncovered-coverage=true',
+  const result = provider.onFileTransform(transformed.code,
+    filename + '?vitest-uncovered-coverage=true',
     { getCombinedSourcemap: () => structuredClone(map) });
   if (!result) throw Error('SOURCE_NOT_INSTRUMENTED');
   const zero = provider.instrumenter.lastFileCoverage();
-  for (const role of ['s', 'f', 'b'])
-    for (const count of Object.values(zero[role]))
-      if ((Array.isArray(count) ? count : [count]).some(n => n !== 0))
-        throw Error('DOMAIN_NOT_ZERO');
-  initial.addFileCoverage(zero);
-  originals.set(item.path, structuredClone(zero));
+  for (const role of ['s', 'f', 'b']) for (const count of Object.values(zero[role]))
+    if ((Array.isArray(count) ? count : [count]).some(n => n !== 0)) throw Error('DOMAIN_NOT_ZERO');
+  initial.addFileCoverage(zero); originals.set(item.path, structuredClone(zero));
 }
-await provider.onAfterSuiteRun({
-  coverage: initial.toJSON(), environment: 'node', projectName: 'zero-domain', testFiles: []
-});
-const remapped = await provider.generateCoverage({ allTestsRun: false });
-const files = {}, stats = {
-  kind: 'independent-istanbul-zero-hit-domain-v1', sources: 0, mapped_sources: 0,
-  empty_sources: [], implicit_else: 0, executable: 0, zero_only: true, runtime_report_input: false
-};
+await provider.onAfterSuiteRun({ coverage: initial.toJSON(), environment: 'node',
+  projectName: 'zero-domain', testFiles: [] });
+const remapped = await provider.generateCoverage({ allTestsRun: false }), files = {},
+  stats = { kind: 'independent-istanbul-zero-hit-domain-v1', sources: 0, mapped_sources: 0,
+    empty_sources: [], implicit_else: 0, executable: 0, zero_only: true,
+    runtime_report_input: false };
 for (const filename of remapped.files()) {
   const path = relative(root, filename).replaceAll('\\', '/'), source = sources.get(path);
   if (!source) throw Error('EXTRA_SOURCE');
   const data = JSON.parse(JSON.stringify(remapped.fileCoverageFor(filename).toJSON())),
     lineMap = remapped.fileCoverageFor(filename).getLineCoverage();
   if (Object.values(lineMap).some(value => value !== 0)) throw Error('REMAPPED_NOT_ZERO');
-  const entry = {
-    sha256: source.sha256,
-    lines: Object.keys(lineMap).map(Number).sort((a, b) => a - b), implicit_else: []
-  };
+  const entry = { sha256: source.sha256,
+    lines: Object.keys(lineMap).map(Number).sort((a, b) => a - b), implicit_else: [] };
   for (const branch of Object.values(data.branchMap))
     for (let index = 0; index < branch.locations.length; index++) {
-      const location = branch.locations[index];
-      if (Object.keys(location.start).length || Object.keys(location.end).length) continue;
+      const loc = branch.locations[index];
+      if (Object.keys(loc.start).length || Object.keys(loc.end).length) continue;
       const node = source.noElse.get(keyFor(branch.loc.start));
       if (branch.type !== 'if' || index !== 1 || branch.locations.length !== 2 || !node ||
         node.loc.end.line !== branch.loc.end.line) throw Error('IMPLICIT_ELSE_NOT_IN_TS_AST');
       if (branch.loc.end.column === null) {
-        const lineEndIndex = source.text.indexOf('\n', node.end),
-          lineEnd = lineEndIndex < 0 ? source.text.length : lineEndIndex;
-        if (source.ast.tokens.some(token => token.start >= node.end && token.start < lineEnd &&
-          typeof token.type !== 'string' && token.type.label !== 'eof'))
+        const idx = source.text.indexOf('\n', node.end), end = idx < 0 ? source.text.length : idx;
+        if (source.ast.tokens.some(t => t.start >= node.end && t.start < end &&
+          typeof t.type !== 'string' && t.type.label !== 'eof'))
           throw Error('NULL_END_INCLUDES_CODE');
       } else if (branch.loc.end.column !== node.loc.end.column && !(
         branch.loc.end.column === node.loc.end.column + 1 &&
         source.text.split(/\r?\n/u)[node.loc.end.line - 1].slice(
           node.loc.end.column, branch.loc.end.column) === ' '))
         throw Error('FINITE_END_NOT_PROVEN');
-      entry.implicit_else.push({
-        parent: branch.loc, locations: branch.locations, type: branch.type,
+      entry.implicit_else.push({ parent: branch.loc, locations: branch.locations, type: branch.type,
         ast_start: { line: node.loc.start.line, column: node.loc.start.column },
-        ast_end: { line: node.loc.end.line, column: node.loc.end.column }
-      });
+        ast_end: { line: node.loc.end.line, column: node.loc.end.column } });
       stats.implicit_else++;
     }
-  files[path] = entry;
-  stats.mapped_sources++;
-  stats.executable += entry.lines.length;
+  files[path] = entry; stats.mapped_sources++; stats.executable += entry.lines.length;
 }
 for (const item of manifest.files) if (!files[item.path]) {
   const source = sources.get(item.path), zero = originals.get(item.path), map = zero.inputSourceMap;
   const reexports = source.ast.program.body.length > 0 && !source.ast.program.directives.length &&
-    source.ast.program.body.every(node => node.type === 'ExportNamedDeclaration' &&
-      ['value', 'type'].includes(node.exportKind) && node.source?.type === 'StringLiteral' &&
-      node.declaration == null && node.specifiers.length > 0 && node.specifiers.every(
-        s => s.type === 'ExportSpecifier' && s.local.type === 'Identifier' &&
+    source.ast.program.body.every(n => n.type === 'ExportNamedDeclaration' &&
+      ['value', 'type'].includes(n.exportKind) && n.source?.type === 'StringLiteral' &&
+      n.declaration == null && n.specifiers.length > 0 && n.specifiers.every(s =>
+        s.type === 'ExportSpecifier' && s.local.type === 'Identifier' &&
           s.exported.type === 'Identifier'));
-  const zeroEmpty = ['s', 'f', 'b', 'statementMap', 'fnMap', 'branchMap']
-    .every(role => !Object.keys(zero[role]).length);
+  const zeroEmpty = ['s', 'f', 'b', 'statementMap', 'fnMap', 'branchMap'].every(
+    r => !Object.keys(zero[r]).length);
   if (!reexports || !zeroEmpty || map?.sources?.length !== 1 ||
     map?.sourcesContent?.length !== 1 || map.sourcesContent[0] !== source.text)
     throw Error('EMPTY_DOMAIN_NOT_PROVEN');
-  files[item.path] = {
-    sha256: source.sha256, lines: [], implicit_else: [],
+  files[item.path] = { sha256: source.sha256, lines: [], implicit_else: [],
     empty_domain: {
       kind: 'named_source_reexports_only_v1', statements: source.ast.program.body.length
-    }
-  };
+    } };
   stats.empty_sources.push(item.path);
 }
 stats.sources = Object.keys(files).length;
@@ -2701,10 +2609,9 @@ stats.original_ts_no_else = [...sources.values()].reduce((s, v) => s + v.noElse.
 if (stats.implicit_else !== stats.original_ts_no_else)
   throw Error("INCOMPLETE_IMPLICIT_ELSE_CATALOG");
 if (stats.sources !== manifest.files.length) throw Error('SOURCE_SET');
-await writeFile(outputFile, JSON.stringify({
-  kind: stats.kind, producer: '@vitest/coverage-istanbul@4.1.10',
-  transform: 'vite@8.2.1-oxc-es2024', typescript_parser: '@babel/parser@7.29.12', files
-}), { flag: 'wx' });
+await writeFile(outputFile, JSON.stringify({ kind: stats.kind,
+  producer: '@vitest/coverage-istanbul@4.1.10', transform: 'vite@8.2.1-oxc-es2024',
+  typescript_parser: '@babel/parser@7.29.12', files }), { flag: 'wx' });
 await writeFile(
   join(outputRoot, 'summary.json'), JSON.stringify(stats, null, 2) + '\n', { flag: 'wx' });
 console.log(JSON.stringify(stats));
@@ -2766,8 +2673,7 @@ def _coverage(
             lines[path] = value["lines"]
     if not isinstance(reports, dict) or not isinstance(summary, dict):
         raise _error("Coverage report is not an object", "NODE_COVERAGE_INVALID")
-    normalized = {}
-    summary_normalized = {}
+    normalized, summary_normalized = {}, {}
     for original_path, value in reports.items():
         path = Path(original_path)
         if not path.is_absolute() or not path.is_relative_to(checkout):
@@ -2787,28 +2693,21 @@ def _coverage(
         raise _error("Coverage summary inventory differs from the complete report")
     changed, deleted, diff = _changed_lines(original, base, subject)
     diff_path = node_dir / "source.diff"
-    if diff_path.exists():
-        if _read(diff_path) != diff:
-            raise _error("Bound coverage diff changed")
-    else:
-        # Only the execution caller is allowed to publish this original.
+    if not diff_path.exists():
         raise _error("Bound coverage diff is missing")
-    if revision == 1:
-        result = validate_node_line_coverage(
-            normalized,
-            tracked_sources=sources,
-            changed_lines=changed,
-            deleted_sources=deleted,
-            expected_executable_lines=lines,
-        )
-    else:
-        result = validate_node_istanbul_line_coverage(
-            normalized,
-            tracked_sources=sources,
-            changed_lines=changed,
-            deleted_sources=deleted,
-            catalog=expected,
-        )
+    if _read(diff_path) != diff:
+        raise _error("Bound coverage diff changed")
+    cov_fn = validate_node_line_coverage if revision == 1 else validate_node_istanbul_line_coverage
+    extra: dict[str, Any] = (
+        {"expected_executable_lines": lines} if revision == 1 else {"catalog": expected}
+    )
+    result = cov_fn(
+        normalized,
+        tracked_sources=sources,
+        changed_lines=changed,
+        deleted_sources=deleted,
+        **extra,
+    )
     if cast(dict[str, Any], result["total"])["executable"] == 0:
         raise _error("A real application cannot have an empty coverage denominator")
     for path, value in normalized.items():
@@ -2875,14 +2774,13 @@ def _role_template(argv: Sequence[str], context: VerificationContext) -> list[st
         str(bindings.expected_map_file): "{node_expected_map}",
         NODE_COVERAGE_HELPER: "{node_map_script}",
         NODE_ISTANBUL_HELPER: "{node_map_script}",
-        "--config="
-        + str(bindings.execution_root / "vitest.config.ts"): "--config={node_source_config}",
-        "--outputFile.json="
-        + str(
-            bindings.coverage_directory.parent / "vitest.json"
-        ): "--outputFile.json={node_product_report}",
-        "--coverage.reportsDirectory="
-        + str(bindings.coverage_directory): "--coverage.reportsDirectory=R",
+        f"--config={bindings.execution_root / 'vitest.config.ts'}": "--config={node_source_config}",
+        f"--outputFile.json={bindings.coverage_directory.parent / 'vitest.json'}": (
+            "--outputFile.json={node_product_report}"
+        ),
+        f"--coverage.reportsDirectory={bindings.coverage_directory}": (
+            "--coverage.reportsDirectory=R"
+        ),
     }
     return [roles.get(value, value) for value in argv]
 
@@ -2893,22 +2791,22 @@ def node_execution_contract(plan: Any, context: VerificationContext) -> dict[str
         "level": plan.level,
         "checks": [
             {
-                "check_id": check.check_id,
-                "required": check.required,
-                "timeout_seconds": check.timeout_seconds,
-                "threshold": check.threshold,
+                "check_id": c.check_id,
+                "required": c.required,
+                "timeout_seconds": c.timeout_seconds,
+                "threshold": c.threshold,
             }
-            for check in plan.checks
+            for c in plan.checks
         ],
         "executions": [
             {
-                "execution_id": execution.execution_id,
-                "argv_template": _role_template(execution.argv, context),
-                "cwd_role": "original" if execution.cwd == context.repository_root else "isolated",
-                "timeout_seconds": execution.timeout_seconds,
-                "check_ids": list(execution.check_ids),
+                "execution_id": e.execution_id,
+                "argv_template": _role_template(e.argv, context),
+                "cwd_role": "original" if e.cwd == context.repository_root else "isolated",
+                "timeout_seconds": e.timeout_seconds,
+                "check_ids": list(e.check_ids),
             }
-            for execution in plan.executions
+            for e in plan.executions
         ],
     }
 
@@ -2925,17 +2823,14 @@ def _public_execution(
         "returncode": receipt["returncode"],
         "timed_out": receipt["timed_out"],
         "duration_ms": receipt["duration_ms"],
-        "stdout": {
-            "bytes": receipt["stdout_size"],
-            "sha256": receipt["stdout_sha256"],
-            "raw_ref": prefix + "/stdout.raw",
-            "log_ref": prefix + "/stdout.log",
-        },
-        "stderr": {
-            "bytes": receipt["stderr_size"],
-            "sha256": receipt["stderr_sha256"],
-            "raw_ref": prefix + "/stderr.raw",
-            "log_ref": prefix + "/stderr.log",
+        **{
+            s: {
+                "bytes": receipt[f"{s}_size"],
+                "sha256": receipt[f"{s}_sha256"],
+                "raw_ref": f"{prefix}/{s}.raw",
+                "log_ref": f"{prefix}/{s}.log",
+            }
+            for s in ("stdout", "stderr")
         },
         "stdout_overflow": receipt["stdout_overflow"],
         "stderr_overflow": receipt["stderr_overflow"],
@@ -2960,15 +2855,13 @@ def _checks(
         fixed = [item for item in plan.executions if check.check_id in item.check_ids]
         actual = [public[item.execution_id] for item in fixed if item.execution_id in public]
         if check.check_id in {"acceptance", "integration"}:
-            status = (
-                "passed"
-                if products is not None
+            ok = (
+                products is not None
                 and failure is None
-                and len(fixed) == 1
-                and len(actual) == 1
-                and all(_successful(item) for item in actual)
-                else "unverified"
+                and len(fixed) == len(actual) == 1
+                and all(_successful(i) for i in actual)
             )
+            status = "passed" if ok else "unverified"
         elif check.check_id in {"targeted_mutation", "independent_verifier"}:
             status = "passed" if installed is not None and installed.passed else "unverified"
         elif not check.argv:
@@ -2980,12 +2873,7 @@ def _checks(
         if check.check_id == "ts_coverage" and coverage is None:
             status = "failed" if len(actual) == len(fixed) else "unverified"
         checks.append(
-            {
-                "check_id": check.check_id,
-                "required": True,
-                "status": status,
-                "executions": actual,
-            }
+            {"check_id": check.check_id, "required": True, "status": status, "executions": actual}
         )
     return checks
 
@@ -3012,25 +2900,27 @@ def _installed_for_node(
         raise _error(
             "Selected installed mutations belong to another task", "NODE_MUTATIONS_INVALID"
         )
-    if binding is not None:
-        for key in (*_BINDING_KEYS, "subject_tree"):
-            if getattr(current.inputs, key) != binding[key]:
-                raise _error("Node and installed mutation bindings differ", "NODE_BINDING_STALE")
+    if binding is not None and any(
+        getattr(current.inputs, k) != binding[k] for k in (*_BINDING_KEYS, "subject_tree")
+    ):
+        raise _error("Node and installed mutation bindings differ", "NODE_BINDING_STALE")
     if manifests is not None:
         material = _json_bytes(current.inputs.materials)
-        if _canonical(material["engine"]["installed"]) != _canonical(
-            manifests["engine.json"]
-        ) or _canonical(material["host_tools"]) != _canonical(manifests["host-tools.json"]):
-            raise _error("Node and installed mutations used different engine or host bytes")
+        _require_same(
+            material["engine"]["installed"],
+            manifests["engine.json"],
+            "Node and installed mutations used different engine or host bytes",
+        )
+        _require_same(
+            material["host_tools"],
+            manifests["host-tools.json"],
+            "Node and installed mutations used different engine or host bytes",
+        )
     return current, facts
 
 
 def claim_node_v2_run(
-    root: Path,
-    task_id: str,
-    *,
-    reference: InstalledMutationReference,
-    verifier_actor: str,
+    root: Path, task_id: str, *, reference: InstalledMutationReference, verifier_actor: str
 ) -> dict[str, int]:
     """Exclusively reserve the one Node role before verification state changes."""
     from aiflow.task_service import read_task_record_strict
@@ -3047,9 +2937,8 @@ def claim_node_v2_run(
         raise _error(
             "Selected installed mutations are not current and killed", "NODE_MUTATIONS_INVALID"
         )
-    run = root / reference.ref
-    run = run.parent
-    if not _IMUT.fullmatch(run.name) or run.parent != root / ".ai/tasks" / task_id / "logs":
+    run = (root / reference.ref).parent
+    if not _IMUT.fullmatch(run.name) or run.parent != _task_dir(root, task_id, "logs"):
         raise _error("Selected installed run is not the exact task-relative IMUT role")
     if (run / "node").exists() or (run / "evidence.json").exists():
         raise _error("The selected IMUT Node role was already claimed")
@@ -3073,24 +2962,22 @@ def _node_inventory(node_dir: Path, level: str, plan: Any) -> list[dict[str, obj
         allowed.update(
             {"coverage", "expected-map.json", "source.diff", "domain-materials", "vitest.json"}
         )
-    if not {child.name for child in node_dir.iterdir()}.issubset(allowed):
-        raise _error("Node output contains an unknown top-level role")
+    _check_dir_names(
+        node_dir, allowed, "Node output contains an unknown top-level role", subset=True
+    )
     raw = node_dir / "raw"
     expected = {"setup-clone", "setup-checkout", *(e.execution_id for e in plan.executions)}
     if raw.exists():
-        if not {child.name for child in raw.iterdir()}.issubset(expected):
-            raise _error("Node raw outputs contain an undeclared execution")
+        _check_dir_names(
+            raw, expected, "Node raw outputs contain an undeclared execution", subset=True
+        )
         for directory in raw.iterdir():
-            if {child.name for child in directory.iterdir()} != {
-                "stdout.raw",
-                "stderr.raw",
-                "stdout.log",
-                "stderr.log",
-                "receipt.json",
-            }:
-                raise _error("Node raw execution originals have unknown or missing members")
-    inventory = _inventory(node_dir)
-    return [row for row in _content(inventory) if row["path"] != "run.json"]
+            _check_dir_names(
+                directory,
+                {"stdout.raw", "stderr.raw", "stdout.log", "stderr.log", "receipt.json"},
+                "Node raw execution originals have unknown or missing members",
+            )
+    return [row for row in _content(_inventory(node_dir)) if row["path"] != "run.json"]
 
 
 def _products(node_dir: Path, source: Mapping[str, Any], checkout: Path) -> dict[str, Any]:
@@ -3172,8 +3059,7 @@ def _native_ownership_applicable(root: Path, source: Mapping[str, Any]) -> bool:
     if rows and set(rows) != set(NATIVE_OWNERSHIP_INPUTS):
         raise _error("Native ownership requires both fixed source roles")
     for relative, digest in NATIVE_OWNERSHIP_INPUTS.items():
-        # Even an absent leaf cannot hide a link or non-directory in its
-        # existing ancestors. Never follow an untracked role to read bytes.
+        # Existing ancestors of an absent leaf cannot hide links/non-dirs.
         location = root
         for part in Path(relative).parts[:-1]:
             location /= part
@@ -3210,8 +3096,6 @@ def _native_ownership_inventory(checkout: Path, source: Mapping[str, Any]) -> di
     )
     if runtime_present:
         _ancestors(runtime)
-    # WindowsPath equality folds case. Verify the actual two fixed directory
-    # names without following or reading any unrelated child.
     for parent, name in ((checkout, ".runtime"), (runtime, "native-ownership")):
         if parent == runtime and not runtime_present:
             continue
@@ -3264,25 +3148,21 @@ def _fixtures(
     _check_revision(revision, "Node fixture profile revision")
     fixture_root = checkout / ".runtime/no-zcode-p0p1/probe-test-tmp"
     fixtures: dict[str, object] = {}
-    if revision == 2:
-        native = _native_ownership_inventory(checkout, source)
-        if native is not None:
-            fixtures["native_ownership"] = native
+    if revision == 2 and (native := _native_ownership_inventory(checkout, source)) is not None:
+        fixtures["native_ownership"] = native
     if fixture_root.exists():
         for item in fixture_root.iterdir():
             if not item.name.startswith("live-fake-"):
                 raise _error("Fake fixture output is outside the fixed owned prefix")
         fixtures["checkout"] = _inventory(fixture_root)
-    # The fixed prefixes are extracted only from the exact reviewed tracked tests.
-    prefixes = set()
-    for row in _tracked_rows(source, "tests/local/", ".ts"):
-        text = _read(checkout / row["path"]).decode("utf-8", errors="strict")
-        prefixes.update(
-            re.findall(
-                r"(?:tmpdir\(\)|(?:process\.)?env\.(?:TMP|TEMP))\s*,\s*['\"]([A-Za-z0-9_.-]+)['\"]",
-                text,
-            )
+    pattern = r"(?:tmpdir\(\)|(?:process\.)?env\.(?:TMP|TEMP))\s*,\s*['\"]([A-Za-z0-9_.-]+)['\"]"
+    prefixes = {
+        prefix
+        for row in _tracked_rows(source, "tests/local/", ".ts")
+        for prefix in re.findall(
+            pattern, _read(checkout / row["path"]).decode("utf-8", errors="strict")
         )
+    }
     for item in temporary.iterdir():
         if not any(item.name.startswith(prefix) for prefix in prefixes):
             raise _error("Temporary fixture output has no reviewed source prefix")
@@ -3300,27 +3180,20 @@ def _output_check(
     revision: int = 1,
 ) -> None:
     _check_revision(revision, "Node output profile revision")
-    if revision == 2:
-        # Derive all fixed roots again. A supplied inventory cannot name a
-        # foreign directory or grant an otherwise absent output role.
-        observed = _fixtures(checkout, checkout.parent / "tmp", source, revision=2)
-        if _canonical(observed) != _canonical(fixtures):
-            raise _error("Node fixture originals differ from their source-derived owned roles")
+    if revision == 2 and _canonical(
+        _fixtures(checkout, checkout.parent / "tmp", source, revision=2)
+    ) != _canonical(fixtures):
+        raise _error("Node fixture originals differ from their source-derived owned roles")
     _unchanged(dist)
     _unchanged(dependencies)
     for inventory in fixtures.values():
         _unchanged(inventory)
     allowed_files = {row["path"] for row in source["files"]}
-    # Complete checkout enumeration names unknown outputs without reading ignored
-    # material from the original task worktree.
     count = 0
     for directory, names, files in os.walk(checkout, followlinks=False):
         location = Path(directory)
-        relative = location.relative_to(checkout).as_posix()
-        if relative == ".":
-            for known in (".git", "node_modules", "dist", ".runtime"):
-                if known in names:
-                    names.remove(known)
+        if location.relative_to(checkout).as_posix() == ".":
+            names[:] = [n for n in names if n not in {".git", "node_modules", "dist", ".runtime"}]
         for name in (*names, *files):
             count += 1
             if count > MAX_ENTRIES:
@@ -3330,28 +3203,27 @@ def _output_check(
             if name in files and path.relative_to(checkout).as_posix() not in allowed_files:
                 raise _error("Checkout contains an undeclared execution output")
     runtime = checkout / ".runtime"
-    if runtime.exists():
-        expected = checkout / ".runtime/no-zcode-p0p1/probe-test-tmp"
-        for directory, names, files in os.walk(runtime, followlinks=False):
-            location = Path(directory)
-            if location == expected or (
-                revision == 2
-                and "native_ownership" in fixtures
-                and location.relative_to(checkout).as_posix() == NATIVE_OWNERSHIP_DIRECTORY
-            ):
-                names.clear()
-                continue
-            if files or any(
-                not expected.is_relative_to(location / name)
-                and not (
-                    revision == 2
-                    and "native_ownership" in fixtures
-                    and (location / name).relative_to(checkout).as_posix()
-                    == NATIVE_OWNERSHIP_DIRECTORY
-                )
-                for name in names
-            ):
-                raise _error("Checkout runtime contains an undeclared output")
+    if not runtime.exists():
+        return
+    expected = checkout / ".runtime/no-zcode-p0p1/probe-test-tmp"
+    native_ok = revision == 2 and "native_ownership" in fixtures
+    for directory, names, files in os.walk(runtime, followlinks=False):
+        location = Path(directory)
+        is_native = (
+            native_ok and location.relative_to(checkout).as_posix() == NATIVE_OWNERSHIP_DIRECTORY
+        )
+        if location == expected or is_native:
+            names.clear()
+            continue
+        if files or any(
+            not expected.is_relative_to(location / name)
+            and not (
+                native_ok
+                and (location / name).relative_to(checkout).as_posix() == NATIVE_OWNERSHIP_DIRECTORY
+            )
+            for name in names
+        ):
+            raise _error("Checkout runtime contains an undeclared output")
 
 
 def _source_manifest_bytes(checkout: Path, source: Mapping[str, Any]) -> bytes:
@@ -3362,30 +3234,90 @@ def _source_manifest_bytes(checkout: Path, source: Mapping[str, Any]) -> bytes:
     return _canonical({"root": str(checkout), "files": tracked_ts})
 
 
-def _setup_git_argvs(
-    root: Path, checkout: Path, subject: str, git_executable: str
-) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    clone_argv = (
-        git_executable,
-        *_GIT_OPTIONS,
-        "clone",
-        "--no-hardlinks",
-        "--no-checkout",
-        "--local",
-        "--",
-        str(root),
-        str(checkout),
+def _setup_git_steps(
+    root: Path, checkout: Path, subject: str, git_exe: str
+) -> tuple[tuple[tuple[str, ...], Path, str, str, str], ...]:
+    g = (git_exe, *_GIT_OPTIONS)
+    return (
+        (
+            (
+                *g,
+                "clone",
+                "--no-hardlinks",
+                "--no-checkout",
+                "--local",
+                "--",
+                str(root),
+                str(checkout),
+            ),
+            root,
+            "raw/setup-clone",
+            "Owned Git clone could not be established",
+            "clone",
+        ),
+        (
+            (*g, "-c", "core.autocrlf=false", "checkout", "--detach", subject),
+            checkout,
+            "raw/setup-checkout",
+            "Exact subject checkout could not be established",
+            "checkout_receipt",
+        ),
     )
-    checkout_argv = (
-        git_executable,
-        *_GIT_OPTIONS,
-        "-c",
-        "core.autocrlf=false",
-        "checkout",
-        "--detach",
-        subject,
+
+
+def _v2_installed(
+    root: Path,
+    task_id: str,
+    reference: Any,
+    *,
+    binding: Mapping[str, Any],
+    manifests: Mapping[str, Any],
+    verifier_actor: str | None = None,
+) -> tuple[Any, Any, dict[str, Any]]:
+    current, facts = _installed_for_node(
+        root,
+        task_id,
+        reference,
+        verifier_actor=verifier_actor,
+        binding=binding,
+        manifests=manifests,
     )
-    return clone_argv, checkout_argv
+    if not facts.passed:
+        raise _error(
+            "Selected installed mutations are not current and killed", "NODE_MUTATIONS_INVALID"
+        )
+    return current, facts, _installed_projection(reference, current, facts)
+
+
+def _node_ref_dict(ref: str, data: bytes, sha256: str | None = None) -> dict[str, object]:
+    return {"ref": ref, "size": len(data), "sha256": sha256 or _sha(data)}
+
+
+def _check_native_seal(
+    checkout: Path,
+    source: Mapping[str, Any],
+    seal: dict[str, Any] | None,
+    message: str,
+    code: str = "NODE_MATERIALS_INVALID",
+) -> None:
+    if _canonical(_native_ownership_inventory(checkout, source)) != _canonical(seal):
+        raise _error(message, code)
+
+
+_FACT_COPY_KEYS = (
+    "repository_id branch base_commit subject_commit spec_sha256 policy_sha256 "
+    "classification_input_sha256 verification_level generated_at"
+).split()
+_RUN_DOC_FIELDS = set(
+    "schema_version kind binding prepared_sha256 roots inputs environment "
+    "executions outputs coverage".split()
+)
+_INPUT_MANIFEST_ROLES = (
+    ("source", "source.json"),
+    ("prepared_dependencies", "dependencies.json"),
+    ("engine", "engine.json"),
+    ("host_tools", "host-tools.json"),
+)
 
 
 def execute_node_verification(
@@ -3404,17 +3336,18 @@ def execute_node_verification(
     binding, current_bundle = _binding(root, task_id)
     revision = _profile_revision(binding)
     v2 = facts.verification_level == "V2"
+    levels = {"V0", "V1", "V2"} if revision == 2 else {"V0", "V1"}
     if (
         bundle.sha256 != current_bundle.sha256
         or facts.mode != "local"
-        or facts.verification_level not in ({"V0", "V1", "V2"} if revision == 2 else {"V0", "V1"})
+        or facts.verification_level not in levels
     ):
         raise _error("Node execution facts do not match this local profile")
     prepared, manifests = _load_prepared(root, task_id, material_sha256, binding)
     _check_materials(root, prepared, manifests)
     if not _RUN.fullmatch(context.run_id):
         raise _error("Node run ID is invalid")
-    run = root / ".ai/tasks" / task_id / "logs" / context.run_id
+    run = _task_dir(root, task_id, "logs", context.run_id)
     node_dir = run / "node"
     installed_current = installed_facts = installed_projection = None
     if v2:
@@ -3433,15 +3366,8 @@ def execute_node_verification(
 
         record = read_task_record_strict(root, task_id)
         starts = [e for e in record.events if e["event_type"] == "verification_started"]
-        installed_current, installed_facts = _installed_for_node(
+        installed_current, installed_facts, installed_projection = _v2_installed(
             root, task_id, installed_reference, binding=binding, manifests=manifests
-        )
-        if not installed_facts.passed:
-            raise _error(
-                "Selected installed mutations are not current and killed", "NODE_MUTATIONS_INVALID"
-            )
-        installed_projection = _installed_projection(
-            installed_reference, installed_current, installed_facts
         )
         if (
             record.task["current_state"] != "VERIFYING"
@@ -3471,27 +3397,14 @@ def execute_node_verification(
         Path(roles.node_executable), roles.execution_root, node_dir, Path(roles.git_executable)
     )
     source, checkout = manifests["source.json"], roles.execution_root
-    clone_argv, checkout_argv = _setup_git_argvs(
+    setup_receipts: dict[str, dict[str, object]] = {}
+    for argv, cwd, rel, err_msg, role_key in _setup_git_steps(
         root, checkout, binding["subject_commit"], roles.git_executable
-    )
-    clone = _process(
-        clone_argv,
-        cwd=root,
-        environment=environment,
-        timeout=30,
-        output=node_dir / "raw/setup-clone",
-    )
-    if not _successful(clone):
-        raise _error("Owned Git clone could not be established", "NODE_CHECKOUT_FAILED")
-    checkout_receipt = _process(
-        checkout_argv,
-        cwd=checkout,
-        environment=environment,
-        timeout=30,
-        output=node_dir / "raw/setup-checkout",
-    )
-    if not _successful(checkout_receipt):
-        raise _error("Exact subject checkout could not be established", "NODE_CHECKOUT_FAILED")
+    ):
+        res = _process(argv, cwd=cwd, environment=environment, timeout=30, output=node_dir / rel)
+        if not _successful(res):
+            raise _error(err_msg, "NODE_CHECKOUT_FAILED")
+        setup_receipts[role_key] = res
     if any((checkout / d).exists() for d in ("node_modules", "dist", ".runtime")):
         raise _error("Tracked input collides with an owned execution output")
     copied = _copy_tree(
@@ -3526,19 +3439,24 @@ def execute_node_verification(
     try:
         for execution in plan.executions:
             _check_root(root, task_id, before, run)
-            if _canonical(_checkout_files(checkout, source)) != _canonical(protected):
-                raise _error("Protected checkout source changed", "NODE_ROOT_DRIFT")
+            _require_same(
+                _checkout_files(checkout, source),
+                protected,
+                "Protected checkout source changed",
+                "NODE_ROOT_DRIFT",
+            )
             _unchanged(copied)
             _unchanged(inputs["runtime"])
             if dist is not None:
                 _unchanged(dist)
-            if (
-                revision == 2
-                and native_checked
-                and _canonical(_native_ownership_inventory(checkout, source))
-                != _canonical(native_seal)
-            ):
-                raise _error("Sealed native ownership output changed", "NODE_OUTPUT_INVALID")
+            if revision == 2 and native_checked:
+                _check_native_seal(
+                    checkout,
+                    source,
+                    native_seal,
+                    "Sealed native ownership output changed",
+                    "NODE_OUTPUT_INVALID",
+                )
             receipt = _process(
                 execution.argv,
                 cwd=execution.cwd,
@@ -3552,7 +3470,6 @@ def execute_node_verification(
                 failure = "NODE_PROCESS_FAILED"
                 break
             if revision == 2 and "node_check" in execution.check_ids:
-                # Seal the first successful check, including explicit inapplicability.
                 _validate_receipt(
                     node_dir / "raw" / execution.execution_id,
                     receipt,
@@ -3567,19 +3484,25 @@ def execute_node_verification(
             elif execution.argv in rebuild_commands:
                 if build_dist is None:
                     raise _error("Fixed build output is missing")
-                rebuilt = _dist(checkout, expected_dist)
-                if _canonical(_content(rebuilt)) != _canonical(_content(build_dist)):
-                    raise _error("Rebuilt Node output content changed", "NODE_OUTPUT_INVALID")
-                dist = rebuilt
+                dist = _dist(checkout, expected_dist)
+                _require_same(
+                    _content(dist),
+                    _content(build_dist),
+                    "Rebuilt Node output content changed",
+                    "NODE_OUTPUT_INVALID",
+                )
         if failure is None:
-            if revision == 2 and (
-                not native_checked
-                or _canonical(_native_ownership_inventory(checkout, source))
-                != _canonical(native_seal)
-            ):
-                raise _error("Final native ownership output differs from its first seal")
+            if revision == 2:
+                if not native_checked:
+                    raise _error("Final native ownership output differs from its first seal")
+                _check_native_seal(
+                    checkout,
+                    source,
+                    native_seal,
+                    "Final native ownership output differs from its first seal",
+                )
             if facts.verification_level in {"V1", "V2"}:
-                _changed, _deleted, raw = _changed_lines(
+                _, _, raw = _changed_lines(
                     root, str(binding["base_commit"]), str(binding["subject_commit"])
                 )
                 _write_new(node_dir / "source.diff", raw)
@@ -3606,8 +3529,12 @@ def execute_node_verification(
             outputs = {"build_dist": build_dist, "dist": dist, "fixtures": fixtures}
             _check_root(root, task_id, before, run)
             _check_materials(root, prepared, manifests)
-            if _canonical(_checkout_files(checkout, source)) != _canonical(protected):
-                raise _error("Protected checkout source changed", "NODE_ROOT_DRIFT")
+            _require_same(
+                _checkout_files(checkout, source),
+                protected,
+                "Protected checkout source changed",
+                "NODE_ROOT_DRIFT",
+            )
     except (AiflowError, OSError, ValueError) as error:
         failure = error.code if isinstance(error, AiflowError) else "NODE_EXECUTION_INVALID"
     if v2:
@@ -3616,15 +3543,8 @@ def execute_node_verification(
             root, task_id, installed_reference, binding=binding, manifests=manifests
         )
     checks = _checks(
-        plan,
-        bound_context,
-        public,
-        coverage,
-        failure,
-        products=products,
-        installed=installed_facts,
+        plan, bound_context, public, coverage, failure, products=products, installed=installed_facts
     )
-    # An output/material failure invalidates a process-success check as well.
     if failure and all(check["status"] == "passed" for check in checks):
         checks[-1]["status"] = "failed"
     contract = node_execution_contract(plan, bound_context)
@@ -3633,12 +3553,7 @@ def execute_node_verification(
         "kind": f"aiflow-node-run-3.{revision}",
         "binding": binding,
         "prepared_sha256": material_sha256,
-        "roots": {
-            "original": before,
-            "checkout": protected,
-            "clone": clone,
-            "checkout_receipt": checkout_receipt,
-        },
+        "roots": {"original": before, "checkout": protected, **setup_receipts},
         "inputs": inputs,
         "environment": environment,
         "executions": private,
@@ -3659,20 +3574,15 @@ def execute_node_verification(
     if len(run_data) > MAX_JSON_BYTES:
         raise _error("Run original exceeds its bounded JSON limit")
     _write_new(node_dir / "run.json", run_data)
-    prepared_data = _canonical(prepared)
     node_binding: dict[str, Any] = {
         "profile": binding["profile"],
         "subject_tree": binding["subject_tree"],
-        "prepared": {
-            "ref": f"logs/node-prepared/{material_sha256}/prepared.json",
-            "size": len(prepared_data),
-            "sha256": material_sha256,
-        },
-        "run": {
-            "ref": f"logs/{context.run_id}/node/run.json",
-            "size": len(run_data),
-            "sha256": _sha(run_data),
-        },
+        "prepared": _node_ref_dict(
+            f"logs/node-prepared/{material_sha256}/prepared.json",
+            _canonical(prepared),
+            material_sha256,
+        ),
+        "run": _node_ref_dict(f"logs/{context.run_id}/node/run.json", run_data),
         "materials_sha256": _sha(_canonical(inputs)),
         "semantic_contract_sha256": _semantic_digest(binding),
         "execution_contract_sha256": _sha(_canonical(contract)),
@@ -3687,21 +3597,13 @@ def execute_node_verification(
         "schema_version": f"3.{revision}",
         "task_id": task_id,
         "decision_unit_ids": list(facts.decision_unit_ids),
-        "repository_id": facts.repository_id,
-        "branch": facts.branch,
-        "base_commit": facts.base_commit,
-        "subject_commit": facts.subject_commit,
-        "spec_sha256": facts.spec_sha256,
-        "policy_sha256": facts.policy_sha256,
-        "classification_input_sha256": facts.classification_input_sha256,
-        "verification_level": facts.verification_level,
+        **{k: getattr(facts, k) for k in _FACT_COPY_KEYS},
         "mode": "local",
         "checks": checks,
         "unverified_scenarios": [str(c["check_id"]) for c in checks if c["status"] == "unverified"],
         "conclusion": "passed"
         if failure is None and all(c["status"] == "passed" for c in checks)
         else "failed",
-        "generated_at": facts.generated_at,
         "reproduce_command": list(facts.reproduce_command),
         "node_binding": node_binding,
         "node_binding_sha256": _sha(_canonical(node_binding)),
@@ -3715,321 +3617,275 @@ def execute_node_verification(
     return evidence
 
 
+def _recheck_node_evidence_impl(
+    root: Path, task_id: str, evidence: Mapping[str, object], state: list[str | None]
+) -> NodeEvidenceFacts:
+    from aiflow.evidence import validate_node_evidence
+    from aiflow.storage import read_task_json
+    from aiflow.task_service import read_task_record_strict
+
+    validate_node_evidence(evidence)
+    state[0] = _sha(_canonical(evidence))
+    root = root.absolute()
+    binding, bundle = _binding(root, task_id)
+    revision = _profile_revision(binding)
+    level = str(evidence["verification_level"])
+    v2 = level == "V2"
+    task = read_task_record_strict(root, task_id).task
+    classification = read_task_json(
+        root, task_id, "classification.json", contract_name="classification"
+    )
+    units = [unit["decision_unit_id"] for unit in task["decision_units"]]
+    if evidence.get("decision_unit_ids") != units or level != classification.get(
+        "effective_verification_level"
+    ):
+        raise _error(
+            "Node evidence decision units or level differ from current facts", "NODE_BINDING_STALE"
+        )
+    if any(evidence.get(key) != binding[key] for key in _BINDING_KEYS):
+        raise _error("Node evidence current task binding differs", "NODE_BINDING_STALE")
+    compact = cast(dict[str, Any], evidence["node_binding"])
+    if revision == 2 and (
+        compact["subject_tree"] != binding["subject_tree"]
+        or _canonical(compact["profile"]) != _canonical(binding["profile"])
+    ):
+        raise _error("Node revision2 public profile/tree binding differs", "NODE_BINDING_STALE")
+    selector = compact["prepared"]["sha256"]
+    prepared, manifests = _load_prepared(root, task_id, selector, binding)
+    if compact["prepared"]["ref"] != f"logs/node-prepared/{selector}/prepared.json" or compact[
+        "prepared"
+    ]["size"] != len(_canonical(prepared)):
+        raise _error("Evidence prepared reference is not the fixed selected original")
+    _check_materials(root, prepared, manifests)
+    match = re.fullmatch(r"logs/([A-Za-z0-9][A-Za-z0-9_.-]*)/node/run\.json", compact["run"]["ref"])
+    if match is None:
+        raise _error("Node evidence run reference is not task-relative")
+    state[2] = run_id = match[1]
+    context = _context(root, task_id, run_id, binding, manifests)
+    roles = context.node_bindings
+    assert roles is not None
+    run_dir = _task_dir(root, task_id, "logs", run_id, "node")
+    raw = _read(run_dir / "run.json", limit=MAX_JSON_BYTES)
+    if not _matches_bytes(raw, compact["run"]):
+        raise _error("Node evidence run digest differs from the original")
+    document = _json_bytes(raw)
+    run_fields = _RUN_DOC_FIELDS | ({"installed_mutation", "product_tests"} if v2 else set())
+    if (
+        not isinstance(document, dict)
+        or set(document) != run_fields
+        or document["schema_version"] != "1.0"
+        or document["kind"] != f"aiflow-node-run-3.{revision}"
+        or document["prepared_sha256"] != selector
+        or _canonical(document["binding"]) != _canonical(binding)
+        or _canonical(document) != raw
+    ):
+        raise _error("Node run original has an invalid closed contract")
+    expected_env = _environment(
+        Path(roles.node_executable), roles.execution_root, run_dir, Path(roles.git_executable)
+    )
+    if _canonical(document["environment"]) != _canonical(expected_env) or compact[
+        "environment_sha256"
+    ] != _sha(_canonical(expected_env)):
+        raise _error("Node run environment differs from the fixed role environment")
+    for name in _NPMRC_FILES:
+        if _read(run_dir / name) != b"":
+            raise _error("Owned npm configuration is no longer empty")
+    inputs = _expect_dict(
+        document["inputs"],
+        {"source", "runtime", "dependencies", "prepared_dependencies", "engine", "host_tools"},
+        "Node run inputs have unknown roles",
+    )
+    for role, manifest in _INPUT_MANIFEST_ROLES:
+        _require_same(
+            inputs[role], manifests[manifest], "Actual run input differs from the prepared material"
+        )
+    _require_same(
+        inputs["runtime"],
+        manifests["node.json"]["runtime"],
+        "Actual Node runtime differs from the prepared material",
+    )
+    if Path(inputs["dependencies"]["root"]) != roles.execution_root / "node_modules":
+        raise _error("Execution dependency role is not the owned checkout copy")
+    _unchanged(inputs["dependencies"])
+    _require_same(
+        _content(inputs["dependencies"]),
+        _content(manifests["dependencies.json"]),
+        "Execution dependency copy differs from its prepared bytes",
+    )
+    state[1] = materials = _sha(_canonical(inputs))
+    if compact["materials_sha256"] != materials or compact[
+        "semantic_contract_sha256"
+    ] != _semantic_digest(binding):
+        raise _error("Node evidence material or semantic contract digest differs")
+    roots = _expect_dict(
+        document["roots"],
+        {"original", "checkout", "clone", "checkout_receipt"},
+        "Node run root roles are incomplete",
+    )
+    _check_root(root, task_id, roots["original"], run_dir.parent)
+    source = manifests["source.json"]
+    if _read(roles.source_manifest_file, limit=MAX_JSON_BYTES) != _source_manifest_bytes(
+        roles.execution_root, source
+    ):
+        raise _error("Owned source mapping input differs from the full subject inventory")
+    _require_same(
+        _checkout_files(roles.execution_root, source),
+        roots["checkout"],
+        "Owned source checkout has changed",
+    )
+    for argv, cwd, rel, _, role_key in _setup_git_steps(
+        root, roles.execution_root, binding["subject_commit"], roles.git_executable
+    ):
+        _validate_receipt(
+            run_dir / rel, roots[role_key], argv=argv, cwd=cwd, environment=expected_env
+        )
+    plan = parse_verification_plan(
+        bundle, context, level=cast(Any, level), tool_available=lambda _argv: True
+    )
+    if not plan.valid:
+        raise _error("Current Node execution contract is unavailable")
+    if compact["execution_contract_sha256"] != _sha(
+        _canonical(node_execution_contract(plan, context))
+    ):
+        raise _error("Node execution contract changed")
+    actual = document["executions"]
+    if not isinstance(actual, list) or len(actual) > len(plan.executions):
+        raise _error("Node run execution inventory is invalid")
+    public: list[dict[str, object]] = []
+    native_check_succeeded = False
+    for execution, original in zip(plan.executions, actual, strict=False):
+        if (
+            set(original) != {"execution_id", "receipt"}
+            or original["execution_id"] != execution.execution_id
+        ):
+            raise _error("Node run execution order differs from the fixed plan")
+        _validate_receipt(
+            run_dir / "raw" / execution.execution_id,
+            original["receipt"],
+            argv=execution.argv,
+            cwd=execution.cwd,
+            environment=expected_env,
+        )
+        if original["receipt"]["timeout_seconds"] != execution.timeout_seconds:
+            raise _error("Node execution deadline differs from the fixed plan")
+        public.append(_public_execution(execution, original["receipt"], context))
+        if "node_check" in execution.check_ids and _successful(original["receipt"]):
+            native_check_succeeded = True
+    if len(actual) != len(plan.executions):
+        raise _error(
+            "Node verification did not execute every required process", "NODE_EVIDENCE_NOT_PASSED"
+        )
+    if revision == 2:
+        _native_ownership_applicable(roles.execution_root, source)
+        if not native_check_succeeded:
+            raise _error(
+                "Node output replay lacks its actual successful fixed node check",
+                "NODE_EVIDENCE_NOT_PASSED",
+            )
+    expected_dist = _dist_paths(roles.execution_root, source)
+    outputs = document["outputs"]
+    if set(outputs) != {"build_dist", "dist", "fixtures"} | (
+        {"node_inventory"} if revision == 2 else set()
+    ):
+        raise _error("Node run output inventory is incomplete")
+    if revision == 2:
+        _require_same(
+            _node_inventory(run_dir, level, plan),
+            outputs["node_inventory"],
+            "The complete Node output content or membership changed",
+        )
+    dist = _dist(roles.execution_root, expected_dist)
+    _require_same(dist, outputs["dist"], "Node build outputs changed")
+    build_dist = outputs["build_dist"]
+    if (
+        not isinstance(build_dist, dict)
+        or set(build_dist) != set(dist)
+        or build_dist["root"] != dist["root"]
+        or type(build_dist["total_bytes"]) is not int
+        or build_dist["total_bytes"] != dist["total_bytes"]
+        or _canonical(_content(build_dist)) != _canonical(_content(dist))
+    ):
+        raise _error("Initial and final Node output content differs", "NODE_OUTPUT_INVALID")
+    rev_kw: dict[str, int] = {"revision": 2} if revision == 2 else {}
+    _output_check(
+        roles.execution_root, source, dist, inputs["dependencies"], outputs["fixtures"], **rev_kw
+    )
+    coverage = None
+    if level in {"V1", "V2"}:
+        _require_same(
+            _coverage_originals(run_dir, compact["coverage"]),
+            document["coverage"],
+            "Node coverage original bytes changed",
+        )
+        coverage = _coverage(
+            roles.execution_root,
+            run_dir,
+            source,
+            str(binding["base_commit"]),
+            str(binding["subject_commit"]),
+            root,
+            **rev_kw,
+        )
+    expected_originals = _coverage_originals(run_dir, coverage) if coverage is not None else None
+    if _canonical(expected_originals) != _canonical(document["coverage"]) or _canonical(
+        coverage
+    ) != _canonical(compact["coverage"]):
+        raise _error("Node coverage compact counts differ from the bound originals")
+    products = installed_facts = None
+    if v2:
+        from aiflow.installed_mutations import InstalledMutationReference
+
+        projected = cast(dict[str, Any], evidence["installed_mutation"])
+        reference = InstalledMutationReference(**projected["reference"])
+        if reference.ref != (run_dir.parent / "run.json").relative_to(root).as_posix():
+            raise _error("Node and installed mutation references select different owned runs")
+        installed_current, installed_facts, expected_projection = _v2_installed(
+            root,
+            task_id,
+            reference,
+            verifier_actor=str(evidence["verifier_actor"]),
+            binding=binding,
+            manifests=manifests,
+        )
+        if (
+            installed_current.inputs.verifier_context_sha256 != evidence["verifier_context_sha256"]
+            or _canonical(expected_projection) != _canonical(projected)
+            or _canonical(document["installed_mutation"]) != _canonical(projected)
+        ):
+            raise _error(
+                "Node installed mutation projection or verifier is stale", "NODE_MUTATIONS_INVALID"
+            )
+        products = _products(run_dir, source, roles.execution_root)
+        if _canonical(products) != _canonical(document["product_tests"]) or _canonical(
+            _product_projection(products, run_id)
+        ) != _canonical(compact["product_tests"]):
+            raise _error("Node product report projection differs from complete originals")
+    derived = _checks(
+        plan,
+        context,
+        public,
+        coverage,
+        None,
+        products=products if v2 else None,
+        installed=installed_facts if v2 else None,
+    )
+    _require_same(
+        derived, evidence["checks"], "Node evidence check results differ from the actual receipts"
+    )
+    if evidence["conclusion"] != "passed" or evidence["unverified_scenarios"] != []:
+        return NodeEvidenceFacts(
+            True, False, ("NODE_EVIDENCE_NOT_PASSED",), state[0], materials, run_id
+        )
+    return NodeEvidenceFacts(True, True, (), state[0], materials, run_id, installed_facts)
+
+
 def recheck_node_evidence(
     root: Path, task_id: str, evidence: Mapping[str, object]
 ) -> NodeEvidenceFacts:
     """Read the same immutable originals for every production evidence consumer."""
-    evidence_digest: str | None = None
-    materials: str | None = None
-    run_id: str | None = None
+    state: list[str | None] = [None, None, None]
     try:
-        from aiflow.evidence import validate_node_evidence
-        from aiflow.storage import read_task_json
-        from aiflow.task_service import read_task_record_strict
-
-        validate_node_evidence(evidence)
-        evidence_digest = _sha(_canonical(evidence))
-        root = root.absolute()
-        binding, bundle = _binding(root, task_id)
-        revision = _profile_revision(binding)
-        v2 = evidence["verification_level"] == "V2"
-        task = read_task_record_strict(root, task_id).task
-        classification = read_task_json(
-            root, task_id, "classification.json", contract_name="classification"
-        )
-        units = [unit["decision_unit_id"] for unit in task["decision_units"]]
-        if evidence.get("decision_unit_ids") != units or evidence.get(
-            "verification_level"
-        ) != classification.get("effective_verification_level"):
-            raise _error(
-                "Node evidence decision units or level differ from current facts",
-                "NODE_BINDING_STALE",
-            )
-        for key in _BINDING_KEYS:
-            if evidence.get(key) != binding[key]:
-                raise _error("Node evidence current task binding differs", "NODE_BINDING_STALE")
-        compact = cast(dict[str, Any], evidence["node_binding"])
-        if revision == 2 and (
-            compact["subject_tree"] != binding["subject_tree"]
-            or _canonical(compact["profile"]) != _canonical(binding["profile"])
-        ):
-            raise _error("Node revision2 public profile/tree binding differs", "NODE_BINDING_STALE")
-        selector = compact["prepared"]["sha256"]
-        prepared, manifests = _load_prepared(root, task_id, selector, binding)
-        if compact["prepared"]["ref"] != f"logs/node-prepared/{selector}/prepared.json" or compact[
-            "prepared"
-        ]["size"] != len(_canonical(prepared)):
-            raise _error("Evidence prepared reference is not the fixed selected original")
-        _check_materials(root, prepared, manifests)
-        match = re.fullmatch(
-            r"logs/([A-Za-z0-9][A-Za-z0-9_.-]*)/node/run\.json", compact["run"]["ref"]
-        )
-        if match is None:
-            raise _error("Node evidence run reference is not task-relative")
-        run_id = match[1]
-        context = _context(root, task_id, run_id, binding, manifests)
-        roles = context.node_bindings
-        assert roles is not None
-        run_dir = root / ".ai/tasks" / task_id / "logs" / run_id / "node"
-        raw = _read(run_dir / "run.json", limit=MAX_JSON_BYTES)
-        if not _matches_bytes(raw, compact["run"]):
-            raise _error("Node evidence run digest differs from the original")
-        document = _json_bytes(raw)
-        run_fields = {
-            "schema_version",
-            "kind",
-            "binding",
-            "prepared_sha256",
-            "roots",
-            "inputs",
-            "environment",
-            "executions",
-            "outputs",
-            "coverage",
-        } | ({"installed_mutation", "product_tests"} if v2 else set())
-        if (
-            not isinstance(document, dict)
-            or set(document) != run_fields
-            or document["schema_version"] != "1.0"
-            or document["kind"] != f"aiflow-node-run-3.{revision}"
-            or document["prepared_sha256"] != selector
-            or _canonical(document["binding"]) != _canonical(binding)
-            or _canonical(document) != raw
-        ):
-            raise _error("Node run original has an invalid closed contract")
-        expected_environment = _environment(
-            Path(roles.node_executable), roles.execution_root, run_dir, Path(roles.git_executable)
-        )
-        if _canonical(document["environment"]) != _canonical(expected_environment) or compact[
-            "environment_sha256"
-        ] != _sha(_canonical(expected_environment)):
-            raise _error("Node run environment differs from the fixed role environment")
-        for name in _NPMRC_FILES:
-            if _read(run_dir / name) != b"":
-                raise _error("Owned npm configuration is no longer empty")
-        inputs = _expect_dict(
-            document["inputs"],
-            {"source", "runtime", "dependencies", "prepared_dependencies", "engine", "host_tools"},
-            "Node run inputs have unknown roles",
-        )
-        for role, manifest in (
-            ("source", "source.json"),
-            ("prepared_dependencies", "dependencies.json"),
-            ("engine", "engine.json"),
-            ("host_tools", "host-tools.json"),
-        ):
-            _require_same(
-                inputs[role],
-                manifests[manifest],
-                "Actual run input differs from the prepared material",
-            )
-        _require_same(
-            inputs["runtime"],
-            manifests["node.json"]["runtime"],
-            "Actual Node runtime differs from the prepared material",
-        )
-        if Path(inputs["dependencies"]["root"]) != roles.execution_root / "node_modules":
-            raise _error("Execution dependency role is not the owned checkout copy")
-        _unchanged(inputs["dependencies"])
-        _require_same(
-            _content(inputs["dependencies"]),
-            _content(manifests["dependencies.json"]),
-            "Execution dependency copy differs from its prepared bytes",
-        )
-        materials = _sha(_canonical(inputs))
-        if compact["materials_sha256"] != materials or compact[
-            "semantic_contract_sha256"
-        ] != _semantic_digest(binding):
-            raise _error("Node evidence material or semantic contract digest differs")
-        roots = _expect_dict(
-            document["roots"],
-            {"original", "checkout", "clone", "checkout_receipt"},
-            "Node run root roles are incomplete",
-        )
-        _check_root(root, task_id, roots["original"], run_dir.parent)
-        source = manifests["source.json"]
-        if _read(roles.source_manifest_file, limit=MAX_JSON_BYTES) != _source_manifest_bytes(
-            roles.execution_root, source
-        ):
-            raise _error("Owned source mapping input differs from the full subject inventory")
-        _require_same(
-            _checkout_files(roles.execution_root, source),
-            roots["checkout"],
-            "Owned source checkout has changed",
-        )
-        clone_argv, checkout_argv = _setup_git_argvs(
-            root, roles.execution_root, binding["subject_commit"], roles.git_executable
-        )
-        _validate_receipt(
-            run_dir / "raw/setup-clone",
-            roots["clone"],
-            argv=clone_argv,
-            cwd=root,
-            environment=expected_environment,
-        )
-        _validate_receipt(
-            run_dir / "raw/setup-checkout",
-            roots["checkout_receipt"],
-            argv=checkout_argv,
-            cwd=roles.execution_root,
-            environment=expected_environment,
-        )
-        plan = parse_verification_plan(
-            bundle,
-            context,
-            level=cast(Any, evidence["verification_level"]),
-            tool_available=lambda _argv: True,
-        )
-        if not plan.valid:
-            raise _error("Current Node execution contract is unavailable")
-        if compact["execution_contract_sha256"] != _sha(
-            _canonical(node_execution_contract(plan, context))
-        ):
-            raise _error("Node execution contract changed")
-        actual = document["executions"]
-        if not isinstance(actual, list) or len(actual) > len(plan.executions):
-            raise _error("Node run execution inventory is invalid")
-        public: list[dict[str, object]] = []
-        native_check_succeeded = False
-        for execution, original in zip(plan.executions, actual, strict=False):
-            if (
-                set(original) != {"execution_id", "receipt"}
-                or original["execution_id"] != execution.execution_id
-            ):
-                raise _error("Node run execution order differs from the fixed plan")
-            _validate_receipt(
-                run_dir / "raw" / execution.execution_id,
-                original["receipt"],
-                argv=execution.argv,
-                cwd=execution.cwd,
-                environment=expected_environment,
-            )
-            if original["receipt"]["timeout_seconds"] != execution.timeout_seconds:
-                raise _error("Node execution deadline differs from the fixed plan")
-            public.append(_public_execution(execution, original["receipt"], context))
-            if "node_check" in execution.check_ids and _successful(original["receipt"]):
-                native_check_succeeded = True
-        if len(actual) != len(plan.executions):
-            raise _error(
-                "Node verification did not execute every required process",
-                "NODE_EVIDENCE_NOT_PASSED",
-            )
-        if revision == 2:
-            _native_ownership_applicable(roles.execution_root, source)
-            if not native_check_succeeded:
-                raise _error(
-                    "Node output replay lacks its actual successful fixed node check",
-                    "NODE_EVIDENCE_NOT_PASSED",
-                )
-        expected_dist = _dist_paths(roles.execution_root, source)
-        outputs = document["outputs"]
-        if set(outputs) != {"build_dist", "dist", "fixtures"} | (
-            {"node_inventory"} if revision == 2 else set()
-        ):
-            raise _error("Node run output inventory is incomplete")
-        if revision == 2 and _canonical(
-            _node_inventory(run_dir, str(evidence["verification_level"]), plan)
-        ) != _canonical(outputs["node_inventory"]):
-            raise _error("The complete Node output content or membership changed")
-        dist = _dist(roles.execution_root, expected_dist)
-        if _canonical(dist) != _canonical(outputs["dist"]):
-            raise _error("Node build outputs changed")
-        build_dist = outputs["build_dist"]
-        if (
-            not isinstance(build_dist, dict)
-            or set(build_dist) != set(dist)
-            or build_dist["root"] != dist["root"]
-            or type(build_dist["total_bytes"]) is not int
-            or build_dist["total_bytes"] != dist["total_bytes"]
-            or _canonical(_content(build_dist)) != _canonical(_content(dist))
-        ):
-            raise _error("Initial and final Node output content differs", "NODE_OUTPUT_INVALID")
-        rev_kw: dict[str, int] = {"revision": 2} if revision == 2 else {}
-        _output_check(
-            roles.execution_root,
-            source,
-            dist,
-            inputs["dependencies"],
-            outputs["fixtures"],
-            **rev_kw,
-        )
-        coverage = None
-        if evidence["verification_level"] in {"V1", "V2"}:
-            if _canonical(_coverage_originals(run_dir, compact["coverage"])) != _canonical(
-                document["coverage"]
-            ):
-                raise _error("Node coverage original bytes changed")
-            coverage = _coverage(
-                roles.execution_root,
-                run_dir,
-                source,
-                str(binding["base_commit"]),
-                str(binding["subject_commit"]),
-                root,
-                **rev_kw,
-            )
-        expected_originals = (
-            _coverage_originals(run_dir, coverage) if coverage is not None else None
-        )
-        if _canonical(expected_originals) != _canonical(document["coverage"]) or _canonical(
-            coverage
-        ) != _canonical(compact["coverage"]):
-            raise _error("Node coverage compact counts differ from the bound originals")
-        products = installed_facts = None
-        if v2:
-            from aiflow.installed_mutations import InstalledMutationReference
-
-            projected = cast(dict[str, Any], evidence["installed_mutation"])
-            reference = InstalledMutationReference(**projected["reference"])
-            if reference.ref != (run_dir.parent / "run.json").relative_to(root).as_posix():
-                raise _error("Node and installed mutation references select different owned runs")
-            installed_current, installed_facts = _installed_for_node(
-                root,
-                task_id,
-                reference,
-                verifier_actor=str(evidence["verifier_actor"]),
-                binding=binding,
-                manifests=manifests,
-            )
-            if (
-                not installed_facts.passed
-                or installed_current.inputs.verifier_context_sha256
-                != evidence["verifier_context_sha256"]
-                or _canonical(_installed_projection(reference, installed_current, installed_facts))
-                != _canonical(projected)
-                or _canonical(document["installed_mutation"]) != _canonical(projected)
-            ):
-                raise _error(
-                    "Node installed mutation projection or verifier is stale",
-                    "NODE_MUTATIONS_INVALID",
-                )
-            products = _products(run_dir, source, roles.execution_root)
-            if _canonical(products) != _canonical(document["product_tests"]) or _canonical(
-                _product_projection(products, run_id)
-            ) != _canonical(compact["product_tests"]):
-                raise _error("Node product report projection differs from complete originals")
-        derived = (
-            _checks(
-                plan,
-                context,
-                public,
-                coverage,
-                None,
-                products=products,
-                installed=installed_facts,
-            )
-            if v2
-            else _checks(plan, context, public, coverage, None)
-        )
-        if _canonical(derived) != _canonical(evidence["checks"]):
-            raise _error("Node evidence check results differ from the actual receipts")
-        if evidence["conclusion"] != "passed" or evidence["unverified_scenarios"] != []:
-            return NodeEvidenceFacts(
-                True, False, ("NODE_EVIDENCE_NOT_PASSED",), evidence_digest, materials, run_id
-            )
-        return NodeEvidenceFacts(
-            True, True, (), evidence_digest, materials, run_id, installed_facts
-        )
+        return _recheck_node_evidence_impl(root, task_id, evidence, state)
     except (
         AiflowError,
         OSError,
@@ -4040,4 +3896,4 @@ def recheck_node_evidence(
         subprocess.SubprocessError,
     ) as error:
         reason = error.code if isinstance(error, AiflowError) else "NODE_EVIDENCE_INVALID"
-        return NodeEvidenceFacts(False, False, (reason,), evidence_digest, materials, run_id)
+        return NodeEvidenceFacts(False, False, (reason,), state[0], state[1], state[2])

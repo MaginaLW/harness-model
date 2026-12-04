@@ -28,6 +28,14 @@ CHECKS = (
     ("node_check", 600),
     ("diff_whitespace", 30),
 )
+LOW_RISK = {
+    "mechanical": True,
+    "behavior_changed": False,
+    "code_modified": False,
+    "interaction_scope": "local",
+    "regression_risk": False,
+    "error_detectability": "high",
+}
 
 
 def assert_checkout_module(module: Any, relative_path: str) -> None:
@@ -47,9 +55,8 @@ def assert_checkout_module(module: Any, relative_path: str) -> None:
         or getattr(info, "st_file_attributes", 0)
         & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
         or not source.resolve().is_relative_to(ROOT.resolve())
-        or aiflow.__file__ is None
+        or None in (aiflow.__file__, getattr(module, "__file__", None))
         or Path(aiflow.__file__).resolve() != (ROOT / "src/aiflow/__init__.py").resolve()
-        or getattr(module, "__file__", None) is None
         or Path(module.__file__).resolve() != source.resolve()
     ):
         raise ImportError(f"{relative_path} is not a regular checkout module")
@@ -70,6 +77,11 @@ def set_nested(document: dict[str, Any], path: Sequence[str | int], value: objec
     for part in path[:-1]:
         owner = owner[part]
     owner[path[-1]] = value
+
+
+def patch_attrs(monkeypatch: pytest.MonkeyPatch, target: Any, **attrs: Any) -> None:
+    for name, value in attrs.items():
+        monkeypatch.setattr(target, name, value)
 
 
 def forbid_calls(
@@ -101,22 +113,52 @@ def observe_errors(monkeypatch: pytest.MonkeyPatch, runtime: Any) -> list[tuple[
     return errors
 
 
+def expect_error(
+    fn: Any, *args: Any, code: str | None = None, match: str | None = None, **kwargs: Any
+) -> Any:
+    from aiflow.errors import AiflowError
+
+    with pytest.raises(AiflowError, match=match) as caught:
+        fn(*args, **kwargs)
+    if code is not None:
+        assert caught.value.code == code
+    return caught.value
+
+
+def ts_source(lines: int) -> bytes:
+    return "".join(f"export const value{i} = {i};\n" for i in range(lines)).encode()
+
+
+def cov_report(path: str, hits: Sequence[int]) -> dict[str, Any]:
+    return {
+        "path": path,
+        "statementMap": {
+            str(i): {"start": {"line": i + 1, "column": 0}, "end": {"line": i + 1, "column": 24}}
+            for i in range(len(hits))
+        },
+        "s": {str(i): count for i, count in enumerate(hits)},
+        "fnMap": {},
+        "f": {},
+        "branchMap": {},
+        "b": {},
+    }
+
+
 def node_policy_documents(revision: int = 2) -> dict[str, dict[str, Any]]:
     from aiflow import policy
 
     documents = {
-        name: yaml.safe_load((ROOT / ".ai/policy" / name).read_text(encoding="utf-8"))
-        for name in policy.POLICY_FILES
+        n: yaml.safe_load((ROOT / ".ai/policy" / n).read_text(encoding="utf-8"))
+        for n in policy.POLICY_FILES
     }
     version = policy.NODE_POLICY_VERSION if revision == 1 else policy.NODE_V2_POLICY_VERSION
-    for document in documents.values():
-        document["policy_version"] = version
+    for d in documents.values():
+        d["policy_version"] = version
     levels = [
         {"id": "V0", "checks": deepcopy(list(policy.NODE_V0_CHECKS))},
         {"id": "V1", "checks": deepcopy(list(policy.NODE_V1_CHECKS))},
+        *([{"id": "V2", "checks": deepcopy(list(policy.NODE_V2_CHECKS))}] if revision == 2 else []),
     ]
-    if revision == 2:
-        levels.append({"id": "V2", "checks": deepcopy(list(policy.NODE_V2_CHECKS))})
     documents["verification-levels.yaml"] = {
         "schema_version": "1.0",
         "policy_version": version,
@@ -129,10 +171,8 @@ def node_policy_documents(revision: int = 2) -> dict[str, dict[str, Any]]:
 
 def write_node_policy(directory: Path, documents: Mapping[str, Mapping[str, Any]]) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
-    for name, document in documents.items():
-        (directory / name).write_text(
-            yaml.safe_dump(dict(document), sort_keys=False), encoding="utf-8", newline="\n"
-        )
+    for n, d in documents.items():
+        (directory / n).write_text(yaml.safe_dump(dict(d), sort_keys=False), "utf-8", newline="\n")
     return directory
 
 
@@ -165,42 +205,40 @@ def tree_bytes(root: Path) -> dict[str, tuple[object, ...]]:
 
 
 def environment(root: Path) -> dict[str, str]:
-    home, temporary = root / "home", root / "tmp"
-    home.mkdir(exist_ok=True)
-    temporary.mkdir(exist_ok=True)
+    home, tmp = root / "home", root / "tmp"
+    for d, fn in ((home, None), (tmp, None)):
+        d.mkdir(exist_ok=True)
     git = shutil.which("git")
     assert git, "Git is required for the real synthetic repository"
     paths = [str(Path(git).absolute().parent)]
+    ones = (
+        "GIT_CONFIG_NOSYSTEM GIT_ATTR_NOSYSTEM PYTHONDONTWRITEBYTECODE PYTHONNOUSERSITE "
+        "PIP_NO_INDEX PIP_DISABLE_PIP_VERSION_CHECK CI NO_COLOR"
+    ).split()
     result = {
         "HOME": str(home),
         "USERPROFILE": str(home),
         "APPDATA": str(home / "roaming"),
         "LOCALAPPDATA": str(home / "local"),
-        "TMP": str(temporary),
-        "TEMP": str(temporary),
-        "TMPDIR": str(temporary),
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_CONFIG_GLOBAL": os.devnull,
-        "GIT_ATTR_NOSYSTEM": "1",
+        "TMP": str(tmp),
+        "TEMP": str(tmp),
+        "TMPDIR": str(tmp),
+        **dict.fromkeys(("GIT_CONFIG_GLOBAL", "PIP_CONFIG_FILE"), os.devnull),
+        **dict.fromkeys(ones, "1"),
         "GIT_TERMINAL_PROMPT": "0",
-        "PYTHONDONTWRITEBYTECODE": "1",
-        "PYTHONNOUSERSITE": "1",
-        "PIP_CONFIG_FILE": os.devnull,
-        "PIP_NO_INDEX": "1",
-        "PIP_DISABLE_PIP_VERSION_CHECK": "1",
-        "CI": "1",
-        "NO_COLOR": "1",
     }
-    for key in ("SystemRoot", "WINDIR", "SystemDrive", "ProgramFiles", "ProgramFiles(x86)"):
-        if key in os.environ:
-            result[key] = os.environ[key]
-    if os.name == "nt":
-        system = Path(result["SystemRoot"])
-        paths.extend((str(system / "System32"), str(system / "System32/WindowsPowerShell/v1.0")))
-    else:
-        paths.extend(("/usr/bin", "/bin"))
-    result["PATH"] = os.pathsep.join(paths)
-    return result
+    for k in ("SystemRoot", "WINDIR", "SystemDrive", "ProgramFiles", "ProgramFiles(x86)"):
+        if k in os.environ:
+            result[k] = os.environ[k]
+    paths.extend(
+        (
+            str(Path(result["SystemRoot"]) / "System32"),
+            str(Path(result["SystemRoot"]) / "System32/WindowsPowerShell/v1.0"),
+        )
+        if os.name == "nt"
+        else ("/usr/bin", "/bin")
+    )
+    return {**result, "PATH": os.pathsep.join(paths)}
 
 
 @dataclass(frozen=True)
@@ -209,69 +247,55 @@ class InstalledNodeEngine:
     state: Path
 
     def run(
-        self,
-        repository: Path,
-        code: str,
-        *arguments: str,
-        git_directory: Path | None = None,
+        self, repository: Path, code: str, *arguments: str, git_directory: Path | None = None
     ) -> dict:
         import coverage
 
         active = coverage.Coverage.current()
-        data_file = self.state / (".coverage-node-" + uuid4().hex)
+        df = self.state / (".coverage-node-" + uuid4().hex)
         if active is not None:
-            # Load the instrumentation package alone, without exposing the parent
-            # site-packages or editable source to the ordinary installed engine.
-            wrapper = """
-import importlib.util, sys
-from pathlib import Path
-code, package, data_file = (sys.argv.pop(1) for _ in range(3))
-spec = importlib.util.spec_from_file_location('coverage', package,
-    submodule_search_locations=[str(Path(package).parent)])
-module = importlib.util.module_from_spec(spec)
-sys.modules['coverage'] = module
-spec.loader.exec_module(module)
-collector = module.Coverage(data_file=data_file, branch=True, source=['aiflow'], config_file=False)
-collector.start()
-try:
-    exec(compile(code, '<installed-node-test>', 'exec'), {'__name__': '__main__'})
-finally:
-    collector.stop()
-    collector.save()
-"""
-            argv = [wrapper, code, str(Path(coverage.__file__)), str(data_file)]
+            wrapper = (
+                "import importlib.util, sys; from pathlib import Path\n"
+                "code, pkg, df = (sys.argv.pop(1) for _ in range(3))\n"
+                "spec = importlib.util.spec_from_file_location(\n"
+                "    'coverage', pkg, submodule_search_locations=[str(Path(pkg).parent)])\n"
+                "m = importlib.util.module_from_spec(spec); sys.modules['coverage'] = m\n"
+                "spec.loader.exec_module(m); c = m.Coverage(\n"
+                "    data_file=df, branch=True, source=['aiflow'], config_file=False)\n"
+                "c.start()\n"
+                "try: exec(compile(code, '<installed>', 'exec'), {'__name__': '__main__'})\n"
+                "finally: c.stop(); c.save()\n"
+            )
+            argv = [wrapper, code, str(Path(coverage.__file__)), str(df)]
         else:
             argv = [code]
-        process_environment = environment(self.state)
+        env = environment(self.state)
         if git_directory is not None:
-            process_environment["PATH"] = (
-                str(git_directory) + os.pathsep + process_environment["PATH"]
-            )
-        completed = subprocess.run(
+            env["PATH"] = str(git_directory) + os.pathsep + env["PATH"]
+        done = subprocess.run(
             [str(self.python), "-I", "-B", "-c", *argv, str(repository), *arguments],
             cwd=repository,
-            env=process_environment,
+            env=env,
             capture_output=True,
             text=True,
             encoding="utf8",
             timeout=900,
             check=False,
         )
-        if active is not None and data_file.exists():
-            installed = self.python.parents[1] / "Lib/site-packages/aiflow"
-            measured = coverage.CoverageData(basename=str(data_file))
+        if active is not None and df.exists():
+            inst = self.python.parents[1] / "Lib/site-packages/aiflow"
+            measured = coverage.CoverageData(basename=str(df))
             measured.read()
 
-            def source_path(filename: str) -> str:
-                path = Path(filename)
-                relative = path.resolve().relative_to(installed.resolve())
-                source = ROOT / "src/aiflow" / relative
-                assert source.read_bytes() == path.read_bytes(), "installed/source bytes differ"
-                return str(source.resolve())
+            def src_path(fn: str) -> str:
+                p = Path(fn)
+                src = ROOT / "src/aiflow" / p.resolve().relative_to(inst.resolve())
+                assert src.read_bytes() == p.read_bytes(), "installed/source bytes differ"
+                return str(src.resolve())
 
-            active.get_data().update(measured, map_path=source_path)
-        assert completed.returncode == 0, completed.stdout + "\n" + completed.stderr
-        return json.loads(completed.stdout.strip().splitlines()[-1])
+            active.get_data().update(measured, map_path=src_path)
+        assert done.returncode == 0, done.stdout + "\n" + done.stderr
+        return json.loads(done.stdout.strip().splitlines()[-1])
 
 
 @pytest.fixture(scope="session")
@@ -279,33 +303,21 @@ def installed_node_engine(tmp_path_factory: pytest.TempPathFactory) -> Installed
     """One ordinary wheel and offline isolated installation for both levels."""
     if os.name != "nt":
         pytest.skip("real installed Node lifecycle requires Windows x64")
-    from test_resource_bundle_distribution import (
-        _build,
-        _installed_bundle,
-        _source,
-        _wheelhouse,
-    )
+    from test_resource_bundle_distribution import _build, _installed_bundle, _source, _wheelhouse
 
     root = tmp_path_factory.mktemp("node-installed")
-    wheelhouse = root / "wheelhouse"
-    locked = _wheelhouse(wheelhouse)
-    source = root / "source"
-    _source(source, crlf=False, identity=b"synthetic-node-test-identity")
-    wheel = _build(source, root / "wheels", "wheel", root)
+    wh = root / "wheelhouse"
+    locked = _wheelhouse(wh)
+    src = root / "source"
+    _source(src, crlf=False, identity=b"synthetic-node-test-identity")
     target = root / "environment"
-    _installed_bundle(wheel, wheelhouse, locked, target, root)
+    _installed_bundle(_build(src, root / "wheels", "wheel", root), wh, locked, target, root)
     return InstalledNodeEngine(target / "Scripts/python.exe", root)
 
 
 @pytest.fixture(scope="session")
 def public_node_materials() -> Path:
-    """Opt in with already installed public tools; never discover private target trees.
-
-    AIFLOW_NODE_TEST_MATERIALS contains node/{node.exe,npm.cmd,node_modules/npm}
-    and dependencies/node_modules with the fixed public versions. All selected
-    material is independently copied and revalidated by the production API.
-    Missing opt-in is a dependency skip; an explicitly selected bad tree fails.
-    """
+    """Opt in with public Node/npm/dependency tools; missing opt-in skips, bad tree fails."""
     if os.name != "nt":
         pytest.skip("real Node tool material is Windows x64 only")
     selected = os.environ.get("AIFLOW_NODE_TEST_MATERIALS")
@@ -313,23 +325,26 @@ def public_node_materials() -> Path:
         pytest.skip("set AIFLOW_NODE_TEST_MATERIALS to the fixed public Node/npm/dependency tree")
     root = Path(selected)
     assert root.is_absolute() and root.is_dir()
-    for relative in (
+    for rel in (
         "node/node.exe",
         "node/npm.cmd",
         "node/node_modules/npm/package.json",
         "dependencies/node_modules/.package-lock.json",
     ):
-        path = root / relative
-        info = path.lstat()
-        assert stat.S_ISREG(info.st_mode) and info.st_nlink == 1
-        assert not getattr(info, "st_file_attributes", 0) & 0x400
+        info = (root / rel).lstat()
+        assert (
+            stat.S_ISREG(info.st_mode)
+            and info.st_nlink == 1
+            and not getattr(info, "st_file_attributes", 0) & 0x400
+        )
     for role in (root / "node", root / "dependencies"):
-        for directory, directories, files in os.walk(role, followlinks=False):
-            for name in (*directories, *files):
-                path = Path(directory) / name
-                info = path.lstat()
-                assert not stat.S_ISLNK(info.st_mode)
-                assert not getattr(info, "st_file_attributes", 0) & 0x400
+        for d, dirs, files in os.walk(role, followlinks=False):
+            for name in (*dirs, *files):
+                info = (Path(d) / name).lstat()
+                assert (
+                    not stat.S_ISLNK(info.st_mode)
+                    and not getattr(info, "st_file_attributes", 0) & 0x400
+                )
                 assert stat.S_ISDIR(info.st_mode) or (
                     stat.S_ISREG(info.st_mode) and info.st_nlink == 1
                 )
@@ -339,13 +354,13 @@ def public_node_materials() -> Path:
 def synthetic_source(root: Path, materials: Path) -> None:
     """Own source plus the actual installed public lock metadata, never target code."""
     root.mkdir()
-    modules = materials / "dependencies/node_modules"
-    packages = json.loads((modules / ".package-lock.json").read_text(encoding="utf8"))["packages"]
+    mods = materials / "dependencies/node_modules"
+    pkgs = json.loads((mods / ".package-lock.json").read_text("utf8"))["packages"]
     dev = {
-        name: json.loads((modules / name / "package.json").read_text(encoding="utf8"))["version"]
-        for name in ("typescript", "vitest", "vite", "@vitest/coverage-v8", "@types/node")
+        n: json.loads((mods / n / "package.json").read_text("utf8"))["version"]
+        for n in ("typescript", "vitest", "vite", "@vitest/coverage-v8", "@types/node")
     }
-    package = {
+    pkg = {
         "name": "synthetic-node-verification",
         "version": "0.0.0",
         "private": True,
@@ -362,95 +377,93 @@ def synthetic_source(root: Path, materials: Path) -> None:
             "check": "npm run typecheck && npm test && npm run docs:check",
         },
     }
-    packages = {
-        "": {"name": package["name"], "version": "0.0.0", "devDependencies": dev},
-        **packages,
+    co = {
+        "target": "ES2022",
+        "module": "NodeNext",
+        "moduleResolution": "NodeNext",
+        "rootDir": "src",
+        "outDir": "dist",
+        **dict.fromkeys(
+            ("strict", "sourceMap", "declaration", "declarationMap", "skipLibCheck"), True
+        ),
     }
-    config = {
-        "compilerOptions": {
-            "target": "ES2022",
-            "module": "NodeNext",
-            "moduleResolution": "NodeNext",
-            "rootDir": "src",
-            "outDir": "dist",
-            "strict": True,
-            "sourceMap": True,
-            "declaration": True,
-            "declarationMap": True,
-            "skipLibCheck": True,
-        },
-        "include": ["src/**/*.ts"],
-    }
-    documents = {
-        "package.json": package,
+    docs = {
+        "package.json": pkg,
         "package-lock.json": {
-            "name": package["name"],
+            "name": pkg["name"],
             "version": "0.0.0",
             "lockfileVersion": 3,
             "requires": True,
-            "packages": packages,
+            "packages": {
+                "": {"name": pkg["name"], "version": "0.0.0", "devDependencies": dev},
+                **pkgs,
+            },
         },
-        "tsconfig.json": config,
+        "tsconfig.json": {"compilerOptions": co, "include": ["src/**/*.ts"]},
         "tsconfig.tests.json": {
-            "compilerOptions": {**config["compilerOptions"], "rootDir": ".", "noEmit": True},
+            "compilerOptions": {**co, "rootDir": ".", "noEmit": True},
             "include": ["src/**/*.ts", "tests/**/*.ts"],
         },
         "agent-commands.json": {"commands": []},
     }
-    for relative, value in documents.items():
-        (root / relative).write_text(
-            json.dumps(value, indent=2) + "\n", encoding="utf8", newline="\n"
-        )
+    for rel, val in docs.items():
+        (root / rel).write_text(json.dumps(val, indent=2) + "\n", encoding="utf8", newline="\n")
     files = {
         ".gitattributes": "* text eol=lf\n",
         ".gitignore": "node_modules/\ndist/\n.runtime/\n.ai/tasks/*/logs/\n",
         "README.md": "Synthetic Node verification fixture.\n",
-        "src/local/add.ts": "export function add(a: number, b: number): number {\n"
-        "  return a + b;\n}\n",
-        "tests/local/add.test.ts": 'import { expect, it } from "vitest";\n'
-        'import { add } from "../../src/local/add.js";\n'
-        'it("adds", () => { expect(add(2, 3)).toBe(5); });\n',
-        "vitest.config.ts": 'import { defineConfig } from "vitest/config";\n'
-        "export default defineConfig({ test: {\n"
-        'include: ["tests/local/**/*.test.ts"], maxWorkers: 1 } });\n',
-        "scripts/clean.mjs": 'import { rmSync } from "node:fs";\n'
-        'rmSync("dist", {recursive:true,force:true});\n',
-        "scripts/docs.mjs": 'import { readFileSync } from "node:fs";\n'
-        'if (!readFileSync("README.md", "utf8")\n'
-        '.startsWith("Synthetic Node verification fixture.")) process.exit(1);\n',
+        "src/local/add.ts": (
+            "export function add(a: number, b: number): number {\n  return a + b;\n}\n"
+        ),
+        "tests/local/add.test.ts": (
+            'import { expect, it } from "vitest";\nimport { add } from "../../src/local/add.js";\n'
+            'it("adds", () => { expect(add(2, 3)).toBe(5); });\n'
+        ),
+        "vitest.config.ts": (
+            'import { defineConfig } from "vitest/config";\n'
+            'export default defineConfig({ test: { include: ["tests/local/**/*.test.ts"],'
+            " maxWorkers: 1 } });\n"
+        ),
+        "scripts/clean.mjs": (
+            'import { rmSync } from "node:fs";\nrmSync("dist", {recursive:true,force:true});\n'
+        ),
+        "scripts/docs.mjs": (
+            'import { readFileSync } from "node:fs";\nif (!readFileSync("README.md", "utf8")'
+            '.startsWith("Synthetic Node verification fixture.")) process.exit(1);\n'
+        ),
     }
-    for relative, text in files.items():
-        target = root / relative
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(text, encoding="utf8", newline="\n")
+    for rel, text in files.items():
+        t = root / rel
+        t.parent.mkdir(parents=True, exist_ok=True)
+        t.write_text(text, encoding="utf8", newline="\n")
 
 
 @pytest.fixture(scope="session")
 def independent_node_git(
     tmp_path_factory: pytest.TempPathFactory, public_node_materials: Path
 ) -> Path:
-    """Copy public Git binaries so standard installation hardlinks are not trusted.
-
-    Initialization retains its original outside-repository Git. Only subsequent
-    Node verification uses these explicit ordinary copies inside the test tree.
-    """
-    del public_node_materials  # Preserve the public-material opt-in before copying tools.
+    """Copy public Git binaries so standard installation hardlinks are not trusted."""
+    del public_node_materials
     executable = shutil.which("git")
     assert executable, "Git is required for installed Node verification"
     entry = Path(executable).absolute()
     if entry.parent.name.casefold() == "cmd":
         source = entry.parent.parent
     else:
-        assert entry.parent.name.casefold() == "bin"
-        assert entry.parent.parent.name.casefold() == "mingw64"
+        assert (
+            entry.parent.name.casefold() == "bin"
+            and entry.parent.parent.name.casefold() == "mingw64"
+        )
         source = entry.parent.parent.parent
     target = tmp_path_factory.mktemp("g")
     for relative in ("cmd", "mingw64/bin", "usr/bin"):
-        for directory, directories, files in os.walk(source / relative, followlinks=False):
-            for name in (*directories, *files):
-                info = (Path(directory) / name).lstat()
-                assert not stat.S_ISLNK(info.st_mode)
-                assert not getattr(info, "st_file_attributes", 0) & 0x400
+        for d, dirs, files in os.walk(source / relative, followlinks=False):
+            for name in (*dirs, *files):
+                info = (Path(d) / name).lstat()
+                assert (
+                    not stat.S_ISLNK(info.st_mode)
+                    and not getattr(info, "st_file_attributes", 0) & 0x400
+                )
         shutil.copytree(source / relative, target / relative, copy_function=shutil.copyfile)
     for relative in (
         "cmd/git.exe",
@@ -459,60 +472,36 @@ def independent_node_git(
         "usr/bin/sh.exe",
     ):
         copied = target / relative
-        assert copied.read_bytes() == (source / relative).read_bytes()
-        assert copied.lstat().st_nlink == 1
+        assert (
+            copied.read_bytes() == (source / relative).read_bytes() and copied.lstat().st_nlink == 1
+        )
     return target / "cmd"
 
 
 def isolated_git_env(base: Path) -> dict[str, str]:
     """Return a clean Git environment isolating user/system config and templates."""
-    empty_config = base / "empty.gitconfig"
-    empty_config.parent.mkdir(parents=True, exist_ok=True)
-    empty_config.write_text("", encoding="utf-8")
-    empty_template = base / "empty-git-template"
-    empty_template.mkdir(exist_ok=True)
+    cfg, tmpl = base / "empty.gitconfig", base / "empty-git-template"
+    cfg.parent.mkdir(parents=True, exist_ok=True)
+    cfg.write_text("", encoding="utf-8")
+    tmpl.mkdir(exist_ok=True)
     return {
         "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_CONFIG_GLOBAL": str(empty_config),
-        "GIT_TEMPLATE_DIR": str(empty_template),
+        "GIT_CONFIG_GLOBAL": str(cfg),
+        "GIT_TEMPLATE_DIR": str(tmpl),
         "GIT_ATTR_NOSYSTEM": "1",
     }
 
 
-PRODUCT_CASES = {
-    "acceptance": [
-        {
-            "file": "tests/local/personal-dot-integration.test.ts",
-            "full_name": "personal dot authenticated MCP + unified WeChat host (offline) "
-            "persists duplicate input once, publishes one event, executes original text once "
-            "and replies to the saved conversation once",
-        },
-        {
-            "file": "tests/local/personal-dot-integration.test.ts",
-            "full_name": "personal dot authenticated MCP + unified WeChat host (offline) "
-            "rejects unauthenticated event calls, foreign targets and direct submissions "
-            "before any dispatch",
-        },
-    ],
-    "integration": [
-        {
-            "file": "tests/local/weixin-shared-integration.test.ts",
-            "full_name": "synthetic Weixin, HTTP and shared runtime integration "
-            "persists a polled task contract and returns its terminal result through "
-            "the same shared host",
-        },
-        {
-            "file": "tests/local/weixin-shared-integration.test.ts",
-            "full_name": "synthetic Weixin, HTTP and shared runtime integration "
-            "runs the isolated shared host with durable duplicate and uncertain reply handling",
-        },
-        {
-            "file": "tests/local/weixin-shared-integration.test.ts",
-            "full_name": "synthetic Weixin, HTTP and shared runtime integration "
-            "shares route-bound tasks, reads, stop and client lifetime with a second client",
-        },
-    ],
-}
+def _build_product_cases() -> dict[str, list[dict[str, str]]]:
+    from aiflow.node_verification import PRODUCT_TESTS
+
+    return {
+        kind: [{"file": f, "full_name": f"{a} {t}"} for c, f, a, t in PRODUCT_TESTS if c == kind]
+        for kind in ("acceptance", "integration")
+    }
+
+
+PRODUCT_CASES = _build_product_cases()
 
 
 def build_public_node_evidence(
@@ -542,32 +531,15 @@ def build_public_node_evidence(
         sys.executable,
         run_id,
         node_bindings=NodePlanBindings(
-            str(root / "roles/node.exe"),
-            str(root / "roles/npm-cli.js"),
-            str(root / "roles/git.exe"),
+            *(str(root / f"roles/{n}") for n in ("node.exe", "npm-cli.js", "git.exe")),
             owned,
-            owned / "user.npmrc",
-            owned / "global.npmrc",
-            owned / "coverage",
-            owned / "expected.json",
+            *(owned / n for n in ("user.npmrc", "global.npmrc", "coverage", "expected.json")),
             owned / ("sources.json" if revision == 2 else "source.json"),
         ),
     )
     policy = load_policy_bundle(root, policy_directory=policy_directory)
     plan = parse_verification_plan(policy, context, level=level)
-    receipt = {
-        "returncode": 0,
-        "timed_out": False,
-        "duration_ms": 1,
-        "stdout_size": 0,
-        "stderr_size": 0,
-        "stdout_sha256": hashlib.sha256(b"").hexdigest(),
-        "stderr_sha256": hashlib.sha256(b"").hexdigest(),
-        "stdout_overflow": False,
-        "stderr_overflow": False,
-        "cleanup": "confirmed",
-        "execution_error": False,
-    }
+    receipt = make_process_receipt((), root, {})
     coverage = (
         None
         if level == "V0"
@@ -583,14 +555,11 @@ def build_public_node_evidence(
             "method": COVERAGE_ISTANBUL_METHOD if revision == 2 else COVERAGE_METHOD,
         }
     )
+    d64 = "d" * 64
     binding: dict[str, Any] = {
         "profile": {"id": "agent-bridge-node", "revision": revision},
         "subject_tree": "c" * 40,
-        "prepared": {
-            "ref": f"logs/node-prepared/{'d' * 64}/prepared.json",
-            "size": 1,
-            "sha256": "d" * 64,
-        },
+        "prepared": {"ref": f"logs/node-prepared/{d64}/prepared.json", "size": 1, "sha256": d64},
         "run": {"ref": f"logs/{run_id}/node/run.json", "size": 1, "sha256": "e" * 64},
         "materials_sha256": "f" * 64,
         "semantic_contract_sha256": "1" * 64,
@@ -606,7 +575,7 @@ def build_public_node_evidence(
         }
     actor = "independent-verifier" if revision == 2 else "synthetic-agent"
     evidence: dict[str, Any] = {
-        "schema_version": "3.2" if revision == 2 else "3.1",
+        "schema_version": f"3.{revision}",
         "task_id": "TASK-0001",
         "decision_unit_ids": ["DU-001"],
         "repository_id": "11111111-2222-3333-4444-555555555555",
@@ -620,16 +589,16 @@ def build_public_node_evidence(
         "mode": "local",
         "checks": [
             {
-                "check_id": check.check_id,
+                "check_id": c.check_id,
                 "required": True,
                 "status": "passed",
                 "executions": [
-                    _public_execution(execution, receipt, context)
-                    for execution in plan.executions
-                    if check.check_id in execution.check_ids
+                    _public_execution(ex, receipt, context)
+                    for ex in plan.executions
+                    if c.check_id in ex.check_ids
                 ],
             }
-            for check in plan.checks
+            for c in plan.checks
         ],
         "unverified_scenarios": [],
         "conclusion": "passed",
@@ -643,7 +612,7 @@ def build_public_node_evidence(
             "--actor",
             actor,
             "--node-materials",
-            "d" * 64,
+            d64,
             *(("--installed-mutations", run_id) if revision == 2 and level == "V2" else ()),
         ],
         "node_binding": binding,
@@ -651,7 +620,7 @@ def build_public_node_evidence(
     }
     if revision == 2 and level == "V2":
         evidence.update(
-            verifier_actor="independent-verifier",
+            verifier_actor=actor,
             verifier_context_sha256="8" * 64,
             phase="final",
             review_refs={
@@ -712,27 +681,22 @@ def make_process_receipt(
     argv: Any, cwd: Path, environment: Mapping[str, str], stdout: bytes = b""
 ) -> dict[str, Any]:
     """Return a valid synthetic NodeProcessResult receipt payload."""
-    observed = dict.fromkeys(
-        (
-            "created_suspended",
-            "assigned",
-            "initial_membership",
-            "resumed",
-            "job_empty",
-            "stdout_eof",
-            "stderr_eof",
-            "closed",
-        ),
-        True,
-    )
-    observed.update(process_id=123, creation_time_filetime=456, terminate_requested=False)
+    flags = (
+        "created_suspended assigned initial_membership resumed job_empty stdout_eof "
+        "stderr_eof closed"
+    ).split()
+    observed: dict[str, Any] = {
+        **dict.fromkeys(flags, True),
+        "process_id": 123,
+        "creation_time_filetime": 456,
+        "terminate_requested": False,
+    }
     return {
+        **dict.fromkeys(
+            ("timed_out", "stdout_overflow", "stderr_overflow", "execution_error"), False
+        ),
         "returncode": 0,
-        "timed_out": False,
-        "stdout_overflow": False,
-        "stderr_overflow": False,
         "cleanup": "confirmed",
-        "execution_error": False,
         "receipt": observed,
         "stdout_sha256": hashlib.sha256(stdout).hexdigest(),
         "stderr_sha256": hashlib.sha256(b"").hexdigest(),
@@ -805,8 +769,8 @@ def write_review_files(
     summary: str = "Synthetic audit original",
 ) -> tuple[dict[str, Any], dict[str, Any], Path, Path, dict[str, Any]]:
     """Create canonical review-context and review-r0001 files plus initial event."""
-    (task_dir / "reviews").mkdir(parents=True, exist_ok=True)
-    (task_dir / "review-contexts").mkdir(exist_ok=True)
+    for d in ("reviews", "review-contexts"):
+        (task_dir / d).mkdir(parents=True, exist_ok=True)
     ctx: dict[str, Any] = {
         "schema_version": "1.0",
         "review_stage": "design",
@@ -835,18 +799,8 @@ def write_review_files(
         "summary": summary,
         "findings": findings if findings is not None else [],
     }
-    rp = task_dir / "reviews/REV-0001-r0001.json"
-    cp = task_dir / f"review-contexts/{digest}.json"
+    rp, cp = task_dir / "reviews/REV-0001-r0001.json", task_dir / f"review-contexts/{digest}.json"
     rp.write_bytes(canonical_bytes(rev))
     cp.write_bytes(canonical_bytes(ctx))
-    event = {
-        "event_type": "review_recorded",
-        "actor": reviewer,
-        "payload": {
-            "review_id": "REV-0001",
-            "revision": 1,
-            "review_stage": "design",
-            "context_sha256": digest,
-        },
-    }
-    return ctx, rev, rp, cp, event
+    ref = {k: rev[k] for k in ("review_id", "revision", "review_stage", "context_sha256")}
+    return ctx, rev, rp, cp, {"event_type": "review_recorded", "actor": reviewer, "payload": ref}
