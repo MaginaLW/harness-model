@@ -5,11 +5,11 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from test_begin_close_commands import create_repository, start
 
 from aiflow.cli import main
 from aiflow.storage import resolve_task_path
 from aiflow.task_service import load_task_record, specification_is_current, transition_task_record
+from tests.e2e.scenario_support import create_test_repo, start_task_cli
 
 VALID_SPEC = (
     "# Task Specification\n\n## 目标\n\n交付。\n\n## 范围\n\n仅修改本地文件。\n\n"
@@ -19,8 +19,8 @@ VALID_SPEC = (
 
 
 def _prepare(tmp_path: Path, mp: pytest.MonkeyPatch, *, state: str = "NEW") -> Path:
-    repo = create_repository(tmp_path / "repository")
-    start(repo, mp)
+    repo = create_test_repo(tmp_path / "repository")
+    start_task_cli(repo, mp)
     resolve_task_path(repo, "TASK-0001", "spec.md").write_bytes(
         VALID_SPEC.replace("\n", "\r\n").encode("utf-8")
     )
@@ -52,32 +52,30 @@ def _prepare(tmp_path: Path, mp: pytest.MonkeyPatch, *, state: str = "NEW") -> P
     return repo
 
 
-@pytest.mark.parametrize(
-    "state", ["NEW", "CLASSIFIED", "WAITING_FOR_SPEC_REVIEW", "READY_TO_IMPLEMENT"]
-)
 def test_freeze_records_digest_without_changing_state(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    repo = _prepare(tmp_path, monkeypatch, state=state)
-    before = load_task_record(repo, "TASK-0001")
-    assert main(["freeze", "TASK-0001", "--actor", "specifier"]) == 0
-    after = load_task_record(repo, "TASK-0001")
-    assert (
-        after.task["current_state"] == state
-        and after.task["frozen_spec_sha256"] == after.events[-1]["payload"]["spec_sha256"]
-    )
-    assert after.task["spec_frozen_at"] == after.events[-1]["occurred_at"] and (
-        after.events[-1]["event_type"],
-        after.events[-1]["actor"],
-    ) == ("spec_frozen", "specifier")
-    assert (
-        after.events[-1]["payload"]["normalized"] is True
-        and len(after.events) == len(before.events) + 1
-    )
-    assert (
-        specification_is_current(repo, "TASK-0001")
-        and b"\r\n" not in resolve_task_path(repo, "TASK-0001", "spec.md").read_bytes()
-    )
+    for state in ("NEW", "CLASSIFIED", "WAITING_FOR_SPEC_REVIEW", "READY_TO_IMPLEMENT"):
+        repo = _prepare(tmp_path / state, monkeypatch, state=state)
+        before = load_task_record(repo, "TASK-0001")
+        assert main(["freeze", "TASK-0001", "--actor", "specifier"]) == 0
+        after = load_task_record(repo, "TASK-0001")
+        assert (
+            after.task["current_state"] == state
+            and after.task["frozen_spec_sha256"] == after.events[-1]["payload"]["spec_sha256"]
+        )
+        assert after.task["spec_frozen_at"] == after.events[-1]["occurred_at"] and (
+            after.events[-1]["event_type"],
+            after.events[-1]["actor"],
+        ) == ("spec_frozen", "specifier")
+        assert (
+            after.events[-1]["payload"]["normalized"] is True
+            and len(after.events) == len(before.events) + 1
+        )
+        assert (
+            specification_is_current(repo, "TASK-0001")
+            and b"\r\n" not in resolve_task_path(repo, "TASK-0001", "spec.md").read_bytes()
+        )
 
 
 def test_freeze_rejects_ask_invalid_spec_and_tracks_tamper(
@@ -95,8 +93,7 @@ def test_freeze_rejects_ask_invalid_spec_and_tracks_tamper(
     r_tamper = _prepare(tmp_path / "tamper", monkeypatch)
     assert main(["freeze", "TASK-0001", "--actor", "s"]) == 0
     first = load_task_record(r_tamper, "TASK-0001")
-    d1 = first.task["frozen_spec_sha256"]
-    sp = resolve_task_path(r_tamper, "TASK-0001", "spec.md")
+    d1, sp = first.task["frozen_spec_sha256"], resolve_task_path(r_tamper, "TASK-0001", "spec.md")
     sp.write_text(sp.read_text(encoding="utf-8").replace("本地文件", "仓库文件"), encoding="utf-8")
     assert (
         not specification_is_current(r_tamper, "TASK-0001")

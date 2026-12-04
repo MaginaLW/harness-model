@@ -4,15 +4,14 @@ from __future__ import annotations
 
 import json
 import re
-from pathlib import Path
 from typing import Any
 
 import pytest
 import yaml
 
 from aiflow.contracts import validate_contract
+from tests.e2e.scenario_support import ROOT as REPOSITORY_ROOT
 
-REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 SCENARIO_ROOT, POLICY_ROOT = REPOSITORY_ROOT / "examples/scenarios", REPOSITORY_ROOT / ".ai/policy"
 SCENARIOS = {
     "auto-doc-edit": ("AUTO", "V0", "READY_TO_IMPLEMENT"),
@@ -38,20 +37,15 @@ DYNAMIC_KEYS = {"classified_at", "generated_at", "repository_path", "timestamp"}
 pytestmark = pytest.mark.contract
 
 
-def _load_yaml(sid: str) -> dict[str, Any]:
-    return yaml.safe_load((SCENARIO_ROOT / sid / "input.yaml").read_text(encoding="utf-8"))
-
-
-def _load_json(sid: str) -> dict[str, Any]:
-    return json.loads((SCENARIO_ROOT / sid / "expected.json").read_text(encoding="utf-8"))
+def _load(sid: str, name: str) -> dict[str, Any]:
+    txt = (SCENARIO_ROOT / sid / name).read_text(encoding="utf-8")
+    return yaml.safe_load(txt) if name.endswith(".yaml") else json.loads(txt)
 
 
 def _walk(v: object) -> list[tuple[str | None, object]]:
     if isinstance(v, dict):
         return [item for k, c in v.items() for item in ((str(k), c), *_walk(c))]
-    if isinstance(v, list):
-        return [item for c in v for item in _walk(c)]
-    return [(None, v)]
+    return [item for c in v for item in _walk(c)] if isinstance(v, list) else [(None, v)]
 
 
 def test_scenario_contracts_and_invariants() -> None:
@@ -62,12 +56,11 @@ def test_scenario_contracts_and_invariants() -> None:
         known.update(r["id"] for r in d["rules"])
         if "default_route" in d:
             known.add(d["default_route"]["id"])
-
     reason_sets = []
     for sid, (route, level, state) in SCENARIOS.items():
         assert {p.name for p in (SCENARIO_ROOT / sid).iterdir()} == {"expected.json", "input.yaml"}
-        assert validate_contract("decision-unit", _load_yaml(sid)) == []
-        exp = _load_json(sid)
+        assert validate_contract("decision-unit", _load(sid, "input.yaml")) == []
+        exp = _load(sid, "expected.json")
         assert set(exp) == EXPECTED_KEYS and (
             exp["schema_version"],
             exp["scenario_id"],
@@ -81,20 +74,18 @@ def test_scenario_contracts_and_invariants() -> None:
                 not isinstance(val, str) or not ABSOLUTE_PATH.search(val)
             )
         reason_sets.append(set(exp["reasons"]))
-
     for idx, rs in enumerate(reason_sets):
         for other in reason_sets[idx + 1 :]:
             assert rs.isdisjoint(other)
 
-    auto_in, auto_ex = _load_yaml("auto-doc-edit"), _load_json("auto-doc-edit")
+    auto_in, auto_ex = _load("auto-doc-edit", "input.yaml"), _load("auto-doc-edit", "expected.json")
     assert (
         all(p.startswith("docs/") for p in auto_in["impact_scope"])
         and auto_in["reversibility"] == "reversible"
         and auto_in["external_side_effects"] == []
         and (auto_ex["route"], auto_ex["verification_level"]) == ("AUTO", "V0")
     )
-
-    opts = _load_json("ask-conflict-strategy")["options"]
+    opts = _load("ask-conflict-strategy", "expected.json")["options"]
     assert (
         len(opts) == 3
         and validate_contract(
@@ -110,20 +101,20 @@ def test_scenario_contracts_and_invariants() -> None:
         == []
         and sum(o["recommended"] is True for o in opts) <= 1
     )
-
-    rev_in, rev_ex = _load_yaml("review-workflow-change"), _load_json("review-workflow-change")
+    rev_in, rev_ex = (
+        _load("review-workflow-change", "input.yaml"),
+        _load("review-workflow-change", "expected.json"),
+    )
     assert (
         rev_in["impact_scope"] == [".github/workflows/ai-quality-gate.yml"]
         and rev_ex["required_approvals"] == ["spec", "code"]
         and rev_ex["external_actions"] == []
     )
-
-    rec = _load_json("block-no-backup")["recovery_conditions"]
+    rec = _load("block-no-backup", "expected.json")["recovery_conditions"]
     assert (
         len(rec) == 2
         and any("verified backup" in c for c in rec)
         and any("target scope" in c for c in rec)
     )
-
     readme = (SCENARIO_ROOT / "README.md").read_text(encoding="utf-8")
     assert "static contracts" in readme and "classification engine" in readme

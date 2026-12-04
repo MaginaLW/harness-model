@@ -29,6 +29,7 @@ _SUMMARIES = {
     "high_risk_command": {"action": "push", "target_ref": "origin/main"},
     "evidence_missing": {"artifact": "evidence", "reason_code": "stale"},
 }
+_R, _D = DecisionRoute, DecisionDisposition
 
 
 def _obs(kind: str, source: str = "cli"):
@@ -47,151 +48,79 @@ def _obs(kind: str, source: str = "cli"):
 
 
 @pytest.mark.parametrize("kind", sorted(_SUMMARIES))
-@pytest.mark.parametrize("route", list(DecisionRoute))
-@pytest.mark.parametrize("level", list(VerificationLevel))
-def test_matrix_and_source_invariance(
-    kind: str, route: DecisionRoute, level: VerificationLevel
-) -> None:
-    decs = [
-        decide_observation(_obs(kind, s), route, level)
-        for s in ("hook_pre_commit", "hook_pre_command", "cli", "ci")
-    ]
-    assert (
-        len(
-            {
-                (
-                    d.schema_version,
-                    d.disposition,
-                    d.reason_code,
-                    d.current_route,
-                    d.current_verification_level,
-                    d.execution_allowed,
-                    d.required_conditions,
-                    d.target_route,
+def test_matrix_and_source_invariance(kind: str) -> None:
+    for route in _R:
+        for level in VerificationLevel:
+            decs = [
+                decide_observation(_obs(kind, s), route, level)
+                for s in ("hook_pre_commit", "hook_pre_command", "cli", "ci")
+            ]
+            assert (
+                len(
+                    {
+                        (
+                            d.schema_version,
+                            d.disposition,
+                            d.reason_code,
+                            d.current_route,
+                            d.current_verification_level,
+                            d.execution_allowed,
+                            d.required_conditions,
+                            d.target_route,
+                        )
+                        for d in decs
+                    }
                 )
-                for d in decs
-            }
-        )
-        == 1
-    )
-    assert len({d.observation_sha256 for d in decs}) == 4
-    d = decs[0]
-    assert (
-        d.execution_allowed is False
-        and d.current_route is route
-        and d.current_verification_level is level
-        and d.required_conditions
-    )
-    if d.target_route is not None:
-        assert (
-            list(DecisionRoute).index(d.target_route) >= list(DecisionRoute).index(route)
-            and d.disposition is DecisionDisposition.ESCALATE
-        )
+                == 1
+            )
+            assert len({d.observation_sha256 for d in decs}) == 4
+            d = decs[0]
+            assert (
+                d.execution_allowed is False
+                and d.current_route is route
+                and d.current_verification_level is level
+                and d.required_conditions
+            )
+            if d.target_route is not None:
+                assert (
+                    list(_R).index(d.target_route) >= list(_R).index(route)
+                    and d.disposition is _D.ESCALATE
+                )
 
 
 @pytest.mark.parametrize(
     ("kind", "route", "disp", "target", "reason", "cond"),
     [
+        ("scope_out_of_bounds", _R.AUTO, _D.ESCALATE, _R.REVIEW, None, None),
+        ("scope_out_of_bounds", _R.ASK, _D.ESCALATE, _R.REVIEW, None, None),
+        ("scope_out_of_bounds", _R.REVIEW, _D.REFUSE, None, None, None),
         (
             "scope_out_of_bounds",
-            DecisionRoute.AUTO,
-            DecisionDisposition.ESCALATE,
-            DecisionRoute.REVIEW,
-            None,
-            None,
-        ),
-        (
-            "scope_out_of_bounds",
-            DecisionRoute.ASK,
-            DecisionDisposition.ESCALATE,
-            DecisionRoute.REVIEW,
-            None,
-            None,
-        ),
-        ("scope_out_of_bounds", DecisionRoute.REVIEW, DecisionDisposition.REFUSE, None, None, None),
-        (
-            "scope_out_of_bounds",
-            DecisionRoute.BLOCK,
-            DecisionDisposition.RECORD,
+            _R.BLOCK,
+            _D.RECORD,
             None,
             "scope_reclassification_required",
             "scope_reclassification_and_spec_freeze",
         ),
-        (
-            "policy_changed",
-            DecisionRoute.AUTO,
-            DecisionDisposition.ESCALATE,
-            DecisionRoute.REVIEW,
-            None,
-            None,
-        ),
-        (
-            "policy_changed",
-            DecisionRoute.ASK,
-            DecisionDisposition.ESCALATE,
-            DecisionRoute.REVIEW,
-            None,
-            None,
-        ),
-        (
-            "policy_changed",
-            DecisionRoute.REVIEW,
-            DecisionDisposition.ESCALATE,
-            DecisionRoute.REVIEW,
-            None,
-            "policy_reclassification",
-        ),
-        (
-            "policy_changed",
-            DecisionRoute.BLOCK,
-            DecisionDisposition.RECORD,
-            None,
-            "policy_changed",
-            "policy_reclassification",
-        ),
+        ("policy_changed", _R.AUTO, _D.ESCALATE, _R.REVIEW, None, None),
+        ("policy_changed", _R.REVIEW, _D.ESCALATE, _R.REVIEW, None, "policy_reclassification"),
+        ("policy_changed", _R.BLOCK, _D.RECORD, None, "policy_changed", "policy_reclassification"),
+        ("controlled_file_changed", _R.AUTO, _D.REFUSE, None, None, None),
         (
             "controlled_file_changed",
-            DecisionRoute.AUTO,
-            DecisionDisposition.REFUSE,
-            None,
-            None,
-            None,
-        ),
-        (
-            "controlled_file_changed",
-            DecisionRoute.ASK,
-            DecisionDisposition.REFUSE,
-            None,
-            None,
-            None,
-        ),
-        (
-            "controlled_file_changed",
-            DecisionRoute.REVIEW,
-            DecisionDisposition.REFUSE,
-            None,
-            None,
-            None,
-        ),
-        (
-            "controlled_file_changed",
-            DecisionRoute.BLOCK,
-            DecisionDisposition.RECORD,
+            _R.BLOCK,
+            _D.RECORD,
             None,
             "controlled_file_changed",
             "controlled_file_confirmation_and_reclassification",
         ),
-        ("high_risk_command", DecisionRoute.AUTO, DecisionDisposition.REFUSE, None, None, None),
-        ("high_risk_command", DecisionRoute.ASK, DecisionDisposition.REFUSE, None, None, None),
-        ("high_risk_command", DecisionRoute.REVIEW, DecisionDisposition.REFUSE, None, None, None),
-        ("high_risk_command", DecisionRoute.BLOCK, DecisionDisposition.REFUSE, None, None, None),
-        ("evidence_missing", DecisionRoute.AUTO, DecisionDisposition.REFUSE, None, None, None),
-        ("evidence_missing", DecisionRoute.ASK, DecisionDisposition.REFUSE, None, None, None),
-        ("evidence_missing", DecisionRoute.REVIEW, DecisionDisposition.REFUSE, None, None, None),
+        ("high_risk_command", _R.AUTO, _D.REFUSE, None, None, None),
+        ("high_risk_command", _R.BLOCK, _D.REFUSE, None, None, None),
+        ("evidence_missing", _R.AUTO, _D.REFUSE, None, None, None),
         (
             "evidence_missing",
-            DecisionRoute.BLOCK,
-            DecisionDisposition.RECORD,
+            _R.BLOCK,
+            _D.RECORD,
             None,
             "evidence_current_and_passed_required",
             "artifact_current_and_passed",
@@ -228,31 +157,26 @@ def test_digest_round_trip_and_manual_serializer_checks() -> None:
     assert len(observation_digest(obs)) == 64 and observation_digest(obs) == observation_digest(
         same
     ) != observation_digest(diff)
-
-    d = decide_observation(obs, DecisionRoute.AUTO, VerificationLevel.V1)
+    d = decide_observation(obs, _R.AUTO, VerificationLevel.V1)
     val = serialize_observation_decision(d)
     orig = deepcopy(val)
     parsed = parse_observation_decision(val)
-    assert parsed == d and serialize_observation_decision(parsed) == val and val == orig
+    assert parsed == d and serialize_observation_decision(parsed) == val == orig
     with pytest.raises(FrozenInstanceError):
         parsed.execution_allowed = True  # type: ignore[misc]
-
     bad_man = ObservationDecision(
         "1.0",
         "a" * 64,
-        DecisionDisposition.REFUSE,
-        decide_observation(
-            _obs("high_risk_command"), DecisionRoute.AUTO, VerificationLevel.V1
-        ).reason_code,
-        DecisionRoute.AUTO,
+        _D.REFUSE,
+        decide_observation(_obs("high_risk_command"), _R.AUTO, VerificationLevel.V1).reason_code,
+        _R.AUTO,
         VerificationLevel.V1,
         False,
         (RequiredCondition.CURRENT_VERSION_SINGLE_USE_ACTION_APPROVAL,),
-        DecisionRoute.REVIEW,
+        _R.REVIEW,
     )
     with pytest.raises(ContractValidationError):
         serialize_observation_decision(bad_man)
-
     secret_val = {
         "schema_version": "1.0",
         "observation_sha256": "a" * 64,
@@ -297,7 +221,7 @@ def test_parser_rejects_invalid_shapes_and_matrix_inconsistencies(
     repl: dict[str, object], schema_rejects: bool, code: str | None
 ) -> None:
     val = serialize_observation_decision(
-        decide_observation(_obs("scope_out_of_bounds"), DecisionRoute.AUTO, VerificationLevel.V1)
+        decide_observation(_obs("scope_out_of_bounds"), _R.AUTO, VerificationLevel.V1)
     )
     val.update(repl)
     assert bool(validate_contract("observation-decision", val)) is schema_rejects

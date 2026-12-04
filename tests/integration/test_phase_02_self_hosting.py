@@ -26,100 +26,92 @@ DESIGN_CONTEXT_SHA256 = "cbdf00194a21d792a13f7b14c75298b1cf1bff67a479feabe5a413c
 def test_current_task_records_design_review_then_spec_approval_before_implementation() -> None:
     record = load_task_record(ROOT, TASK_ID)
     approvals = read_task_json(ROOT, TASK_ID, "approvals.json")
-    classification = read_task_json(
-        ROOT, TASK_ID, "classification.json", contract_name="classification"
-    )
+    cls = read_task_json(ROOT, TASK_ID, "classification.json", contract_name="classification")
     review = read_task_json(
-        ROOT,
-        TASK_ID,
-        Path("reviews") / "REV-0046-r0001.json",
-        contract_name="review-record",
+        ROOT, TASK_ID, Path("reviews/REV-0046-r0001.json"), contract_name="review-record"
     )
+    assert isinstance(approvals, list) and isinstance(cls, dict) and isinstance(review, dict)
+    assert (
+        cls["classification_input_sha256"],
+        cls["policy_sha256"],
+        cls["effective_route"],
+        cls["effective_verification_level"],
+    ) == (CLASSIFICATION_INPUT_SHA256, POLICY_SHA256, "REVIEW", "V2")
+    assert (review["review_stage"], review["outcome"], review["context_sha256"]) == (
+        "design",
+        "APPROVE",
+        DESIGN_CONTEXT_SHA256,
+    )
+    assert all(f["status"] == "resolved" for f in review["findings"])
 
-    assert isinstance(approvals, list)
-    assert isinstance(classification, dict)
-    assert isinstance(review, dict)
-    assert classification["classification_input_sha256"] == CLASSIFICATION_INPUT_SHA256
-    assert classification["policy_sha256"] == POLICY_SHA256
-    assert classification["effective_route"] == "REVIEW"
-    assert classification["effective_verification_level"] == "V2"
-    assert review["review_stage"] == "design"
-    assert review["outcome"] == "APPROVE"
-    assert review["context_sha256"] == DESIGN_CONTEXT_SHA256
-    assert all(finding["status"] == "resolved" for finding in review["findings"])
-
-    current_approvals = [
-        approval
-        for approval in approvals
-        if approval["approval_type"] == "spec"
-        and approval["spec_sha256"] == SPEC_SHA256
-        and approval["policy_sha256"] == POLICY_SHA256
+    cur = [
+        a
+        for a in approvals
+        if a["approval_type"] == "spec"
+        and a["spec_sha256"] == SPEC_SHA256
+        and a["policy_sha256"] == POLICY_SHA256
     ]
-    assert len(current_approvals) == 1
-    current_approval = current_approvals[0]
-    assert current_approval["task_id"] == TASK_ID
-    assert current_approval["decision_unit_id"] == "DU-001"
-    assert current_approval["base_commit"] == BASE_COMMIT
-    assert current_approval["subject_commit"] == APPROVED_SUBJECT
-    assert CLASSIFICATION_INPUT_SHA256 in current_approval["reason"]
-
-    frozen_event = next(
-        event
-        for event in record.events
-        if event["event_type"] == "spec_frozen" and event["payload"]["spec_sha256"] == SPEC_SHA256
+    assert len(cur) == 1
+    ca = cur[0]
+    assert (ca["task_id"], ca["decision_unit_id"], ca["base_commit"], ca["subject_commit"]) == (
+        TASK_ID,
+        "DU-001",
+        BASE_COMMIT,
+        APPROVED_SUBJECT,
+    ) and CLASSIFICATION_INPUT_SHA256 in ca["reason"]
+    frozen_ev = next(
+        e
+        for e in record.events
+        if e["event_type"] == "spec_frozen" and e["payload"]["spec_sha256"] == SPEC_SHA256
     )
-    review_event = next(
-        event
-        for event in record.events
-        if event["event_type"] == "review_recorded" and event["payload"]["review_id"] == "REV-0046"
+    review_ev = next(
+        e
+        for e in record.events
+        if e["event_type"] == "review_recorded" and e["payload"]["review_id"] == "REV-0046"
     )
-    approval_event = next(
-        event
-        for event in record.events
-        if event["event_type"] == "spec_approved"
-        and event["payload"]["structured_review"]["review_id"] == "REV-0046"
+    approval_ev = next(
+        e
+        for e in record.events
+        if e["event_type"] == "spec_approved"
+        and e["payload"]["structured_review"]["review_id"] == "REV-0046"
     )
-    implementation_event = next(
-        event
-        for event in reversed(record.events)
-        if event["event_type"] == "implementation_started"
-        and event["sequence"] > approval_event["sequence"]
+    impl_ev = next(
+        e
+        for e in reversed(record.events)
+        if e["event_type"] == "implementation_started" and e["sequence"] > approval_ev["sequence"]
     )
-
-    expected_review_binding = {
+    exp_bind = {
         "context_sha256": DESIGN_CONTEXT_SHA256,
         "review_id": "REV-0046",
         "review_stage": "design",
         "revision": 1,
     }
-    assert review_event["payload"] == expected_review_binding
-    assert approval_event["payload"]["structured_review"] == expected_review_binding
-    assert approval_event["payload"]["approvals"] == [current_approval]
+    assert review_ev["payload"] == approval_ev["payload"][
+        "structured_review"
+    ] == exp_bind and approval_ev["payload"]["approvals"] == [ca]
     assert (
-        frozen_event["sequence"]
-        < review_event["sequence"]
-        < approval_event["sequence"]
-        < implementation_event["sequence"]
+        frozen_ev["sequence"]
+        < review_ev["sequence"]
+        < approval_ev["sequence"]
+        < impl_ev["sequence"]
     )
 
 
 def test_v2_snapshot_finalization_binds_implementation_review_without_mutating_checks() -> None:
     """Finalize is a pure second review phase; it cannot change verification facts."""
     source = json.loads(
-        (ROOT / "tests" / "fixtures" / "contracts" / "valid" / "evidence-v2.json").read_text(
-            encoding="utf-8"
-        )
+        (ROOT / "tests/fixtures/contracts/valid/evidence-v2.json").read_text(encoding="utf-8")
     )
     source.pop("phase")
     source.pop("verification_snapshot_sha256")
-    by_id = {check["check_id"]: check for check in source["checks"]}
+    by_id = {c["check_id"]: c for c in source["checks"]}
     source["checks"] = [
         dict(
             by_id.get(
-                identifier,
+                cid,
                 {
-                    "check_id": identifier,
-                    "category": identifier,
+                    "check_id": cid,
+                    "category": cid,
                     "status": "passed",
                     "reason_code": None,
                     "required": True,
@@ -128,20 +120,21 @@ def test_v2_snapshot_finalization_binds_implementation_review_without_mutating_c
                     "duration_ms": 0,
                     "stdout_log_ref": None,
                     "stderr_log_ref": None,
-                    "command_summary": identifier,
+                    "command_summary": cid,
                     "tool_version": "offline-test",
                 },
             )
         )
-        for identifier in V2_CHECK_IDS
+        for cid in V2_CHECK_IDS
     ]
     pre = prepare_v2_pre_evidence(source)
     finalized = finalize_v2_evidence(pre, {"review_id": "REV-9999", "context_sha256": "f" * 64})
-
     validate_v2_snapshot(finalized)
-    assert finalized["phase"] == "final"
-    assert finalized["verification_snapshot_sha256"] == pre["verification_snapshot_sha256"]
-    assert finalized["checks"] == pre["checks"]
+    assert (
+        finalized["phase"] == "final"
+        and finalized["verification_snapshot_sha256"] == pre["verification_snapshot_sha256"]
+        and finalized["checks"] == pre["checks"]
+    )
     assert finalized["review_refs"]["implementation"]["review_id"] == "REV-9999"
 
 
@@ -154,8 +147,7 @@ def test_v2_gate_requires_all_current_final_review_and_approval_facts() -> None:
         review_required=True,
     )
     assert evaluate_gate_facts(baseline).passed is True
-
-    for field, expected_reason in (
+    for field, reason in (
         ("v2_final_evidence", "GATE_V2_EVIDENCE_NOT_FINAL"),
         ("v2_snapshot_current", "GATE_V2_SNAPSHOT_STALE"),
         ("v2_verifier_independent", "GATE_V2_VERIFIER_NOT_INDEPENDENT"),
@@ -164,34 +156,38 @@ def test_v2_gate_requires_all_current_final_review_and_approval_facts() -> None:
         ("v2_mutation_killed", "GATE_V2_MUTATION_NOT_KILLED"),
         ("code_approval_current", "GATE_CODE_APPROVAL_STALE"),
     ):
-        facts = GateFacts(**{**baseline.__dict__, field: False})
-        assert expected_reason in evaluate_gate_facts(facts).reason_codes
+        assert (
+            reason
+            in evaluate_gate_facts(GateFacts(**{**baseline.__dict__, field: False})).reason_codes
+        )
 
 
 def test_supported_hook_cli_ci_observations_have_the_same_non_authorizing_decision() -> None:
-    decisions = []
-    for source in ("hook_pre_commit", "hook_pre_command", "cli", "ci"):
-        observation = parse_observation(
-            {
-                "schema_version": "1.0",
-                "task_id": TASK_ID,
-                "base_commit": "a" * 40,
-                "subject_commit": "b" * 40,
-                "policy_sha256": "c" * 64,
-                "source": source,
-                "kind": "high_risk_command",
-                "summary": {"action": "push", "target_ref": "origin/main"},
-            }
+    decs = [
+        (
+            r.disposition.value,
+            r.reason_code.value,
+            r.execution_allowed,
+            tuple(r.required_conditions),
         )
-        result = decide_observation(observation, DecisionRoute.REVIEW, VerificationLevel.V2)
-        decisions.append(
-            (
-                result.disposition.value,
-                result.reason_code.value,
-                result.execution_allowed,
-                tuple(result.required_conditions),
-            )
+        for src in ("hook_pre_commit", "hook_pre_command", "cli", "ci")
+        for r in (
+            decide_observation(
+                parse_observation(
+                    {
+                        "schema_version": "1.0",
+                        "task_id": TASK_ID,
+                        "base_commit": "a" * 40,
+                        "subject_commit": "b" * 40,
+                        "policy_sha256": "c" * 64,
+                        "source": src,
+                        "kind": "high_risk_command",
+                        "summary": {"action": "push", "target_ref": "origin/main"},
+                    }
+                ),
+                DecisionRoute.REVIEW,
+                VerificationLevel.V2,
+            ),
         )
-
-    assert decisions == [decisions[0]] * 4
-    assert decisions[0][2] is False
+    ]
+    assert decs == [decs[0]] * 4 and decs[0][2] is False

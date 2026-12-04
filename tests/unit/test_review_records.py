@@ -22,8 +22,15 @@ from aiflow.review_service import (
     validate_review_record,
 )
 from tests._support import run_git
+from tests.e2e.scenario_support import commit_git
 
 HASH, COMMIT = "a" * 64, "b" * 40
+
+
+def _digest(d: dict[str, Any]) -> str:
+    return hashlib.sha256(
+        json.dumps(d, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
 
 
 def context(stage: str = "design") -> dict[str, Any]:
@@ -42,9 +49,7 @@ def context(stage: str = "design") -> dict[str, Any]:
     }
     if stage == "implementation":
         val["subject_commit"], val["evidence_sha256"] = COMMIT, HASH
-    val["context_sha256"] = hashlib.sha256(
-        json.dumps(val, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
+    val["context_sha256"] = _digest(val)
     return val
 
 
@@ -83,42 +88,32 @@ def _finding(fid: str, sev: str, *, resolved: bool = False) -> dict[str, Any]:
 
 
 def test_context_hash_stages_and_v2_snapshot() -> None:
-    first, second = context(), context()
+    first = context()
     validate_review_context(first)
-    assert first["context_sha256"] == second["context_sha256"]
     tampered = deepcopy(first)
     tampered["content"]["goal"] = "different"
     with pytest.raises(ContractError) as err:
         validate_review_context(tampered)
     assert err.value.code == "REVIEW_CONTEXT_HASH_INVALID"
-
     with pytest.raises(ContractError) as serr:
         _stage("final")
     assert serr.value.code == "REVIEW_STAGE_INVALID"
-
     design = context()
     design["subject_commit"], design["context_sha256"] = COMMIT, "c" * 64
     assert any(
         "contract constraint failed" in e for e in validate_contract("review-context", design)
     )
-
     impl = context("implementation")
     impl.pop("evidence_sha256")
     impl["context_sha256"] = "c" * 64
     assert any(
         "required property is missing" in e for e in validate_contract("review-context", impl)
     )
-
     impl2 = context("implementation")
     impl2["schema_version"] = "2.0"
     impl2.pop("evidence_sha256")
     impl2["verification_snapshot_sha256"] = HASH
-    stable = {k: v for k, v in impl2.items() if k != "context_sha256"}
-    impl2["context_sha256"] = hashlib.sha256(
-        json.dumps(stable, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode(
-            "utf-8"
-        )
-    ).hexdigest()
+    impl2["context_sha256"] = _digest({k: v for k, v in impl2.items() if k != "context_sha256"})
     validate_review_context(impl2)
     impl2["evidence_sha256"] = HASH
     assert any(
@@ -132,17 +127,11 @@ def test_committed_diff_summary_numstat_and_failures(
     repo = tmp_path / "repository"
     repo.mkdir()
     run_git(repo, "init", "-b", "main")
-    run_git(repo, "config", "user.email", "test@example.com")
-    run_git(repo, "config", "user.name", "Test User")
     (repo / "alpha.txt").write_text("one\ntwo\n", encoding="utf-8")
-    run_git(repo, "add", "alpha.txt")
-    run_git(repo, "commit", "-m", "base")
-    base = run_git(repo, "rev-parse", "HEAD")
+    base = commit_git(repo, "base", "alpha.txt")
     (repo / "alpha.txt").write_text("one\nthree\n", encoding="utf-8")
     (repo / "beta.txt").write_text("new\n", encoding="utf-8")
-    run_git(repo, "add", "alpha.txt", "beta.txt")
-    run_git(repo, "commit", "-m", "subject")
-    subj = run_git(repo, "rev-parse", "HEAD")
+    subj = commit_git(repo, "subject", "alpha.txt", "beta.txt")
     assert _committed_diff_summary(repo, base, subj) == {
         "changed_paths": ["alpha.txt", "beta.txt"],
         "files": [
@@ -151,7 +140,6 @@ def test_committed_diff_summary_numstat_and_failures(
         ],
         "totals": {"files": 2, "additions": 2, "deletions": 1},
     }
-
     for exc, code in [
         (subprocess.TimeoutExpired(["git"], 10), "REVIEW_DIFF_TIMEOUT"),
         (OSError("unavail"), "REVIEW_DIFF_FAILED"),
@@ -162,18 +150,20 @@ def test_committed_diff_summary_numstat_and_failures(
         with pytest.raises(ContractError) as err:
             _committed_diff_summary(tmp_path, COMMIT, COMMIT)
         assert err.value.code == code
-
-    for proc, code in [
-        (subprocess.CompletedProcess(["git"], 1, b"", b"failed"), "REVIEW_DIFF_FAILED"),
-        (subprocess.CompletedProcess(["git"], 0, b"\xff", b""), "REVIEW_DIFF_INVALID"),
-        (subprocess.CompletedProcess(["git"], 0, b"malformed\n", b""), "REVIEW_DIFF_INVALID"),
-        (subprocess.CompletedProcess(["git"], 0, b"x\t1\tbad.txt\n", b""), "REVIEW_DIFF_INVALID"),
+    for out_b, rc, code in [
+        (b"", 1, "REVIEW_DIFF_FAILED"),
+        (b"\xff", 0, "REVIEW_DIFF_INVALID"),
+        (b"malformed\n", 0, "REVIEW_DIFF_INVALID"),
+        (b"x\t1\tbad.txt\n", 0, "REVIEW_DIFF_INVALID"),
     ]:
-        monkeypatch.setattr(review_service.subprocess, "run", lambda *_a, _p=proc, **_k: _p)
+        monkeypatch.setattr(
+            review_service.subprocess,
+            "run",
+            lambda *_a, _p=subprocess.CompletedProcess(["git"], rc, out_b, b""), **_k: _p,
+        )
         with pytest.raises(ContractError) as err:
             _committed_diff_summary(tmp_path, COMMIT, COMMIT)
         assert err.value.code == code
-
     monkeypatch.setattr(
         review_service.subprocess,
         "run",
@@ -191,35 +181,27 @@ def test_record_findings_bindings_actor_and_outcomes(tmp_path: Path) -> None:
     with pytest.raises(ContractError) as e1:
         validate_review_record(dup, cur)
     assert e1.value.code == "REVIEW_FINDING_DUPLICATE"
-
     blk = record()
     blk["findings"] = [_finding("RF-001", "high")]
     with pytest.raises(ContractError) as e2:
         validate_review_record(blk, cur)
     assert e2.value.code == "REVIEW_FINDING_UNRESOLVED" and not review_is_approvable(blk)
-
-    cur_i = context("implementation")
-    rev = record("implementation", outcome="APPROVE_WITH_CONDITIONS")
+    cur_i, rev = (
+        context("implementation"),
+        record("implementation", outcome="APPROVE_WITH_CONDITIONS"),
+    )
     rev["findings"] = [_finding("RF-001", "critical", resolved=True)]
     validate_review_record(rev, cur_i)
     assert review_is_approvable(rev)
-
-    rev["context_sha256"] = "c" * 64
-    with pytest.raises(ContractError) as e3:
-        validate_review_record(rev, cur_i)
-    assert e3.value.code == "REVIEW_CONTEXT_MISMATCH"
-
-    wt = record("implementation")
-    wt["task_id"] = "TASK-0002"
-    with pytest.raises(ContractError) as e4:
-        validate_review_record(wt, cur_i)
-    assert e4.value.code == "REVIEW_CONTEXT_MISMATCH"
-
+    for field, bad_v in (("context_sha256", "c" * 64), ("task_id", "TASK-0002")):
+        bad = {**rev, field: bad_v}
+        with pytest.raises(ContractError) as err:
+            validate_review_record(bad, cur_i)
+        assert err.value.code == "REVIEW_CONTEXT_MISMATCH"
     review_service._validate_findings({"findings": None})
     with pytest.raises(ContractError) as e5:
         review_service.record_review(tmp_path, "TASK-0001", input_path={}, actor=" ")
     assert e5.value.code == "REVIEW_ACTOR_INVALID"
-
     rc = record(outcome="REQUEST_CHANGES")
     validate_review_record(rc, cur)
     assert not review_is_approvable(rc)

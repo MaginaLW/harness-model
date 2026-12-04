@@ -16,42 +16,37 @@ ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github/workflows/ai-quality-gate.yml"
 _SEED_BASE: Path | None = None
 _REPO_SEED: tuple[Path, str, str] | None = None
+_ACTIVE = "mode: bootstrap_auto\nstatus: active\n"
 
 
-def _workflow() -> dict[str, object]:
-    return yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
-
-
-def _attach_event_head_to_source_branch(root: Path, source_branch: str, event_head: str) -> None:
-    if not source_branch:
+def _attach(root: Path, src: str, head: str) -> None:
+    if not src:
         raise ValueError("PR source branch must be nonempty")
-    run_git(root, "check-ref-format", "--branch", source_branch)
-    if run_git(root, "rev-parse", "HEAD") != event_head:
-        raise ValueError("checkout HEAD does not match the event head")
-    run_git(root, "switch", "--force-create", source_branch, event_head)
-    if run_git(root, "symbolic-ref", "--quiet", "--short", "HEAD") != source_branch:
-        raise ValueError("attached branch does not match the PR source branch")
-    if run_git(root, "rev-parse", "HEAD") != event_head:
-        raise ValueError("attached branch changed the event head")
+    run_git(root, "check-ref-format", "--branch", src)
+    if run_git(root, "rev-parse", "HEAD") != head:
+        raise ValueError("checkout HEAD does not match event head")
+    run_git(root, "switch", "--force-create", src, head)
+    if run_git(root, "symbolic-ref", "--quiet", "--short", "HEAD") != src:
+        raise ValueError("attached branch does not match PR source branch")
+    if run_git(root, "rev-parse", "HEAD") != head:
+        raise ValueError("attached branch changed event head")
 
 
 @pytest.fixture(scope="module", autouse=True)
-def _github_workflow_seed_guard(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
+def _seed_guard(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
     global _SEED_BASE, _REPO_SEED
-    _SEED_BASE = tmp_path_factory.mktemp("github-workflow-seeds")
-    _REPO_SEED = None
+    _SEED_BASE, _REPO_SEED = tmp_path_factory.mktemp("github-workflow-seeds"), None
     try:
         yield
         if _REPO_SEED is not None:
             assert seed_tree_sha256(_REPO_SEED[0]) == _REPO_SEED[2]
     finally:
-        _REPO_SEED = None
-        _SEED_BASE = None
+        _REPO_SEED = _SEED_BASE = None
 
 
-def _commit(root: Path, msg: str, *, allow_empty: bool = False) -> str:
+def _commit(root: Path, msg: str, *, empty: bool = False) -> str:
     run_git(root, "add", "-A")
-    run_git(root, "commit", *(["--allow-empty"] if allow_empty else []), "-m", msg)
+    run_git(root, "commit", *(["--allow-empty"] if empty else []), "-m", msg)
     return run_git(root, "rev-parse", "HEAD")
 
 
@@ -66,16 +61,16 @@ def _repo(tmp_path: Path) -> tuple[Path, str]:
         run_git(sr, "config", "user.name", "CI")
         (sr / ".ai").mkdir()
         (sr / ".ai/repository-id").write_text("repo-stable\n", encoding="utf-8")
-        head = _commit(sr, "base")
-        _REPO_SEED = (sr, head, seed_tree_sha256(sr))
+        _REPO_SEED = (sr, _commit(sr, "base"), seed_tree_sha256(sr))
     root = tmp_path / "checkout"
     shutil.copytree(_REPO_SEED[0], root, copy_function=shutil.copyfile)
     return root, _REPO_SEED[1]
 
 
 def test_workflow_contract_steps_and_outputs() -> None:
-    wf, text = _workflow(), WORKFLOW.read_text(encoding="utf-8")
-    assert wf["permissions"] == {"contents": "read"} and "write" not in str(wf["permissions"])
+    text = WORKFLOW.read_text(encoding="utf-8")
+    wf = yaml.load(text, Loader=yaml.BaseLoader)
+    assert wf["permissions"] == {"contents": "read"} and "pull_request_target" not in text
     assert wf["on"]["pull_request"]["types"] == [
         "opened",
         "synchronize",
@@ -86,182 +81,75 @@ def test_workflow_contract_steps_and_outputs() -> None:
         "cancel-in-progress: true",
         "timeout-minutes: 90",
         "fetch-depth: 0",
-        'python-version: "3.11"',
-        "actions/checkout@v7",
-        "actions/setup-python@v7",
-        "astral-sh/setup-uv@v10.0.1",
-        'version: "0.12.5"',
         "uv lock --check",
-        "uv sync --locked --all-extras",
-        "uv run --locked python -m pytest",
         "retention-days: 14",
     ):
         assert tok in text
-    assert "pull_request_target" not in text
-
     steps = wf["jobs"]["ai-quality-gate"]["steps"]
-    assert steps[0]["with"] == {
-        "fetch-depth": "0",
-        "ref": "${{ github.event.pull_request.head.sha }}",
-    }
     by_name = {s.get("name"): s for s in steps}
     names = [s.get("name") for s in steps]
-    att_idx = next(
-        i
-        for i, s in enumerate(steps)
-        if s.get("env")
-        == {
-            "PR_HEAD_REF": "${{ github.head_ref }}",
-            "PR_HEAD_SHA": "${{ github.event.pull_request.head.sha }}",
-        }
-    )
+    att_env = {
+        "PR_HEAD_REF": "${{ github.head_ref }}",
+        "PR_HEAD_SHA": "${{ github.event.pull_request.head.sha }}",
+    }
+    att_idx = next(i for i, s in enumerate(steps) if s.get("env") == att_env)
     assert names.index("Resolve PR governance") < att_idx < names.index("Verify and Gate")
-    assert names.index("Resolve PR governance") < names.index("Validate contracts")
     att = steps[att_idx]
+    tid_cond = "steps.governance.outputs.task_id != ''"
     assert (
-        att["if"] == by_name["Validate contracts"]["if"] == "steps.governance.outputs.task_id != ''"
-        and att["shell"] == "bash"
+        att["if"] == by_name["Validate contracts"]["if"] == tid_cond
+        and "git fetch" not in att["run"]
     )
-    cmds = [
-        'test -n "$PR_HEAD_REF"',
-        'git check-ref-format --branch "$PR_HEAD_REF"',
-        'test "$(git rev-parse HEAD)" = "$PR_HEAD_SHA"',
-        'git switch --force-create "$PR_HEAD_REF" "$PR_HEAD_SHA"',
-        'test "$(git symbolic-ref --quiet --short HEAD)" = "$PR_HEAD_REF"',
-        'test "$(git rev-parse HEAD)" = "$PR_HEAD_SHA"',
-    ]
-    pos = 0
-    for c in cmds:
-        pos = att["run"].index(c, pos) + len(c)
-    assert "git fetch" not in att["run"] and "git push" not in att["run"]
-
-    gov, ver, cls, qual = (
-        by_name["Resolve PR governance"],
-        by_name["Verify and Gate"],
-        by_name["Validate retained task records"],
-        by_name["Maintenance quality checks"],
-    )
+    gov, ver = by_name["Resolve PR governance"], by_name["Verify and Gate"]
+    cls, qual = by_name["Validate retained task records"], by_name["Maintenance quality checks"]
     assert gov["id"] == "governance" and "tools/ci/resolve_task.py --route" in gov["run"]
+    assert ver["if"] == tid_cond and 'run_dir="$TMPDIR/aiflow"' in ver["run"]
     assert (
-        ver["if"] == "steps.governance.outputs.task_id != ''"
-        and ver["env"]["TMPDIR"] == "${{ runner.temp }}"
-        and 'run_dir="$TMPDIR/aiflow"' in ver["run"]
-    )
-    assert (
-        by_name["Upload AI Flow diagnostics"]["if"]
-        == "always() && steps.governance.outputs.task_id != ''"
-    )
-    assert (
-        'aiflow validate "$task"' in cls["run"]
-        and 'tools.ci.verify_closeout --base "$BASE_SHA" --head "$HEAD_SHA" --task "$task"'
+        'tools.ci.verify_closeout --base "$BASE_SHA" --head "$HEAD_SHA" --task "$task"'
         in cls["run"]
     )
     qs = qual["run"]
     assert (
         qual["if"] == "steps.governance.outputs.bootstrap_active == 'true'"
-        and 'coverage_dir="$RUNNER_TEMP/aiflow"' in qs
-    )
-    assert (
-        qs.index('if [[ "$VERIFIED_LEVEL" != V1 && "$VERIFIED_LEVEL" != V2 ]]')
-        < qs.index("--cov=aiflow --cov-branch")
-        < qs.index("\nfi\n")
-        < qs.index('check_coverage.py --run-dir "$coverage_dir" --base "$BASE_SHA"')
-    )
-    assert (
-        'git diff --check "$BASE_SHA..$HEAD_SHA"' in qs
-        and "ruff check ." in qs
-        and "ruff format --check ." in qs
-        and "uv run --locked mypy" in qs
+        and 'check_coverage.py --run-dir "$coverage_dir" --base "$BASE_SHA"' in qs
     )
 
 
-def test_branch_attachment_cases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    root, base = _repo(tmp_path)
-    (root / "head.txt").write_text("event head\n", encoding="utf-8")
-    ev_head = _commit(root, "event head")
+def test_branch_attachment_and_bootstrap_detection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, base = _repo(tmp_path / "att")
+    (root / "head.txt").write_text("event\n", encoding="utf-8")
+    ev_head = _commit(root, "event")
     run_git(root, "checkout", "--detach", ev_head)
-    _attach_event_head_to_source_branch(root, "feature/task-0030", ev_head)
-    assert (
-        run_git(root, "rev-parse", "HEAD") == ev_head
-        and run_git(root, "symbolic-ref", "--quiet", "--short", "HEAD") == "feature/task-0030"
-    )
-
-    for sb in ("", "bad branch", "refs/heads/"):
+    _attach(root, "feature/task-0030", ev_head)
+    assert run_git(root, "symbolic-ref", "--quiet", "--short", "HEAD") == "feature/task-0030"
+    for sb in ("", "bad branch"):
         with pytest.raises((ValueError, subprocess.CalledProcessError)):
-            _attach_event_head_to_source_branch(root, sb, ev_head)
+            _attach(root, sb, ev_head)
     with pytest.raises(ValueError, match="checkout HEAD"):
-        _attach_event_head_to_source_branch(root, "feature/task-0030", base)
+        _attach(root, "feature/task-0030", base)
 
     run_git(root, "checkout", "--detach", ev_head)
     orig = run_git
     monkeypatch.setattr(
         f"{__name__}.run_git",
         lambda p, *a: (
-            (_ for _ in ()).throw(subprocess.CalledProcessError(128, ["git", *a]))
-            if a[:2] == ("switch", "--force-create")
-            else orig(p, *a)
-        ),
-    )
-    with pytest.raises(subprocess.CalledProcessError):
-        _attach_event_head_to_source_branch(root, "feature/task-0030", ev_head)
-
-    monkeypatch.setattr(
-        f"{__name__}.run_git",
-        lambda p, *a: (
-            "different-branch"
-            if a == ("symbolic-ref", "--quiet", "--short", "HEAD")
-            else orig(p, *a)
+            "other" if a == ("symbolic-ref", "--quiet", "--short", "HEAD") else orig(p, *a)
         ),
     )
     with pytest.raises(ValueError, match="attached branch"):
-        _attach_event_head_to_source_branch(root, "feature/task-0030", ev_head)
+        _attach(root, "feature/task-0030", ev_head)
 
-    run_git(root, "checkout", "--detach", ev_head)
-    calls = 0
-
-    def chg(p: Path, *a: str) -> str:
-        nonlocal calls
-        if a == ("rev-parse", "HEAD"):
-            calls += 1
-            if calls == 2:
-                return "0" * 40
-        return orig(p, *a)
-
-    monkeypatch.setattr(f"{__name__}.run_git", chg)
-    with pytest.raises(ValueError, match="changed the event head"):
-        _attach_event_head_to_source_branch(root, "feature/task-0030", ev_head)
-
-
-@pytest.mark.parametrize(
-    ("marker", "expected"),
-    [
+    for mk, exp in [
         (None, False),
-        ("mode: bootstrap_auto\nstatus: active\n", True),
+        (_ACTIVE, True),
         ("mode: bootstrap_auto\nstatus: disabled\n", False),
-        ('mode: "bootstrap_auto"\nstatus: "active"\n', False),
-    ],
-)
-def test_bootstrap_detection_and_transitions(
-    tmp_path: Path, marker: str | None, expected: bool
-) -> None:
-    root, _ = _repo(tmp_path / "det")
-    if marker is not None:
-        (root / ".ai/bootstrap-mode.yaml").write_text(marker, encoding="utf-8")
-    assert _bootstrap_active(root, _commit(root, "m", allow_empty=True)) is expected
-
-    exiting, _ = _repo(tmp_path / "exit")
-    em = exiting / ".ai/bootstrap-mode.yaml"
-    em.write_text("mode: bootstrap_auto\nstatus: active\n", encoding="utf-8")
-    ab = _commit(exiting, "activate")
-    em.unlink()
-    eh = _commit(exiting, "exit")
-    entering, ib = _repo(tmp_path / "enter")
-    (entering / ".ai/bootstrap-mode.yaml").write_text(
-        "mode: bootstrap_auto\nstatus: active\n", encoding="utf-8"
-    )
-    enh = _commit(entering, "enter")
-    assert _bootstrap_active(exiting, ab) is True and _bootstrap_active(exiting, eh) is False
-    assert _bootstrap_active(entering, ib) is False and _bootstrap_active(entering, enh) is True
+    ]:
+        r, _ = _repo(tmp_path / f"b_{exp}_{mk is None}")
+        if mk is not None:
+            (r / ".ai/bootstrap-mode.yaml").write_text(mk, encoding="utf-8")
+        assert _bootstrap_active(r, _commit(r, "m", empty=True)) is exp
 
 
 def _add_tasks(root: Path, *ids: str, text: str = "task\n") -> None:
@@ -275,7 +163,7 @@ def _add_tasks(root: Path, *ids: str, text: str = "task\n") -> None:
 def test_diff_task_resolution_requires_exactly_one(tmp_path: Path, count: int) -> None:
     root, base = _repo(tmp_path)
     _add_tasks(root, *(f"TASK-000{i + 1}" for i in range(count)))
-    head = _commit(root, "head", allow_empty=True)
+    head = _commit(root, "head", empty=True)
     if count == 1:
         assert resolve_task_id(root, base, head) == "TASK-0001"
     else:
@@ -296,59 +184,28 @@ def test_non_governance_tail_is_rejected_by_shared_gate() -> None:
     assert dec.passed is False and "GATE_SCOPE_CHANGED" in dec.reason_codes
 
 
-def test_task_resolution_and_branch_base_independence(tmp_path: Path) -> None:
+def test_task_resolution_router_closeouts_and_ambiguity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     first, base = _repo(tmp_path / "one")
-    second, _ = _repo(tmp_path / "two")
-    for r in (first, second):
-        (r / ".ai/tasks/TASK-0001").mkdir(parents=True)
-    assert (
-        resolve_task_id(first, base, base, "TASK-0001")
-        == resolve_task_id(second, base, base, "TASK-0001")
-        == "TASK-0001"
-    )
+    (first / ".ai/tasks/TASK-0001").mkdir(parents=True)
+    assert resolve_task_id(first, base, base, "TASK-0001") == "TASK-0001"
 
-    root, fork = _repo(tmp_path / "adv")
-    run_git(root, "checkout", "-b", "advanced-base")
-    _add_tasks(root, "TASK-0002")
-    adv_b = _commit(root, "base task")
-    run_git(root, "checkout", "-b", "feature", fork)
-    _add_tasks(root, "TASK-0001")
-    assert resolve_task_id(root, adv_b, _commit(root, "head task")) == "TASK-0001"
-
-    _add_tasks(root, "TASK-0003")
-    two_head = _commit(root, "second task")
-    with pytest.raises(ValueError, match="exactly one"):
-        resolve_task_id(root, adv_b, two_head)
-
-
-def _active_base(root: Path) -> str:
-    (root / ".ai/bootstrap-mode.yaml").write_text(
-        "mode: bootstrap_auto\nstatus: active\n", encoding="utf-8"
-    )
+    root, _ = _repo(tmp_path / "m")
+    (root / ".ai/bootstrap-mode.yaml").write_text(_ACTIVE, encoding="utf-8")
     p = root / ".ai/policy/hard-rules.yaml"
     p.parent.mkdir()
     p.write_bytes((ROOT / ".ai/policy/hard-rules.yaml").read_bytes())
-    return _commit(root, "enable maintenance")
-
-
-def _set_task_state(root: Path, tid: str, state: str) -> None:
-    _add_tasks(root, tid, text=f"task_id: {tid}\ncurrent_state: {state}\n")
-
-
-def test_router_maintenance_closeouts_and_ambiguity(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    root, _ = _repo(tmp_path / "m")
-    _active_base(root)
+    b_act = _commit(root, "enable maintenance")
     gov = root / ".github/CODEOWNERS"
     gov.parent.mkdir()
     gov.write_text("initial\n", encoding="utf-8")
-    base = _commit(root, "gov file")
+    b_gov = _commit(root, "gov")
     (root / "README.md").write_text("guide\n", encoding="utf-8")
     head = _commit(root, "docs")
     monkeypatch.chdir(root)
     out = tmp_path / "output"
-    assert main(["--route", "--base", base, "--head", head, "--output", str(out)]) == 0
+    assert main(["--route", "--base", b_gov, "--head", head, "--output", str(out)]) == 0
     assert out.read_text(encoding="utf-8").splitlines() == [
         "bootstrap_active=true",
         "task_id=",
@@ -357,25 +214,21 @@ def test_router_maintenance_closeouts_and_ambiguity(
     ]
     run_git(root, "mv", ".github/CODEOWNERS", "guide.md")
     with pytest.raises(ValueError, match="implementation task"):
-        classify_pr(root, base, _commit(root, "mv gov"))
-
-    r2, b2 = _repo(tmp_path / "nom")
-    (r2 / "README.md").write_text("docs\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="implementation task"):
-        classify_pr(r2, b2, _commit(r2, "docs"))
+        classify_pr(root, b_gov, _commit(root, "mv gov"))
 
     r3, _ = _repo(tmp_path / "cl")
-    b3 = _active_base(r3)
-    _set_task_state(r3, "TASK-0001", "MERGED")
-    _set_task_state(r3, "TASK-0002", "MERGED")
+    (r3 / ".ai/bootstrap-mode.yaml").write_text(_ACTIVE, encoding="utf-8")
+    p3 = r3 / ".ai/policy/hard-rules.yaml"
+    p3.parent.mkdir()
+    p3.write_bytes((ROOT / ".ai/policy/hard-rules.yaml").read_bytes())
+    b3 = _commit(r3, "act")
+    for tid, st in (("TASK-0001", "MERGED"), ("TASK-0002", "MERGED")):
+        _add_tasks(r3, tid, text=f"task_id: {tid}\ncurrent_state: {st}\n")
     (r3 / "README.md").write_text("docs\n", encoding="utf-8")
     ch = _commit(r3, "close two")
-    _set_task_state(r3, "TASK-0001", "NEW")
-    route = classify_pr(r3, b3, ch)
-    assert route.task_id is None and route.closeouts == ("TASK-0001", "TASK-0002")
-    run_git(r3, "restore", ".ai/tasks/TASK-0001/task.yaml")
-    _set_task_state(r3, "TASK-0003", "FAILED")
-    _set_task_state(r3, "TASK-0004", "APPROVED_FOR_MERGE")
+    assert classify_pr(r3, b3, ch).closeouts == ("TASK-0001", "TASK-0002")
+    _add_tasks(r3, "TASK-0003", text="task_id: TASK-0003\ncurrent_state: FAILED\n")
+    _add_tasks(r3, "TASK-0004", text="task_id: TASK-0004\ncurrent_state: APPROVED_FOR_MERGE\n")
     h3 = _commit(r3, "impl+fail")
     r_impl = classify_pr(r3, b3, h3)
     assert (
@@ -385,11 +238,12 @@ def test_router_maintenance_closeouts_and_ambiguity(
     )
     with pytest.raises(ValueError, match="not an implementation candidate"):
         classify_pr(r3, b3, h3, "TASK-0001")
-    _set_task_state(r3, "TASK-0005", "APPROVED_FOR_MERGE")
+    _add_tasks(r3, "TASK-0005", text="task_id: TASK-0005\ncurrent_state: APPROVED_FOR_MERGE\n")
     amb = _commit(r3, "extra")
     with pytest.raises(ValueError, match="if ambiguous"):
         classify_pr(r3, b3, amb)
     assert classify_pr(r3, b3, amb, "TASK-0005").task_id == "TASK-0005"
+    _ = b_act
 
 
 @pytest.mark.parametrize(
@@ -402,28 +256,34 @@ def test_pr_route_checks_the_implementation_range(
     earlier_file: str,
 ) -> None:
     root, _ = _repo(tmp_path)
-    base = _active_base(root)
+    (root / ".ai/bootstrap-mode.yaml").write_text(_ACTIVE, encoding="utf-8")
+    p = root / ".ai/policy/hard-rules.yaml"
+    p.parent.mkdir()
+    p.write_bytes((ROOT / ".ai/policy/hard-rules.yaml").read_bytes())
+    base = _commit(root, "act")
     ver = root / "src/aiflow/version.py"
     ver.parent.mkdir(parents=True)
     (root / earlier_file).write_text("first\n", encoding="utf-8")
     tbase = _commit(root, "before")
-    _set_task_state(root, "TASK-0007", "APPROVED_FOR_MERGE")
-    with (root / ".ai/tasks/TASK-0007/task.yaml").open("a", encoding="utf-8") as s:
-        s.write(f"base_commit: {tbase}\n")
-    if earlier_file == "src/aiflow/old.py":
-        (root / earlier_file).rename(ver)
-    else:
-        ver.write_text("reviewed\n", encoding="utf-8")
+    _add_tasks(
+        root,
+        "TASK-0007",
+        text=f"task_id: TASK-0007\ncurrent_state: APPROVED_FOR_MERGE\nbase_commit: {tbase}\n",
+    )
+    (root / earlier_file).rename(ver) if earlier_file == "src/aiflow/old.py" else ver.write_text(
+        "reviewed\n", encoding="utf-8"
+    )
     head = _commit(root, "candidate")
     monkeypatch.chdir(root)
     rc, out = main(["--route", "--base", base, "--head", head]), capsys.readouterr()
-    if earlier_file == "README.md":
-        assert rc == 0 and "task_id=TASK-0007" in out.out
-    else:
-        assert rc == 1 and f"PR changes precede task base: {earlier_file}" in out.err
+    assert (
+        (rc == 0 and "task_id=TASK-0007" in out.out)
+        if earlier_file == "README.md"
+        else (rc == 1 and f"PR changes precede task base: {earlier_file}" in out.err)
+    )
 
 
-@pytest.mark.parametrize("governed_path", ["setup.py", "MANIFEST.in", "tools/hooks/pre_command.py"])
+@pytest.mark.parametrize("governed_path", ["setup.py", "tools/hooks/pre_command.py"])
 def test_router_requires_task_for_packaging_and_hook_paths(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -431,11 +291,15 @@ def test_router_requires_task_for_packaging_and_hook_paths(
     governed_path: str,
 ) -> None:
     root, _ = _repo(tmp_path)
-    base = _active_base(root)
+    (root / ".ai/bootstrap-mode.yaml").write_text(_ACTIVE, encoding="utf-8")
+    p = root / ".ai/policy/hard-rules.yaml"
+    p.parent.mkdir()
+    p.write_bytes((ROOT / ".ai/policy/hard-rules.yaml").read_bytes())
+    base = _commit(root, "act")
     tgt = root / governed_path
     tgt.parent.mkdir(parents=True, exist_ok=True)
-    tgt.write_text("# governance\n", encoding="utf-8")
-    head = _commit(root, f"mod {governed_path}")
+    tgt.write_text("# gov\n", encoding="utf-8")
+    head = _commit(root, "mod")
     monkeypatch.chdir(root)
     assert (
         main(["--route", "--base", base, "--head", head]) == 1

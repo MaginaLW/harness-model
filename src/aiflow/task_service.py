@@ -12,9 +12,7 @@ from pathlib import Path
 from typing import Any, Literal, cast
 
 from aiflow import (
-    contracts,
     decision_units,
-    errors,
     freshness,
     git_context,
     policy,
@@ -24,7 +22,23 @@ from aiflow import (
     storage,
     workflow,
 )
-from aiflow.storage import atomic_write_text
+from aiflow.contracts import require_valid_contract, schema_directory_context
+from aiflow.errors import (
+    AiflowError,
+    ContractError,
+    StateTransitionError,
+    StorageError,
+    require_that,
+)
+from aiflow.storage import (
+    atomic_write_json,
+    atomic_write_text,
+    atomic_write_yaml,
+    read_spec_text,
+    read_task_dict,
+    read_task_json,
+    resolve_task_path,
+)
 
 CREATION_MARKER = "creation_failed.json"
 COMMIT_PATTERN = re.compile(r"^[0-9a-f]{40}$")
@@ -36,6 +50,7 @@ FREEZE_ALLOWED_STATES = frozenset(
 )
 task_numbers_in_refs = git_context.task_numbers_in_refs
 evaluate_verification_git_context = git_context.evaluate_verification_git_context
+_tpath = resolve_task_path
 
 
 @dataclass(frozen=True)
@@ -62,11 +77,17 @@ class TransitionResult:
     event: dict[str, Any]
 
 
-def _need(
-    cond: bool, msg: str, code: str, cls: type[errors.AiflowError] = errors.ContractError
-) -> None:
+def _need(cond: bool, msg: str, code: str, cls: type[AiflowError] = ContractError) -> None:
     if not cond:
         raise cls(msg, code=code)
+
+
+def _st_need(cond: bool, msg: str, code: str) -> None:
+    _need(cond, msg, code, StateTransitionError)
+
+
+def _g_need(cond: bool, msg: str, code: str) -> None:
+    _need(cond, msg, code, StorageError)
 
 
 def _unique_nonempty(values: Sequence[str], *, field_name: str) -> list[str]:
@@ -91,7 +112,7 @@ def _validate_start_input(
 
 
 def _load_default_forbidden_actions(root: Path) -> list[str]:
-    with contracts.schema_directory_context(root / ".ai" / "schemas"):
+    with schema_directory_context(root / ".ai" / "schemas"):
         bundle = policy.load_policy_bundle(root)
     return [
         a
@@ -102,64 +123,39 @@ def _load_default_forbidden_actions(root: Path) -> list[str]:
 
 
 def _complete_bundle(tid: str, task_dir: Path, bundle: dict[str, Any]) -> StartResult:
-    task, event, spec, approvals = (
-        bundle.get("task"),
-        bundle.get("event"),
-        bundle.get("spec"),
-        bundle.get("approvals"),
-    )
-    st_err = errors.StorageError
-    _need(
-        isinstance(task, dict) and task.get("task_id") == tid,
-        "Invalid marker task",
-        "START_RECOVERY_INVALID",
-        st_err,
-    )
-    _need(
-        isinstance(event, dict) and event.get("task_id") == tid,
-        "Invalid marker event",
-        "START_RECOVERY_INVALID",
-        st_err,
-    )
-    _need(
-        isinstance(spec, str) and isinstance(approvals, list),
-        "Incomplete marker",
-        "START_RECOVERY_INVALID",
-        st_err,
-    )
-    assert (
+    task, event, spec, approvals = (bundle.get(k) for k in ("task", "event", "spec", "approvals"))
+    if not (
         isinstance(task, dict)
+        and task.get("task_id") == tid
         and isinstance(event, dict)
+        and event.get("task_id") == tid
         and isinstance(spec, str)
         and isinstance(approvals, list)
-    )
-    contracts.require_valid_contract("task", task)
-    contracts.require_valid_contract("event", event)
-    for app in approvals:
-        contracts.require_valid_contract("approval", app)
+    ):
+        raise StorageError("Invalid recovery bundle", code="START_RECOVERY_INVALID")
+    for cname, item in (("task", task), ("event", event), *(("approval", a) for a in approvals)):
+        require_valid_contract(cname, item)
     marker = task_dir / CREATION_MARKER
-    storage.atomic_write_json(marker, bundle)
+    atomic_write_json(marker, bundle)
     try:
-        storage.atomic_write_yaml(task_dir / "task.yaml", task)
+        atomic_write_yaml(task_dir / "task.yaml", task)
         atomic_write_text(
             task_dir / "events.jsonl", json.dumps(event, ensure_ascii=False, sort_keys=True) + "\n"
         )
         atomic_write_text(task_dir / "spec.md", spec)
-        storage.atomic_write_json(task_dir / "approvals.json", approvals)
+        atomic_write_json(task_dir / "approvals.json", approvals)
         try:
             marker.unlink()
         except OSError as error:
-            raise st_err(
-                "Creation marker unlink failed", code="START_MARKER_REMOVE_FAILED"
-            ) from error
-    except errors.AiflowError as error:
+            raise StorageError("Marker unlink failed", code="START_MARKER_REMOVE_FAILED") from error
+    except AiflowError as error:
         try:
-            storage.atomic_write_json(
+            atomic_write_json(
                 marker, {**bundle, "status": "creation_failed", "failure_code": error.code}
             )
-        except errors.AiflowError:
+        except AiflowError:
             pass
-        raise st_err(
+        raise StorageError(
             f"Task creation failed; run 'aiflow start --recover {tid}'",
             code="START_CREATION_FAILED",
         ) from error
@@ -224,17 +220,14 @@ def start_task(
         "updated_at": ts,
         "decision_units": [du],
     }
-    ev = {
-        "schema_version": "1.0",
-        "task_id": tid,
-        "sequence": 1,
-        "from_state": "NEW",
-        "to_state": "NEW",
-        "event_type": "task_created",
-        "actor": "aiflow",
-        "occurred_at": ts,
-        "payload": {"objective": obj},
-    }
+    ev = state.create_record_event(
+        task,
+        event_type="task_created",
+        actor="aiflow",
+        payload={"objective": obj},
+        sequence=1,
+        occurred_at=ts,
+    )
     bundle = {
         "schema_version": "1.0",
         "status": "creating",
@@ -244,50 +237,49 @@ def start_task(
         "spec": spec,
         "approvals": [],
     }
-    return _complete_bundle(tid, storage.resolve_task_path(repo, tid), bundle)
+    return _complete_bundle(tid, _tpath(repo, tid), bundle)
 
 
 def recover_task(repository_root: Path, task_id: str) -> StartResult:
     """Complete a previously interrupted task creation from its marker."""
-    ctx, tid, st_err = (
-        git_context.collect_git_context(repository_root),
-        task_id,
-        errors.StorageError,
-    )
+    ctx, tid = git_context.collect_git_context(repository_root), task_id
     repo = Path(ctx.repository_path)
     try:
-        raw = storage.read_task_json(repo, tid, CREATION_MARKER)
-    except errors.AiflowError as error:
-        raise st_err(f"Task {tid} is not recoverable", code="START_NOT_RECOVERABLE") from error
-    _need(isinstance(raw, dict), f"Task {tid} is not recoverable", "START_RECOVERY_INVALID", st_err)
-    assert isinstance(raw, dict)
+        raw = read_task_json(repo, tid, CREATION_MARKER)
+    except AiflowError as error:
+        raise StorageError(
+            f"Task {tid} is not recoverable", code="START_NOT_RECOVERABLE"
+        ) from error
+    if not isinstance(raw, dict):
+        raise StorageError(f"Task {tid} is not recoverable", code="START_RECOVERY_INVALID")
     task = raw.get("task")
-    _need(
+    _g_need(
         isinstance(task, dict) and task.get("repository_id") == ctx.repository_id,
         "Repo mismatch",
         "START_RECOVERY_REPOSITORY_MISMATCH",
-        st_err,
     )
-    return _complete_bundle(tid, storage.resolve_task_path(repo, tid), raw)
+    return _complete_bundle(tid, _tpath(repo, tid), raw)
 
 
 def _read_event_log(root: Path, tid: str) -> list[dict[str, Any]]:
-    path, st_err = storage.resolve_task_path(root, tid, "events.jsonl"), errors.StorageError
+    path = _tpath(root, tid, "events.jsonl")
     try:
         with path.open(encoding="utf-8") as stream:
             lines = stream.readlines()
     except (OSError, UnicodeError) as error:
-        raise st_err("Could not read event log", code="STATE_EVENT_LOG_READ_FAILED") from error
+        raise StorageError(
+            "Could not read event log", code="STATE_EVENT_LOG_READ_FAILED"
+        ) from error
     events: list[dict[str, Any]] = []
     for line in lines:
         try:
             val = json.loads(line)
         except json.JSONDecodeError as error:
-            raise st_err(
+            raise StorageError(
                 "Could not parse event log", code="STATE_EVENT_LOG_PARSE_FAILED"
             ) from error
-        _need(isinstance(val, dict), "Event must be object", "STATE_EVENT_LOG_PARSE_FAILED", st_err)
-        assert isinstance(val, dict)
+        if not isinstance(val, dict):
+            raise StorageError("Event must be object", code="STATE_EVENT_LOG_PARSE_FAILED")
         events.append(val)
     return events
 
@@ -301,9 +293,7 @@ def _append_event(path: Path, event: Mapping[str, object]) -> None:
             raise OSError("partial event append")
         os.fsync(fd)
     except OSError as error:
-        raise errors.StorageError(
-            "Could not append event", code="STATE_EVENT_APPEND_FAILED"
-        ) from error
+        raise StorageError("Could not append event", code="STATE_EVENT_APPEND_FAILED") from error
     finally:
         if fd is not None:
             os.close(fd)
@@ -311,6 +301,15 @@ def _append_event(path: Path, event: Mapping[str, object]) -> None:
 
 def _replace_materialized_task(staged: Path, target: Path) -> None:
     os.replace(staged, target)
+
+
+def _replace_or_fail(staged: Path, target: Path) -> None:
+    try:
+        _replace_materialized_task(staged, target)
+    except OSError as error:
+        raise StorageError(
+            "Materialized replace failed", code="STATE_MATERIALIZATION_FAILED"
+        ) from error
 
 
 def _persist_event_and_task(
@@ -321,19 +320,14 @@ def _persist_event_and_task(
     preserve_staged_on_append_failure: bool = False,
 ) -> None:
     target, staged = task_directory / "task.yaml", task_directory / "task.yaml.next"
-    storage.atomic_write_yaml(staged, task)
+    atomic_write_yaml(staged, task)
     try:
         _append_event(task_directory / "events.jsonl", event)
-    except errors.AiflowError:
+    except AiflowError:
         if not preserve_staged_on_append_failure:
             staged.unlink(missing_ok=True)
         raise
-    try:
-        _replace_materialized_task(staged, target)
-    except OSError as error:
-        raise errors.StorageError(
-            "Materialized replace failed", code="STATE_MATERIALIZATION_FAILED"
-        ) from error
+    _replace_or_fail(staged, target)
 
 
 persist_event_and_task = _persist_event_and_task
@@ -354,22 +348,24 @@ def complete_pending_marker_commit(
     unlink_code: str,
 ) -> Mapping[str, object]:
     """Idempotently commit an event/task pair from a recovery marker and unlink it."""
-    st_err = errors.StorageError
     rec_ev = next((e for e in record.events if e.get("sequence") == event.get("sequence")), None)
     if rec_ev is not None:
-        same = rec_ev == event and record.task.get("current_state") == task.get("current_state")
-        _need(same, conflict_msg, conflict_code, st_err)
+        _g_need(
+            rec_ev == event and record.task.get("current_state") == task.get("current_state"),
+            conflict_msg,
+            conflict_code,
+        )
         res_task: Mapping[str, object] = record.task
     else:
-        _need(len(record.events) + 1 == event.get("sequence"), conflict_msg, conflict_code, st_err)
+        _g_need(len(record.events) + 1 == event.get("sequence"), conflict_msg, conflict_code)
         (_persist_event_and_task if persist_fn is None else persist_fn)(
-            storage.resolve_task_path(repository_root, task_id), task, event
+            _tpath(repository_root, task_id), task, event
         )
         res_task = task
     try:
         marker.unlink(missing_ok=True)
     except OSError as error:
-        raise st_err(unlink_msg, code=unlink_code) from error
+        raise StorageError(unlink_msg, code=unlink_code) from error
     return res_task
 
 
@@ -392,7 +388,7 @@ def resolve_hook_task_id(repository_root: Path, explicit: str | None) -> str:
             return active[0]
         if active:
             break
-    raise errors.ContractError("Exactly one active task required", code="HOOK_TASK_AMBIGUOUS")
+    raise ContractError("Exactly one active task required", code="HOOK_TASK_AMBIGUOUS")
 
 
 def is_subject_sync_staged_patch(
@@ -447,42 +443,40 @@ def _require_materialized_risk_facts(record: TaskRecord) -> None:
             and not (set(pl["before"]) - decision_units.RISK_FACT_FIELDS)
             and not (set(pl["after"]) - decision_units.RISK_FACT_FIELDS)
         )
-        _need(ok, "Risk facts event invalid", "FACTS_EVENT_INVALID", errors.StateTransitionError)
-        assert isinstance(pl, dict)
+        if not ok or not isinstance(pl, dict):
+            raise StateTransitionError("Risk facts event invalid", code="FACTS_EVENT_INVALID")
         latest[pl["decision_unit_id"]] = pl["after"]
     if latest:
         units = {u["decision_unit_id"]: u for u in decision_units.parse_decision_units(record.task)}
-        ok = all(
-            uid in units and decision_units.risk_facts(units[uid]) == after
-            for uid, after in latest.items()
-        )
-        _need(
-            ok,
+        _st_need(
+            all(
+                uid in units and decision_units.risk_facts(units[uid]) == after
+                for uid, after in latest.items()
+            ),
             "Unmaterialized risk facts",
             "FACTS_MATERIALIZATION_MISMATCH",
-            errors.StateTransitionError,
         )
+
+
+def _read_yaml_task(
+    root: Path, tid: str, name: str, code: str, err_cls: type[AiflowError]
+) -> dict[str, Any]:
+    return read_task_dict(
+        root, tid, name, yaml_doc=True, contract_name="task", code=code, error_cls=err_cls
+    )
 
 
 def _read_base_record(root: Path, tid: str) -> tuple[dict[str, Any], list[dict[str, Any]], str]:
-    task = storage.read_task_dict(
-        root,
-        tid,
-        "task.yaml",
-        yaml_doc=True,
-        contract_name="task",
-        code="STATE_TASK_INVALID",
-        error_cls=errors.StorageError,
-    )
+    task = _read_yaml_task(root, tid, "task.yaml", "STATE_TASK_INVALID", StorageError)
     events = _read_event_log(root, tid)
     return task, events, state.replay_events(events, task_id=tid)
 
 
 def load_task_record(repository_root: Path, task_id: str) -> TaskRecord:
     """Load and replay a task, repairing event-ahead materialization if necessary."""
-    root, tid, st_err = repository_root, task_id, errors.StateTransitionError
+    root, tid = repository_root, task_id
     task, events, terminal = _read_base_record(root, tid)
-    staged_path = storage.resolve_task_path(root, tid, "task.yaml.next")
+    staged_path = _tpath(root, tid, "task.yaml.next")
     has_staged = staged_path.exists()
     if has_staged and (task.get("current_state") == "VERIFYING" or terminal == "VERIFYING"):
         pol = policy.load_policy_bundle(root)
@@ -490,60 +484,44 @@ def load_task_record(repository_root: Path, task_id: str) -> TaskRecord:
             from aiflow.node_execution import recheck_node_evidence
 
             _need(policy.is_node_policy(pol), "Node Policy invalid", "POLICY_NODE_INVALID")
-            ev = storage.read_task_json(root, tid, "evidence.json", contract_name="evidence")
-            _need(isinstance(ev, Mapping), "Node evidence missing", "NODE_BINDING_STALE")
-            assert isinstance(ev, Mapping)
+            ev = read_task_json(root, tid, "evidence.json", contract_name="evidence")
+            if not isinstance(ev, Mapping):
+                raise ContractError("Node evidence missing", code="NODE_BINDING_STALE")
             nf = recheck_node_evidence(root, tid, ev)
             _need(nf.current and nf.passed, "Node evidence stale", "NODE_BINDING_STALE")
-    _need(
+    _st_need(
         not (has_staged and events[-1].get("event_type") == "risk_facts_recorded"),
         "Pending risk facts",
         "FACTS_RECOVERY_REQUIRED",
-        st_err,
     )
     if not has_staged:
         rec = TaskRecord(task=task, events=tuple(events))
         _require_materialized_risk_facts(rec)
-        _need(
+        _st_need(
             task.get("current_state") == terminal,
             "Replay mismatch",
             "STATE_MATERIALIZATION_MISMATCH",
-            st_err,
         )
         return rec
-    staged = storage.read_task_dict(
-        root,
-        tid,
-        "task.yaml.next",
-        yaml_doc=True,
-        contract_name="task",
-        code="STATE_MATERIALIZATION_MISMATCH",
-        error_cls=st_err,
+    staged = _read_yaml_task(
+        root, tid, "task.yaml.next", "STATE_MATERIALIZATION_MISMATCH", StateTransitionError
     )
+    staged_rec = TaskRecord(task=staged, events=tuple(events))
     if task.get("current_state") == terminal:
-        _need(
+        _st_need(
             _is_subject_sync_staged_patch(task, staged, events[-1]),
             "Invalid staged patch",
             "STATE_MATERIALIZATION_MISMATCH",
-            st_err,
         )
-        _require_materialized_risk_facts(TaskRecord(task=staged, events=tuple(events)))
-        try:
-            _replace_materialized_task(
-                staged_path, storage.resolve_task_path(root, tid, "task.yaml")
-            )
-        except OSError as error:
-            raise errors.StorageError(
-                "Materialized replace failed", code="STATE_MATERIALIZATION_FAILED"
-            ) from error
-        return TaskRecord(task=staged, events=tuple(events))
-    _need(
+        _require_materialized_risk_facts(staged_rec)
+        _replace_or_fail(staged_path, _tpath(root, tid, "task.yaml"))
+        return staged_rec
+    _st_need(
         staged_path.is_file() and staged.get("current_state") == terminal,
         "Replay mismatch",
         "STATE_MATERIALIZATION_MISMATCH",
-        st_err,
     )
-    _require_materialized_risk_facts(TaskRecord(task=staged, events=tuple(events)))
+    _require_materialized_risk_facts(staged_rec)
     rec_ev = state.create_record_event(
         staged,
         event_type="state_recovered",
@@ -551,19 +529,16 @@ def load_task_record(repository_root: Path, task_id: str) -> TaskRecord:
         payload={"materialized_state": task.get("current_state")},
         sequence=len(events) + 1,
     )
-    contracts.require_valid_contract("task", staged)
-    _persist_event_and_task(storage.resolve_task_path(root, tid), staged, rec_ev)
+    require_valid_contract("task", staged)
+    _persist_event_and_task(_tpath(root, tid), staged, rec_ev)
     return TaskRecord(task=staged, events=tuple([*events, rec_ev]))
 
 
 def read_task_record(repository_root: Path, task_id: str) -> TaskRecord:
     """Read validated task/state history; pending facts need service-specific checks."""
     task, events, terminal = _read_base_record(repository_root, task_id)
-    _need(
-        task.get("current_state") == terminal,
-        "Replay mismatch",
-        "STATE_MATERIALIZATION_MISMATCH",
-        errors.StateTransitionError,
+    _st_need(
+        task.get("current_state") == terminal, "Replay mismatch", "STATE_MATERIALIZATION_MISMATCH"
     )
     return TaskRecord(task=task, events=tuple(events))
 
@@ -574,11 +549,10 @@ _read_task_record = read_task_record
 def read_task_record_strict(repository_root: Path, task_id: str) -> TaskRecord:
     """Read a fully materialized task without repairing or mutating any file."""
     rec = read_task_record(repository_root, task_id)
-    _need(
-        not storage.resolve_task_path(repository_root, task_id, "task.yaml.next").exists(),
+    _st_need(
+        not _tpath(repository_root, task_id, "task.yaml.next").exists(),
         "Pending staged",
         "STATE_MATERIALIZATION_MISMATCH",
-        errors.StateTransitionError,
     )
     _require_materialized_risk_facts(rec)
     return rec
@@ -622,8 +596,8 @@ def _apply_record_mutation(
     task = {**rec.task, **(extra_fields or {}), "updated_at": ev["occurred_at"]}
     if target_state is not None:
         task["current_state"] = target_state
-    contracts.require_valid_contract("task", task)
-    _persist_event_and_task(storage.resolve_task_path(root, tid), task, ev)
+    require_valid_contract("task", task)
+    _persist_event_and_task(_tpath(root, tid), task, ev)
     return TransitionResult(task=task, event=ev)
 
 
@@ -674,21 +648,20 @@ def evaluate_and_sync_verification_subject(
 ) -> git_context.VerificationGitAssessment:
     """Evaluate a Git verification snapshot and atomically record an eligible subject sync."""
     root, tid = repository_root, task_id
-    errors.require_that(mode in {"provisional", "final"}, "Invalid mode", "VERIFY_MODE_INVALID")
-    errors.require_that(bool(actor.strip()), "Actor required", "VERIFY_ACTOR_REQUIRED")
+    require_that(mode in {"provisional", "final"}, "Invalid mode", "VERIFY_MODE_INVALID")
+    require_that(bool(actor.strip()), "Actor required", "VERIFY_ACTOR_REQUIRED")
     rec = load_task_record(root, tid)
     t = rec.task
     sc = t.get("allowed_scope")
-    ok = (
+    if not (
         isinstance(sc, list)
         and all(isinstance(v, str) for v in sc)
         and all(
             isinstance(t.get(f), str)
             for f in ("repository_id", "branch", "base_commit", "subject_commit")
         )
-    )
-    errors.require_that(ok, "Invalid Git binding", "VERIFY_BINDING_INVALID")
-    assert isinstance(sc, list)
+    ):
+        raise ContractError("Invalid Git binding", code="VERIFY_BINDING_INVALID")
     bind = git_context.VerificationGitBinding(
         str(t["repository_id"]), str(t["branch"]), str(t["base_commit"]), str(t["subject_commit"])
     )
@@ -725,16 +698,12 @@ def freeze_task(
     root, tid = repository_root, task_id
     rec = load_task_record(root, tid)
     allowed = FREEZE_ALLOWED_STATES | ({"WAITING_FOR_ASK"} if allow_waiting_for_ask else set())
-    _need(
+    _st_need(
         rec.task.get("current_state") in allowed,
         "Cannot freeze in current state",
         "STATE_TRANSITION_NOT_ALLOWED",
-        errors.StateTransitionError,
     )
-    spec_path, txt = (
-        storage.resolve_task_path(root, tid, "spec.md"),
-        storage.read_spec_text(root, tid),
-    )
+    spec_path, txt = _tpath(root, tid, "spec.md"), read_spec_text(root, tid)
     ass = specification.validate_specification(txt)
     if ass.normalized != txt:
         atomic_write_text(spec_path, ass.normalized)
@@ -756,28 +725,33 @@ def freeze_task(
     )
 
 
-def specification_is_current(repository_root: Path, task_id: str) -> bool:
-    """Return whether the current specification matches the recorded frozen digest."""
-    frozen = load_task_record(repository_root, task_id).task.get("frozen_spec_sha256")
+def _spec_current(root: Path, tid: str, task: Mapping[str, object]) -> bool:
+    frozen = task.get("frozen_spec_sha256")
     return (
         isinstance(frozen, str)
-        and specification.specification_digest(storage.read_spec_text(repository_root, task_id))
-        == frozen
+        and specification.specification_digest(read_spec_text(root, tid)) == frozen
     )
 
 
-def _require_ready_artifacts(root: Path, tid: str, rec: TaskRecord) -> list[dict[str, Any]]:
+def specification_is_current(repository_root: Path, task_id: str) -> bool:
+    """Return whether the current specification matches the recorded frozen digest."""
+    return _spec_current(repository_root, task_id, load_task_record(repository_root, task_id).task)
+
+
+def _require_ready_artifacts(
+    root: Path, tid: str, rec: TaskRecord
+) -> tuple[list[dict[str, Any]], dict[str, Any], policy.PolicyBundle, tuple[dict[str, Any], ...]]:
     _need(
         isinstance(rec.task.get("frozen_spec_sha256"), str),
         "Task specification is not frozen",
         "BEGIN_SPEC_NOT_FROZEN",
     )
     _need(
-        specification_is_current(root, tid),
+        _spec_current(root, tid, rec.task),
         "Task specification changed after freeze",
         "BEGIN_SPEC_CHANGED",
     )
-    cls = storage.read_task_dict(
+    cls = read_task_dict(
         root,
         tid,
         "classification.json",
@@ -801,12 +775,8 @@ def _require_ready_artifacts(root: Path, tid: str, rec: TaskRecord) -> list[dict
         "BEGIN_CLASSIFICATION_STALE",
     )
     entries, t_units = cls.get("classifications"), rec.task.get("decision_units")
-    _need(
-        isinstance(entries, list) and isinstance(t_units, list),
-        "Incomplete classification",
-        "BEGIN_CLASSIFICATION_INVALID",
-    )
-    assert isinstance(entries, list) and isinstance(t_units, list)
+    if not (isinstance(entries, list) and isinstance(t_units, list)):
+        raise ContractError("Incomplete classification", code="BEGIN_CLASSIFICATION_INVALID")
     exp_ids = {u.get("decision_unit_id") for u in t_units if isinstance(u, Mapping)}
     cls_ids = {e.get("decision_unit_id") for e in entries if isinstance(e, Mapping)}
     _need(
@@ -823,9 +793,7 @@ def _require_ready_artifacts(root: Path, tid: str, rec: TaskRecord) -> list[dict
     if rev_entries:
         apps = storage.read_task_approvals(root, tid, code="BEGIN_APPROVAL_INVALID")
         spec_sha = specification.specification_digest(
-            storage.read_spec_text(
-                root, tid, message="Spec read failed", code="BEGIN_SPEC_READ_FAILED"
-            )
+            read_spec_text(root, tid, message="Spec read failed", code="BEGIN_SPEC_READ_FAILED")
         )
         bind = {
             "task_id": tid,
@@ -844,10 +812,12 @@ def _require_ready_artifacts(root: Path, tid: str, rec: TaskRecord) -> list[dict
             _need(
                 ok, "Required specification approval is missing or stale", "BEGIN_APPROVAL_INVALID"
             )
-    return entries
+    return entries, cls, bundle, units
 
 
-def _require_git_baseline(root: Path, tid: str, task: Mapping[str, object]) -> None:
+def _require_git_baseline(
+    root: Path, tid: str, task: Mapping[str, object]
+) -> git_context.GitContext:
     ctx = git_context.collect_git_context(root)
     base_d = task.get("worktree_dirty_paths")
     exp = set(base_d) if isinstance(base_d, list) else set()
@@ -868,18 +838,27 @@ def _require_git_baseline(root: Path, tid: str, task: Mapping[str, object]) -> N
         and cur_d.issubset(exp)
     )
     _need(ok, "Current Git context exceeds baseline", "BEGIN_GIT_CONTEXT_CHANGED")
+    return ctx
 
 
 def _require_auto_preflight(
-    root: Path, tid: str, rec: TaskRecord, entries: Sequence[Mapping[str, Any]]
+    root: Path,
+    tid: str,
+    rec: TaskRecord,
+    entries: Sequence[Mapping[str, Any]],
+    *,
+    cls: Mapping[str, Any],
+    bundle: policy.PolicyBundle,
+    units: tuple[dict[str, Any], ...],
+    ctx: git_context.GitContext,
 ) -> None:
     """Require current AUTO evidence, complete verification, and bounded changed paths."""
-    units = rec.task.get("decision_units")
-    _need(isinstance(units, list), "AUTO preflight inputs invalid", "AUTO_PREFLIGHT_INVALID")
-    assert isinstance(units, list)
+    t_units = rec.task.get("decision_units")
+    if not isinstance(t_units, list):
+        raise ContractError("AUTO preflight inputs invalid", code="AUTO_PREFLIGHT_INVALID")
     unfinished = [
         u
-        for u in units
+        for u in t_units
         if isinstance(u, Mapping)
         and not (
             u.get("completed") is True
@@ -892,12 +871,11 @@ def _require_auto_preflight(
     v_ok = bool(unf_e) and all(
         isinstance(e, Mapping)
         and e.get("verification_level") in {"V0", "V1"}
-        and isinstance(e.get("verification_rule_ids"), list)
         and bool(e.get("verification_rule_ids"))
+        and isinstance(e.get("verification_rule_ids"), list)
         and e.get("verification_blocking_reasons") == []
         for e in unf_e
     )
-    ctx = git_context.collect_git_context(root)
     chg = scope.collect_changed_paths(
         root,
         base_commit=str(rec.task.get("base_commit")),
@@ -905,31 +883,16 @@ def _require_auto_preflight(
         head_commit=ctx.head,
     )
     t_scope = rec.task.get("allowed_scope")
-    _need(
-        isinstance(t_scope, list) and all(isinstance(i, str) for i in t_scope),
-        "AUTO task scope invalid",
-        "AUTO_PREFLIGHT_INVALID",
-    )
-    assert isinstance(t_scope, list)
+    if not (isinstance(t_scope, list) and all(isinstance(i, str) for i in t_scope)):
+        raise ContractError("AUTO task scope invalid", code="AUTO_PREFLIGHT_INVALID")
     u_scopes = [[p for p in u.get("impact_scope", []) if isinstance(p, str)] for u in unfinished]
     sc = scope.assess_auto_scope(chg.paths, t_scope, u_scopes, task_id=tid, repository_root=root)
-    bundle = policy.load_policy_bundle(root)
-    cls = storage.read_task_dict(
-        root,
-        tid,
-        "classification.json",
-        contract_name="classification",
-        code="BEGIN_CLASSIFICATION_INVALID",
-    )
-    cur_in = decision_units.classification_input_digest(
-        rec.task, decision_units.parse_decision_units(rec.task)
-    )
+    cur_in = decision_units.classification_input_digest(rec.task, units)
     cls_fresh = (
         cls.get("base_commit") == rec.task.get("base_commit")
         and cls.get("subject_commit") == rec.task.get("subject_commit")
         and cls.get("classification_input_sha256") == cur_in
     )
-    spec_cur = specification_is_current(root, tid)
     req_app = any(
         bool(u.get("permission_requirements")) or bool(u.get("external_side_effects"))
         for u in unfinished
@@ -948,7 +911,7 @@ def _require_auto_preflight(
             classification_fresh=cls_fresh,
             policy_summary_matches=cls.get("policy_sha256") == bundle.sha256,
             specification_frozen=isinstance(rec.task.get("frozen_spec_sha256"), str),
-            specification_summary_matches=spec_cur,
+            specification_summary_matches=True,
             require_specification_frozen=True,
             scope_unchanged=sc.passed,
             action_allowed=not forbid,
@@ -957,11 +920,11 @@ def _require_auto_preflight(
         )
     )
     pf = scope.evaluate_auto_preflight(
-        scope.AutoPreflightFacts(routes, spec_cur, req_app, forbid, sc, v_ok)
+        scope.AutoPreflightFacts(routes, True, req_app, forbid, sc, v_ok)
     )
     if not wf.passed or not pf.passed:
         codes = tuple(dict.fromkeys((*wf.failure_codes, *pf.failure_codes)))
-        raise errors.ContractError(
+        raise ContractError(
             f"AUTO preflight rejected the current task: {', '.join(codes)}",
             code="AUTO_PREFLIGHT_FAILED",
         )
@@ -975,10 +938,12 @@ def begin_task(
     rec = load_task_record(root, tid)
     st = rec.task.get("current_state")
     if st == "READY_TO_IMPLEMENT":
-        entries = _require_ready_artifacts(root, tid, rec)
-        _require_git_baseline(root, tid, rec.task)
+        entries, cls, bundle, units = _require_ready_artifacts(root, tid, rec)
+        ctx = _require_git_baseline(root, tid, rec.task)
         if entries and all(isinstance(e, Mapping) and e.get("route") == "AUTO" for e in entries):
-            _require_auto_preflight(root, tid, rec, entries)
+            _require_auto_preflight(
+                root, tid, rec, entries, cls=cls, bundle=bundle, units=units, ctx=ctx
+            )
         return transition_task_record(
             root,
             tid,
@@ -1007,9 +972,7 @@ def begin_task(
             payload={"reason": norm},
             satisfied_preconditions={"retry_reason_recorded"},
         )
-    raise errors.StateTransitionError(
-        "Cannot begin from state", code="STATE_TRANSITION_NOT_ALLOWED"
-    )
+    raise StateTransitionError("Cannot begin from state", code="STATE_TRANSITION_NOT_ALLOWED")
 
 
 def require_merge_commit(
@@ -1030,16 +993,17 @@ def require_merge_commit(
         _need(res.returncode == 0, "Merge commit does not exist", "CLOSE_COMMIT_UNKNOWN")
         lines = res.stdout.decode("ascii").splitlines()
     except (OSError, subprocess.TimeoutExpired, UnicodeError) as error:
-        raise errors.ContractError(
+        raise ContractError(
             "Could not verify merge commit", code="CLOSE_COMMIT_UNAVAILABLE"
         ) from error
     fields = lines[0].split() if len(lines) == 1 else []
-    ok = (
+    _need(
         bool(fields)
         and fields[0] == commit
-        and all(COMMIT_PATTERN.fullmatch(v) is not None for v in fields)
+        and all(COMMIT_PATTERN.fullmatch(v) is not None for v in fields),
+        "Could not verify merge commit",
+        "CLOSE_COMMIT_UNAVAILABLE",
     )
-    _need(ok, "Could not verify merge commit", "CLOSE_COMMIT_UNAVAILABLE")
     parents = fields[1:]
     _need(len(parents) >= 2, "Commit is not a merge", "CLOSE_NOT_MERGE")
     merged = subject_commit is not None and any(
@@ -1060,11 +1024,10 @@ def close_task(
     """Record an externally completed merge without performing Git writes."""
     root, tid = repository_root, task_id
     rec = load_task_record(root, tid)
-    _need(
+    _st_need(
         rec.task.get("current_state") == "APPROVED_FOR_MERGE",
         "Cannot close before approval",
         "STATE_TRANSITION_NOT_ALLOWED",
-        errors.StateTransitionError,
     )
     _need(result == "merged", "Close result must be merged", "CLOSE_RESULT_INVALID")
     ctx = git_context.collect_git_context(root)

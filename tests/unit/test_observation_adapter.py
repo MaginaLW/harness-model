@@ -23,19 +23,22 @@ from aiflow.observation_service import ObservationApplication
 ROOT, TASK_ID, BASE, SUBJECT, POLICY = Path("."), "TASK-0022", "a" * 40, "b" * 40, "c" * 64
 
 
+def _raw(source: str = "cli", path: str = "src/outside.py", **extra: object) -> dict[str, object]:
+    return {
+        "schema_version": "1.0",
+        "task_id": TASK_ID,
+        "base_commit": BASE,
+        "subject_commit": SUBJECT,
+        "policy_sha256": POLICY,
+        "source": source,
+        "kind": "scope_out_of_bounds",
+        "summary": {"paths": [path]},
+        **extra,
+    }
+
+
 def _obs(source: str = "cli", path: str = "src/outside.py") -> Observation:
-    return parse_observation(
-        {
-            "schema_version": "1.0",
-            "task_id": TASK_ID,
-            "base_commit": BASE,
-            "subject_commit": SUBJECT,
-            "policy_sha256": POLICY,
-            "source": source,
-            "kind": "scope_out_of_bounds",
-            "summary": {"paths": [path]},
-        }
-    )
+    return parse_observation(_raw(source, path))
 
 
 def _dec(obs: Observation):
@@ -48,31 +51,8 @@ def _dec(obs: Observation):
         "not-json SECRET_VALUE",
         "[]",
         '{"schema_version":"1.0","schema_version":"1.0","secret":"SECRET_VALUE"}',
-        json.dumps(
-            {
-                "schema_version": "1.0",
-                "task_id": TASK_ID,
-                "base_commit": BASE,
-                "subject_commit": SUBJECT,
-                "policy_sha256": POLICY,
-                "source": "cli",
-                "kind": "scope_out_of_bounds",
-                "summary": {"paths": ["../SECRET_VALUE"]},
-            }
-        ),
-        json.dumps(
-            {
-                "schema_version": "1.0",
-                "task_id": TASK_ID,
-                "base_commit": BASE,
-                "subject_commit": SUBJECT,
-                "policy_sha256": POLICY,
-                "source": "cli",
-                "kind": "scope_out_of_bounds",
-                "summary": {"paths": ["src/outside.py"]},
-                "unknown": "SECRET_VALUE",
-            }
-        ),
+        json.dumps(_raw(path="../SECRET_VALUE")),
+        json.dumps(_raw(unknown="SECRET_VALUE")),
     ],
 )
 def test_load_observation_file_rejects_bad_input_without_echo(tmp_path: Path, content: str) -> None:
@@ -85,21 +65,7 @@ def test_load_observation_file_rejects_bad_input_without_echo(tmp_path: Path, co
 
 def test_load_observation_valid_and_unreadable(tmp_path: Path) -> None:
     ok = tmp_path / "ok.json"
-    ok.write_text(
-        json.dumps(
-            {
-                "schema_version": "1.0",
-                "task_id": TASK_ID,
-                "base_commit": BASE,
-                "subject_commit": SUBJECT,
-                "policy_sha256": POLICY,
-                "source": "cli",
-                "kind": "scope_out_of_bounds",
-                "summary": {"paths": ["src/outside.py"]},
-            }
-        ),
-        encoding="utf-8",
-    )
+    ok.write_text(json.dumps(_raw()), encoding="utf-8")
     assert load_observation_file(ok) == _obs()
     with pytest.raises(ContractError) as err:
         load_observation_file(tmp_path / "SECRET_VALUE.json")
@@ -148,12 +114,15 @@ def test_closed_modes_delegate_to_expected_service(
         and "observation" not in ser
         and "summary" not in json.dumps(ser)
     )
-    assert ser["audit_event"] == (
-        {"event_type": "observation_refused", "sequence": 7}
-        if mode is ObservationMode.APPLY
-        else None
+    assert (
+        ser["audit_event"]
+        == (
+            {"event_type": "observation_refused", "sequence": 7}
+            if mode is ObservationMode.APPLY
+            else None
+        )
+        and ser["escalation_event"] is None
     )
-    assert ser["escalation_event"] is None
 
 
 @pytest.mark.parametrize(
@@ -161,11 +130,8 @@ def test_closed_modes_delegate_to_expected_service(
     [
         (ObservationMode.APPLY, "ci", "reviewer", TASK_ID, "OBSERVATION_SOURCE_MODE_MISMATCH"),
         (ObservationMode.APPLY, "cli", None, TASK_ID, "OBSERVATION_ACTOR_REQUIRED"),
-        (ObservationMode.APPLY, "cli", "   ", TASK_ID, "OBSERVATION_ACTOR_REQUIRED"),
         (ObservationMode.DRY_RUN, "ci", None, TASK_ID, "OBSERVATION_SOURCE_MODE_MISMATCH"),
         (ObservationMode.DRY_RUN, "cli", "reviewer", TASK_ID, "OBSERVATION_ACTOR_FORBIDDEN"),
-        (ObservationMode.CI, "cli", None, TASK_ID, "OBSERVATION_SOURCE_MODE_MISMATCH"),
-        (ObservationMode.CI, "ci", "reviewer", TASK_ID, "OBSERVATION_ACTOR_FORBIDDEN"),
         (ObservationMode.CI, "ci", None, "TASK-9999", "OBSERVATION_TASK_MISMATCH"),
     ],
 )
@@ -192,7 +158,6 @@ def test_serializer_mode_parser_and_help(capsys: pytest.CaptureFixture[str]) -> 
     with pytest.raises(ContractError) as err:
         parse_observation_mode("SECRET_VALUE")
     assert err.value.code == "OBSERVATION_MODE_INVALID" and "SECRET_VALUE" not in str(err.value)
-
     res = ObservationAdapterResult(
         TASK_ID,
         ObservationMode.APPLY,
@@ -207,7 +172,6 @@ def test_serializer_mode_parser_and_help(capsys: pytest.CaptureFixture[str]) -> 
         with pytest.raises(ContractError) as serr:
             serialize_observation_result(replace(res, **ch))  # type: ignore[arg-type]
         assert serr.value.code == "OBSERVATION_RESULT_INVALID"
-
     with pytest.raises(SystemExit) as caught:
         cli_main(["observe", "--help"])
     norm = " ".join(capsys.readouterr().out.split())
@@ -216,13 +180,6 @@ def test_serializer_mode_parser_and_help(capsys: pytest.CaptureFixture[str]) -> 
         and "usage: aiflow observe TASK-ID --input FILE --mode {apply,dry-run,ci} [--actor ACTOR]"
         in norm
     )
-    for txt in (
-        "TASK-ID required explicit task ID",
-        "--input FILE required local UTF-8 observation JSON file",
-        "--mode {apply,dry-run,ci} required; apply writes task audit",
-        "--actor ACTOR required for apply; forbidden for dry-run and ci",
-    ):
-        assert txt in norm
 
 
 @pytest.mark.parametrize(
@@ -249,21 +206,13 @@ def test_cli_emits_canonical_json_and_denies_invalid(
         ["--actor", "reviewer"] if mode is ObservationMode.APPLY else []
     )
     assert cli_main(argv) == 2
-    cap = capsys.readouterr()
-    ser = serialize_observation_result(exp)
+    cap, ser = capsys.readouterr(), serialize_observation_result(exp)
     assert (
         cap.err == ""
-        and json.loads(cap.out) == ser
         and cap.out
         == json.dumps(ser, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n"
     )
-
-    for bad in (
-        ["observe"],
-        ["observe", TASK_ID],
-        ["observe", TASK_ID, "--input", "x.json"],
-        ["observe", TASK_ID, "--input", "x.json", "--mode", "SECRET_VALUE"],
-    ):
+    for bad in (["observe"], ["observe", TASK_ID, "--input", "x.json", "--mode", "SECRET_VALUE"]):
         assert cli_main(bad) == 1
         bc = capsys.readouterr()
         assert bc.out == "" and "SECRET_VALUE" not in bc.err

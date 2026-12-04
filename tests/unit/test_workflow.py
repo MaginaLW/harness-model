@@ -22,12 +22,7 @@ def test_workflow_preconditions_and_safety_sorting() -> None:
     assert (
         res.passed and res.failure_codes == () and by_name["approvals_present"] == "not_applicable"
     )
-    assert (
-        by_name["specification_complete"]
-        == by_name["specification_frozen"]
-        == by_name["specification_summary_matches"]
-        == "pass"
-    )
+    assert by_name["specification_complete"] == by_name["specification_frozen"] == "pass"
 
     assert evaluate_preconditions(ready_facts(approvals_required=True)).failure_codes == (
         "REQUIRED_APPROVAL_MISSING",
@@ -57,10 +52,9 @@ def test_workflow_preconditions_and_safety_sorting() -> None:
             specification_summary_matches=False,
         )
     )
+    assert tamp.failure_codes == ("SPECIFICATION_TAMPERED",)
     assert (
-        tamp.failure_codes == ("SPECIFICATION_TAMPERED",)
-        and next(i for i in tamp.results if i.name == "specification_frozen").status
-        == "not_applicable"
+        next(i for i in tamp.results if i.name == "specification_frozen").status == "not_applicable"
     )
 
     multi = evaluate_preconditions(

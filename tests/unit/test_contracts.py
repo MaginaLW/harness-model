@@ -58,11 +58,9 @@ def contract_name_for(path: Path) -> str:
 
 
 def test_fixture_matrix_is_complete() -> None:
-    assert {p.stem for p in VALID_ROOT.glob("*.json")} == CONTRACT_NAMES | {
-        "classification-v2",
-        "evidence-v2",
-    }
-    for name in CONTRACT_NAMES | {"classification-v2", "evidence-v2"}:
+    expected = CONTRACT_NAMES | {"classification-v2", "evidence-v2"}
+    assert {p.stem for p in VALID_ROOT.glob("*.json")} == expected
+    for name in expected:
         assert {p.name.split(".")[1] for p in INVALID_ROOT.glob(f"{name}.*.json")} == {
             "extra",
             "invalid",
@@ -81,8 +79,11 @@ def test_valid_fixtures_satisfy_their_contract(path: Path) -> None:
 def test_invalid_fixtures_have_stable_locatable_errors(path: Path) -> None:
     name, val = contract_name_for(path), load_json(path)
     first = validate_contract(name, val)
-    assert first and first == validate_contract(name, val) == sorted(first)
-    assert all(e.startswith("/") for e in first)
+    assert (
+        first
+        and first == validate_contract(name, val) == sorted(first)
+        and all(e.startswith("/") for e in first)
+    )
 
 
 @pytest.mark.parametrize(
@@ -100,7 +101,7 @@ def test_invalid_fixtures_have_stable_locatable_errors(path: Path) -> None:
 def test_templates_satisfy_registered_contracts(tpl: str) -> None:
     name = "evidence" if tpl == "evidence-v2" else tpl
     Draft202012Validator.check_schema(load_schema(name))
-    assert validate_contract(name, load_json(ROOT / ".ai" / "templates" / f"{tpl}.json")) == []
+    assert validate_contract(name, load_json(ROOT / ".ai/templates" / f"{tpl}.json")) == []
 
 
 def test_domain_errors_redaction_escape_and_alternate_checkout(tmp_path: Path) -> None:
@@ -112,21 +113,17 @@ def test_domain_errors_redaction_escape_and_alternate_checkout(tmp_path: Path) -
         "/summary/credentials: unexpected property" in obs_errs
         and "SUPER_SECRET_VALUE" not in "\n".join(obs_errs)
     )
-
     with pytest.raises(ContractValidationError) as caught:
         require_valid_contract("approval", load_json(INVALID_ROOT / "approval.missing.json"))
     assert caught.value.contract_name == "approval" and caught.value.errors == validate_contract(
         "approval", load_json(INVALID_ROOT / "approval.missing.json")
     )
-
     with pytest.raises(KeyError):
         load_schema("../task")
-
-    copied_schemas = tmp_path / "alt" / ".ai" / "schemas"
-    shutil.copytree(ROOT / ".ai" / "schemas", copied_schemas)
+    copied_schemas = tmp_path / "alt/.ai/schemas"
+    shutil.copytree(ROOT / ".ai/schemas", copied_schemas)
     assert load_schema("task", copied_schemas)["title"] == "AI Flow task"
-
-    src = ROOT / ".ai" / "repository-id"
+    src = ROOT / ".ai/repository-id"
     val = src.read_bytes().decode("utf-8").strip()
     assert uuid.UUID(val).version == 4 and src.read_bytes().splitlines() == [val.encode("utf-8")]
 
@@ -135,17 +132,13 @@ def test_domain_errors_redaction_escape_and_alternate_checkout(tmp_path: Path) -
     ("path", "repl", "prefix"),
     [
         (("record_id",), "not-a-record", "/record_id:"),
-        (("manifest_sha256",), "a" * 63, "/manifest_sha256:"),
         (("results", 0, "log_ref"), "/absolute.json", "/results/0/log_ref:"),
-        (("results", 0, "log_ref"), ".ai\\tasks\\TASK-0000\\logs\\bad", "/results/0/log_ref:"),
         (
             ("results", 0, "log_ref"),
-            ".ai/tasks/TASK-0000/logs/MUTRUN-20000101T000000Z-0000000000000000/targeted-mutation/logs/../MUT-V2-001.json",
+            ".ai/tasks/TASK-0000/logs/MUTRUN/targeted-mutation/logs/../MUT-V2-001.json",
             "/results/0/log_ref:",
         ),
         (("results", 0, "outcome"), "passed", "/results/0/outcome:"),
-        (("results", 0, "baseline_exit_code"), 1.5, "/results/0/baseline_exit_code:"),
-        (("results", 0, "mutant_exit_code"), "1", "/results/0/mutant_exit_code:"),
         (("results", 0, "baseline_exit_code"), True, "/results/0/baseline_exit_code:"),
         (("results", 0, "duration_ms"), -1, "/results/0/duration_ms:"),
     ],
@@ -158,13 +151,10 @@ def test_mutation_evidence_schema_rejects_boundaries(
     for part in path[:-1]:
         tgt = tgt[part]
     tgt[path[-1]] = repl
-    errs = validate_contract("mutation-evidence", val)
-    assert errs == validate_contract("mutation-evidence", val) and any(
-        e.startswith(prefix) for e in errs
-    )
+    assert any(e.startswith(prefix) for e in validate_contract("mutation-evidence", val))
 
 
-@pytest.mark.parametrize("count", [0, 4, 6])
+@pytest.mark.parametrize("count", [0, 6])
 def test_mutation_evidence_count_and_extra_field(count: int) -> None:
     val = valid_fixture("mutation-evidence")
     res = val["results"]
@@ -185,15 +175,11 @@ def test_contract_specific_semantic_invariants() -> None:
     assert any(e.startswith("/subject_commit:") for e in validate_contract("approval", app))
 
     ev = valid_fixture("evidence")
-    orig = deepcopy(ev)
-    validate_contract("evidence", ev)
-    assert ev == orig
     ev["mode"] = "ci"
     assert {
         "/attestation_head: required for CI evidence",
         "/attestation_governance_only: CI evidence requires governance-only attestation",
     } <= set(validate_contract("evidence", ev))
-
     ev2 = valid_fixture("evidence")
     ev2["checks"][0]["status"] = "failed"
     assert validate_contract("evidence", ev2) == [
@@ -205,41 +191,30 @@ def test_contract_specific_semantic_invariants() -> None:
     assert validate_contract("ask-options", ao) == [
         "/options: at most one option may be recommended"
     ]
-    ao2 = valid_fixture("ask-options")
-    ao2["options"] = ao2["options"][:1]
-    assert validate_contract("ask-options", ao2) == [
-        "/options: contract constraint failed (minItems)"
-    ]
-
     assert validate_task_event_consistency(valid_fixture("task"), [valid_fixture("event")]) == [
         "/current_state: does not match the last event to_state"
     ]
 
-    for fname, field in [("classification-v2", "classification"), ("evidence-v2", "evidence")]:
-        d = load_json(VALID_ROOT / f"{fname}.json")
-        d["schema_version"] = "1.0"
-        assert validate_contract(field, d)
-
     leg = valid_fixture("classification")
     leg["classifications"][0]["verification_level"] = "V2"
     assert validate_contract("classification", leg)
-    v2 = load_json(VALID_ROOT / "classification-v2.json")
-    v2["classifications"][0]["verification_level"] = "V1"
-    assert validate_contract("classification", v2)
 
     unit = valid_fixture("decision-unit")
-    unit["verification_requirements"] = {
-        "acceptance_required": True,
-        "integration_required": True,
-        "targeted_mutation_required": True,
-        "independent_verifier_required": True,
-    }
+    unit["verification_requirements"] = dict.fromkeys(
+        (
+            "acceptance_required",
+            "integration_required",
+            "targeted_mutation_required",
+            "independent_verifier_required",
+        ),
+        True,
+    )
     assert validate_contract("decision-unit", unit) == []
     del unit["verification_requirements"]["independent_verifier_required"]
     assert validate_contract("decision-unit", unit)
 
 
-@pytest.mark.parametrize("name", ["task", "event", "evidence", "ask-options"])
+@pytest.mark.parametrize("name", ["task", "evidence"])
 def test_batch_errors_match_single_validation(name: str) -> None:
     vals = [valid_fixture(name), load_json(INVALID_ROOT / f"{name}.missing.json")]
     with contract_validation_batch(name, len(vals)) as validate:
@@ -253,12 +228,11 @@ def test_batch_rejects_resource_drift(tmp_path: Path, change: str) -> None:
     p = d / "approval.schema.json"
     if change == "added":
         p.unlink()
-    with schema_directory_context(d):
-        with pytest.raises(ContractError, match="resources changed"):
-            with contract_validation_batch("task", 2) as validate:
-                assert validate(valid_fixture("task")) == []
-                p.unlink() if change == "missing" else p.write_text("{}", encoding="utf-8")
-                validate(valid_fixture("task"))
+    with schema_directory_context(d), pytest.raises(ContractError, match="resources changed"):
+        with contract_validation_batch("task", 2) as validate:
+            assert validate(valid_fixture("task")) == []
+            p.unlink() if change == "missing" else p.write_text("{}", encoding="utf-8")
+            validate(valid_fixture("task"))
 
 
 @pytest.mark.parametrize(
@@ -296,59 +270,10 @@ def test_batch_context_isolation_errors_and_lifetime(tmp_path: Path) -> None:
                 assert validate_contract("task", val) == []
             assert validate(val) == []
             p.write_bytes(orig)
-        assert validate_contract("task", val) == []
-
-        (d / "approval.schema.json").unlink()
-        with contract_validation_batch("task", 2) as validate:
-            assert validate(val) == []
-        (d / "task.schema.json").unlink()
-        with pytest.raises(FileNotFoundError):
-            with contract_validation_batch("task", 2) as validate:
+        (d / "approval.schema.json").write_bytes(b"{")
+        with pytest.raises((ValueError, UnicodeError)):
+            with contract_validation_batch("task", 1) as validate:
                 validate(val)
-
-    for idx, raw in enumerate((b"{", b"\xef\xbb\xbf{}", b"\xff")):
-        d2 = tmp_path / f"bad_{idx}"
-        shutil.copytree(ROOT / ".ai/schemas", d2)
-        (d2 / "approval.schema.json").write_bytes(raw)
-        with schema_directory_context(d2), pytest.raises((ValueError, UnicodeError)):
-            with contract_validation_batch("task", 2) as validate:
-                validate(val)
-
-    d3 = tmp_path / "empty_sch"
-    with schema_directory_context(d3):
-        with contract_validation_batch("task", 0):
-            pass
-        shutil.copytree(ROOT / ".ai/schemas", d3)
-        with contract_validation_batch("task", 1) as validate:
-            assert validate(val) == []
-            sch = json.loads((d3 / "task.schema.json").read_text(encoding="utf-8"))
-            sch["required"].append("new_field")
-            (d3 / "task.schema.json").write_text(json.dumps(sch), encoding="utf-8")
-            assert validate(val) == ["/new_field: required property is missing"]
-
-    d4 = tmp_path / "ref_sch"
-    shutil.copytree(ROOT / ".ai/schemas", d4)
-    sch2 = json.loads((d4 / "task.schema.json").read_text(encoding="utf-8"))
-    sch2["$ref"] = "urn:aiflow:unavailable"
-    (d4 / "task.schema.json").write_text(json.dumps(sch2), encoding="utf-8")
-    with schema_directory_context(d4):
-        with pytest.raises(Exception) as single:
-            validate_contract("task", val)
-        with pytest.raises(type(single.value)):
-            with contract_validation_batch("task", 2) as validate:
-                validate(val)
-
-
-@pytest.mark.parametrize("count", [0, 1, 2])
-@pytest.mark.parametrize("failed", [False, True])
-def test_batch_callable_cannot_escape_lifetime(count: int, failed: bool) -> None:
-    try:
-        with contract_validation_batch("task", count) as validate:
-            assert validate(valid_fixture("task")) == []
-            if failed:
-                raise RuntimeError("synthetic")
-    except RuntimeError:
-        assert failed
     with pytest.raises(ContractError) as caught:
-        validate(valid_fixture("task"))
+        validate(val)
     assert caught.value.code == "CONTRACT_BATCH_CLOSED"

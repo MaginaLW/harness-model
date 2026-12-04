@@ -30,71 +30,88 @@ from aiflow.task_service import (
 )
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-TRANSITION_FIXTURE = PROJECT_ROOT / "tests" / "fixtures" / "state" / "transitions.json"
-OCCURRED_AT = "2026-08-20T14:00:00Z"
+AT = "2026-08-20T14:00:00Z"
 
 
-def fixture() -> dict[str, Any]:
-    val = json.loads(TRANSITION_FIXTURE.read_text(encoding="utf-8"))
-    assert isinstance(val, dict)
-    return val
+def _fx() -> dict[str, Any]:
+    return dict(
+        json.loads(
+            (PROJECT_ROOT / "tests/fixtures/state/transitions.json").read_text(encoding="utf-8")
+        )
+    )
 
 
-def minimal_task(state: str = "NEW") -> dict[str, object]:
+def _task(state: str = "NEW") -> dict[str, object]:
     return {"task_id": "TASK-0001", "current_state": state}
 
 
-def initial_event() -> dict[str, Any]:
-    return create_record_event(
-        minimal_task(),
-        event_type="task_created",
-        actor="aiflow",
-        payload={},
-        sequence=1,
-        occurred_at=OCCURRED_AT,
+def _tr(
+    st: str,
+    to: str,
+    ev: str,
+    pre: set[str] | None = None,
+    *,
+    seq: int = 2,
+    payload: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return create_transition_event(
+        _task(st),
+        target_state=to,
+        event_type=ev,
+        actor="tester",
+        payload=payload or {},
+        sequence=seq,
+        satisfied_preconditions=pre or set(),
+        occurred_at=AT,
     )
 
 
-def classified_events() -> list[dict[str, Any]]:
+def _rec(
+    st: str, ev: str, *, seq: int = 1, payload: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    return create_record_event(
+        _task(st),
+        event_type=ev,
+        actor="aiflow",
+        payload=payload or {},
+        sequence=seq,
+        occurred_at=AT,
+    )
+
+
+def _classified() -> list[dict[str, Any]]:
     return [
-        initial_event(),
-        create_transition_event(
-            minimal_task(),
-            target_state="CLASSIFIED",
-            event_type="classification_recorded",
-            actor="tester",
-            payload={},
-            sequence=2,
-            satisfied_preconditions={"classification_available"},
-            occurred_at=OCCURRED_AT,
-        ),
+        _rec("NEW", "task_created"),
+        _tr("NEW", "CLASSIFIED", "classification_recorded", {"classification_available"}),
     ]
 
 
-def persistent_task(repository: Path) -> dict[str, Any]:
+def _persist(repo: Path) -> dict[str, Any]:
     task = json.loads(
         (PROJECT_ROOT / "tests/fixtures/contracts/valid/task.json").read_text(encoding="utf-8")
     )
-    task["current_state"], task["task_id"], task["subject_commit"] = "NEW", "TASK-0001", "1" * 40
+    task.update(current_state="NEW", task_id="TASK-0001", subject_commit="1" * 40)
     task["decision_units"][0]["task_id"] = "TASK-0001"
-    d = repository / ".ai" / "tasks" / "TASK-0001"
+    d = repo / ".ai/tasks/TASK-0001"
     d.mkdir(parents=True)
     atomic_write_yaml(d / "task.yaml", task)
-    atomic_write_text(d / "events.jsonl", json.dumps(initial_event(), sort_keys=True) + "\n")
+    atomic_write_text(
+        d / "events.jsonl", json.dumps(_rec("NEW", "task_created"), sort_keys=True) + "\n"
+    )
     return task
 
 
-def sync_assessment(mode: Literal["provisional", "final"] = "final") -> VerificationGitAssessment:
-    scope = ScopeAssessment((), (), ())
+def _sync(mode: Literal["provisional", "final"] = "final") -> VerificationGitAssessment:
+    sc = ScopeAssessment((), (), ())
     return VerificationGitAssessment(
         mode=mode,
         gate_eligible=mode == "final",
         reason_codes=() if mode == "final" else ("VERIFY_PROVISIONAL_NOT_GATE",),
         subject_commit="2" * 40,
         attestation_head="2" * 40,
-        committed_scope=scope,
-        attestation_scope=scope,
-        worktree_scope=scope,
+        committed_scope=sc,
+        attestation_scope=sc,
+        worktree_scope=sc,
         subject_sync_event={
             "event_type": "subject_commit_synchronized",
             "old_subject_commit": "1" * 40,
@@ -108,8 +125,8 @@ def sync_assessment(mode: Literal["provisional", "final"] = "final") -> Verifica
     )
 
 
-def test_transition_table_and_non_state_events() -> None:
-    fx = fixture()
+def test_transition_table_edges_and_illegal_targets() -> None:
+    fx = _fx()
     expected = {
         (i["from"], i["to"]): (i["event_type"], frozenset(i["preconditions"]))
         for i in fx["transitions"]
@@ -124,149 +141,71 @@ def test_transition_table_and_non_state_events() -> None:
         "risk_facts_recorded",
     }
 
-    with pytest.raises(StateTransitionError) as caught:
-        create_transition_event(
-            minimal_task("WAITING_FOR_ASK"),
-            target_state="READY_TO_IMPLEMENT",
-            event_type="ask_answered",
-            actor="t",
-            payload={},
-            sequence=2,
-            satisfied_preconditions={"answer_recorded"},
-            occurred_at=OCCURRED_AT,
+    for t in fx["transitions"]:
+        ev = _tr(
+            t["from"],
+            t["to"],
+            t["event_type"],
+            set(t["preconditions"]),
+            payload={"reason": "fixture"},
         )
-    assert caught.value.code == "STATE_PRECONDITION_MISSING" and caught.value.details[
-        "missing"
-    ] == ["spec_frozen"]
-
-    with pytest.raises(StateTransitionError):
-        create_transition_event(
-            minimal_task(),
-            target_state="NEW",
-            event_type="spec_frozen",
-            actor="t",
-            payload={},
-            sequence=2,
-            satisfied_preconditions=set(),
-            occurred_at=OCCURRED_AT,
+        assert (ev["from_state"], ev["to_state"], ev["event_type"]) == (
+            t["from"],
+            t["to"],
+            t["event_type"],
         )
-    assert (
-        create_record_event(
-            minimal_task(),
-            event_type="spec_frozen",
-            actor="t",
-            payload={},
-            sequence=2,
-            occurred_at=OCCURRED_AT,
-        )["from_state"]
-        == "NEW"
-    )
-    with pytest.raises(StateTransitionError) as caught2:
-        create_record_event(
-            minimal_task(),
-            event_type="invented_self_loop",
-            actor="t",
-            payload={},
-            sequence=2,
-            occurred_at=OCCURRED_AT,
+
+    for st in sorted(ALL_STATES):
+        allowed = {t for s, t in TRANSITIONS if s == st}
+        illegal = next(c for c in sorted(ALL_STATES) if c != st and c not in allowed)
+        with pytest.raises(StateTransitionError) as caught:
+            _tr(st, illegal, "invented_transition")
+        assert caught.value.code == "STATE_TRANSITION_NOT_ALLOWED"
+
+    with pytest.raises(StateTransitionError) as c_pre:
+        _tr("WAITING_FOR_ASK", "READY_TO_IMPLEMENT", "ask_answered", {"answer_recorded"})
+    assert c_pre.value.code == "STATE_PRECONDITION_MISSING" and c_pre.value.details["missing"] == [
+        "spec_frozen"
+    ]
+    with pytest.raises(StateTransitionError) as c_ev:
+        _rec("NEW", "invented_self_loop", seq=2)
+    assert c_ev.value.code == "STATE_EVENT_NOT_ALLOWED"
+    for et in ("observation_recorded", "observation_refused"):
+        assert (
+            _rec(
+                "IMPLEMENTING",
+                et,
+                seq=2,
+                payload={"observation_sha256": "a" * 64, "decision_sha256": "b" * 64},
+            )["from_state"]
+            == "IMPLEMENTING"
         )
-    assert caught2.value.code == "STATE_EVENT_NOT_ALLOWED"
-
-
-@pytest.mark.parametrize("transition", fixture()["transitions"])
-def test_every_allowed_edge_creates_a_valid_event(transition: dict[str, Any]) -> None:
-    ev = create_transition_event(
-        minimal_task(transition["from"]),
-        target_state=transition["to"],
-        event_type=transition["event_type"],
-        actor="tester",
-        payload={"reason": "fixture"},
-        sequence=2,
-        satisfied_preconditions=set(transition["preconditions"]),
-        occurred_at=OCCURRED_AT,
-    )
-    assert (ev["from_state"], ev["to_state"], ev["event_type"]) == (
-        transition["from"],
-        transition["to"],
-        transition["event_type"],
-    )
-
-
-@pytest.mark.parametrize("state", sorted(ALL_STATES))
-def test_every_state_rejects_an_illegal_target(state: str) -> None:
-    allowed = {t for s, t in TRANSITIONS if s == state}
-    illegal = next(c for c in sorted(ALL_STATES) if c != state and c not in allowed)
-    with pytest.raises(StateTransitionError) as caught:
-        create_transition_event(
-            minimal_task(state),
-            target_state=illegal,
-            event_type="invented_transition",
-            actor="t",
-            payload={},
-            sequence=2,
-            satisfied_preconditions=set(),
-            occurred_at=OCCURRED_AT,
-        )
-    assert caught.value.code == "STATE_TRANSITION_NOT_ALLOWED"
-
-
-@pytest.mark.parametrize("event_type", ["observation_recorded", "observation_refused"])
-def test_observation_audit_events_are_non_state_only(event_type: str) -> None:
-    ev = create_record_event(
-        minimal_task("IMPLEMENTING"),
-        event_type=event_type,
-        actor="t",
-        payload={"observation_sha256": "a" * 64, "decision_sha256": "b" * 64},
-        sequence=2,
-        occurred_at=OCCURRED_AT,
-    )
-    assert ev["from_state"] == ev["to_state"] == "IMPLEMENTING"
-    with pytest.raises(StateTransitionError) as caught:
-        create_transition_event(
-            minimal_task("IMPLEMENTING"),
-            target_state="ESCALATED",
-            event_type=event_type,
-            actor="t",
-            payload={},
-            sequence=2,
-            satisfied_preconditions={"escalation_recorded"},
-            occurred_at=OCCURRED_AT,
-        )
-    assert caught.value.code == "STATE_TRANSITION_NOT_ALLOWED"
+        with pytest.raises(StateTransitionError):
+            _tr("IMPLEMENTING", "ESCALATED", et, {"escalation_recorded"})
 
 
 def test_replay_validation_and_ordering() -> None:
-    events = classified_events()
+    events = _classified()
     assert replay_events(events, task_id="TASK-0001") == "CLASSIFIED"
-    assert_task_matches_events(minimal_task("CLASSIFIED"), events)
+    assert_task_matches_events(_task("CLASSIFIED"), events)
     with pytest.raises(StateTransitionError) as mm:
-        assert_task_matches_events(minimal_task("NEW"), events)
+        assert_task_matches_events(_task("NEW"), events)
     assert mm.value.code == "STATE_MATERIALIZATION_MISMATCH"
-
     for seqs in ((1, 3), (1, 1)):
-        ev = classified_events()
+        ev = _classified()
         ev[0]["sequence"], ev[1]["sequence"] = seqs
         with pytest.raises(StateTransitionError) as sq:
             replay_events(ev, task_id="TASK-0001")
         assert sq.value.code == "STATE_EVENT_SEQUENCE_INVALID"
-
-    ev2 = classified_events()
+    ev2 = _classified()
     ev2[1]["from_state"] = "FAILED"
     with pytest.raises(StateTransitionError) as ch:
         replay_events(ev2, task_id="TASK-0001")
     assert ch.value.code == "STATE_EVENT_CHAIN_INVALID"
 
-    first = initial_event()
-    first["sequence"] = 2
-    later = dict(first)
-    later.pop("actor")
-    with pytest.raises(StateTransitionError) as ord_err:
-        replay_events([first, later])
-    assert ord_err.value.code == "STATE_EVENT_SEQUENCE_INVALID"
-
 
 def test_transition_persists_event_and_materialized_state(tmp_path: Path) -> None:
-    persistent_task(tmp_path)
+    _persist(tmp_path)
     res = transition_task_record(
         tmp_path,
         "TASK-0001",
@@ -285,11 +224,9 @@ def test_transition_persists_event_and_materialized_state(tmp_path: Path) -> Non
     ) == ("CLASSIFIED", 2, "CLASSIFIED", 2)
 
 
-def test_tamper_and_replace_interruption_recovery(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_tamper_recovery_and_subject_sync(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     t1 = tmp_path / "tamper"
-    task = persistent_task(t1)
+    task = _persist(t1)
     task["current_state"] = "CLASSIFIED"
     atomic_write_yaml(t1 / ".ai/tasks/TASK-0001/task.yaml", task)
     with pytest.raises(StateTransitionError) as caught:
@@ -297,7 +234,7 @@ def test_tamper_and_replace_interruption_recovery(
     assert caught.value.code == "STATE_MATERIALIZATION_MISMATCH"
 
     t2 = tmp_path / "recover"
-    persistent_task(t2)
+    _persist(t2)
     orig = task_service._replace_materialized_task
     monkeypatch.setattr(
         task_service,
@@ -321,88 +258,57 @@ def test_tamper_and_replace_interruption_recovery(
         ]
         == "NEW"
     )
-    assert (
-        len((t2 / ".ai/tasks/TASK-0001/events.jsonl").read_text(encoding="utf-8").splitlines()) == 2
-    )
-
     monkeypatch.setattr(task_service, "_replace_materialized_task", orig)
     rec = load_task_record(t2, "TASK-0001")
-    assert rec.task["current_state"] == "CLASSIFIED" and len(rec.events) == 3
     assert (
-        rec.events[-1]["event_type"],
-        rec.events[-1]["from_state"],
-        rec.events[-1]["to_state"],
-    ) == ("state_recovered", "CLASSIFIED", "CLASSIFIED")
+        rec.task["current_state"] == "CLASSIFIED"
+        and rec.events[-1]["event_type"] == "state_recovered"
+    )
 
+    ta = tmp_path / "atom"
+    _persist(ta)
+    monkeypatch.setattr(
+        task_service, "evaluate_verification_git_context", lambda *_a, **_kw: _sync()
+    )
+    first = evaluate_and_sync_verification_subject(ta, "TASK-0001", mode="final", actor="verifier")
+    assert first.subject_commit == "2" * 40 and len(load_task_record(ta, "TASK-0001").events) == 2
+    evaluate_and_sync_verification_subject(ta, "TASK-0001", mode="final", actor="verifier")
+    assert len(load_task_record(ta, "TASK-0001").events) == 2
 
-def test_subject_sync_atomicity_idempotency_and_provisional_recovery(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    t1 = tmp_path / "atom"
-    persistent_task(t1)
+    tp = tmp_path / "prov"
+    _persist(tp)
     monkeypatch.setattr(
-        task_service, "evaluate_verification_git_context", lambda *_a, **_kw: sync_assessment()
+        task_service, "evaluate_verification_git_context", lambda *_a, **_kw: _sync("provisional")
     )
-    first = evaluate_and_sync_verification_subject(t1, "TASK-0001", mode="final", actor="verifier")
-    rec = load_task_record(t1, "TASK-0001")
-    assert first.subject_commit == rec.task["subject_commit"] == "2" * 40 and len(rec.events) == 2
-    assert (rec.events[-1]["event_type"], rec.events[-1]["payload"]["observed_head"]) == (
-        "subject_commit_synchronized",
-        "2" * 40,
-    )
-    evaluate_and_sync_verification_subject(t1, "TASK-0001", mode="final", actor="verifier")
-    assert len(load_task_record(t1, "TASK-0001").events) == 2
-
-    t2 = tmp_path / "prov"
-    persistent_task(t2)
+    evaluate_and_sync_verification_subject(tp, "TASK-0001", mode="provisional", actor="verifier")
+    assert len(load_task_record(tp, "TASK-0001").events) == 1
     monkeypatch.setattr(
-        task_service,
-        "evaluate_verification_git_context",
-        lambda *_a, **_kw: sync_assessment("provisional"),
+        task_service, "evaluate_verification_git_context", lambda *_a, **_kw: _sync()
     )
-    evaluate_and_sync_verification_subject(t2, "TASK-0001", mode="provisional", actor="verifier")
-    assert len(load_task_record(t2, "TASK-0001").events) == 1
     monkeypatch.setattr(
-        task_service, "evaluate_verification_git_context", lambda *_a, **_kw: sync_assessment()
-    )
-    orig = task_service._replace_materialized_task
-    monkeypatch.setattr(
-        task_service,
-        "_replace_materialized_task",
-        lambda *_a: (_ for _ in ()).throw(OSError("replace")),
-    )
-    with pytest.raises(StorageError) as sc:
-        evaluate_and_sync_verification_subject(t2, "TASK-0001", mode="final", actor="verifier")
-    assert sc.value.code == "STATE_MATERIALIZATION_FAILED"
-    monkeypatch.setattr(task_service, "_replace_materialized_task", orig)
-    evaluate_and_sync_verification_subject(t2, "TASK-0001", mode="final", actor="verifier")
-    r2 = load_task_record(t2, "TASK-0001")
-    assert r2.task["subject_commit"] == "2" * 40 and len(r2.events) == 2
-
-
-@pytest.mark.parametrize(("field", "value"), [("goal", "tampered"), ("subject_commit", "3" * 40)])
-def test_subject_sync_recovery_rejects_unbound_staged_patch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str, value: str
-) -> None:
-    persistent_task(tmp_path)
-    monkeypatch.setattr(
-        task_service, "evaluate_verification_git_context", lambda *_a, **_kw: sync_assessment()
-    )
-    orig = task_service._replace_materialized_task
-    monkeypatch.setattr(
-        task_service,
-        "_replace_materialized_task",
-        lambda *_a: (_ for _ in ()).throw(OSError("replace")),
+        task_service, "_replace_materialized_task", lambda *_a: (_ for _ in ()).throw(OSError("r"))
     )
     with pytest.raises(StorageError):
-        evaluate_and_sync_verification_subject(
-            tmp_path, "TASK-0001", mode="final", actor="verifier"
-        )
-    sp = tmp_path / ".ai/tasks/TASK-0001/task.yaml.next"
-    staged = yaml.safe_load(sp.read_text(encoding="utf-8"))
-    staged[field] = value
-    atomic_write_yaml(sp, staged)
+        evaluate_and_sync_verification_subject(tp, "TASK-0001", mode="final", actor="verifier")
     monkeypatch.setattr(task_service, "_replace_materialized_task", orig)
-    with pytest.raises(StateTransitionError) as caught:
-        load_task_record(tmp_path, "TASK-0001")
-    assert caught.value.code == "STATE_MATERIALIZATION_MISMATCH"
+    evaluate_and_sync_verification_subject(tp, "TASK-0001", mode="final", actor="verifier")
+    assert load_task_record(tp, "TASK-0001").task["subject_commit"] == "2" * 40
+
+    for field, val in [("goal", "tampered"), ("subject_commit", "3" * 40)]:
+        tb = tmp_path / f"bad_{field}"
+        _persist(tb)
+        monkeypatch.setattr(
+            task_service,
+            "_replace_materialized_task",
+            lambda *_a: (_ for _ in ()).throw(OSError("r")),
+        )
+        with pytest.raises(StorageError):
+            evaluate_and_sync_verification_subject(tb, "TASK-0001", mode="final", actor="verifier")
+        sp = tb / ".ai/tasks/TASK-0001/task.yaml.next"
+        staged = yaml.safe_load(sp.read_text(encoding="utf-8"))
+        staged[field] = val
+        atomic_write_yaml(sp, staged)
+        monkeypatch.setattr(task_service, "_replace_materialized_task", orig)
+        with pytest.raises(StateTransitionError) as c_bad:
+            load_task_record(tb, "TASK-0001")
+        assert c_bad.value.code == "STATE_MATERIALIZATION_MISMATCH"

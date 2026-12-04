@@ -29,17 +29,18 @@ def package(rec: str = "APPROVE") -> str:
 
 
 def context(state: str = "WAITING_FOR_SPEC_REVIEW", **ch: object) -> ApprovalContext:
-    vals: dict[str, object] = {
-        "task_id": "TASK-0001",
-        "decision_unit_id": "DU-001",
-        "task_state": state,
-        "spec_sha256": HASH,
-        "policy_sha256": HASH,
-        "base_commit": COMMIT,
-        "subject_commit": COMMIT,
-        **ch,
-    }
-    return ApprovalContext(**vals)  # type: ignore[arg-type]
+    return ApprovalContext(
+        **{
+            "task_id": "TASK-0001",
+            "decision_unit_id": "DU-001",
+            "task_state": state,
+            "spec_sha256": HASH,
+            "policy_sha256": HASH,
+            "base_commit": COMMIT,
+            "subject_commit": COMMIT,
+            **ch,
+        }
+    )  # type: ignore[arg-type]
 
 
 def action_file(**ch: object) -> dict[str, object]:
@@ -88,7 +89,6 @@ def test_spec_code_and_action_approvals(tmp_path: object, monkeypatch: pytest.Mo
     assert approval_is_current(prep.record, context()) and not approval_is_current(
         prep.record, context(spec_sha256="c" * 64)
     )
-
     for atype, ctx, kwargs, exc_t, code in [
         (
             "spec",
@@ -116,7 +116,6 @@ def test_spec_code_and_action_approvals(tmp_path: object, monkeypatch: pytest.Mo
                 **kwargs,
             )  # type: ignore[arg-type]
         assert err.value.code == code
-
     assert (
         prepare_approval(
             approval_type="code",
@@ -130,9 +129,10 @@ def test_spec_code_and_action_approvals(tmp_path: object, monkeypatch: pytest.Mo
         ).record["approval_type"]
         == "code"
     )
-
-    act = validate_action_file(action_file(), subject_commit=COMMIT, now=NOW)
-    assert act["parameter_summary"] == "one notification"
+    assert (
+        validate_action_file(action_file(), subject_commit=COMMIT, now=NOW)["parameter_summary"]
+        == "one notification"
+    )
     for bad, code in [
         (action_file(single_use=False), "ACTION_SINGLE_USE_REQUIRED"),
         (action_file(expires_at=NOW), "ACTION_APPROVAL_EXPIRED"),
@@ -142,15 +142,12 @@ def test_spec_code_and_action_approvals(tmp_path: object, monkeypatch: pytest.Mo
         with pytest.raises(ContractError) as err:
             validate_action_file(bad, subject_commit=COMMIT, now=NOW)
         assert err.value.code == code
-
     with pytest.raises(ContractError) as cerr:
         canonical_action_sha256({"invalid": object()})
     assert cerr.value.code == "ACTION_FILE_INVALID"
-
     sent = object()
     monkeypatch.setattr(mutation_evidence, "consume_targeted_mutation_evidence", lambda *_a: sent)
     assert approval.consume_targeted_mutation_evidence(tmp_path, "TASK-0001", {}) is sent  # type: ignore[arg-type]
-
     ap_act = prepare_approval(
         approval_type="action",
         context=context(),
@@ -159,12 +156,12 @@ def test_spec_code_and_action_approvals(tmp_path: object, monkeypatch: pytest.Mo
         approved_at=NOW,
         action_file=action_file(),
     )
+    sha = ap_act.record["action_sha256"]
     assert (
         ap_act.record["approval_type"] == "action"
         and ap_act.action
         and ap_act.action["target"] == "issue-123"
     )
-    sha = ap_act.record["action_sha256"]
     assert (
         isinstance(sha, str)
         and approval_is_current(ap_act.record, context(action_sha256=sha), now=NOW)

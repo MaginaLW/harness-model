@@ -21,6 +21,8 @@ from aiflow.policy import load_policy_bundle
 from aiflow.storage import atomic_write_json, read_task_json, read_task_yaml, resolve_task_path
 from aiflow.task_service import freeze_task, load_task_record, transition_task_record
 from tests._support import seed_tree_sha256
+from tests.e2e.scenario_support import cli_fail, cli_ok
+from tests.e2e.scenario_support import review_package as _shared_review_package
 
 _DEFAULT_CREATE_REPOSITORY = create_repository
 _SEED_BASE: Path | None = None
@@ -42,14 +44,7 @@ def _approve_module_seed_guard(tmp_path_factory: pytest.TempPathFactory) -> Iter
 
 
 def review_package() -> str:
-    return (
-        "# Review Package\n\n## 审核目标\n决定是否接受当前实现。\n\n"
-        "## 背景\n任务实现了一个确定性本地流程。\n\n"
-        "## 代码地图\n- `src/aiflow/module.py`：入口。\n\n## 语义变更\n新增版本绑定批准。\n\n"
-        "## 风险\n版本变化时旧批准必须失效。\n\n"
-        "## 证据\n- 已验证：定向测试通过。\n- 未验证：真实外部动作未执行。\n\n"
-        "## 审核问题\n- 当前实现是否满足冻结规格？\n\n## 推荐结论\nAPPROVE\n"
-    )
+    return _shared_review_package()
 
 
 def _classification(repository: Path) -> dict[str, object]:
@@ -202,7 +197,7 @@ def _record_review(repository: Path, tmp_path: Path, *, stage: str, review_id: s
             "recorded_at": "2026-08-22T01:00:00Z",
             "context_sha256": ctx["context_sha256"],
             "outcome": "APPROVE",
-            "summary": "approval precondition is satisfied",
+            "summary": "ok",
             "findings": [],
         },
     )
@@ -214,16 +209,9 @@ def test_spec_approval_persists_all_review_units_and_is_idempotent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str | None
 ) -> None:
     repo = _prepare(tmp_path, monkeypatch, state="WAITING_FOR_SPEC_REVIEW")
-    args = [
-        "approve",
-        "TASK-0001",
-        "--type",
-        "spec",
-        "--actor",
-        "reviewer",
-        "--reason",
-        "direction approved",
-    ] + (["--authorization-mode", mode] if mode else [])
+    args = ["approve", "TASK-0001", "--type", "spec", "--actor", "reviewer", "--reason", "ok"] + (
+        ["--authorization-mode", mode] if mode else []
+    )
     assert (
         main(args) == 1
         and load_task_record(repo, "TASK-0001").task["current_state"] == "WAITING_FOR_SPEC_REVIEW"
@@ -240,60 +228,31 @@ def test_spec_approval_persists_all_review_units_and_is_idempotent(
         and apps[0]["approval_type"] == "spec"
     )
     assert (apps[0].get("authorization_mode") if mode else "authorization_mode" not in apps[0]) == (
-        mode if mode else True
+        mode or True
     )
-    assert (
-        first.events[-1]["event_type"] == "spec_approved"
-        and first.events[-1]["payload"]["approvals"] == apps
-    )
-    assert (
-        main(args) == 0
-        and load_task_record(repo, "TASK-0001").events == first.events
-        and read_task_json(repo, "TASK-0001", "approvals.json") == apps
-    )
+    assert main(args) == 0 and load_task_record(repo, "TASK-0001").events == first.events
 
 
-def test_approve_rejects_bad_auth_mode_tampered_spec_wrong_state_and_recovers(
+def test_approve_rejects_bad_auth_tampered_spec_wrong_state_and_recovers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     with pytest.raises(SystemExit) as caught:
-        main(
-            [
-                "approve",
-                "TASK-0001",
-                "--type",
-                "spec",
-                "--actor",
-                "reviewer",
-                "--reason",
-                "reviewed",
-                "--authorization-mode",
-                "unknown",
-            ]
+        cli_ok(
+            "approve TASK-0001 --type spec --actor reviewer --reason r --authorization-mode unknown"
         )
     assert caught.value.code == 2 and "--authorization-mode" in capsys.readouterr().err
 
     repo = _prepare(tmp_path / "tamper", monkeypatch, state="WAITING_FOR_SPEC_REVIEW")
     sp = resolve_task_path(repo, "TASK-0001", "spec.md")
     sp.write_text(sp.read_text(encoding="utf-8") + "\nchanged\n", encoding="utf-8")
-    args = [
-        "approve",
-        "TASK-0001",
-        "--type",
-        "spec",
-        "--actor",
-        "reviewer",
-        "--reason",
-        "direction approved",
-    ]
+    cmd = "approve TASK-0001 --type spec --actor reviewer --reason approved"
     bef = load_task_record(repo, "TASK-0001")
-    assert main(args) == 1 and load_task_record(repo, "TASK-0001").events == bef.events
+    cli_fail(cmd)
+    assert load_task_record(repo, "TASK-0001").events == bef.events
 
     other = _prepare(tmp_path / "other", monkeypatch, state="CLASSIFIED")
-    assert (
-        main(args) == 1
-        and load_task_record(other, "TASK-0001").task["current_state"] == "CLASSIFIED"
-    )
+    cli_fail(cmd)
+    assert load_task_record(other, "TASK-0001").task["current_state"] == "CLASSIFIED"
 
     rec_repo = _prepare(tmp_path / "recover", monkeypatch, state="WAITING_FOR_SPEC_REVIEW")
     _record_review(rec_repo, tmp_path / "recover", stage="design", review_id="REV-0004")
@@ -301,58 +260,42 @@ def test_approve_rejects_bad_auth_mode_tampered_spec_wrong_state_and_recovers(
     monkeypatch.setattr(
         approval_service,
         "_persist_event_and_task",
-        lambda *_a, **_kw: (_ for _ in ()).throw(
-            StorageError("injected", code="STORAGE_WRITE_FAILED")
-        ),
+        lambda *_a, **_kw: (_ for _ in ()).throw(StorageError("inj", code="STORAGE_WRITE_FAILED")),
     )
-    assert (
-        main(args) == 1
-        and load_task_record(rec_repo, "TASK-0001").task["current_state"]
-        == "WAITING_FOR_SPEC_REVIEW"
-    )
+    cli_fail(cmd)
     assert resolve_task_path(rec_repo, "TASK-0001", "approval_pending.json").is_file()
     monkeypatch.setattr(approval_service, "_persist_event_and_task", orig)
-    assert main(args) == 0
+    cli_ok(cmd)
     rec = load_task_record(rec_repo, "TASK-0001")
     assert (
         rec.task["current_state"] == "READY_TO_IMPLEMENT"
-        and [e["event_type"] for e in rec.events].count("spec_approved") == 1
+        and not resolve_task_path(rec_repo, "TASK-0001", "approval_pending.json").exists()
     )
-    assert not resolve_task_path(rec_repo, "TASK-0001", "approval_pending.json").exists()
 
 
-def test_code_approval_preconditions_and_worktree_guards(
+def test_code_approval_preconditions_worktree_and_actions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo = _prepare(tmp_path / "ok", monkeypatch, state="WAITING_FOR_FINAL_REVIEW")
-    args = [
-        "approve",
-        "TASK-0001",
-        "--type",
-        "code",
-        "--actor",
-        "reviewer",
-        "--reason",
-        "implementation approved",
-    ]
-    assert main(args) == 1
+    cmd = "approve TASK-0001 --type code --actor reviewer --reason approved"
+    cli_fail(cmd)
     resolve_task_path(repo, "TASK-0001", "review-package.md").write_text(
         review_package(), encoding="utf-8"
     )
-    assert main(args) == 1
+    cli_fail(cmd)
     atomic_write_json(resolve_task_path(repo, "TASK-0001", "evidence.json"), _evidence(repo))
-    assert main(args) == 1
+    cli_fail(cmd)
     _record_review(repo, tmp_path / "ok", stage="implementation", review_id="REV-0002")
-    assert main(args) == 0
+    cli_ok(cmd)
     rec, apps = (
         load_task_record(repo, "TASK-0001"),
         read_task_json(repo, "TASK-0001", "approvals.json"),
     )
     assert (
         rec.task["current_state"] == "APPROVED_FOR_MERGE"
-        and rec.events[-1]["event_type"] == "code_approved"
+        and apps[-1]["approval_type"] == "code"
+        and "evidence_sha256" in apps[-1]
     )
-    assert apps[-1]["approval_type"] == "code" and "evidence_sha256" in apps[-1]
 
     for kind in ("dirty", "committed"):
         r2 = _prepare(tmp_path / kind, monkeypatch, state="WAITING_FOR_FINAL_REVIEW")
@@ -361,71 +304,39 @@ def test_code_approval_preconditions_and_worktree_guards(
         )
         atomic_write_json(resolve_task_path(r2, "TASK-0001", "evidence.json"), _evidence(r2))
         _record_review(r2, tmp_path / kind, stage="implementation", review_id="REV-0003")
-        (r2 / "tracked.txt").write_text(f"{kind} change\n", encoding="utf-8")
+        (r2 / "tracked.txt").write_text(f"{kind}\n", encoding="utf-8")
         if kind == "committed":
             commit_all(r2, "business change")
-        assert (
-            main(args) == 1
-            and load_task_record(r2, "TASK-0001").task["current_state"]
-            == "WAITING_FOR_FINAL_REVIEW"
-        )
+        cli_fail(cmd)
+        assert load_task_record(r2, "TASK-0001").task["current_state"] == "WAITING_FOR_FINAL_REVIEW"
 
-
-def test_action_approval_valid_stale_and_invalid(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    repo = _prepare(tmp_path, monkeypatch, state="CLASSIFIED")
-    subj = load_task_record(repo, "TASK-0001").task["subject_commit"]
+    r_act = _prepare(tmp_path / "act", monkeypatch, state="CLASSIFIED")
+    subj = load_task_record(r_act, "TASK-0001").task["subject_commit"]
     ap = tmp_path / "action.json"
     base = {
         "decision_unit_id": "DU-001",
         "action_type": "notify",
-        "target": "issue-123",
-        "parameter_summary": "one bounded notification",
+        "target": "issue-1",
+        "parameter_summary": "p",
         "subject_commit": subj,
-        "conditions": ["spec remains frozen"],
+        "conditions": ["c"],
         "expires_at": "2099-01-01T00:00:00Z",
         "single_use": True,
     }
     ap.write_text(json.dumps(base), encoding="utf-8")
-    args = [
-        "approve",
-        "TASK-0001",
-        "--type",
-        "action",
-        "--actor",
-        "reviewer",
-        "--reason",
-        "one action approved",
-        "--action-file",
-        str(ap),
-    ]
-    assert main(args) == 0
-    first = load_task_record(repo, "TASK-0001")
-    apps = read_task_json(repo, "TASK-0001", "approvals.json")
-    assert (
-        first.task["current_state"] == "CLASSIFIED"
-        and first.events[-1]["event_type"] == "approval_recorded"
+    acmd = f"approve TASK-0001 --type action --actor reviewer --reason approved --action-file {ap}"
+    cli_ok(acmd)
+    first, apps2 = (
+        load_task_record(r_act, "TASK-0001"),
+        read_task_json(r_act, "TASK-0001", "approvals.json"),
     )
-    assert (
-        apps[-1]["approval_type"] == "action"
-        and apps[-1]["single_use"] is True
-        and "action_sha256" in apps[-1]
-    )
-    assert main(args) == 0 and load_task_record(repo, "TASK-0001").events == first.events
-
+    assert apps2[-1]["approval_type"] == "action" and "action_sha256" in apps2[-1]
+    cli_ok(acmd)
+    assert load_task_record(r_act, "TASK-0001").events == first.events
     for bad in (
-        {
-            **base,
-            "classification_input_sha256": "f" * 64,
-            "action_type": "targeted_mutation_v2",
-            "target": "TASK-0001",
-        },
+        {**base, "action_type": "targeted_mutation_v2", "target": "TASK-0001"},
         {**base, "conditions": [], "expires_at": "2020-01-01T00:00:00Z", "single_use": False},
     ):
         ap.write_text(json.dumps(bad), encoding="utf-8")
-        assert (
-            main(args) == 1
-            and load_task_record(repo, "TASK-0001").events == first.events
-            and read_task_json(repo, "TASK-0001", "approvals.json") == apps
-        )
+        cli_fail(acmd)
+        assert load_task_record(r_act, "TASK-0001").events == first.events

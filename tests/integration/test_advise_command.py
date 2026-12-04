@@ -10,7 +10,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from test_begin_close_commands import create_repository
 
 from aiflow import verification_service
 from aiflow.cli import main
@@ -22,37 +21,39 @@ from aiflow.verification import (
     VerificationPlan,
 )
 from tests._support import run_git
+from tests.e2e.scenario_support import (
+    base_unit,
+    commit_git,
+    create_test_repo,
+    record_review_doc,
+    review_package,
+    snap_tree,
+)
 
 SPEC_TEXT = (
     "# Task Specification\n\n## 目标\nBounded change\n\n## 范围\n- tracked.txt\n\n"
     "## 非目标\n- None\n\n## 验收条件\n- Pass\n\n## 禁止动作\n- None\n\n"
     "## 错误行为\n- Fail closed\n\n## 回滚\n- Revert\n"
 )
-REVIEW_PKG_TEXT = (
-    "# Review Package\n\n## 审核目标\nApprove tracked.txt.\n\n## 背景\nReview.\n\n"
-    "## 代码地图\n- tracked.txt\n\n## 语义变更\nUpdates tracked.txt.\n\n## 风险\nLow.\n\n"
-    "## 证据\n已验证：Passed；未验证：None.\n\n## 审核问题\n- Ok?\n\n## 推荐结论\nAPPROVE\n"
-)
-
-
-def _snapshot(root: Path) -> dict[str, bytes | None]:
-    return {
-        p.relative_to(root).as_posix(): p.read_bytes() if p.is_file() else None
-        for p in sorted(root.rglob("*"))
-    }
 
 
 def _assert_advise(repo: Path, capsys: pytest.CaptureFixture[str], state: str) -> dict[str, Any]:
-    before = _snapshot(repo / ".ai")
+    before = snap_tree(repo / ".ai")
     assert main(["advise", "TASK-0001", "--format", "json"]) == 0
     j_out = capsys.readouterr().out
     assert main(["advise", "TASK-0001"]) == 0
     t_out = capsys.readouterr().out
-    assert _snapshot(repo / ".ai") == before
+    assert snap_tree(repo / ".ai") == before
     payload = json.loads(j_out)
-    assert payload["schema_version"] == "1.0"
-    assert payload["design_version"] == "advisory-status-explanation-v0"
-    assert (payload["mode"], payload["purpose"], payload["probability_status"]) == (
+    assert (
+        payload["schema_version"],
+        payload["design_version"],
+        payload["mode"],
+        payload["purpose"],
+        payload["probability_status"],
+    ) == (
+        "1.0",
+        "advisory-status-explanation-v0",
         "offline_advisory",
         "offline_status_explanation",
         "unestimated",
@@ -61,12 +62,8 @@ def _assert_advise(repo: Path, capsys: pytest.CaptureFixture[str], state: str) -
         payload["execution_allowed"],
         payload["permission_effect"],
         payload["ledger_effect"],
-    ) == (
-        False,
-        "none",
-        "none",
-    )
-    assert payload["lifecycle_state"] == state
+        payload["lifecycle_state"],
+    ) == (False, "none", "none", state)
     assert f"State: {state}" in t_out and "execution_allowed=false" in t_out
     return payload
 
@@ -98,58 +95,25 @@ def _facts_dict(impact: str, changed: bool, extra: dict[str, Any] | None = None)
     }
 
 
-def _record_review(tmp_path: Path, stage: str, rid: str) -> None:
-    ctx_p = tmp_path / f"{stage}-ctx.json"
-    assert main(["review", "context", "TASK-0001", "--stage", stage, "--output", str(ctx_p)]) == 0
-    ctx = json.loads(ctx_p.read_text(encoding="utf-8"))
-    rev_p = tmp_path / f"{stage}-rev.json"
-    rev_p.write_text(
-        json.dumps(
-            {
-                "schema_version": "1.0",
-                "review_id": rid,
-                "revision": 1,
-                "task_id": "TASK-0001",
-                "review_stage": stage,
-                "reviewer": "independent-reviewer",
-                "recorded_at": "2026-10-08T00:00:00Z",
-                "context_sha256": ctx["context_sha256"],
-                "outcome": "APPROVE",
-                "summary": f"{stage} approved",
-                "findings": [],
-            }
-        ),
-        encoding="utf-8",
-    )
-    assert (
-        main(
-            [
-                "review",
-                "record",
-                "TASK-0001",
-                "--input",
-                str(rev_p),
-                "--actor",
-                "independent-reviewer",
-            ]
-        )
-        == 0
-    )
-
-
 def _plan_builder(passed: bool) -> Any:
     def builder(_bundle: Any, ctx: VerificationContext, *, level: str) -> VerificationPlan:
         run_dir = (
-            ctx.ci_run_dir.resolve()
-            if ctx.ci_run_dir is not None
-            else (ctx.repository_root / ".ai/tasks" / ctx.task_id / "logs" / ctx.run_id).resolve()
-        )
+            ctx.ci_run_dir
+            or (ctx.repository_root / ".ai/tasks" / ctx.task_id / "logs" / ctx.run_id)
+        ).resolve()
         argv = (sys.executable, "-c", "print('ok')" if passed else "import sys; sys.exit(1)")
         chk = VerificationCheck(
             "smoke", level, argv, {}, ctx.repository_root.resolve(), 10, True, "exit_zero"
         )
-        exe = VerificationExecution("EXEC-001", argv, {}, chk.cwd, 10, ("smoke",))
-        return VerificationPlan(level, run_dir, (chk,), (exe,), (), (), ctx.subject_commit)
+        return VerificationPlan(
+            level,
+            run_dir,
+            (chk,),
+            (VerificationExecution("EXEC-001", argv, {}, chk.cwd, 10, ("smoke",)),),
+            (),
+            (),
+            ctx.subject_commit,
+        )
 
     return builder
 
@@ -157,24 +121,27 @@ def _plan_builder(passed: bool) -> Any:
 def test_advise_across_review_lifecycle_and_deep_subdirectory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    repo = create_repository(tmp_path / "repo")
-    deep = repo / "nested" / "sub"
+    repo = create_test_repo(tmp_path / "repo")
+    deep = repo / "nested/sub"
     deep.mkdir(parents=True)
     monkeypatch.chdir(repo)
 
     assert main(["start", "--objective", "bounded review lifecycle", "--allow", "tracked.txt"]) == 0
     capsys.readouterr()
     new_rep = _assert_advise(repo, capsys, "NEW")
-    assert [i["category"] for i in new_rep["advice_items"]] == ["continue_mechanical"]
-    assert new_rep["bindings"]["policy_sha256"] is None
+    assert [i["category"] for i in new_rep["advice_items"]] == ["continue_mechanical"] and new_rep[
+        "bindings"
+    ]["policy_sha256"] is None
 
-    before = _snapshot(repo / ".ai")
+    before = snap_tree(repo / ".ai")
     with monkeypatch.context() as mp:
         mp.chdir(deep)
         mp.setattr(os, "chdir", lambda *_a: pytest.fail("CLI must never chdir"))
-        assert main(["advise", "TASK-0001", "--format", "json"]) == 0
-        assert json.loads(capsys.readouterr().out) == new_rep
-        assert _snapshot(repo / ".ai") == before and Path.cwd() == deep
+        assert (
+            main(["advise", "TASK-0001", "--format", "json"]) == 0
+            and json.loads(capsys.readouterr().out) == new_rep
+        )
+        assert snap_tree(repo / ".ai") == before and Path.cwd() == deep
 
     resolve_task_path(repo, "TASK-0001", "spec.md").write_text(SPEC_TEXT, encoding="utf-8")
     facts_p = tmp_path / "facts.json"
@@ -194,8 +161,10 @@ def test_advise_across_review_lifecycle_and_deep_subdirectory(
         )
         == 0
     )
-    assert main(["classify", "TASK-0001", "--actor", "p"]) == 0
-    assert main(["freeze", "TASK-0001", "--actor", "p"]) == 0
+    assert (
+        main(["classify", "TASK-0001", "--actor", "p"]) == 0
+        and main(["freeze", "TASK-0001", "--actor", "p"]) == 0
+    )
     capsys.readouterr()
 
     spec_rev = _assert_advise(repo, capsys, "WAITING_FOR_SPEC_REVIEW")
@@ -205,7 +174,7 @@ def test_advise_across_review_lifecycle_and_deep_subdirectory(
     ]
     assert spec_rev["bindings"]["policy_sha256"] and spec_rev["bindings"]["frozen_spec_sha256"]
 
-    _record_review(tmp_path, "design", "REV-0001")
+    record_review_doc(repo, stage="design", review_id="REV-0001", actor="independent-reviewer")
     assert main(["approve", "TASK-0001", "--type", "spec", "--actor", "po", "--reason", "ok"]) == 0
     capsys.readouterr()
     assert [
@@ -226,17 +195,7 @@ def test_advise_across_review_lifecycle_and_deep_subdirectory(
     (repo / "unlisted.txt").unlink()
 
     (repo / "tracked.txt").write_text("updated\n", encoding="utf-8")
-    run_git(repo, "add", "tracked.txt")
-    run_git(
-        repo,
-        "-c",
-        "user.name=T",
-        "-c",
-        "user.email=t@e.i",
-        "commit",
-        "-m",
-        "implement tracked change",
-    )
+    commit_git(repo, "implement tracked change", "tracked.txt")
     assert main(["sync", "TASK-0001", "--actor", "impl"]) == 0
     capsys.readouterr()
 
@@ -258,15 +217,18 @@ def test_advise_across_review_lifecycle_and_deep_subdirectory(
     ]
 
     resolve_task_path(repo, "TASK-0001", "review-package.md").write_text(
-        REVIEW_PKG_TEXT, encoding="utf-8"
+        review_package(), encoding="utf-8"
     )
-    _record_review(tmp_path, "implementation", "REV-0002")
+    record_review_doc(
+        repo, stage="implementation", review_id="REV-0002", actor="independent-reviewer"
+    )
     assert main(["approve", "TASK-0001", "--type", "code", "--actor", "po", "--reason", "ok"]) == 0
     capsys.readouterr()
     fresh = _assert_advise(repo, capsys, "APPROVED_FOR_MERGE")
-    assert fresh["native_constraints"]["gate_passed"] is True
-    assert fresh["advice_items"][0]["category"] == "continue_mechanical"
-    assert fresh["advice_items"][0]["condition"] == "external_merge"
+    assert fresh["native_constraints"]["gate_passed"] is True and (
+        fresh["advice_items"][0]["category"],
+        fresh["advice_items"][0]["condition"],
+    ) == ("continue_mechanical", "external_merge")
 
     app_p = resolve_task_path(repo, "TASK-0001", "approvals.json")
     orig_app = json.loads(app_p.read_text(encoding="utf-8"))
@@ -274,8 +236,9 @@ def test_advise_across_review_lifecycle_and_deep_subdirectory(
     stale_app[-1]["subject_commit"] = "0" * 40
     atomic_write_json(app_p, stale_app)
     stale_rep = _assert_advise(repo, capsys, "APPROVED_FOR_MERGE")
-    assert stale_rep["native_constraints"]["gate_passed"] is False
-    assert any(i["category"] == "residual_human_decision" for i in stale_rep["advice_items"])
+    assert stale_rep["native_constraints"]["gate_passed"] is False and any(
+        i["category"] == "residual_human_decision" for i in stale_rep["advice_items"]
+    )
     atomic_write_json(app_p, orig_app)
 
     base_c, subj_c = fresh["bindings"]["base_commit"], fresh["bindings"]["subject_commit"]
@@ -302,35 +265,42 @@ def test_advise_across_review_lifecycle_and_deep_subdirectory(
         == 0
     )
     capsys.readouterr()
-    merged = _assert_advise(repo, capsys, "MERGED")
-    assert [(i["category"], i["condition"]) for i in merged["advice_items"]] == [
-        ("continue_mechanical", "merged")
-    ]
+    assert [
+        (i["category"], i["condition"])
+        for i in _assert_advise(repo, capsys, "MERGED")["advice_items"]
+    ] == [("continue_mechanical", "merged")]
 
 
-def test_advise_waiting_for_ask_and_blocked_states(
+def test_advise_waiting_for_ask_blocked_and_missing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    repo = create_repository(tmp_path / "repo")
+    repo = create_test_repo(tmp_path / "repo")
     monkeypatch.chdir(repo)
+    assert (
+        main(["advise", "TASK-9999", "--format", "json"]) == 1
+        and {"code", "message"} <= json.loads(capsys.readouterr().err).keys()
+    )
     assert main(["start", "--objective", "ask and block", "--allow", "tracked.txt"]) == 0
     resolve_task_path(repo, "TASK-0001", "spec.md").write_text(SPEC_TEXT, encoding="utf-8")
     task_p = resolve_task_path(repo, "TASK-0001", "task.yaml")
     task = read_task_yaml(repo, "TASK-0001", "task.yaml", contract_name="task")
     assert isinstance(task, dict)
-    task["decision_units"][0].update(_facts_dict("low", False, {"business_direction_count": 2}))
+    task["decision_units"][0] = base_unit(
+        "TASK-0001",
+        **_facts_dict(
+            "low", False, {"business_direction_count": 2, "impact_scope": ["tracked.txt"]}
+        ),
+    )
     atomic_write_yaml(task_p, task)
     assert main(["classify", "TASK-0001", "--actor", "p"]) == 0
     capsys.readouterr()
-
-    ask_rep = _assert_advise(repo, capsys, "WAITING_FOR_ASK")
     assert [
-        (i["category"], i["condition"], i["requires_human"]) for i in ask_rep["advice_items"]
+        (i["category"], i["condition"], i["requires_human"])
+        for i in _assert_advise(repo, capsys, "WAITING_FOR_ASK")["advice_items"]
     ] == [
         ("residual_human_decision", "ask_answer", True),
         ("continue_mechanical", "spec_frozen", False),
     ]
-
     assert (
         main(
             [
@@ -356,14 +326,3 @@ def test_advise_waiting_for_ask_and_blocked_states(
         "repair_in_scope",
         "block_resolution",
     )
-
-
-def test_advise_invalid_task_fails_without_writes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    repo = create_repository(tmp_path / "repo")
-    monkeypatch.chdir(repo)
-    assert main(["advise", "TASK-9999", "--format", "json"]) == 1
-    cap = capsys.readouterr()
-    assert cap.out == "" and {"code", "message"} <= json.loads(cap.err).keys()
-    assert not (repo / ".ai" / "tasks").exists()

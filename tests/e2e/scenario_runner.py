@@ -20,23 +20,9 @@ from aiflow.task_service import read_task_record_strict
 from tests._support import run_git
 
 _RUNTIME_KEYS = frozenset(
-    {
-        "attestation_head",
-        "base_commit",
-        "classified_at",
-        "created_at",
-        "evidence_path",
-        "expires_at",
-        "frozen_at",
-        "merge_commit",
-        "occurred_at",
-        "observed_head",
-        "repository_path_at_creation",
-        "run_id",
-        "spec_frozen_at",
-        "subject_commit",
-        "updated_at",
-    }
+    "attestation_head base_commit classified_at created_at evidence_path expires_at frozen_at "
+    "merge_commit occurred_at observed_head repository_path_at_creation run_id spec_frozen_at "
+    "subject_commit updated_at".split()
 )
 
 
@@ -87,19 +73,20 @@ class ScenarioResult:
     gate: dict[str, Any] | None
 
     def semantic_view(self) -> dict[str, Any]:
+        cmds = [
+            {
+                "argv": r.argv,
+                "exit_code": r.exit_code,
+                "observed_state": r.observed_state,
+                "gate_reason_codes": r.gate_reason_codes,
+            }
+            for r in self.commands
+        ]
         val = _semantic_value(
             {
                 "scenario_id": self.scenario_id,
                 "task_id": self.task_id,
-                "commands": [
-                    {
-                        "argv": r.argv,
-                        "exit_code": r.exit_code,
-                        "observed_state": r.observed_state,
-                        "gate_reason_codes": r.gate_reason_codes,
-                    }
-                    for r in self.commands
-                ],
+                "commands": cmds,
                 "event_states": self.event_states,
                 "materialized_state": self.materialized_state,
                 "replayed_state": self.replayed_state,
@@ -141,13 +128,13 @@ def prepare_scenario_repository(
         raise ContractError(
             "Scenario destination already exists", code="SCENARIO_DESTINATION_EXISTS"
         )
-    scenario = source / "examples" / "scenarios" / scenario_id
+    scenario = source / "examples/scenarios" / scenario_id
     if not scenario.is_dir():
         raise ContractError("Scenario input is missing", code="SCENARIO_INPUT_MISSING")
     target.mkdir(parents=True)
     for name in ("policy", "schemas", "templates"):
         shutil.copytree(source / ".ai" / name, target / ".ai" / name)
-    shutil.copy2(source / ".ai" / "repository-id", target / ".ai" / "repository-id")
+    shutil.copy2(source / ".ai/repository-id", target / ".ai/repository-id")
     shutil.copytree(scenario, target / "scenario")
     _run_git(target, "init")
     _run_git(target, "config", "user.name", "AI Flow Scenario Runner")
@@ -266,8 +253,7 @@ def run_scenario(repository: ScenarioRepository, definition: ScenarioDefinition)
                     raise ContractError(
                         "Scenario Gate output is invalid", code="SCENARIO_GATE_INVALID"
                     )
-                gate = parsed
-                rcodes = tuple(str(i) for i in parsed.get("reason_codes", []))
+                gate, rcodes = parsed, tuple(str(i) for i in parsed.get("reason_codes", []))
             if rcodes != op.expected_gate_reason_codes:
                 raise ContractError(
                     "Scenario Gate reasons did not match its declaration",

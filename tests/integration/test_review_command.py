@@ -73,21 +73,20 @@ def test_review_context_replay_retry_and_rejections(
         and "subject_commit" not in design
         and "evidence_sha256" not in design
     )
-
     _record(design, tmp_path, stage="design", rid="REV-0001")
     before = load_task_record(repo, "TASK-0001")
     _record(design, tmp_path, stage="design", rid="REV-0001")
     assert load_task_record(repo, "TASK-0001").events == before.events
     validate_review_artifacts(repo, "TASK-0001")
-    assert [v["review_id"] for v in list_review_records(repo, "TASK-0001")] == ["REV-0001"]
-    assert list_review_records(repo, "TASK-0001", stage="implementation") == ()
+    assert [v["review_id"] for v in list_review_records(repo, "TASK-0001")] == [
+        "REV-0001"
+    ] and list_review_records(repo, "TASK-0001", stage="implementation") == ()
     assert main(["review", "show", "TASK-0001", "--stage", "design", "--format", "json"]) == 0
 
     swapped = _rec_input(tmp_path / "swapped.json", design, stage="implementation", rid="REV-0002")
     assert (
         main(["review", "record", "TASK-0001", "--input", str(swapped), "--actor", "reviewer"]) == 1
     )
-
     wrong_h = _rec_input(tmp_path / "wrong.json", design, stage="design", rid="REV-0003")
     val = json.loads(wrong_h.read_text(encoding="utf-8"))
     val["context_sha256"] = "0" * 64
@@ -96,7 +95,7 @@ def test_review_context_replay_retry_and_rejections(
         main(["review", "record", "TASK-0001", "--input", str(wrong_h), "--actor", "reviewer"]) == 1
     )
 
-    finding = [
+    finding: list[dict[str, object]] = [
         {
             "finding_id": "RF-001",
             "severity": "high",
@@ -152,7 +151,6 @@ def test_review_context_replay_retry_and_rejections(
         )
         == 1
     )
-
     res_args = [
         "review",
         "resolve",
@@ -185,15 +183,14 @@ def test_implementation_context_rejects_stale_evidence(
         "changed_paths": [],
         "files": [],
         "totals": {"files": 0, "additions": 0, "deletions": 0},
-    }
+    }  # type: ignore[index]
     assert impl["content"]["verification_summary"] == {
         "verification_level": "V1",
         "required_checks": [{"check_id": "pytest", "status": "passed"}],
         "unverified_scenarios": [],
         "reproduce_command": ["python", "-m", "pytest"],
-    }
+    }  # type: ignore[index]
     _record(impl, tmp_path, stage="implementation", rid="REV-0006")
-
     ev = _evidence(repo)
     ev["generated_at"] = "2026-08-22T01:00:00Z"
     atomic_write_json(resolve_task_path(repo, "TASK-0001", "evidence.json"), ev)

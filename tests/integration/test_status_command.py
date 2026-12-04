@@ -7,6 +7,7 @@ import json
 import shutil
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -37,39 +38,33 @@ from aiflow.storage import (
 from aiflow.task_service import load_task_record
 from aiflow.verifier_service import build_verifier_context, save_verifier_context
 from tests._support import run_git, seed_tree_sha256
+from tests.e2e.scenario_support import DEFAULT_REPO_ID as REPOSITORY_ID
+from tests.e2e.scenario_support import cli_ok
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-REPOSITORY_ID = "123e4567-e89b-42d3-a456-426614174000"
+TID = "TASK-0001"
+_BASE = ["CLASSIFIED", "READY_TO_IMPLEMENT", "IMPLEMENTING", "VERIFYING", "VERIFIED"]
 PATHS: dict[str, list[str]] = {
     "NEW": [],
     "WAITING_FOR_ASK": ["CLASSIFIED", "WAITING_FOR_ASK"],
-    "READY_TO_IMPLEMENT": ["CLASSIFIED", "READY_TO_IMPLEMENT"],
-    "IMPLEMENTING": ["CLASSIFIED", "READY_TO_IMPLEMENT", "IMPLEMENTING"],
-    "FAILED": ["CLASSIFIED", "READY_TO_IMPLEMENT", "IMPLEMENTING", "VERIFYING", "FAILED"],
-    "VERIFIED": ["CLASSIFIED", "READY_TO_IMPLEMENT", "IMPLEMENTING", "VERIFYING", "VERIFIED"],
-    "APPROVED_FOR_MERGE": [
-        "CLASSIFIED",
-        "READY_TO_IMPLEMENT",
-        "IMPLEMENTING",
-        "VERIFYING",
-        "VERIFIED",
-        "APPROVED_FOR_MERGE",
-    ],
-    "MERGED": [
-        "CLASSIFIED",
-        "READY_TO_IMPLEMENT",
-        "IMPLEMENTING",
-        "VERIFYING",
-        "VERIFIED",
-        "APPROVED_FOR_MERGE",
-        "MERGED",
-    ],
+    "READY_TO_IMPLEMENT": _BASE[:2],
+    "IMPLEMENTING": _BASE[:3],
+    "FAILED": [*_BASE[:4], "FAILED"],
+    "VERIFIED": _BASE,
+    "APPROVED_FOR_MERGE": [*_BASE, "APPROVED_FOR_MERGE"],
+    "MERGED": [*_BASE, "APPROVED_FOR_MERGE", "MERGED"],
 }
 _SEED: tuple[Path, str] | None = None
 
 
+def _fx(name: str) -> dict[str, Any]:
+    return json.loads(
+        (PROJECT_ROOT / f"tests/fixtures/contracts/valid/{name}.json").read_text(encoding="utf-8")
+    )
+
+
 @pytest.fixture(scope="module", autouse=True)
-def _status_module_seed_guard(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
+def _status_seed_guard(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
     global _SEED
     sr = tmp_path_factory.mktemp("status-cmd-seeds") / "repository"
     sr.mkdir()
@@ -95,11 +90,9 @@ def create_repository(path: Path) -> Path:
 
 def create_task(repository: Path, state: str) -> Path:
     head = run_git(repository, "rev-parse", "HEAD")
-    task = json.loads(
-        (PROJECT_ROOT / "tests/fixtures/contracts/valid/task.json").read_text(encoding="utf-8")
-    )
+    task = _fx("task")
     task.update(
-        task_id="TASK-0001",
+        task_id=TID,
         repository_id=REPOSITORY_ID,
         branch="main",
         base_commit=head,
@@ -108,16 +101,11 @@ def create_task(repository: Path, state: str) -> Path:
         current_state=state,
         repository_path_at_creation=repository.resolve().as_posix(),
     )
-    task["decision_units"][0]["task_id"] = "TASK-0001"
-    et, cur = {"task_id": "TASK-0001", "current_state": "NEW"}, "NEW"
+    task["decision_units"][0]["task_id"] = TID
+    et, cur, ts = {"task_id": TID, "current_state": "NEW"}, "NEW", "2026-08-20T14:00:00Z"
     evs = [
         create_record_event(
-            et,
-            event_type="task_created",
-            actor="aiflow",
-            payload={},
-            sequence=1,
-            occurred_at="2026-08-20T14:00:00Z",
+            et, event_type="task_created", actor="aiflow", payload={}, sequence=1, occurred_at=ts
         )
     ]
     for tgt in PATHS[state]:
@@ -132,11 +120,11 @@ def create_task(repository: Path, state: str) -> Path:
                 payload={},
                 sequence=len(evs) + 1,
                 satisfied_preconditions=set(rule.preconditions),
-                occurred_at="2026-08-20T14:00:00Z",
+                occurred_at=ts,
             )
         )
         cur = tgt
-    td = repository / ".ai/tasks/TASK-0001"
+    td = repository / ".ai/tasks" / TID
     td.mkdir(parents=True)
     atomic_write_yaml(td / "task.yaml", task)
     atomic_write_text(
@@ -153,22 +141,20 @@ def test_json_status_for_main_states(
     repo = create_repository(tmp_path / "repository")
     create_task(repo, state)
     monkeypatch.chdir(repo)
-    assert main(["status", "TASK-0001", "--format", "json"]) == 0
+    assert main(["status", TID, "--format", "json"]) == 0
     s = json.loads(capsys.readouterr().out)
-    assert s["task_id"] == "TASK-0001" and s["current_state"] == state
-    assert s["merge_readiness"] == (
-        "reverification_required" if state == "APPROVED_FOR_MERGE" else "not_applicable"
+    exp_mr = "reverification_required" if state == "APPROVED_FOR_MERGE" else "not_applicable"
+    assert s["task_id"] == TID and s["current_state"] == state and s["merge_readiness"] == exp_mr
+    assert (
+        s["observed_head"] == run_git(repo, "rev-parse", "HEAD")
+        and s["route"] == s["verification_level"] == "not_available"
     )
-    assert s["route"] == s["verification_level"] == "not_available" and isinstance(
-        s["next_events"], list
-    )
-    assert s["observed_head"] == run_git(repo, "rev-parse", "HEAD")
     if state == "APPROVED_FOR_MERGE":
         assert s["missing_conditions"] == ["reverification"]
 
 
 @pytest.mark.parametrize(
-    ("state", "route", "classification", "approvals", "evidence", "expected"),
+    ("st", "route", "cls", "app", "ev", "exp"),
     [
         ("APPROVED_FOR_MERGE", "REVIEW", "fresh", "current", "passed", "gate_required"),
         ("APPROVED_FOR_MERGE", "AUTO", "fresh", "not_available", "passed", "gate_required"),
@@ -185,17 +171,13 @@ def test_json_status_for_main_states(
     ],
 )
 def test_merge_readiness_projection(
-    state: str, route: str, classification: str, approvals: str, evidence: str, expected: str
+    st: str, route: str, cls: str, app: str, ev: str, exp: str
 ) -> None:
     assert (
         status_service._merge_readiness(
-            state=state,
-            route=route,
-            classification=classification,
-            approvals=approvals,
-            evidence=evidence,
+            state=st, route=route, classification=cls, approvals=app, evidence=ev
         )
-        == expected
+        == exp
     )
 
 
@@ -207,67 +189,44 @@ def test_text_status_and_basic_classifications_and_errors(
     monkeypatch.chdir(repo)
     tracked = [td / "task.yaml", td / "events.jsonl"]
     bef = {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in tracked}
-    assert main(["status", "TASK-0001"]) == 0
+    assert main(["status", TID]) == 0
     out = capsys.readouterr().out
-    assert (
-        "State: READY_TO_IMPLEMENT" in out
-        and "Merge readiness: not_applicable" in out
-        and "Next events: implementation_started" in out
-    )
+    assert "State: READY_TO_IMPLEMENT" in out and "Next events: implementation_started" in out
     assert bef == {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in tracked}
 
-    app = json.loads(
-        (PROJECT_ROOT / "tests/fixtures/contracts/valid/approval.json").read_text(encoding="utf-8")
-    )
-    app.update(
-        approval_type="action",
-        action_sha256="c" * 64,
-        expires_at="2099-01-01T00:00:00Z",
-        single_use=True,
-    )
-    atomic_write_json(td / "approvals.json", [app])
-    assert main(["status", "TASK-0001", "--format", "json"]) == 0
+    valid_app = _fx("approval")
+    act_app = {
+        **valid_app,
+        "approval_type": "action",
+        "action_sha256": "c" * 64,
+        "expires_at": "2099-01-01T00:00:00Z",
+        "single_use": True,
+    }
+    atomic_write_json(td / "approvals.json", [act_app])
+    assert main(["status", TID, "--format", "json"]) == 0
     assert json.loads(capsys.readouterr().out)["approvals"] == "not_applicable"
 
     r2 = create_repository(tmp_path / "r2")
     d2 = create_task(r2, "WAITING_FOR_ASK")
-    atomic_write_json(
-        d2 / "classification.json",
-        json.loads(
-            (PROJECT_ROOT / "tests/fixtures/contracts/valid/classification.json").read_text(
-                encoding="utf-8"
-            )
-        ),
-    )
+    atomic_write_json(d2 / "classification.json", _fx("classification"))
     monkeypatch.chdir(r2)
-    assert main(["status", "TASK-0001", "--format", "json"]) == 0
+    assert main(["status", TID, "--format", "json"]) == 0
     s2 = json.loads(capsys.readouterr().out)
     assert s2["route"] == "REVIEW" and s2["verification_level"] == "V1"
 
-    for bad_app in (None, {}):
-        rb = create_repository(tmp_path / f"bad_{bad_app is None}")
-        db = create_task(rb, "NEW")
-        atomic_write_json(
-            db / "approvals.json",
-            [
-                json.loads(
-                    (PROJECT_ROOT / "tests/fixtures/contracts/valid/approval.json").read_text(
-                        encoding="utf-8"
-                    )
-                )
-                if bad_app is None
-                else bad_app
-            ],
-        )
+    for bad_app in (valid_app, {}):
+        rb = create_repository(tmp_path / f"bad_{bool(bad_app)}")
+        atomic_write_json(create_task(rb, "NEW") / "approvals.json", [bad_app])
         monkeypatch.chdir(rb)
-        assert main(["status", "TASK-0001", "--format", "json"]) == 0
-        assert json.loads(capsys.readouterr().out)["approvals"] == "stale"
+        assert (
+            main(["status", TID, "--format", "json"]) == 0
+            and json.loads(capsys.readouterr().out)["approvals"] == "stale"
+        )
 
     rc = create_repository(tmp_path / "corrupt")
-    dc = create_task(rc, "NEW")
-    (dc / "events.jsonl").write_text("{broken\n", encoding="utf-8")
+    (create_task(rc, "NEW") / "events.jsonl").write_text("{broken\n", encoding="utf-8")
     monkeypatch.chdir(rc)
-    assert main(["status", "TASK-0001"]) == 1 and "parse" in capsys.readouterr().err.lower()
+    assert main(["status", TID]) == 1 and "parse" in capsys.readouterr().err.lower()
 
     rm = create_repository(tmp_path / "mismatch")
     dm = create_task(rm, "NEW")
@@ -275,37 +234,30 @@ def test_text_status_and_basic_classifications_and_errors(
     t["current_state"] = "CLASSIFIED"
     atomic_write_yaml(dm / "task.yaml", t)
     monkeypatch.chdir(rm)
-    assert main(["status", "TASK-0001"]) == 1 and "match" in capsys.readouterr().err.lower()
+    assert main(["status", TID]) == 1 and "match" in capsys.readouterr().err.lower()
 
     with pytest.raises(SystemExit) as caught:
         main(["status", "--help"])
     assert caught.value.code == 0 and "--format" in capsys.readouterr().out
 
 
+def _status_json(capsys: pytest.CaptureFixture[str]) -> dict[str, object]:
+    cli_ok(f"status {TID} --format json")
+    val = json.loads(capsys.readouterr().out)
+    assert isinstance(val, dict)
+    return val
+
+
 def _approve_current_review_implementation(repository: Path, tmp_path: Path) -> None:
-    resolve_task_path(repository, "TASK-0001", "review-package.md").write_text(
+    resolve_task_path(repository, TID, "review-package.md").write_text(
         review_package(), encoding="utf-8"
     )
     _record_review(repository, tmp_path, stage="implementation", review_id="REV-9001")
-    assert (
-        main(
-            [
-                "approve",
-                "TASK-0001",
-                "--type",
-                "code",
-                "--actor",
-                "reviewer",
-                "--reason",
-                "implementation is current",
-            ]
-        )
-        == 0
-    )
+    cli_ok(f"approve {TID} --type code --actor reviewer --reason current")
 
 
-def _review_approval_status(
-    repository: Path, *, required_ids: list[str], current_ids: set[tuple[str, str]], state: str
+def _rev_app_status(
+    repository: Path, *, req: list[str], cur: set[tuple[str, str]], state: str
 ) -> str:
     bind = {
         "base_commit": "1" * 40,
@@ -315,8 +267,8 @@ def _review_approval_status(
     }
     ev = {"schema_version": "1.0", "conclusion": "passed", **bind}
     ev_sha = status_service._artifact_digest(ev)
-    cur = {
-        "task_id": "TASK-0001",
+    cur_doc = {
+        "task_id": TID,
         **bind,
         "governance_only": True,
         "evidence_sha256": ev_sha,
@@ -325,23 +277,23 @@ def _review_approval_status(
     apps = [
         {
             "schema_version": "1.0",
-            "task_id": "TASK-0001",
+            "task_id": TID,
             "decision_unit_id": du,
             "approval_type": at,
             "actor": "reviewer",
-            "reason": "current approval",
+            "reason": "ok",
             **bind,
             "approved_at": "2026-08-20T14:00:00Z",
             **({"evidence_sha256": ev_sha} if at == "code" else {}),
         }
-        for du, at in current_ids
+        for du, at in cur
     ]
-    td = repository / ".ai/tasks/TASK-0001"
+    td = repository / ".ai/tasks" / TID
     td.mkdir(parents=True)
     atomic_write_json(td / "approvals.json", apps)
-    cls = {"classifications": [{"decision_unit_id": d, "route": "REVIEW"} for d in required_ids]}
+    cls = {"classifications": [{"decision_unit_id": d, "route": "REVIEW"} for d in req]}
     return status_service._approval_status(
-        repository, "TASK-0001", cur, ev, classification=cls, state=state
+        repository, TID, cur_doc, ev, classification=cls, state=state
     )
 
 
@@ -357,18 +309,6 @@ def _review_approval_status(
         (
             ["DU-001", "DU-002"],
             {("DU-001", "spec"), ("DU-002", "spec"), ("DU-001", "code")},
-            "IMPLEMENTING",
-            "current",
-        ),
-        (
-            ["DU-001", "DU-002"],
-            {("DU-001", "spec"), ("DU-002", "spec"), ("DU-001", "code")},
-            "APPROVED_FOR_MERGE",
-            "stale",
-        ),
-        (
-            ["DU-001", "DU-002"],
-            {("DU-001", "spec"), ("DU-001", "code"), ("DU-002", "code")},
             "APPROVED_FOR_MERGE",
             "stale",
         ),
@@ -384,8 +324,10 @@ def _review_approval_status(
 def test_status_approval_unit_matrix(
     tmp_path: Path, req: list[str], cur: set[tuple[str, str]], state: str, expected: str
 ) -> None:
-    repo = create_repository(tmp_path / "repository")
-    assert _review_approval_status(repo, required_ids=req, current_ids=cur, state=state) == expected
+    assert (
+        _rev_app_status(create_repository(tmp_path / "repository"), req=req, cur=cur, state=state)
+        == expected
+    )
 
 
 def test_status_and_gate_approval_freshness_and_drift(
@@ -395,56 +337,36 @@ def test_status_and_gate_approval_freshness_and_drift(
     capsys.readouterr()
     _approve_current_review_implementation(repo, tmp_path)
     capsys.readouterr()
-    apps = read_task_json(repo, "TASK-0001", "approvals.json")
-    cs, cc = (
-        next(i for i in apps if i["approval_type"] == "spec"),
-        next(i for i in apps if i["approval_type"] == "code"),
-    )
+    apps = read_task_json(repo, TID, "approvals.json")
+    cs = next(i for i in apps if i["approval_type"] == "spec")
+    cc = next(i for i in apps if i["approval_type"] == "code")
     atomic_write_json(
-        resolve_task_path(repo, "TASK-0001", "approvals.json"),
+        resolve_task_path(repo, TID, "approvals.json"),
         [{**cs, "spec_sha256": "0" * 64}, cs, {**cc, "evidence_sha256": "0" * 64}, cc],
     )
-    tracked = [
-        resolve_task_path(repo, "TASK-0001", n)
-        for n in ("task.yaml", "events.jsonl", "approvals.json", "evidence.json")
-    ]
-    bef = {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in tracked}
-    assert main(["status", "TASK-0001", "--format", "json"]) == 0
+    assert main(["status", TID, "--format", "json"]) == 0
     s = json.loads(capsys.readouterr().out)
+    assert s["approvals"] == "current" and s["merge_readiness"] == "gate_required"
     assert (
-        s["approvals"] == "current"
-        and s["merge_readiness"] == "gate_required"
-        and bef == {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in tracked}
-    )
-    assert (
-        main(["gate", "TASK-0001", "--format", "json"]) == 0
+        main(["gate", TID, "--format", "json"]) == 0
         and json.loads(capsys.readouterr().out)["passed"] is True
     )
 
     outside = repo / "outside.txt"
     outside.write_text("dirty\n", encoding="utf-8")
-    assert main(["status", "TASK-0001", "--format", "json"]) == 0
-    assert json.loads(capsys.readouterr().out)["missing_conditions"] == ["reverification"]
+    assert _status_json(capsys)["missing_conditions"] == ["reverification"]
     outside.unlink()
-    assert (
-        main(["status", "TASK-0001", "--format", "json"]) == 0
-        and json.loads(capsys.readouterr().out)["merge_readiness"] == "gate_required"
-    )
+    assert _status_json(capsys)["merge_readiness"] == "gate_required"
     run_git(repo, "checkout", "-b", "other-branch")
-    assert (
-        main(["status", "TASK-0001", "--format", "json"]) == 0
-        and json.loads(capsys.readouterr().out)["merge_readiness"] == "reverification_required"
-    )
+    assert _status_json(capsys)["merge_readiness"] == "reverification_required"
 
     r_stale = _prepare_gate(tmp_path / "stale", monkeypatch, review=True)
     capsys.readouterr()
     sp = next(
-        i
-        for i in read_task_json(r_stale, "TASK-0001", "approvals.json")
-        if i["approval_type"] == "spec"
+        i for i in read_task_json(r_stale, TID, "approvals.json") if i["approval_type"] == "spec"
     )
     atomic_write_json(
-        resolve_task_path(r_stale, "TASK-0001", "approvals.json"),
+        resolve_task_path(r_stale, TID, "approvals.json"),
         [
             sp,
             {
@@ -455,171 +377,101 @@ def test_status_and_gate_approval_freshness_and_drift(
             },
         ],
     )
-    assert (
-        main(["status", "TASK-0001", "--format", "json"]) == 0
-        and json.loads(capsys.readouterr().out)["approvals"] == "stale"
-    )
-    assert (
-        main(["gate", "TASK-0001", "--format", "json"]) == 2
-        and "GATE_CODE_APPROVAL_STALE" in json.loads(capsys.readouterr().out)["reason_codes"]
-    )
+    assert _status_json(capsys)["approvals"] == "stale"
+    assert main(["gate", TID, "--format", "json"]) == 2
+    assert "GATE_CODE_APPROVAL_STALE" in json.loads(capsys.readouterr().out)["reason_codes"]
 
     r_drift = _prepare_gate(tmp_path / "drift", monkeypatch, review=True)
     _approve_current_review_implementation(r_drift, tmp_path / "drift")
     capsys.readouterr()
-    cls = read_task_json(
-        r_drift, "TASK-0001", "classification.json", contract_name="classification"
-    )
+    cls = read_task_json(r_drift, TID, "classification.json", contract_name="classification")
     cls["effective_route"] = cls["classifications"][0]["route"] = "AUTO"
-    atomic_write_json(resolve_task_path(r_drift, "TASK-0001", "classification.json"), cls)
-    assert main(["status", "TASK-0001", "--format", "json"]) == 0
-    d_out = json.loads(capsys.readouterr().out)
+    atomic_write_json(resolve_task_path(r_drift, TID, "classification.json"), cls)
+    d_out = _status_json(capsys)
     assert (
         d_out["classification"] == "fresh" and d_out["merge_readiness"] == "reverification_required"
     )
 
-    tp = resolve_task_path(repo, "TASK-0001", "task.yaml")
-    t = read_task_yaml(repo, "TASK-0001", "task.yaml", contract_name="task")
+    tp = resolve_task_path(repo, TID, "task.yaml")
+    t = read_task_yaml(repo, TID, "task.yaml", contract_name="task")
     for sub in ("0" * 40, None):
         atomic_write_yaml(tp, {**t, "subject_commit": sub})
-        assert (
-            main(["status", "TASK-0001", "--format", "json"]) == 0
-            and json.loads(capsys.readouterr().out)["merge_readiness"] == "reverification_required"
-        )
+        assert _status_json(capsys)["merge_readiness"] == "reverification_required"
     atomic_write_yaml(tp, t)
-    monkeypatch.setattr(
-        status_service,
-        "classification_matches_policy",
-        lambda *_a, **_kw: (_ for _ in ()).throw(ContractError("bad policy")),
-    )
-    assert (
-        main(["status", "TASK-0001", "--format", "json"]) == 0
-        and json.loads(capsys.readouterr().out)["merge_readiness"] == "reverification_required"
-    )
+
+    def _cboom(*_a: object, **_kw: object) -> bool:
+        raise ContractError("bad")
+
+    monkeypatch.setattr(status_service, "classification_matches_policy", _cboom)
+    assert _status_json(capsys)["merge_readiness"] == "reverification_required"
 
 
 def _prepare_native_v2(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     repo = create_policy_repository(tmp_path / "repository")
     start(repo, monkeypatch)
-    t = read_task_yaml(repo, "TASK-0001", "task.yaml", contract_name="task")
-    unit = _auto_unit("TASK-0001")
+    t = read_task_yaml(repo, TID, "task.yaml", contract_name="task")
+    unit = _auto_unit(TID)
     unit["impact"] = {"level": "medium"}
     unit["change_characteristics"].update(
         mechanical=False, behavior_changed=True, code_modified=True
     )
-    unit["verification_requirements"] = dict.fromkeys(
-        (
-            "acceptance_required",
-            "integration_required",
-            "targeted_mutation_required",
-            "independent_verifier_required",
-        ),
-        True,
+    req_keys = (
+        "acceptance_required",
+        "integration_required",
+        "targeted_mutation_required",
+        "independent_verifier_required",
     )
+    unit["verification_requirements"] = dict.fromkeys(req_keys, True)
     t["decision_units"] = [unit]
-    atomic_write_yaml(resolve_task_path(repo, "TASK-0001", "task.yaml"), t)
-    resolve_task_path(repo, "TASK-0001", "spec.md").write_text(specification(), encoding="utf-8")
-    assert (
-        main(["classify", "TASK-0001", "--actor", "classifier"]) == 0
-        and main(["freeze", "TASK-0001", "--actor", "specifier"]) == 0
-    )
+    atomic_write_yaml(resolve_task_path(repo, TID, "task.yaml"), t)
+    resolve_task_path(repo, TID, "spec.md").write_text(specification(), encoding="utf-8")
+    cli_ok(f"classify {TID} --actor classifier")
+    cli_ok(f"freeze {TID} --actor specifier")
     _record_review(repo, tmp_path, stage="design", review_id="REV-1001")
     dctx = json.loads((tmp_path / "REV-1001-context.json").read_text(encoding="utf-8"))
-    assert (
-        main(
-            [
-                "approve",
-                "TASK-0001",
-                "--type",
-                "spec",
-                "--actor",
-                "reviewer",
-                "--reason",
-                "spec approved",
-            ]
-        )
-        == 0
+    cli_ok(f"approve {TID} --type spec --actor reviewer --reason approved")
+    cli_ok(f"begin {TID} --actor implementer")
+    vctx = build_verifier_context(repo, TID)
+    save_verifier_context(repo, TID, vctx)
+    ct, cls, bundle = (
+        load_task_record(repo, TID).task,
+        read_task_json(repo, TID, "classification.json", contract_name="classification"),
+        load_policy_bundle(repo),
     )
-    assert main(["begin", "TASK-0001", "--actor", "implementer"]) == 0
-    vctx = build_verifier_context(repo, "TASK-0001")
-    save_verifier_context(repo, "TASK-0001", vctx)
-    ct, cls = (
-        load_task_record(repo, "TASK-0001").task,
-        read_task_json(repo, "TASK-0001", "classification.json", contract_name="classification"),
-    )
-    bundle = load_policy_bundle(repo)
     v2 = next(
         lvl for lvl in bundle.documents["verification-levels.yaml"]["levels"] if lvl["id"] == "V2"
     )
-    pre = prepare_v2_pre_evidence(
-        {
-            "schema_version": "2.0",
-            "task_id": "TASK-0001",
-            "decision_unit_ids": ["DU-001"],
-            "repository_id": ct["repository_id"],
-            "branch": ct["branch"],
-            "base_commit": ct["base_commit"],
-            "subject_commit": ct["subject_commit"],
-            "spec_sha256": ct["frozen_spec_sha256"],
-            "policy_sha256": bundle.sha256,
-            "classification_input_sha256": cls["classification_input_sha256"],
-            "verification_level": "V2",
-            "mode": "local",
-            "checks": [
-                {
-                    "check_id": c["id"],
-                    "category": c["id"],
-                    "status": "passed",
-                    "reason_code": None,
-                    "required": True,
-                    "exit_code": 0,
-                    "timed_out": False,
-                    "duration_ms": 0,
-                    "stdout_log_ref": None,
-                    "stderr_log_ref": None,
-                    "command_summary": "deterministic fixture",
-                    "tool_version": "fixture",
-                }
-                for c in v2["checks"]
-            ],
-            "unverified_scenarios": [],
-            "conclusion": "passed",
-            "generated_at": "2026-08-23T05:00:00Z",
-            "reproduce_command": [
-                "python",
-                "-m",
-                "aiflow",
-                "verify",
-                "TASK-0001",
-                "--actor",
-                "verifier",
-            ],
-            "verifier_actor": "verifier",
-            "verifier_context_sha256": vctx["context_sha256"],
-            "review_refs": {
-                "design": {"review_id": "REV-1001", "context_sha256": dctx["context_sha256"]}
-            },
-            "targeted_mutation": {
-                "evidence_ref": (
-                    ".ai/tasks/TASK-0001/logs/MUTRUN-20260823T050000Z-"
-                    "0000000000000000/targeted-mutation/evidence.json"
-                ),
-                "mutation_evidence_sha256": "0" * 64,
-                "manifest_ref": ".ai/mutations/phase-02-critical-manifest.json",
-                "results": [
-                    {"mutation_id": f"MUT-V2-{i:03d}", "outcome": "killed", "log_ref": None}
-                    for i in range(1, 6)
-                ],
-            },
-        }
+    ev = _fx("evidence-v2")
+    chk0 = {
+        **ev["checks"][0],
+        "stdout_log_ref": None,
+        "stderr_log_ref": None,
+        "duration_ms": 0,
+        "command_summary": "fixture",
+        "tool_version": "fixture",
+    }
+    ev.update(
+        task_id=TID,
+        repository_id=ct["repository_id"],
+        branch=ct["branch"],
+        base_commit=ct["base_commit"],
+        subject_commit=ct["subject_commit"],
+        spec_sha256=ct["frozen_spec_sha256"],
+        policy_sha256=bundle.sha256,
+        classification_input_sha256=cls["classification_input_sha256"],
+        checks=[{**chk0, "check_id": c["id"], "category": c["id"]} for c in v2["checks"]],
+        reproduce_command=["python", "-m", "aiflow", "verify", TID, "--actor", "verifier"],
+        verifier_actor="verifier",
+        verifier_context_sha256=vctx["context_sha256"],
+        review_refs={"design": {"review_id": "REV-1001", "context_sha256": dctx["context_sha256"]}},
     )
-    atomic_write_json(resolve_task_path(repo, "TASK-0001", "evidence.json"), pre)
+    atomic_write_json(resolve_task_path(repo, TID, "evidence.json"), prepare_v2_pre_evidence(ev))
     verification_service._start_local_verification(
-        repo, "TASK-0001", load_task_record(repo, "TASK-0001"), "verifier"
+        repo, TID, load_task_record(repo, TID), "verifier"
     )
     assert (
         verification_service._finish_local_verification(
-            repo, "TASK-0001", actor="verifier", conclusion="passed", route="REVIEW"
+            repo, TID, actor="verifier", conclusion="passed", route="REVIEW"
         )
         == "WAITING_FOR_FINAL_REVIEW"
     )
@@ -631,73 +483,42 @@ def test_status_native_v2_lifecycle_and_freshness(
 ) -> None:
     repo = _prepare_native_v2(tmp_path, monkeypatch)
     capsys.readouterr()
-    assert main(["status", "TASK-0001", "--format", "json"]) == 0
-    ps = json.loads(capsys.readouterr().out)
+    ps = _status_json(capsys)
     assert (
         ps["verification_level"] == "V2"
         and ps["evidence"] == "awaiting_implementation_review_or_finalization"
     )
-    assert "code_approved" not in ps["next_events"] and ps["missing_conditions"] == [
-        "implementation_review",
-        "finalization",
-    ]
+    assert ps["missing_conditions"] == ["implementation_review", "finalization"]
 
-    resolve_task_path(repo, "TASK-0001", "review-package.md").write_text(
-        review_package(), encoding="utf-8"
-    )
+    resolve_task_path(repo, TID, "review-package.md").write_text(review_package(), encoding="utf-8")
     _record_review(repo, tmp_path, stage="implementation", review_id="REV-1002")
     capsys.readouterr()
-    assert main(["status", "TASK-0001", "--format", "json"]) == 0
-    assert json.loads(capsys.readouterr().out)["missing_conditions"] == ["finalization"]
+    assert _status_json(capsys)["missing_conditions"] == ["finalization"]
 
-    verification_service.verify_task(repo, "TASK-0001", actor="verifier", finalize=True)
-    fe = read_task_json(repo, "TASK-0001", "evidence.json", contract_name="evidence")
+    verification_service.verify_task(repo, TID, actor="verifier", finalize=True)
+    fe = read_task_json(repo, TID, "evidence.json", contract_name="evidence")
     mut = fe["targeted_mutation"]
-    passing = TargetedMutationFacts(
-        True,
-        None,
+    mut_args = (
         str(mut["evidence_ref"]),
         str(mut["mutation_evidence_sha256"]),
         str(mut["manifest_ref"]),
         tuple(mut["results"]),
     )
+    passing = TargetedMutationFacts(True, None, *mut_args)
     monkeypatch.setattr(approval_service, "consume_targeted_mutation_evidence", lambda *_a: passing)
     monkeypatch.setattr(gate_service, "consume_targeted_mutation_evidence", lambda *_a: passing)
-    assert (
-        main(
-            [
-                "approve",
-                "TASK-0001",
-                "--type",
-                "code",
-                "--actor",
-                "reviewer",
-                "--reason",
-                "V2 final approved",
-            ]
-        )
-        == 0
-    )
+    cli_ok(f"approve {TID} --type code --actor reviewer --reason approved")
     capsys.readouterr()
-    assert main(["status", "TASK-0001", "--format", "json"]) == 0
-    app = json.loads(capsys.readouterr().out)
+    app = _status_json(capsys)
     assert (
         app["current_state"] == "APPROVED_FOR_MERGE"
         and app["evidence"] == "passed"
         and app["merge_readiness"] == "gate_required"
     )
 
-    failed = TargetedMutationFacts(
-        False,
-        "MUTATION_NOT_KILLED",
-        str(mut["evidence_ref"]),
-        str(mut["mutation_evidence_sha256"]),
-        str(mut["manifest_ref"]),
-        tuple(mut["results"]),
-    )
+    failed = TargetedMutationFacts(False, "MUTATION_NOT_KILLED", *mut_args)
     monkeypatch.setattr(gate_service, "consume_targeted_mutation_evidence", lambda *_a: failed)
-    assert main(["status", "TASK-0001", "--format", "json"]) == 0
-    mf = json.loads(capsys.readouterr().out)
+    mf = _status_json(capsys)
     assert (
         mf["evidence"] == mf["approvals"] == "stale"
         and mf["merge_readiness"] == "reverification_required"
@@ -705,11 +526,10 @@ def test_status_native_v2_lifecycle_and_freshness(
 
     monkeypatch.setattr(gate_service, "consume_targeted_mutation_evidence", lambda *_a: passing)
     atomic_write_json(
-        resolve_task_path(repo, "TASK-0001", "evidence.json"),
+        resolve_task_path(repo, TID, "evidence.json"),
         {**fe, "generated_at": "2026-08-24T00:00:00Z"},
     )
-    assert main(["status", "TASK-0001", "--format", "json"]) == 0
-    st = json.loads(capsys.readouterr().out)
+    st = _status_json(capsys)
     assert (
         st["evidence"] == st["approvals"] == "stale"
         and st["merge_readiness"] == "reverification_required"

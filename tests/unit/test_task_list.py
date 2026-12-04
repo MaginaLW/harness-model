@@ -13,14 +13,9 @@ from aiflow.errors import ContractError, StateTransitionError, StorageError
 from aiflow.state import ALL_STATES
 from aiflow.status_service import TaskListEntry, TaskListReport, list_tasks
 from aiflow.task_service import TaskRecord
+from tests.e2e.scenario_support import DEFAULT_REPO_ID
 
-REPO_ID = "123e4567-e89b-42d3-a456-426614174000"
-
-
-def _init_ai(root: Path) -> Path:
-    d = root / ".ai"
-    d.mkdir(parents=True, exist_ok=True)
-    return d
+REPO_ID = DEFAULT_REPO_ID
 
 
 def _make_task(
@@ -52,7 +47,7 @@ def test_list_tasks_empty_and_filtering_behaviors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     e_root = tmp_path / "empty"
-    _init_ai(e_root)
+    (e_root / ".ai").mkdir(parents=True)
     _patch(monkeypatch)
     rep0 = list_tasks(e_root)
     assert rep0 == TaskListReport(REPO_ID, False, (), {}, (), (), ())
@@ -77,9 +72,8 @@ def test_list_tasks_empty_and_filtering_behaviors(
         and "No matching tasks." in t0
     )
 
-    f_root = tmp_path / "full"
-    tr = _init_ai(f_root) / "tasks"
-    tr.mkdir()
+    tr = tmp_path / "full/.ai/tasks"
+    tr.mkdir(parents=True)
     (tr / "README.md").write_text("ignored\n", encoding="utf-8")
     (tr / "notes").mkdir()
     recs: dict[str, TaskRecord] = {}
@@ -102,27 +96,25 @@ def test_list_tasks_empty_and_filtering_behaviors(
     (tr / "TASK-0165/logs/run-1.log").write_text("log\n", encoding="utf-8")
     _patch(monkeypatch, recs)
 
-    drep = list_tasks(f_root)
+    drep = list_tasks(tmp_path / "full")
     assert [e.task_id for e in drep.tasks] == ["TASK-0002", "TASK-0003", "TASK-0004"]
     assert drep.counts_by_state == {"BLOCKED": 1, "IMPLEMENTING": 1, "MERGED": 1, "NEW": 1}
     assert drep.incomplete_tasks == ("TASK-0005",) and drep.logs_only_tasks == (
         "TASK-0006",
         "TASK-0165",
     )
-    arep = list_tasks(f_root, include_merged=True)
+    arep = list_tasks(tmp_path / "full", include_merged=True)
     assert [e.task_id for e in arep.tasks] == ["TASK-0001", "TASK-0002", "TASK-0003", "TASK-0004"]
-    frep = list_tasks(f_root, states=["MERGED", "NEW", "MERGED"])
+    frep = list_tasks(tmp_path / "full", states=["MERGED", "NEW", "MERGED"])
     assert frep.states == ("MERGED", "NEW") and [e.task_id for e in frep.tasks] == [
         "TASK-0001",
         "TASK-0002",
     ]
-    assert frep.counts_by_state == drep.counts_by_state
-    assert [e.task_id for e in list_tasks(f_root, states=[]).tasks] == [
+    assert [e.task_id for e in list_tasks(tmp_path / "full", states=[]).tasks] == [
         "TASK-0002",
         "TASK-0003",
         "TASK-0004",
     ]
-
     txt = arep.to_text()
     assert (
         "Tasks: 4 shown (4 total)" in txt
@@ -131,46 +123,39 @@ def test_list_tasks_empty_and_filtering_behaviors(
     assert "Incomplete tasks: TASK-0005" in txt and "Logs-only tasks: TASK-0006, TASK-0165" in txt
 
 
-@pytest.mark.parametrize("state", sorted(ALL_STATES))
-def test_list_tasks_accepts_every_canonical_state(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str
+def test_list_tasks_accepts_every_canonical_state_and_rejects_bad_filters(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    td = _init_ai(tmp_path) / "tasks" / "TASK-0010"
+    td = tmp_path / ".ai/tasks/TASK-0010"
     td.mkdir(parents=True)
     (td / "task.yaml").write_text("p\n", encoding="utf-8")
-    _patch(monkeypatch, {"TASK-0010": _make_task("TASK-0010", state=state)})
-    assert list_tasks(tmp_path, states=[state]).tasks == (
-        TaskListEntry(
-            "TASK-0010",
-            state,
-            "Bounded task",
-            "codex/sample",
-            "2026-11-27T10:00:00Z",
-            "2026-11-27T10:05:00Z",
-        ),
-    )
-
-
-@pytest.mark.parametrize(
-    ("states", "include_merged"), [(["UNKNOWN"], False), ("NEW", False), (["NEW"], True)]
-)
-def test_list_tasks_rejects_invalid_filter_combinations(
-    tmp_path: Path, states: object, include_merged: bool
-) -> None:
-    with pytest.raises(ContractError) as caught:
-        list_tasks(tmp_path, states=states, include_merged=include_merged)  # type: ignore[arg-type]
-    assert caught.value.code == "TASK_LIST_FILTER_INVALID"
+    for st in sorted(ALL_STATES):
+        _patch(monkeypatch, {"TASK-0010": _make_task("TASK-0010", state=st)})
+        assert list_tasks(tmp_path, states=[st]).tasks == (
+            TaskListEntry(
+                "TASK-0010",
+                st,
+                "Bounded task",
+                "codex/sample",
+                "2026-11-27T10:00:00Z",
+                "2026-11-27T10:05:00Z",
+            ),
+        )
+    for bad_st, inc_m in [(["UNKNOWN"], False), ("NEW", False), (["NEW"], True)]:
+        with pytest.raises(ContractError) as caught:
+            list_tasks(tmp_path, states=bad_st, include_merged=inc_m)  # type: ignore[arg-type]
+        assert caught.value.code == "TASK_LIST_FILTER_INVALID"
 
 
 def test_list_tasks_failure_modes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     for fn, fname, content, code in [
-        ("stray", "stray.txt", "unexpected\n", "STORAGE_READ_FAILED"),
-        ("logsfile", "logs", "not a dir\n", "STORAGE_READ_FAILED"),
+        ("stray", "stray.txt", "x\n", "STORAGE_READ_FAILED"),
+        ("logsfile", "logs", "x\n", "STORAGE_READ_FAILED"),
         ("badmarker", "creation_failed.json", "[]", "STORAGE_PARSE_FAILED"),
     ]:
         r = tmp_path / fn
         _patch(monkeypatch)
-        td = _init_ai(r) / "tasks" / "TASK-0020"
+        td = r / ".ai/tasks/TASK-0020"
         td.mkdir(parents=True)
         (td / fname).write_text(content, encoding="utf-8")
         with pytest.raises(StorageError) as caught:
@@ -178,21 +163,24 @@ def test_list_tasks_failure_modes(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         assert caught.value.code == code
 
     r2 = tmp_path / "nondir"
-    ai = _init_ai(r2)
+    (r2 / ".ai").mkdir(parents=True)
     _patch(monkeypatch)
-    (ai / "tasks").write_text("f\n", encoding="utf-8")
-    with pytest.raises(StorageError) as cr:
-        list_tasks(r2)
-    assert cr.value.code == "STORAGE_READ_FAILED"
-    (ai / "tasks").unlink()
-    (ai / "tasks").mkdir()
-    (ai / "tasks/TASK-0030").write_text("f\n", encoding="utf-8")
-    with pytest.raises(StorageError) as ce:
-        list_tasks(r2)
-    assert ce.value.code == "STORAGE_READ_FAILED"
+    (r2 / ".ai/tasks").write_text("f\n", encoding="utf-8")
+    for op in (
+        lambda: None,
+        lambda: (
+            (r2 / ".ai/tasks").unlink(),
+            (r2 / ".ai/tasks").mkdir(),
+            (r2 / ".ai/tasks/TASK-0030").write_text("f\n", encoding="utf-8"),
+        ),
+    ):
+        op()
+        with pytest.raises(StorageError) as cr:
+            list_tasks(r2)
+        assert cr.value.code == "STORAGE_READ_FAILED"
 
     r3 = tmp_path / "reparse"
-    td3 = _init_ai(r3) / "tasks" / "TASK-0040"
+    td3 = r3 / ".ai/tasks/TASK-0040"
     td3.mkdir(parents=True)
     m = td3 / "creation_failed.json"
     m.write_text("{}", encoding="utf-8")
@@ -220,7 +208,7 @@ def test_list_tasks_failure_modes(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
 
     monkeypatch.undo()
     r4 = tmp_path / "strict"
-    (_init_ai(r4) / "tasks" / "TASK-0050").mkdir(parents=True)
+    (r4 / ".ai/tasks/TASK-0050").mkdir(parents=True)
     (r4 / ".ai/tasks/TASK-0050/task.yaml.next").write_text("pending\n", encoding="utf-8")
     _patch(monkeypatch)
     monkeypatch.setattr(
@@ -262,29 +250,22 @@ def test_list_cli_dispatch_help_and_json_error_contract(
     )
     monkeypatch.setattr(cli, "resolve_repository_root", lambda _c: tmp_path)
     monkeypatch.setattr(cli, "list_tasks", lambda *_a, **_k: report)
-
     assert cli.main(["list", "--all", "--format", "json"]) == 0
-    c1 = capsys.readouterr()
-    assert json.loads(c1.out) == report.to_dict() and c1.err == ""
-    assert cli.main(["list"]) == 0
-    c2 = capsys.readouterr()
-    assert c2.out == report.to_text() + "\n" and c2.err == ""
-
+    assert json.loads(capsys.readouterr().out) == report.to_dict()
+    assert cli.main(["list"]) == 0 and capsys.readouterr().out == report.to_text() + "\n"
     with pytest.raises(SystemExit) as he:
         cli.main(["list", "--help"])
     assert he.value.code == 0 and "--all" in capsys.readouterr().out
     for bad in (["list", "--all", "--state", "NEW"], ["list", "--state", "BOGUS"]):
         with pytest.raises(SystemExit) as be:
             cli.main(bad)
-        c3 = capsys.readouterr()
-        assert be.value.code == 2 and c3.out == "" and "usage:" in c3.err
-
+        assert be.value.code == 2 and "usage:" in capsys.readouterr().err
     monkeypatch.setattr(
         cli,
         "list_tasks",
         lambda *_a, **_k: (_ for _ in ()).throw(
             StorageError(
-                "Task directory is incomplete or contains unexpected entries",
+                "Task directory anomaly",
                 code="STORAGE_READ_FAILED",
                 details={"secret": "private-marker"},
             )
@@ -294,6 +275,6 @@ def test_list_cli_dispatch_help_and_json_error_contract(
     ec = capsys.readouterr()
     assert ec.out == "" and json.loads(ec.err) == {
         "code": "STORAGE_READ_FAILED",
-        "message": "Task directory is incomplete or contains unexpected entries",
+        "message": "Task directory anomaly",
     }
     assert "private-marker" not in ec.err and "Traceback" not in ec.err

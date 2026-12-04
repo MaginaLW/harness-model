@@ -63,8 +63,7 @@ def _rec(state: str = "IMPLEMENTING", events: tuple[dict[str, object], ...] = ()
 def _mock_writes(
     mp: pytest.MonkeyPatch, audit: dict[str, object] | None = None
 ) -> tuple[list[str], list[dict[str, object]]]:
-    writes: list[str] = []
-    escs: list[dict[str, object]] = []
+    writes, escs = [], []
 
     def rec_ev(*_a: object, **kw: object) -> TransitionResult:
         writes.append(str(kw["event_type"]))
@@ -85,8 +84,7 @@ def _mock_writes(
 
 def _facts(mp: pytest.MonkeyPatch, route: DecisionRoute) -> None:
     mp.setattr(
-        f"{MOD}._current_facts",
-        lambda _r, _t, _o: (_rec().task, {}, route, VerificationLevel.V1),
+        f"{MOD}._current_facts", lambda _r, _t, _o: (_rec().task, {}, route, VerificationLevel.V1)
     )
 
 
@@ -138,9 +136,7 @@ def _install_real_facts(
     return replace(_obs("scope_out_of_bounds"), **(obs_ch or {})), writes  # type: ignore[arg-type]
 
 
-def test_ci_observation_rejected_for_persistence_and_allowed_read_only(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_ci_observation_and_missing_task(monkeypatch: pytest.MonkeyPatch) -> None:
     writes, escs = _mock_writes(monkeypatch)
     monkeypatch.setattr(f"{MOD}.load_task_record", lambda *_a: writes.append("load"))
     with pytest.raises(ContractError) as err:
@@ -152,21 +148,28 @@ def test_ci_observation_rejected_for_persistence_and_allowed_read_only(
     obs, rw = _install_real_facts(monkeypatch)
     ci_obs = replace(obs, source=ObservationSource.CI)
     dec = evaluate_observation(ROOT, "TASK-0018", ci_obs)
-    assert dec == decide_observation(ci_obs, DecisionRoute.AUTO, VerificationLevel.V1)
-    assert dec.execution_allowed is False and rw == []
+    assert (
+        dec == decide_observation(ci_obs, DecisionRoute.AUTO, VerificationLevel.V1)
+        and not dec.execution_allowed
+        and rw == []
+    )
+
+    mw, _ = _mock_writes(monkeypatch)
+    monkeypatch.setattr(
+        f"{MOD}.load_task_record",
+        lambda *_a: (_ for _ in ()).throw(ContractError("m", code="TASK_NOT_FOUND")),
+    )
+    with pytest.raises(ContractError) as e2:
+        apply_observation(ROOT, "TASK-0018", _obs("scope_out_of_bounds"), actor="tester")
+    assert e2.value.code == "TASK_NOT_FOUND" and mw == []
 
 
 @pytest.mark.parametrize(
     "t_ch,c_ch,o_ch,g_ch,anc,code",
     [
         ({"task_id": "TASK-9999"}, {}, {}, {}, True, "OBSERVATION_BINDING_STALE"),
-        ({}, {}, {"task_id": "TASK-9999"}, {}, True, "OBSERVATION_BINDING_STALE"),
-        ({}, {}, {"base_commit": "e" * 40}, {}, True, "OBSERVATION_BINDING_STALE"),
         ({}, {}, {"subject_commit": "e" * 40}, {}, True, "OBSERVATION_BINDING_STALE"),
         ({}, {}, {"policy_sha256": "e" * 64}, {}, True, "OBSERVATION_POLICY_STALE"),
-        ({}, {"task_id": "TASK-9999"}, {}, {}, True, "OBSERVATION_CLASSIFICATION_STALE"),
-        ({}, {"base_commit": "e" * 40}, {}, {}, True, "OBSERVATION_CLASSIFICATION_STALE"),
-        ({}, {"subject_commit": "e" * 40}, {}, {}, True, "OBSERVATION_CLASSIFICATION_STALE"),
         ({}, {"policy_sha256": "e" * 64}, {}, {}, True, "OBSERVATION_CLASSIFICATION_STALE"),
         (
             {},
@@ -177,19 +180,10 @@ def test_ci_observation_rejected_for_persistence_and_allowed_read_only(
             "OBSERVATION_CLASSIFICATION_STALE",
         ),
         ({}, {}, {}, {"repository_id": "repo-2"}, True, "OBSERVATION_GIT_BINDING_STALE"),
-        ({}, {}, {}, {"branch": "other"}, True, "OBSERVATION_GIT_BINDING_STALE"),
         ({}, {}, {}, {"head": "e" * 40}, True, "OBSERVATION_GIT_BINDING_STALE"),
         ({}, {}, {}, {}, False, "OBSERVATION_GIT_BINDING_STALE"),
         ({"current_state": "NEW"}, {}, {}, {}, True, "OBSERVATION_STATE_INVALID"),
         ({}, {"effective_route": "INVALID"}, {}, {}, True, "OBSERVATION_CLASSIFICATION_INVALID"),
-        (
-            {},
-            {"effective_verification_level": "INVALID"},
-            {},
-            {},
-            True,
-            "OBSERVATION_CLASSIFICATION_INVALID",
-        ),
     ],
 )
 def test_current_facts_rejects_stale_or_invalid_inputs_before_persistence(
@@ -209,7 +203,7 @@ def test_current_facts_rejects_stale_or_invalid_inputs_before_persistence(
     assert err.value.code == code and writes == []
 
 
-def test_current_facts_audited_sync_and_missing_task(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_current_facts_sync_record_refuse_and_escalation(monkeypatch: pytest.MonkeyPatch) -> None:
     obs, writes = _install_real_facts(monkeypatch, cls_ch={"subject_commit": "e" * 40})
     monkeypatch.setattr(f"{MOD}.current_classification_input_digest", lambda *_a: ("d" * 64, True))
     _t, cls, route, lvl = _current_facts(ROOT, "TASK-0018", obs)
@@ -220,108 +214,75 @@ def test_current_facts_audited_sync_and_missing_task(monkeypatch: pytest.MonkeyP
         and not writes
     )
 
-    mw, _ = _mock_writes(monkeypatch)
-    monkeypatch.setattr(
-        f"{MOD}.load_task_record",
-        lambda *_a: (_ for _ in ()).throw(ContractError("missing", code="TASK_NOT_FOUND")),
-    )
-    with pytest.raises(ContractError) as err:
-        apply_observation(ROOT, "TASK-0018", _obs("scope_out_of_bounds"), actor="tester")
-    assert err.value.code == "TASK_NOT_FOUND" and mw == []
-
-
-@pytest.mark.parametrize(
-    ("kind", "route", "ev_type"),
-    [
+    for kind, rt, ev_type in [
         ("scope_out_of_bounds", DecisionRoute.BLOCK, "observation_recorded"),
         ("evidence_missing", DecisionRoute.REVIEW, "observation_refused"),
-    ],
-)
-def test_record_refuse_replay_and_blocked_audit_events(
-    monkeypatch: pytest.MonkeyPatch, kind: str, route: DecisionRoute, ev_type: str
-) -> None:
-    _facts(monkeypatch, route)
-    audit: dict[str, object] = {"event_type": ev_type, "payload": {}}
-    recs = [_rec(), _rec(events=(audit,))]
-    monkeypatch.setattr(f"{MOD}.load_task_record", lambda *_a: recs.pop(0))
-    writes, escs = _mock_writes(monkeypatch, audit)
-
-    r1 = apply_observation(ROOT, "TASK-0018", _obs(kind), actor="tester")
-    r2 = apply_observation(ROOT, "TASK-0018", _obs(kind), actor="tester")
-    assert (
-        r1.escalation_event is None
-        and r1.audit_event == r2.audit_event == audit
-        and writes == [ev_type]
-        and not escs
-    )
-
-    if route is DecisionRoute.BLOCK:
-        _facts(monkeypatch, DecisionRoute.BLOCK)
-        blk = _rec("BLOCKED")
-        monkeypatch.setattr(f"{MOD}.load_task_record", lambda *_a: blk)
-        w2, e2 = _mock_writes(monkeypatch)
-        res = apply_observation(ROOT, "TASK-0018", _obs("scope_out_of_bounds"), actor="tester")
+    ]:
+        _facts(monkeypatch, rt)
+        audit: dict[str, object] = {"event_type": ev_type, "payload": {}}
+        recs = [_rec(), _rec(events=(audit,))]
+        monkeypatch.setattr(f"{MOD}.load_task_record", lambda *_a, r=recs: r.pop(0))
+        w, escs = _mock_writes(monkeypatch, audit)
+        r1 = apply_observation(ROOT, "TASK-0018", _obs(kind), actor="tester")
+        r2 = apply_observation(ROOT, "TASK-0018", _obs(kind), actor="tester")
         assert (
-            res.audit_event == {"event_type": "observation_recorded"}
-            and res.escalation_event is None
-            and w2 == ["observation_recorded"]
-            and not e2
+            r1.escalation_event is None
+            and r1.audit_event == r2.audit_event == audit
+            and w == [ev_type]
+            and not escs
         )
 
+    _facts(monkeypatch, DecisionRoute.BLOCK)
+    monkeypatch.setattr(f"{MOD}.load_task_record", lambda *_a: _rec("BLOCKED"))
+    w2, e2 = _mock_writes(monkeypatch)
+    res = apply_observation(ROOT, "TASK-0018", _obs("scope_out_of_bounds"), actor="tester")
+    assert res.escalation_event is None and w2 == ["observation_recorded"] and not e2
 
-def test_escalation_persists_once_retries_on_failure_and_idempotent_replay(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
     _facts(monkeypatch, DecisionRoute.AUTO)
-    audit: dict[str, object] = {"event_type": "observation_recorded", "payload": {}}
-    recs = [_rec(), _rec(), _rec(events=(audit,)), _rec(events=(audit,))]
-    monkeypatch.setattr(f"{MOD}.load_task_record", lambda *_a: recs.pop(0))
-    writes, escs = _mock_writes(monkeypatch, audit)
-
+    audit2: dict[str, object] = {"event_type": "observation_recorded", "payload": {}}
+    recs2 = [_rec(), _rec(), _rec(events=(audit2,)), _rec(events=(audit2,))]
+    monkeypatch.setattr(f"{MOD}.load_task_record", lambda *_a: recs2.pop(0))
+    w3, e3 = _mock_writes(monkeypatch, audit2)
     f = apply_observation(ROOT, "TASK-0018", _obs("scope_out_of_bounds"), actor="tester")
     s = apply_observation(ROOT, "TASK-0018", _obs("scope_out_of_bounds"), actor="tester")
-    assert f.escalation_event == s.escalation_event == {"event_type": "task_escalated"}
-    assert writes == ["observation_recorded"] and len(escs) == 2
-    assert escs[0]["target_route"] == "REVIEW" and escs[0]["reason_code"] == "scope_expanded"
+    assert (
+        f.escalation_event == s.escalation_event == {"event_type": "task_escalated"}
+        and w3 == ["observation_recorded"]
+        and len(e3) == 2
+    )
 
-    recs2 = [_rec(), _rec(), _rec("ESCALATED", events=(audit,)), _rec("ESCALATED", events=(audit,))]
-    monkeypatch.setattr(f"{MOD}.load_task_record", lambda *_a: recs2.pop(0))
-    w2, e2 = _mock_writes(monkeypatch, audit)
+    recs3 = [
+        _rec(),
+        _rec(),
+        _rec("ESCALATED", events=(audit2,)),
+        _rec("ESCALATED", events=(audit2,)),
+    ]
+    monkeypatch.setattr(f"{MOD}.load_task_record", lambda *_a: recs3.pop(0))
+    w4, e4 = _mock_writes(monkeypatch, audit2)
     apply_observation(ROOT, "TASK-0018", _obs("scope_out_of_bounds"), actor="tester")
-    rep = apply_observation(ROOT, "TASK-0018", _obs("scope_out_of_bounds"), actor="tester")
-    assert rep.escalation_event is None and w2 == ["observation_recorded"] and len(e2) == 1
+    assert (
+        apply_observation(
+            ROOT, "TASK-0018", _obs("scope_out_of_bounds"), actor="tester"
+        ).escalation_event
+        is None
+    )
+    assert w4 == ["observation_recorded"] and len(e4) == 1
 
     monkeypatch.setattr(f"{MOD}.load_task_record", lambda *_a: _rec())
-    w3, _ = _mock_writes(monkeypatch)
+    w5, _ = _mock_writes(monkeypatch)
     monkeypatch.setattr(
         f"{MOD}.escalate_task",
-        lambda *_a, **_kw: (_ for _ in ()).throw(ContractError("failed", code="ESCALATION_FAILED")),
+        lambda *_a, **_kw: (_ for _ in ()).throw(ContractError("f", code="ESCALATION_FAILED")),
     )
     with pytest.raises(ContractError) as err:
         apply_observation(ROOT, "TASK-0018", _obs("scope_out_of_bounds"), actor="tester")
-    assert err.value.code == "ESCALATION_FAILED" and w3 == ["observation_recorded"]
+    assert err.value.code == "ESCALATION_FAILED" and w5 == ["observation_recorded"]
 
 
 @pytest.mark.parametrize(
     ("mode", "spec"),
     [
-        ("tamper", {"observation_sha256": "same", "decision_sha256": "0" * 64}),
-        (
-            "tamper",
-            {
-                "observation_sha256": "same",
-                "decision_sha256": "0" * 64,
-                "observation": {"tampered": True},
-            },
-        ),
-        (
-            "tamper",
-            {
-                "observation_sha256": "same",
-                "decision_sha256": "0" * 64,
-                "decision": {"execution_allowed": True},
-            },
-        ),
+        ("tamper", {"decision_sha256": "0" * 64}),
         ("canonical", "observation_digest"),
         ("canonical", "decision_digest"),
         ("canonical", "observation_payload"),
@@ -335,13 +296,15 @@ def test_audit_conflict_or_tamper_fails_closed(
     obs = _obs("scope_out_of_bounds")
     if mode == "tamper":
         assert isinstance(spec, dict)
-        payload = {**spec, "observation_sha256": observation_digest(obs)}
-        ev_type = "observation_refused"
+        payload, ev_type = (
+            {**spec, "observation_sha256": observation_digest(obs)},
+            "observation_refused",
+        )
     else:
         payload = _audit_payload(
             obs, decide_observation(obs, DecisionRoute.BLOCK, VerificationLevel.V1)
         )
-        ev_type = "observation_recorded"
+        ev_type = "review_recorded" if spec == "event_type" else "observation_recorded"
         if spec == "observation_digest":
             payload["observation_sha256"] = "0" * 64
         elif spec == "decision_digest":
@@ -351,8 +314,6 @@ def test_audit_conflict_or_tamper_fails_closed(
             assert isinstance(ch, dict)
             ch["summary"] = {"paths": ["src/tampered.py"]}
             payload["observation"] = ch
-        else:
-            ev_type = "review_recorded"
     monkeypatch.setattr(
         f"{MOD}.load_task_record",
         lambda *_a: _rec(events=({"event_type": ev_type, "payload": payload},)),

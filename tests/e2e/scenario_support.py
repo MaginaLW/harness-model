@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import shutil
+import subprocess
 import sys
+import tempfile
+from collections.abc import Sequence
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
@@ -13,6 +18,9 @@ import yaml
 
 from aiflow import verification_service
 from aiflow.cli import main
+from aiflow.decision_units import classification_input_digest, parse_decision_units
+from aiflow.policy import load_policy_bundle
+from aiflow.review_service import build_review_context, record_review
 from aiflow.storage import (
     atomic_write_json,
     atomic_write_yaml,
@@ -20,7 +28,7 @@ from aiflow.storage import (
     read_task_yaml,
     resolve_task_path,
 )
-from aiflow.task_service import load_task_record
+from aiflow.task_service import freeze_task, load_task_record, transition_task_record
 from aiflow.verification import (
     V0_CHECK_IDS,
     V1_CHECK_IDS,
@@ -164,3 +172,248 @@ def write_options(repo: Path, expected: dict[str, Any]) -> Path:
         },
     )
     return p
+
+
+def snap_files(root: Path) -> dict[Path, bytes]:
+    return {p.relative_to(root): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+def snap_tree(root: Path) -> dict[str, bytes | None]:
+    return {
+        p.relative_to(root).as_posix(): p.read_bytes() if p.is_file() else None
+        for p in sorted(root.rglob("*"))
+    }
+
+
+def cli_run(*args: str) -> int:
+    argv = args[0].split() if len(args) == 1 and " " in args[0] else list(args)
+    return main(argv)
+
+
+def cli_ok(*args: str) -> None:
+    assert cli_run(*args) == 0
+
+
+def cli_fail(*args: str, code: int = 1) -> None:
+    assert cli_run(*args) == code
+
+
+def base_unit(task_id: str = TASK_ID, **changes: Any) -> dict[str, Any]:
+    return {
+        "schema_version": "1.0",
+        "task_id": task_id,
+        "decision_unit_id": "DU-001",
+        "goal": "bounded change",
+        "inputs": [],
+        "planned_actions": ["edit"],
+        "impact_scope": ["src/module.py"],
+        "reversibility": "reversible",
+        "verification_methods": ["pytest"],
+        "external_side_effects": [],
+        "permission_requirements": [],
+        "impact_categories": [],
+        "controlled_actions": [],
+        "scope": {"clear": True},
+        "impact": {"level": "low"},
+        "protections": {"verified_backup": True, "dry_run": True},
+        "verification": {"automatic": True, "tools_missing": False},
+        "change_characteristics": {
+            "mechanical": True,
+            "behavior_changed": False,
+            "code_modified": False,
+            "interaction_scope": "local",
+            "regression_risk": False,
+            "error_detectability": "high",
+        },
+        **changes,
+    }
+
+
+def commit_git(repo: Path, message: str, *paths: str) -> str:
+    git(repo, "add", *(paths or (".",)))
+    git(
+        repo,
+        "-c",
+        "user.name=AI Flow Tests",
+        "-c",
+        "user.email=aiflow@example.invalid",
+        "commit",
+        "-m",
+        message,
+    )
+    return git(repo, "rev-parse", "HEAD")
+
+
+DEFAULT_REPO_ID = "123e4567-e89b-42d3-a456-426614174000"
+_BASE_TEMPLATE: list[tempfile.TemporaryDirectory[str]] = []
+
+
+def populate_test_repo(path: Path, *, repo_id: str = DEFAULT_REPO_ID) -> Path:
+    git(path, "init", "-b", "main")
+    ai = path / ".ai"
+    ai.mkdir()
+    for folder in ("schemas", "policy", "templates"):
+        shutil.copytree(ROOT / ".ai" / folder, ai / folder)
+    (ai / "repository-id").write_text(f"{repo_id}\n", encoding="utf-8")
+    (path / "tracked.txt").write_text("initial\n", encoding="utf-8")
+    commit_git(path, "initial")
+    return path
+
+
+def create_test_repo(path: Path) -> Path:
+    if not _BASE_TEMPLATE:
+        tmp = tempfile.TemporaryDirectory(prefix="aiflow-base-tpl-", ignore_cleanup_errors=True)
+        populate_test_repo(Path(tmp.name))
+        _BASE_TEMPLATE.append(tmp)
+    copied = Path(shutil.copytree(_BASE_TEMPLATE[0].name, path, copy_function=shutil.copyfile))
+    subprocess.run(
+        ["git", "update-index", "--refresh", "-q"],
+        cwd=copied,
+        capture_output=True,
+        check=False,
+        timeout=10,
+    )
+    return copied
+
+
+def start_task_cli(
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    objective: str = "bounded",
+    allow: Sequence[str] = ("src/**",),
+) -> None:
+    monkeypatch.chdir(repo)
+    argv = ["start", "--objective", objective, *(a for s in allow for a in ("--allow", s))]
+    assert main(argv) == 0
+
+
+def make_classification_doc(
+    route: str,
+    policy_sha: str = "b" * 64,
+    *,
+    task_id: str = TASK_ID,
+    unit_id: str = "DU-001",
+    ver_level: str = "V1",
+    base_commit: str = "1" * 40,
+    subject_commit: str = "1" * 40,
+    input_sha: str = "a" * 64,
+) -> dict[str, Any]:
+    return {
+        "schema_version": "1.0",
+        "task_id": task_id,
+        "classification_input_sha256": input_sha,
+        "policy_version": "1.0.0",
+        "policy_sha256": policy_sha,
+        "base_commit": base_commit,
+        "subject_commit": subject_commit,
+        "classified_at": "2026-08-20T14:00:00Z",
+        "effective_route": route,
+        "effective_verification_level": ver_level,
+        "change_reason": "unchanged",
+        "classifications": [
+            {
+                "decision_unit_id": unit_id,
+                "route": route,
+                "verification_level": ver_level,
+                "rule_id": "TEST-RULE",
+                "explanation": "test classification",
+                "matched_rules": [
+                    {
+                        "rule_id": "TEST-RULE",
+                        "priority": 1,
+                        "route": route,
+                        "explanation": "test classification",
+                        "predicate_explanations": [],
+                    }
+                ],
+                "explanations": ["test classification"],
+                "verification_rule_ids": ["TEST-VERIFICATION"],
+                "verification_explanations": ["test verification"],
+                "verification_blocking_reasons": [],
+                "policy_version": "1.0.0",
+                "policy_sha256": policy_sha,
+                "classified_at": "2026-08-20T14:00:00Z",
+            }
+        ],
+    }
+
+
+def make_ready_task(
+    repo: Path, *, route: str = "AUTO", freeze_spec: bool = True, valid_approval: bool = False
+) -> None:
+    td = repo / ".ai/tasks/TASK-0001"
+    transition_task_record(
+        repo,
+        TASK_ID,
+        target_state="CLASSIFIED",
+        event_type="classification_recorded",
+        actor="tester",
+        payload={},
+        satisfied_preconditions={"classification_available"},
+    )
+    if freeze_spec:
+        freeze_task(repo, TASK_ID, actor="tester")
+    pol_sha, t = load_policy_bundle(repo).sha256, load_task_record(repo, TASK_ID).task
+    cls = make_classification_doc(
+        route,
+        pol_sha,
+        base_commit=str(t["base_commit"]),
+        subject_commit=str(t["subject_commit"]),
+        input_sha=classification_input_digest(t, parse_decision_units(t)),
+    )
+    atomic_write_json(td / "classification.json", cls)
+    spec_sha = hashlib.sha256((td / "spec.md").read_bytes()).hexdigest()
+    apps = (
+        [
+            {
+                "schema_version": "1.0",
+                "task_id": TASK_ID,
+                "decision_unit_id": "DU-001",
+                "approval_type": "spec",
+                "actor": "reviewer",
+                "reason": "spec is complete",
+                "spec_sha256": spec_sha,
+                "base_commit": t["base_commit"],
+                "subject_commit": t["subject_commit"],
+                "policy_sha256": pol_sha,
+                "approved_at": "2026-08-20T14:05:00Z",
+            }
+        ]
+        if valid_approval
+        else []
+    )
+    atomic_write_json(td / "approvals.json", apps)
+    transition_task_record(
+        repo,
+        TASK_ID,
+        target_state="READY_TO_IMPLEMENT",
+        event_type="implementation_ready",
+        actor="tester",
+        payload={},
+        satisfied_preconditions={"classification_route_selected"},
+    )
+
+
+def record_review_doc(
+    repo: Path,
+    *,
+    stage: str,
+    review_id: str = "REV-0001",
+    outcome: str = "APPROVE",
+    actor: str = "reviewer",
+    findings: list[dict[str, Any]] | None = None,
+    tid: str = TASK_ID,
+) -> dict[str, Any]:
+    ctx = build_review_context(repo, tid, stage)
+    payload: dict[str, Any] = {
+        "schema_version": "1.0",
+        "review_id": review_id,
+        "review_stage": stage,
+        "recorded_at": "2026-08-22T01:00:00Z",
+        "context_sha256": ctx["context_sha256"],
+        "outcome": outcome,
+        "summary": f"{stage} review",
+        "findings": findings or [],
+    }
+    return dict(record_review(repo, tid, input_path=payload, actor=actor).record)

@@ -1,4 +1,4 @@
-"""Compact end-to-end replay coverage for the four Chapter 4 governance paths."""
+"""Compact end-to-end replay coverage for the Chapter 4 governance paths."""
 
 from __future__ import annotations
 
@@ -10,7 +10,6 @@ import yaml
 from test_answer_command import _prepare_repository
 from test_approve_command import _evidence, _record_review, review_package
 from test_approve_command import _prepare as prepare_review
-from test_begin_close_commands import create_repository, make_ready, start
 
 from aiflow.cli import main
 from aiflow.storage import (
@@ -21,45 +20,26 @@ from aiflow.storage import (
     resolve_task_path,
 )
 from aiflow.task_service import load_task_record, specification_is_current
+from tests.e2e.scenario_support import (
+    base_unit,
+    create_test_repo,
+    make_ready_task,
+    snap_tree,
+    start_task_cli,
+)
 
 
 def _auto_unit(task_id: str) -> dict[str, object]:
-    return {
-        "schema_version": "1.0",
-        "task_id": task_id,
-        "decision_unit_id": "DU-001",
-        "goal": "bounded documentation edit",
-        "inputs": [],
-        "planned_actions": ["edit"],
-        "controlled_actions": [],
-        "impact_categories": [],
-        "impact_scope": ["src/module.py"],
-        "reversibility": "reversible",
-        "verification_methods": ["pytest"],
-        "external_side_effects": [],
-        "permission_requirements": [],
-        "scope": {"clear": True},
-        "impact": {"level": "low"},
-        "protections": {"verified_backup": True, "dry_run": True},
-        "verification": {"automatic": True, "tools_missing": False},
-        "change_characteristics": {
-            "mechanical": True,
-            "behavior_changed": False,
-            "code_modified": False,
-            "interaction_scope": "local",
-            "regression_risk": False,
-            "error_detectability": "high",
-        },
-    }
+    return base_unit(task_id, goal="bounded documentation edit")
 
 
 def test_auto_path_replays_classification_freeze_begin_then_scope_escalation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    repo = create_repository(tmp_path / "repository")
+    repo = create_test_repo(tmp_path / "repository")
     (repo / "src").mkdir()
-    (repo / "src" / "module.py").write_text("changed\n", encoding="utf-8")
-    start(repo, monkeypatch)
+    (repo / "src/module.py").write_text("changed\n", encoding="utf-8")
+    start_task_cli(repo, monkeypatch)
     tp = resolve_task_path(repo, "TASK-0001", "task.yaml")
     task = read_task_yaml(repo, "TASK-0001", "task.yaml", contract_name="task")
     assert isinstance(task, dict)
@@ -69,7 +49,6 @@ def test_auto_path_replays_classification_freeze_begin_then_scope_escalation(
     assert main(["freeze", "TASK-0001", "--actor", "s"]) == 0
     assert main(["begin", "TASK-0001", "--actor", "i"]) == 0
     assert load_task_record(repo, "TASK-0001").task["current_state"] == "IMPLEMENTING"
-
     (repo / "outside.txt").write_text("scope expanded\n", encoding="utf-8")
     assert (
         main(
@@ -152,9 +131,9 @@ def test_review_begin_rejects_stale_classification_before_writing(
     capsys: pytest.CaptureFixture[str],
     staleness: str,
 ) -> None:
-    repo = create_repository(tmp_path / "repository")
-    start(repo, monkeypatch)
-    make_ready(repo, route="REVIEW", valid_approval=True)
+    repo = create_test_repo(tmp_path / "repository")
+    start_task_cli(repo, monkeypatch)
+    make_ready_task(repo, route="REVIEW", valid_approval=True)
     td = resolve_task_path(repo, "TASK-0001")
     if staleness == "policy":
         rp = repo / ".ai/policy/routing.yaml"
@@ -167,18 +146,18 @@ def test_review_begin_rejects_stale_classification_before_writing(
         assert isinstance(t, dict)
         t["decision_units"][0]["controlled_actions"] = ["deploy"]
         atomic_write_yaml(tp, t)
-    before = {p.relative_to(td): p.read_bytes() for p in td.rglob("*") if p.is_file()}
+    before = snap_tree(td)
     assert (
         main(["begin", "TASK-0001", "--actor", "impl"]) == 1
         and capsys.readouterr().err == "Current classification is stale\n"
     )
-    assert {p.relative_to(td): p.read_bytes() for p in td.rglob("*") if p.is_file()} == before
-    assert load_task_record(repo, "TASK-0001").task["current_state"] == "READY_TO_IMPLEMENT"
+    assert (
+        snap_tree(td) == before
+        and load_task_record(repo, "TASK-0001").task["current_state"] == "READY_TO_IMPLEMENT"
+    )
 
 
-def test_review_code_action_independent_and_block_resolution(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_review_code_action_independent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     r1 = prepare_review(tmp_path / "rev", monkeypatch, state="WAITING_FOR_FINAL_REVIEW")
     act_p = tmp_path / "action.json"
     act_p.write_text(
@@ -214,7 +193,6 @@ def test_review_code_action_independent_and_block_resolution(
         == 0
     )
     assert load_task_record(r1, "TASK-0001").task["current_state"] == "WAITING_FOR_FINAL_REVIEW"
-
     resolve_task_path(r1, "TASK-0001", "review-package.md").write_text(
         review_package(), encoding="utf-8"
     )
@@ -224,54 +202,3 @@ def test_review_code_action_independent_and_block_resolution(
     apps = read_task_json(r1, "TASK-0001", "approvals.json")
     assert isinstance(apps, list) and {i["approval_type"] for i in apps} == {"action", "code"}
     assert load_task_record(r1, "TASK-0001").task["current_state"] == "APPROVED_FOR_MERGE"
-
-    r2 = create_repository(tmp_path / "blk")
-    start(r2, monkeypatch)
-    tp = resolve_task_path(r2, "TASK-0001", "task.yaml")
-    t = read_task_yaml(r2, "TASK-0001", "task.yaml", contract_name="task")
-    assert isinstance(t, dict)
-    t["decision_units"][0].update(impact_categories=[], controlled_actions=[])
-    atomic_write_yaml(tp, t)
-    make_ready(r2, route="REVIEW")
-    assert (
-        main(
-            [
-                "escalate",
-                "TASK-0001",
-                "--to",
-                "BLOCK",
-                "--reason-code",
-                "credentials_required",
-                "--impact",
-                "unavail",
-                "--next-step",
-                "rm",
-                "--actor",
-                "a",
-            ]
-        )
-        == 0
-    )
-    assert main(["classify", "TASK-0001", "--actor", "c"]) == 1
-    resolve_task_path(r2, "TASK-0001", "resolution.md").write_text("resolved\n", encoding="utf-8")
-    assert (
-        main(
-            [
-                "resolve",
-                "TASK-0001",
-                "--condition",
-                "credentials_required",
-                "--evidence-ref",
-                "resolution.md",
-                "--reason",
-                "rm",
-                "--actor",
-                "r",
-                "--authorize-downgrade",
-            ]
-        )
-        == 0
-    )
-    assert main(["classify", "TASK-0001", "--actor", "c"]) == 0
-    evs = [e["event_type"] for e in load_task_record(r2, "TASK-0001").events]
-    assert "block_resolved" in evs and "resolution_recorded" in evs

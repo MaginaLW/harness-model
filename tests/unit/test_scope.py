@@ -22,6 +22,7 @@ from aiflow.scope import (
     resolve_repository_path,
 )
 from tests._support import run_git
+from tests.e2e.scenario_support import commit_git
 
 
 @pytest.mark.parametrize("path", ["/absolute/file", "C:\\absolute\\file", "src/../secret.py"])
@@ -50,7 +51,6 @@ def test_matching_forbidden_and_scope_assessments(tmp_path: Path) -> None:
         (".ai/tasks/TASK-0001/events.jsonl", "src/module.py"),
         (".ai/tasks/TASK-0002/task.yaml",),
     )
-
     exc = assess_scope(
         [".pytest_cache/v/cache/nodeids", "src/module.py", "tmp/cache.txt"],
         ["src/**"],
@@ -60,7 +60,6 @@ def test_matching_forbidden_and_scope_assessments(tmp_path: Path) -> None:
         (".pytest_cache/v/cache/nodeids",),
         ("tmp/cache.txt",),
     )
-
     auto = assess_auto_scope(
         ["src/a.py", "docs/a.md", "SRC/wrong.py", "tests/outside.py"],
         ["src/**", "docs/**", "tests/**"],
@@ -116,31 +115,10 @@ def test_change_collection_and_rename_preservation(
     (repo / "src/old.py").write_text("content\n", encoding="utf-8")
     (repo / "docs/deleted.md").write_text("delete\n", encoding="utf-8")
     (repo / "src/tracked.py").write_text("before\n", encoding="utf-8")
-    run_git(repo, "add", ".")
-    run_git(
-        repo,
-        "-c",
-        "user.name=AI Flow Tests",
-        "-c",
-        "user.email=aiflow@example.invalid",
-        "commit",
-        "-m",
-        "base",
-    )
-    base = run_git(repo, "rev-parse", "HEAD")
+    base = commit_git(repo, "base")
     run_git(repo, "mv", "src/old.py", "src/new.py")
     run_git(repo, "rm", "docs/deleted.md")
-    run_git(
-        repo,
-        "-c",
-        "user.name=AI Flow Tests",
-        "-c",
-        "user.email=aiflow@example.invalid",
-        "commit",
-        "-am",
-        "rename",
-    )
-    subj = run_git(repo, "rev-parse", "HEAD")
+    subj = commit_git(repo, "rename")
     (repo / "src/tracked.py").write_text("after\n", encoding="utf-8")
     (repo / "src/untracked.py").write_text("new\n", encoding="utf-8")
     monkeypatch.setenv("GIT_OPTIONAL_LOCKS", "1")
@@ -148,9 +126,7 @@ def test_change_collection_and_rename_preservation(
     st = tr.stat()
     os.utime(tr, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
     idx = repo / ".git/index"
-    ib = (idx.stat().st_ino, idx.stat().st_mtime_ns, idx.read_bytes())
-    env_b = dict(os.environ)
-
+    ib, env_b = (idx.stat().st_ino, idx.stat().st_mtime_ns, idx.read_bytes()), dict(os.environ)
     ch2 = collect_changed_paths(repo, base_commit=base, subject_commit=subj, head_commit=subj)
     assert ch2.paths == (
         "docs/deleted.md",

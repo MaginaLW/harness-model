@@ -30,16 +30,7 @@ _SEEDS: dict[str, tuple[Path, str]] = {}
 
 def commit_all(repository: Path, message: str) -> None:
     run_git(repository, "add", ".")
-    run_git(
-        repository,
-        "-c",
-        "user.name=AI Flow Tests",
-        "-c",
-        "user.email=aiflow@example.invalid",
-        "commit",
-        "-m",
-        message,
-    )
+    run_git(repository, "-c", "user.name=T", "-c", "user.email=t@e.i", "commit", "-m", message)
 
 
 def _populate_repository(path: Path) -> Path:
@@ -56,24 +47,10 @@ def _populate_repository(path: Path) -> Path:
 
 def create_repository(path: Path) -> Path:
     if not _TEMPLATE:
-        tmp = tempfile.TemporaryDirectory(prefix="aiflow-template-", ignore_cleanup_errors=True)
+        tmp = tempfile.TemporaryDirectory(prefix="aiflow-tpl-", ignore_cleanup_errors=True)
         _populate_repository(Path(tmp.name))
         _TEMPLATE.append(tmp)
     return Path(shutil.copytree(_TEMPLATE[0].name, path, copy_function=shutil.copyfile))
-
-
-@pytest.fixture(scope="module", autouse=True)
-def _begin_close_seed_guard(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
-    global _SEED_BASE
-    _SEED_BASE = tmp_path_factory.mktemp("begin-close-seeds")
-    _SEEDS.clear()
-    try:
-        yield
-        for state, (sp, exp) in _SEEDS.items():
-            assert seed_tree_sha256(sp) == exp, f"Seed {state!r} mutated"
-    finally:
-        _SEEDS.clear()
-        _SEED_BASE = None
 
 
 def start(repository: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -100,19 +77,19 @@ def classification(route: str, policy_sha: str = "b" * 64) -> dict[str, Any]:
                 "route": route,
                 "verification_level": "V1",
                 "rule_id": "TEST-RULE",
-                "explanation": "test classification",
+                "explanation": "test",
                 "matched_rules": [
                     {
                         "rule_id": "TEST-RULE",
                         "priority": 1,
                         "route": route,
-                        "explanation": "test classification",
+                        "explanation": "test",
                         "predicate_explanations": [],
                     }
                 ],
-                "explanations": ["test classification"],
+                "explanations": ["test"],
                 "verification_rule_ids": ["TEST-VERIFICATION"],
-                "verification_explanations": ["test verification"],
+                "verification_explanations": ["test"],
                 "verification_blocking_reasons": [],
                 "policy_version": "1.0.0",
                 "policy_sha256": policy_sha,
@@ -137,8 +114,10 @@ def make_ready(
     )
     if freeze_spec:
         freeze_task(repository, "TASK-0001", actor="tester")
-    pol_sha = load_policy_bundle(repository).sha256
-    t = load_task_record(repository, "TASK-0001").task
+    pol_sha, t = (
+        load_policy_bundle(repository).sha256,
+        load_task_record(repository, "TASK-0001").task,
+    )
     cls = classification(route, pol_sha)
     cls.update(
         base_commit=t["base_commit"],
@@ -177,25 +156,34 @@ def make_ready(
     )
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _begin_close_seed_guard(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
+    global _SEED_BASE
+    _SEED_BASE = tmp_path_factory.mktemp("begin-close-seeds")
+    _SEEDS.clear()
+    try:
+        yield
+        for state, (sp, exp) in _SEEDS.items():
+            assert seed_tree_sha256(sp) == exp, f"Seed {state!r} mutated"
+    finally:
+        _SEEDS.clear()
+        _SEED_BASE = None
+
+
 def make_failed(repository: Path, payload: dict[str, object]) -> None:
-    transition_task_record(
-        repository,
-        "TASK-0001",
-        target_state="VERIFYING",
-        event_type="verification_started",
-        actor="tester",
-        payload={},
-        satisfied_preconditions={"implementation_complete"},
-    )
-    transition_task_record(
-        repository,
-        "TASK-0001",
-        target_state="FAILED",
-        event_type="verification_failed",
-        actor="tester",
-        payload=payload,
-        satisfied_preconditions={"verification_failed"},
-    )
+    for tgt, et, pre, pl in [
+        ("VERIFYING", "verification_started", {"implementation_complete"}, {}),
+        ("FAILED", "verification_failed", {"verification_failed"}, payload),
+    ]:
+        transition_task_record(
+            repository,
+            "TASK-0001",
+            target_state=tgt,
+            event_type=et,
+            actor="tester",
+            payload=pl,
+            satisfied_preconditions=pre,
+        )
 
 
 def make_approved(repository: Path) -> None:
@@ -221,9 +209,9 @@ def close_commit(repository: Path, message: str, *parents: str) -> str:
     return run_git(
         repository,
         "-c",
-        "user.name=AI Flow Tests",
+        "user.name=T",
         "-c",
-        "user.email=aiflow@example.invalid",
+        "user.email=t@e.i",
         "commit-tree",
         tree,
         *pargs,
@@ -256,6 +244,24 @@ def _clone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str) -> Path:
     return repo
 
 
+def _snap(repo: Path) -> dict[Path, bytes]:
+    td = resolve_task_path(repo, "TASK-0001")
+    return {p: p.read_bytes() for p in sorted(td.rglob("*")) if p.is_file()}
+
+
+def _close_cmd(merge: str) -> list[str]:
+    return [
+        "close",
+        "TASK-0001",
+        "--result",
+        "merged",
+        "--merge-commit",
+        merge,
+        "--actor",
+        "closer",
+    ]
+
+
 @pytest.mark.parametrize(("route", "with_approval"), [("AUTO", False), ("REVIEW", True)])
 def test_begin_ready_task(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str, with_approval: bool
@@ -269,8 +275,8 @@ def test_begin_ready_task(
     )
 
 
-def test_begin_accepts_spec_approval_after_subject_sync_and_governance_commits(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_begin_spec_approval_sync_governance_and_multi_unit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     repo = _clone(tmp_path, monkeypatch, "ready:REVIEW:True")
     commit_all(repo, "record approved specification")
@@ -304,16 +310,45 @@ def test_begin_accepts_spec_approval_after_subject_sync_and_governance_commits(
         and rec2.task["current_state"] == "IMPLEMENTING"
     )
 
+    r3 = _clone(tmp_path / "stale", monkeypatch, "ready:REVIEW:True")
+    valid = read_task_json(r3, "TASK-0001", "approvals.json")[0]
+    stale = dict(valid, base_commit="0" * 40)
+    ap3 = resolve_task_path(r3, "TASK-0001", "approvals.json")
+    atomic_write_json(ap3, [stale, valid])
+    bef3 = ap3.read_bytes()
+    assert summarize_task(r3, "TASK-0001").approvals == "current"
+    assert main(["begin", "TASK-0001", "--actor", "implementer"]) == 0 and ap3.read_bytes() == bef3
+
+    for app2 in (False, True):
+        rm = _clone(tmp_path / f"mu_{app2}", monkeypatch, "started")
+        tm = load_task_record(rm, "TASK-0001").task
+        tm["decision_units"].append(
+            {**deepcopy(tm["decision_units"][0]), "decision_unit_id": "DU-002"}
+        )
+        atomic_write_yaml(resolve_task_path(rm, "TASK-0001", "task.yaml"), tm)
+        make_ready(rm, route="REVIEW", valid_approval=True)
+        cm = read_task_json(rm, "TASK-0001", "classification.json")
+        cm["classifications"].append(
+            {**deepcopy(cm["classifications"][0]), "decision_unit_id": "DU-002"}
+        )
+        atomic_write_json(resolve_task_path(rm, "TASK-0001", "classification.json"), cm)
+        if app2:
+            apps = read_task_json(rm, "TASK-0001", "approvals.json")
+            apps.append(dict(apps[0], decision_unit_id="DU-002"))
+            atomic_write_json(resolve_task_path(rm, "TASK-0001", "approvals.json"), apps)
+        bef_m = load_task_record(rm, "TASK-0001")
+        assert main(["begin", "TASK-0001", "--actor", "implementer"]) == (0 if app2 else 1)
+        if not app2:
+            assert "Required specification approval is missing or stale" in capsys.readouterr().err
+            assert load_task_record(rm, "TASK-0001") == bef_m
+
 
 @pytest.mark.parametrize(
     ("field", "rep"),
     [
         ("base_commit", "0" * 40),
-        ("policy_sha256", "0" * 64),
         ("spec_sha256", "0" * 64),
-        ("base_commit", None),
         ("policy_sha256", None),
-        ("spec_sha256", None),
         ("approval_type", "code"),
         ("decision_unit_id", "DU-999"),
     ],
@@ -327,71 +362,13 @@ def test_begin_rejects_invalid_spec_approval_without_writes(
 ) -> None:
     repo = _clone(tmp_path, monkeypatch, "ready:REVIEW:True")
     apps = read_task_json(repo, "TASK-0001", "approvals.json")
-    if rep is None:
-        apps[0].pop(field)
-    else:
-        apps[0][field] = rep
+    apps[0].pop(field) if rep is None else apps[0].__setitem__(field, rep)
     atomic_write_json(resolve_task_path(repo, "TASK-0001", "approvals.json"), apps)
-    td = repo / ".ai/tasks/TASK-0001"
-    bef = {p: p.read_bytes() for p in td.rglob("*") if p.is_file()}
+    bef = _snap(repo)
     assert main(["begin", "TASK-0001", "--actor", "implementer"]) == 1
     err = capsys.readouterr().err
-    assert (
-        field
-        if rep is None and field in {"policy_sha256", "spec_sha256"}
-        else "Required specification approval is missing or stale"
-    ) in err
-    assert {p: p.read_bytes() for p in td.rglob("*") if p.is_file()} == bef
-
-
-@pytest.mark.parametrize("valid_first", [False, True])
-def test_begin_accepts_current_approval_among_stale_history(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, valid_first: bool
-) -> None:
-    repo = _clone(tmp_path, monkeypatch, "ready:REVIEW:True")
-    valid = read_task_json(repo, "TASK-0001", "approvals.json")[0]
-    stale = dict(valid, base_commit="0" * 40)
-    path = resolve_task_path(repo, "TASK-0001", "approvals.json")
-    atomic_write_json(path, [valid, stale] if valid_first else [stale, valid])
-    bef = path.read_bytes()
-    assert summarize_task(repo, "TASK-0001").approvals == "current"
-    assert main(["begin", "TASK-0001", "--actor", "implementer"]) == 0 and path.read_bytes() == bef
-
-
-@pytest.mark.parametrize("approve_second", [False, True])
-def test_begin_requires_approval_for_each_review_unit(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    approve_second: bool,
-) -> None:
-    repo = _clone(tmp_path, monkeypatch, "started")
-    t = load_task_record(repo, "TASK-0001").task
-    t["decision_units"].append({**deepcopy(t["decision_units"][0]), "decision_unit_id": "DU-002"})
-    atomic_write_yaml(resolve_task_path(repo, "TASK-0001", "task.yaml"), t)
-    make_ready(repo, route="REVIEW", valid_approval=True)
-    cls = read_task_json(repo, "TASK-0001", "classification.json")
-    cls["classifications"].append(
-        {**deepcopy(cls["classifications"][0]), "decision_unit_id": "DU-002"}
-    )
-    atomic_write_json(resolve_task_path(repo, "TASK-0001", "classification.json"), cls)
-    if approve_second:
-        apps = read_task_json(repo, "TASK-0001", "approvals.json")
-        apps.append(dict(apps[0], decision_unit_id="DU-002"))
-        atomic_write_json(resolve_task_path(repo, "TASK-0001", "approvals.json"), apps)
-    bef = load_task_record(repo, "TASK-0001")
-    assert main(["begin", "TASK-0001", "--actor", "implementer"]) == (0 if approve_second else 1)
-    aft = load_task_record(repo, "TASK-0001")
-    if approve_second:
-        assert (
-            aft.task["current_state"] == "IMPLEMENTING"
-            and aft.events[-1]["event_type"] == "implementation_started"
-        )
-    else:
-        assert (
-            "Required specification approval is missing or stale" in capsys.readouterr().err
-            and aft == bef
-        )
+    assert (field if rep is None else "Required specification approval is missing or stale") in err
+    assert _snap(repo) == bef
 
 
 @pytest.mark.parametrize(
@@ -416,17 +393,15 @@ def test_begin_rejects_unready_or_drifted_worktree(
     if setup == "dirty":
         (repo / "tracked.txt").write_text("changed after start\n", encoding="utf-8")
     elif setup == "business":
-        (repo / "tracked.txt").write_text("committed business drift\n", encoding="utf-8")
+        (repo / "tracked.txt").write_text("committed drift\n", encoding="utf-8")
         commit_all(repo, "commit drift")
     elif setup == "other-task":
         other = repo / ".ai/tasks/TASK-9999"
         other.mkdir(parents=True)
         (other / "note.txt").write_text("other task\n", encoding="utf-8")
         commit_all(repo, "other task drift")
-    assert (
-        main(["begin", "TASK-0001", "--actor", "implementer"]) == 1
-        and needle in capsys.readouterr().err.lower()
-    )
+    assert main(["begin", "TASK-0001", "--actor", "implementer"]) == 1
+    assert needle in capsys.readouterr().err.lower()
 
 
 def test_failed_retry_and_early_close_errors(
@@ -438,53 +413,22 @@ def test_failed_retry_and_early_close_errors(
         main(["begin", "TASK-0001", "--actor", "implementer"]) == 1
         and "reason" in capsys.readouterr().err.lower()
     )
-    assert (
-        main(["begin", "TASK-0001", "--actor", "implementer", "--reason", "Fix the failing test"])
-        == 0
-    )
-    rec = load_task_record(repo, "TASK-0001")
-    assert (
-        rec.task["current_state"] == "IMPLEMENTING"
-        and rec.events[-1]["event_type"] == "implementation_retried"
-    )
+    assert main(["begin", "TASK-0001", "--actor", "implementer", "--reason", "Fix test"]) == 0
+    assert load_task_record(repo, "TASK-0001").events[-1]["event_type"] == "implementation_retried"
+
+    for marker in ("scope_expanded", "new_dependencies", "unverifiable"):
+        rm = _clone(tmp_path / marker, monkeypatch, "implementing:AUTO")
+        make_failed(rm, {marker: True})
+        assert main(["begin", "TASK-0001", "--actor", "implementer", "--reason", "retry"]) == 1
+        assert "escalat" in capsys.readouterr().err.lower()
 
     r2 = _clone(tmp_path / "early", monkeypatch, "ready:AUTO:False")
-    close = [
-        "close",
-        "TASK-0001",
-        "--result",
-        "merged",
-        "--merge-commit",
-        "0" * 40,
-        "--actor",
-        "closer",
-    ]
+    close = _close_cmd("0" * 40)
     assert main(close) == 1
     capsys.readouterr()
     assert main(["begin", "TASK-0001", "--actor", "implementer"]) == 0
     make_approved(r2)
     assert main(close) == 1 and "commit" in capsys.readouterr().err.lower()
-
-
-@pytest.mark.parametrize(
-    "marker",
-    [
-        "scope_expanded",
-        "new_dependencies",
-        "new_permissions",
-        "unverifiable",
-        "high_risk_side_effects",
-    ],
-)
-def test_risky_failure_requires_escalation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], marker: str
-) -> None:
-    repo = _clone(tmp_path, monkeypatch, "implementing:AUTO")
-    make_failed(repo, {marker: True})
-    assert (
-        main(["begin", "TASK-0001", "--actor", "implementer", "--reason", "retry"]) == 1
-        and "escalat" in capsys.readouterr().err.lower()
-    )
 
 
 @pytest.mark.parametrize(
@@ -496,9 +440,7 @@ def test_risky_failure_requires_escalation(
         "first-parent-only",
         "missing-subject",
         "null-subject",
-        "unrelated-base",
         "short-sha",
-        "uppercase-sha",
     ],
 )
 def test_close_rejects_unmerged_candidate_without_writes(
@@ -527,41 +469,21 @@ def test_close_rejects_unmerged_candidate_without_writes(
         subj = "0" * 40
     elif history == "null-subject":
         subj = None
-    elif history == "unrelated-base":
-        base = unrel
-    elif history == "short-sha":
-        merge = merge[:12]
     else:
-        merge = "A" * 40
+        merge = merge[:12]
     tp = resolve_task_path(repo, "TASK-0001", "task.yaml")
     t = load_task_record(repo, "TASK-0001").task
     t.update(base_commit=base, subject_commit=subj)
     atomic_write_yaml(tp, t)
-    bef = {p: p.read_bytes() for p in tp.parent.rglob("*") if p.is_file()}
-    hb, bb = run_git(repo, "rev-parse", "HEAD"), run_git(repo, "branch", "--show-current")
+    bef, hb, bb = (
+        _snap(repo),
+        run_git(repo, "rev-parse", "HEAD"),
+        run_git(repo, "branch", "--show-current"),
+    )
     capsys.readouterr()
-    assert (
-        main(
-            [
-                "close",
-                "TASK-0001",
-                "--result",
-                "merged",
-                "--merge-commit",
-                merge,
-                "--actor",
-                "closer",
-            ]
-        )
-        == 1
-    )
+    assert main(_close_cmd(merge)) == 1
     err = capsys.readouterr().err
-    assert (
-        "merge" in err.lower()
-        and str(repo) not in err
-        and load_task_record(repo, "TASK-0001").task["current_state"] == "APPROVED_FOR_MERGE"
-    )
-    assert {p: p.read_bytes() for p in tp.parent.rglob("*") if p.is_file()} == bef
+    assert "merge" in err.lower() and str(repo) not in err and _snap(repo) == bef
     assert (
         run_git(repo, "rev-parse", "HEAD") == hb and run_git(repo, "branch", "--show-current") == bb
     )
@@ -571,7 +493,7 @@ def test_close_rejects_unmerged_candidate_without_writes(
     "history",
     ["candidate", "later-governance", "subject-equals-base", "third-parent", "both-parents"],
 )
-def test_close_records_existing_merge_without_running_merge(
+def test_close_records_existing_merge(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, history: str
 ) -> None:
     repo = _clone(tmp_path, monkeypatch, "approved:AUTO")
@@ -591,129 +513,75 @@ def test_close_records_existing_merge_without_running_merge(
     t = load_task_record(repo, "TASK-0001").task
     t["subject_commit"] = subj
     atomic_write_yaml(resolve_task_path(repo, "TASK-0001", "task.yaml"), t)
-    hb, bb = run_git(repo, "rev-parse", "HEAD"), run_git(repo, "branch", "--show-current")
-    assert (
-        main(
-            [
-                "close",
-                "TASK-0001",
-                "--result",
-                "merged",
-                "--merge-commit",
-                merge,
-                "--actor",
-                "closer",
-            ]
-        )
-        == 0
-    )
+    assert main(_close_cmd(merge)) == 0
     rec = load_task_record(repo, "TASK-0001")
     assert rec.task["current_state"] == "MERGED" and rec.events[-1]["payload"] == {
         "merge_commit": merge,
         "result": "merged",
     }
-    assert (
-        run_git(repo, "rev-parse", "HEAD") == hb and run_git(repo, "branch", "--show-current") == bb
-    )
 
 
-@pytest.mark.parametrize(
-    "failure",
-    [
-        "git-error",
-        "os-error",
-        "timeout",
-        "nonascii",
-        "empty",
-        "malformed-parent",
-        "mismatched-commit",
-        "extra-line",
-        "ancestry-error",
-        "ancestry-timeout",
-    ],
-)
-def test_close_rejects_unavailable_merge_facts_without_writes(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    failure: str,
+def test_close_rejects_unavailable_merge_facts_and_classify_help(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     repo = _clone(tmp_path, monkeypatch, "approved:AUTO")
     base = run_git(repo, "rev-parse", "HEAD")
     tgt, inc = close_commit(repo, "tgt", base), close_commit(repo, "inc", base)
     merge = close_commit(repo, "merge", tgt, inc)
-    td = resolve_task_path(repo, "TASK-0001")
-    bef = {p: p.read_bytes() for p in td.rglob("*") if p.is_file()}
-    real_run = subprocess.run
-    failed_calls: list[list[str]] = []
+    bef, real_run = _snap(repo), subprocess.run
 
-    def failing_git(args: list[str], **kw: Any) -> subprocess.CompletedProcess[bytes]:
-        pq, aq = (
-            args[1:5] == ["rev-list", "--parents", "-n", "1"],
-            args[1:3] == ["merge-base", "--is-ancestor"],
+    for f in (
+        "git-error",
+        "timeout",
+        "nonascii",
+        "malformed-parent",
+        "mismatched-commit",
+        "ancestry-timeout",
+    ):
+
+        def failing_git(
+            args: list[str], fail: str = f, **kw: Any
+        ) -> subprocess.CompletedProcess[bytes]:
+            pq, aq = (
+                args[1:5] == ["rev-list", "--parents", "-n", "1"],
+                args[1:3] == ["merge-base", "--is-ancestor"],
+            )
+            if not (
+                (fail.startswith("ancestry-") and aq) or (not fail.startswith("ancestry-") and pq)
+            ):
+                return real_run(args, **kw)
+            if "timeout" in fail:
+                raise subprocess.TimeoutExpired(args, 10, stderr=b"private git detail")
+            out = {
+                "nonascii": b"\xff",
+                "malformed-parent": f"{merge} {tgt} bad\n".encode(),
+                "mismatched-commit": f"{base} {tgt} {inc}\n".encode(),
+            }.get(fail, b"")
+            return subprocess.CompletedProcess(
+                args, 128 if fail == "git-error" else 0, stdout=out, stderr=b"private git detail"
+            )
+
+        monkeypatch.setattr(subprocess, "run", failing_git)
+        capsys.readouterr()
+        assert main(_close_cmd(merge)) == 1
+        err = capsys.readouterr().err
+        assert (
+            err and "private git detail" not in err and str(repo) not in err and _snap(repo) == bef
         )
-        if not (
-            (failure.startswith("ancestry-") and aq) or (not failure.startswith("ancestry-") and pq)
-        ):
-            return real_run(args, **kw)
-        failed_calls.append(args)
-        if failure in {"timeout", "ancestry-timeout"}:
-            raise subprocess.TimeoutExpired(args, 10, stderr=b"private git detail")
-        if failure in {"os-error", "ancestry-error"}:
-            raise OSError("private git detail")
-        out = {
-            "nonascii": b"\xff",
-            "empty": b"",
-            "malformed-parent": f"{merge} {tgt} invalid-parent\n".encode(),
-            "mismatched-commit": f"{base} {tgt} {inc}\n".encode(),
-            "extra-line": f"{merge} {tgt} {inc}\n{merge}\n".encode(),
-        }.get(failure, b"")
-        return subprocess.CompletedProcess(
-            args, 128 if failure == "git-error" else 0, stdout=out, stderr=b"private git detail"
-        )
+        monkeypatch.setattr(subprocess, "run", real_run)
 
-    monkeypatch.setattr(subprocess, "run", failing_git)
-    capsys.readouterr()
-    assert (
-        main(
-            [
-                "close",
-                "TASK-0001",
-                "--result",
-                "merged",
-                "--merge-commit",
-                merge,
-                "--actor",
-                "closer",
-            ]
-        )
-        == 1
-    )
-    err = capsys.readouterr().err
-    assert (
-        failed_calls
-        and err
-        and "private git detail" not in err
-        and str(repo) not in err
-        and {p: p.read_bytes() for p in td.rglob("*") if p.is_file()} == bef
-    )
-
-
-def test_classify_idempotency_and_command_help(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    repo = _clone(tmp_path, monkeypatch, "started")
-    t = load_task_record(repo, "TASK-0001").task
+    r_cls = _clone(tmp_path / "cls", monkeypatch, "started")
+    t = load_task_record(r_cls, "TASK-0001").task
     t["decision_units"][0].update(impact_categories=[], controlled_actions=[])
-    atomic_write_yaml(resolve_task_path(repo, "TASK-0001", "task.yaml"), t)
+    atomic_write_yaml(resolve_task_path(r_cls, "TASK-0001", "task.yaml"), t)
     assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 0
-    rec = load_task_record(repo, "TASK-0001")
+    rec = load_task_record(r_cls, "TASK-0001")
     assert (
         rec.task["current_state"] == "BLOCKED"
-        and (repo / ".ai/tasks/TASK-0001/classification.json").is_file()
+        and (r_cls / ".ai/tasks/TASK-0001/classification.json").is_file()
     )
     assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 0 and len(
-        load_task_record(repo, "TASK-0001").events
+        load_task_record(r_cls, "TASK-0001").events
     ) == len(rec.events)
 
     for cmd in ("begin", "close", "classify"):

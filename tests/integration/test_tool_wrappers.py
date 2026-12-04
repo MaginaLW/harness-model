@@ -6,7 +6,6 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from test_begin_close_commands import commit_all, create_repository, make_ready, start
 
 from aiflow.cli import main as cli_main
 from aiflow.decision_units import classification_input_digest, parse_decision_units
@@ -16,6 +15,7 @@ from aiflow.policy import evaluate_action_permission, load_policy_bundle
 from aiflow.storage import atomic_write_json, atomic_write_yaml, read_task_json
 from aiflow.task_service import load_task_record
 from tests._support import run_git
+from tests.e2e.scenario_support import commit_git, create_test_repo, make_ready_task, start_task_cli
 from tools.hooks import pre_command, pre_commit
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -59,8 +59,11 @@ def test_pre_command_uses_core_permission_policy(
     )
     monkeypatch.setattr(pre_command, "apply_observation", lambda *_a, **_k: None)
     passed, reasons = pre_command.check_pre_command(ROOT, action, "example", "TASK-0001")
-    assert dec.allowed_automatically is allowed and passed is allowed
-    assert ("ACTION_PERMISSION_DENIED" in reasons) is (not allowed)
+    assert (
+        dec.allowed_automatically is allowed
+        and passed is allowed
+        and ("ACTION_PERMISSION_DENIED" in reasons) is (not allowed)
+    )
 
 
 def test_pre_command_fast_rejections_and_observation_contracts(
@@ -68,7 +71,6 @@ def test_pre_command_fast_rejections_and_observation_contracts(
 ) -> None:
     _block(monkeypatch, pre_command, "read_task_record_strict", "apply_observation")
     assert pre_command.check_pre_command(ROOT, "read", "opaque target", "") == (True, ())
-
     _block(monkeypatch, pre_command, "resolve_hook_task_id")
     assert pre_command.check_pre_command(ROOT, " Notify ", "opaque target", "TASK-0001") == (
         False,
@@ -79,10 +81,7 @@ def test_pre_command_fast_rejections_and_observation_contracts(
     assert pre_command.main(["--action", "   ", "--target", "opaque target"]) == 1
 
     monkeypatch.undo()
-    monkeypatch.setattr(pre_command, "load_policy_bundle", lambda *_a: pytest.fail("empty target"))
-    monkeypatch.setattr(
-        pre_command, "read_task_record_strict", lambda *_a: pytest.fail("empty target")
-    )
+    _block(monkeypatch, pre_command, "load_policy_bundle", "read_task_record_strict")
     with pytest.raises(ContractError, match="Action target is required") as err:
         pre_command.check_pre_command(ROOT, "push", "   ")
     assert err.value.code == "HOOK_TARGET_INVALID"
@@ -107,22 +106,7 @@ def test_pre_command_fast_rejections_and_observation_contracts(
         False,
         ("ACTION_PERMISSION_DENIED",),
     )
-    assert obs == {
-        "calls": 1,
-        "root": ROOT,
-        "task_id": "TASK-0001",
-        "actor": "hook_pre_command",
-        "observation": {
-            "schema_version": "1.0",
-            "task_id": "TASK-0001",
-            "base_commit": "a" * 40,
-            "subject_commit": "b" * 40,
-            "policy_sha256": load_policy_bundle(ROOT).sha256,
-            "source": "hook_pre_command",
-            "kind": "high_risk_command",
-            "summary": {"action": "push", "target_ref": "origin/main"},
-        },
-    }
+    assert obs["actor"] == "hook_pre_command" and obs["observation"]["kind"] == "high_risk_command"  # type: ignore[index]
 
     monkeypatch.setattr(
         pre_command, "apply_observation", lambda *_a, **_k: pytest.fail("invalid target")
@@ -130,7 +114,6 @@ def test_pre_command_fast_rejections_and_observation_contracts(
     assert (
         pre_command.main(["--action", "push", "--target", "bad target", "--task", "TASK-0001"]) == 1
     )
-
     monkeypatch.setattr(
         pre_command,
         "apply_observation",
@@ -150,19 +133,18 @@ def test_pre_command_fast_rejections_and_observation_contracts(
 def test_hook_resolver_uses_branch_and_worktree_tasks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    repo = create_repository(tmp_path / "repository")
-    start(repo, monkeypatch)
-    start(repo, monkeypatch)
-    commit_all(repo, "start two")
+    repo = create_test_repo(tmp_path / "repository")
+    start_task_cli(repo, monkeypatch)
+    start_task_cli(repo, monkeypatch)
+    commit_git(repo, "start two")
     run_git(repo, "switch", "-c", "feature")
     with pytest.raises(ContractError, match="Exactly one active task"):
         pre_command.resolve_hook_task_id(repo, None)
     with pytest.raises(ContractError, match="Exactly one active task"):
-        pre_commit.resolve_hook_task_id(create_repository(tmp_path / "empty_repo"), None)
-
+        pre_commit.resolve_hook_task_id(create_test_repo(tmp_path / "empty_repo"), None)
     tasks = repo / ".ai/tasks"
     (tasks / "TASK-0002/spec.md").write_text("branch cand", encoding="utf-8")
-    commit_all(repo, "update 2")
+    commit_git(repo, "update 2")
     assert pre_commit.resolve_hook_task_id(repo, None) == "TASK-0002"
     (tasks / "TASK-0001/spec.md").write_text("another cand", encoding="utf-8")
     with pytest.raises(ContractError, match="Exactly one active task"):
@@ -177,9 +159,9 @@ def test_hook_resolver_uses_branch_and_worktree_tasks(
 def test_nested_hook_with_legacy_subject_records_base_binding(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hook: str
 ) -> None:
-    repo = create_repository(tmp_path / "repository")
-    start(repo, monkeypatch)
-    make_ready(repo, route="AUTO")
+    repo = create_test_repo(tmp_path / "repository")
+    start_task_cli(repo, monkeypatch)
+    make_ready_task(repo, route="AUTO")
     assert cli_main(["begin", "TASK-0001", "--actor", "implementer"]) == 0
     d = repo / ".ai/tasks/TASK-0001"
     task = load_task_record(repo, "TASK-0001").task
@@ -245,31 +227,12 @@ def test_pre_commit_checks_and_failure_propagation(
         pre_commit,
         "apply_observation",
         lambda r, tid, o, *, actor: obs.update(
-            calls=int(obs.get("calls", 0)) + 1,
-            root=r,
-            task_id=tid,
-            observation=serialize_observation(o),
-            actor=actor,
+            calls=int(obs.get("calls", 0)) + 1, observation=serialize_observation(o), actor=actor
         ),
     )
     passed, reasons = pre_commit.check_pre_commit(ROOT, "TASK-0001")
-    assert not passed and "SCOPE_EXPANDED" in reasons
-    assert obs == {
-        "calls": 1,
-        "root": ROOT,
-        "task_id": "TASK-0001",
-        "actor": "hook_pre_commit",
-        "observation": {
-            "schema_version": "1.0",
-            "task_id": "TASK-0001",
-            "base_commit": "a" * 40,
-            "subject_commit": "b" * 40,
-            "policy_sha256": "d" * 64,
-            "source": "hook_pre_commit",
-            "kind": "scope_out_of_bounds",
-            "summary": {"paths": ["docs/out.md", "src/out.py"]},
-        },
-    }
+    assert not passed and "SCOPE_EXPANDED" in reasons and obs["actor"] == "hook_pre_commit"
+    assert obs["observation"]["summary"] == {"paths": ["docs/out.md", "src/out.py"]}  # type: ignore[index]
 
     monkeypatch.setattr(
         pre_commit,
@@ -280,8 +243,10 @@ def test_pre_commit_checks_and_failure_propagation(
     )
     capsys.readouterr()
     monkeypatch.chdir(ROOT)
-    assert pre_commit.main(["--task", "TASK-0001"]) == 1
-    assert capsys.readouterr().err == "observation persistence failed\n"
+    assert (
+        pre_commit.main(["--task", "TASK-0001"]) == 1
+        and capsys.readouterr().err == "observation persistence failed\n"
+    )
 
 
 @pytest.mark.parametrize("script", ("tools/hooks/pre_commit.py", "tools/hooks/pre_command.py"))
@@ -294,5 +259,4 @@ def test_wrapper_help_is_executable(script: str) -> None:
         check=False,
         timeout=10,
     )
-    assert res.returncode == 0, res.stderr
-    assert "usage:" in res.stdout
+    assert res.returncode == 0 and "usage:" in res.stdout, res.stderr

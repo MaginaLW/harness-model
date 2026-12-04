@@ -10,9 +10,18 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from aiflow import contracts, errors, freshness, policy, specification, state, storage, task_service
-from aiflow.storage import canonical_sha256
-from aiflow.task_service import record_task_event
+from aiflow import policy, specification, state, storage
+from aiflow.contracts import require_valid_contract
+from aiflow.errors import ContractError
+from aiflow.freshness import current_classification_input_digest
+from aiflow.storage import (
+    atomic_write_json,
+    canonical_sha256,
+    read_task_dict,
+    read_task_json,
+    resolve_task_path,
+)
+from aiflow.task_service import read_task_record_strict, record_task_event
 
 ReviewStage = Literal["design", "implementation"]
 _APPROVABLE = frozenset({"APPROVE", "APPROVE_WITH_CONDITIONS"})
@@ -39,7 +48,7 @@ class ReviewAssessment:
 
 def _need(cond: bool, msg: str, code: str) -> None:
     if not cond:
-        raise errors.ContractError(msg, code=code)
+        raise ContractError(msg, code=code)
 
 
 def _context_digest(context: Mapping[str, object]) -> str:
@@ -59,16 +68,16 @@ def _committed_diff_summary(root: Path, base_commit: str, subject_commit: str) -
             ["git", *args], cwd=root, capture_output=True, check=False, timeout=_GIT_TIMEOUT_SECONDS
         )
     except subprocess.TimeoutExpired as error:
-        raise errors.ContractError("Diff timeout", code="REVIEW_DIFF_TIMEOUT") from error
+        raise ContractError("Diff timeout", code="REVIEW_DIFF_TIMEOUT") from error
     except OSError as error:
-        raise errors.ContractError("Diff failed", code="REVIEW_DIFF_FAILED") from error
+        raise ContractError("Diff failed", code="REVIEW_DIFF_FAILED") from error
     _need(res.returncode == 0, "Could not summarize review diff", "REVIEW_DIFF_FAILED")
     try:
         output = res.stdout.decode("utf-8")
     except UnicodeDecodeError as error:
-        raise errors.ContractError("Diff not UTF-8", code="REVIEW_DIFF_INVALID") from error
+        raise ContractError("Diff not UTF-8", code="REVIEW_DIFF_INVALID") from error
     files: list[dict[str, object]] = []
-    tot_a, tot_d = 0, 0
+    tot_a = tot_d = 0
     for line in output.splitlines():
         parts = line.split("\t", maxsplit=2)
         _need(len(parts) == 3 and bool(parts[2]), "Invalid diff line", "REVIEW_DIFF_INVALID")
@@ -81,9 +90,7 @@ def _committed_diff_summary(root: Path, base_commit: str, subject_commit: str) -
             try:
                 a_n, d_n = int(a_s), int(d_s)
             except ValueError as error:
-                raise errors.ContractError(
-                    "Invalid diff counts", code="REVIEW_DIFF_INVALID"
-                ) from error
+                raise ContractError("Invalid diff counts", code="REVIEW_DIFF_INVALID") from error
             tot_a, tot_d = tot_a + a_n, tot_d + d_n
         files.append(
             {"path": p.replace("\\", "/"), "additions": a_n, "deletions": d_n, "binary": binary}
@@ -130,16 +137,14 @@ def latest_review_event_from_log(
         if kind not in {"review_recorded", "review_finding_resolved"}:
             continue
         pl = ev.get("payload")
-        ok = (
+        if not (
             isinstance(pl, Mapping)
             and isinstance(pl.get("review_id"), str)
             and type(pl.get("revision")) is int
-        )
-        if not ok:
+        ):
             if strict_code:
-                raise errors.ContractError("Node code marker is stale", code=strict_code)
+                raise ContractError("Node code marker is stale", code=strict_code)
             continue
-        assert isinstance(pl, Mapping)
         rid, rev = str(pl["review_id"]), int(pl["revision"])
         if strict_code:
             _need(
@@ -169,9 +174,9 @@ def latest_review_event_from_log(
 def build_review_context(repository_root: Path, task_id: str, stage: str) -> Mapping[str, Any]:
     """Build a deterministic minimal context bound to current governed facts."""
     rev_stage, root, tid = _stage(stage), repository_root.resolve(), task_id
-    rec = task_service.read_task_record_strict(root, tid)
+    rec = read_task_record_strict(root, tid)
     task = rec.task
-    cls = storage.read_task_dict(
+    cls = read_task_dict(
         root,
         tid,
         "classification.json",
@@ -183,10 +188,10 @@ def build_review_context(repository_root: Path, task_id: str, stage: str) -> Map
         storage.read_spec_text(root, tid, code="REVIEW_SPEC_READ_FAILED")
     )
     units = task.get("decision_units")
-    _need(isinstance(units, list), "Invalid decision units", "REVIEW_CONTEXT_INVALID")
-    assert isinstance(units, list)
+    if not isinstance(units, list):
+        raise ContractError("Invalid decision units", code="REVIEW_CONTEXT_INVALID")
     uids = [str(u.get("decision_unit_id")) for u in units if isinstance(u, Mapping)]
-    digest, _ = freshness.current_classification_input_digest(task, units, cls, rec.events)
+    digest, _ = current_classification_input_digest(task, units, cls, rec.events)
     decisions = [
         {k: u.get(k) for k in ("decision_unit_id", "goal", "impact_scope", "planned_actions")}
         for u in units
@@ -204,9 +209,7 @@ def build_review_context(repository_root: Path, task_id: str, stage: str) -> Map
         "review_stage": rev_stage,
         "task_id": tid,
         "decision_unit_ids": uids,
-        "repository_id": task.get("repository_id"),
-        "branch": task.get("branch"),
-        "base_commit": task.get("base_commit"),
+        **{k: task.get(k) for k in ("repository_id", "branch", "base_commit")},
         "spec_sha256": spec_sha,
         "policy_sha256": pol.sha256,
         "classification_input_sha256": digest,
@@ -215,16 +218,12 @@ def build_review_context(repository_root: Path, task_id: str, stage: str) -> Map
     if rev_stage == "implementation":
         from aiflow import evidence as ev_mod
 
-        subj = task.get("subject_commit")
-        _need(isinstance(subj, str), "Subject required", "REVIEW_SUBJECT_MISSING")
-        assert isinstance(subj, str)
-        ev = storage.read_task_json(root, tid, "evidence.json", contract_name="evidence")
-        _need(
-            isinstance(ev, dict) and ev.get("conclusion") == "passed",
-            "Passed evidence required",
-            "REVIEW_EVIDENCE_INVALID",
-        )
-        assert isinstance(ev, dict)
+        subj, base = task.get("subject_commit"), task.get("base_commit")
+        if not isinstance(subj, str):
+            raise ContractError("Subject required", code="REVIEW_SUBJECT_MISSING")
+        ev = read_task_json(root, tid, "evidence.json", contract_name="evidence")
+        if not isinstance(ev, dict) or ev.get("conclusion") != "passed":
+            raise ContractError("Passed evidence required", code="REVIEW_EVIDENCE_INVALID")
         ctx["subject_commit"] = subj
         if node_pol:
             from aiflow.node_execution import recheck_node_evidence
@@ -235,29 +234,23 @@ def build_review_context(repository_root: Path, task_id: str, stage: str) -> Map
                 "Current Node evidence required",
                 "REVIEW_EVIDENCE_INVALID",
             )
-            if ev.get("schema_version") == "3.2" and ev.get("verification_level") == "V2":
-                ev_mod.validate_v2_snapshot(ev)
-                ctx.update(
-                    schema_version="2.0",
-                    verification_snapshot_sha256=ev["verification_snapshot_sha256"],
-                )
-            else:
-                ctx["evidence_sha256"] = nfacts.evidence_sha256
-        elif ev.get("schema_version") == "2.0":
+            is_v2 = ev.get("schema_version") == "3.2" and ev.get("verification_level") == "V2"
+        else:
+            is_v2 = ev.get("schema_version") == "2.0"
+        if is_v2:
             try:
                 ev_mod.validate_v2_snapshot(ev)
-            except errors.ContractError as error:
-                raise errors.ContractError(
+            except ContractError as error:
+                raise ContractError(
                     "Current V2 evidence required", code="REVIEW_EVIDENCE_INVALID"
                 ) from error
             snap = ev.get("verification_snapshot_sha256")
             _need(isinstance(snap, str), "V2 snapshot required", "REVIEW_EVIDENCE_INVALID")
             ctx.update(schema_version="2.0", verification_snapshot_sha256=snap)
         else:
-            ctx["evidence_sha256"] = canonical_sha256(ev)
-        base = task.get("base_commit")
-        _need(isinstance(base, str), "Base commit required", "REVIEW_BASE_MISSING")
-        assert isinstance(base, str)
+            ctx["evidence_sha256"] = nfacts.evidence_sha256 if node_pol else canonical_sha256(ev)
+        if not isinstance(base, str):
+            raise ContractError("Base commit required", code="REVIEW_BASE_MISSING")
         content["diff_summary"] = _committed_diff_summary(root, base, subj)
         vsum = _verification_summary(ev)
         if node_pol:
@@ -267,13 +260,13 @@ def build_review_context(repository_root: Path, task_id: str, stage: str) -> Map
             )
         content["verification_summary"] = vsum
     ctx["context_sha256"] = _context_digest(ctx)
-    contracts.require_valid_contract("review-context", ctx)
+    require_valid_contract("review-context", ctx)
     return ctx
 
 
 def validate_review_context(context: Mapping[str, object]) -> None:
     """Validate a structured context and its canonical hash."""
-    contracts.require_valid_contract("review-context", context)
+    require_valid_contract("review-context", context)
     _need(
         context.get("context_sha256") == _context_digest(context),
         "Invalid context hash",
@@ -300,14 +293,10 @@ def _validate_findings(rec: Mapping[str, object]) -> None:
 def validate_review_record(record: Mapping[str, object], context: Mapping[str, object]) -> None:
     """Validate immutable record shape, stage/task binding, and its context reference."""
     validate_review_context(context)
-    contracts.require_valid_contract("review-record", record)
-    same = record.get("task_id") == context.get("task_id") and record.get(
-        "review_stage"
-    ) == context.get("review_stage")
-    _need(same, "Review task/stage mismatch", "REVIEW_CONTEXT_MISMATCH")
+    require_valid_contract("review-record", record)
     _need(
-        record.get("context_sha256") == context.get("context_sha256"),
-        "Context hash mismatch",
+        all(record.get(k) == context.get(k) for k in ("task_id", "review_stage", "context_sha256")),
+        "Review context mismatch",
         "REVIEW_CONTEXT_MISMATCH",
     )
     _validate_findings(record)
@@ -317,13 +306,13 @@ def review_is_approvable(record: Mapping[str, object]) -> bool:
     """Return whether the reviewed conclusion can support an approval."""
     try:
         _validate_findings(record)
-    except errors.ContractError:
+    except ContractError:
         return False
     return record.get("outcome") in _APPROVABLE
 
 
 def _record_path(root: Path, tid: str, rid: str, rev: int) -> Path:
-    return storage.resolve_task_path(root, tid, Path("reviews") / f"{rid}-r{rev:04d}.json")
+    return resolve_task_path(root, tid, Path("reviews") / f"{rid}-r{rev:04d}.json")
 
 
 def _write_immutable(path: Path, value: Mapping[str, object]) -> bool:
@@ -333,25 +322,58 @@ def _write_immutable(path: Path, value: Mapping[str, object]) -> bool:
         )
         _need(existing == dict(value), "Immutable review conflict", "REVIEW_IMMUTABLE_CONFLICT")
         return False
-    storage.atomic_write_json(path, value)
+    atomic_write_json(path, value)
     return True
 
 
-def _review_event_exists(
-    root: Path, tid: str, *, et: str, rid: str, rev: int, fid: str | None = None
+def _ensure_review_event(
+    root: Path,
+    tid: str,
+    et: str,
+    actor: str,
+    rid: str,
+    rev: int,
+    *,
+    fid: str | None = None,
+    **extra: object,
 ) -> bool:
-    for ev in task_service.read_task_record_strict(root, tid).events:
-        pl = ev.get("payload")
-        hit = (
-            ev.get("event_type") == et
-            and isinstance(pl, Mapping)
-            and pl.get("review_id") == rid
-            and pl.get("revision") == rev
-            and (fid is None or pl.get("finding_id") == fid)
-        )
-        if hit:
-            return True
-    return False
+    exists = any(
+        ev.get("event_type") == et
+        and isinstance(pl := ev.get("payload"), Mapping)
+        and pl.get("review_id") == rid
+        and pl.get("revision") == rev
+        and (fid is None or pl.get("finding_id") == fid)
+        for ev in read_task_record_strict(root, tid).events
+    )
+    if exists:
+        return False
+    ev_pl: dict[str, object] = {"review_id": rid, "revision": rev, **extra}
+    if fid is not None:
+        ev_pl["finding_id"] = fid
+    record_task_event(root, tid, event_type=et, actor=actor, payload=ev_pl)
+    return True
+
+
+def _latest_by_review_id(
+    root: Path, tid: str, *, stage: str | None = None, validate_files: bool = False
+) -> dict[str, dict[str, Any]]:
+    rev_dir = resolve_task_path(root, tid, "reviews")
+    if not rev_dir.is_dir():
+        return {}
+    latest: dict[str, dict[str, Any]] = {}
+    for p in sorted(rev_dir.glob("REV-*-r*.json")):
+        if validate_files:
+            val, rid, rev = _load_rev_file(root, tid, p)
+        else:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict) or (
+                stage is not None and raw.get("review_stage") != stage
+            ):
+                continue
+            val, rid, rev = raw, str(raw.get("review_id")), int(raw.get("revision", 0))
+        if rid not in latest or rev > int(latest[rid].get("revision", 0)):
+            latest[rid] = val
+    return latest
 
 
 def record_review(
@@ -365,7 +387,7 @@ def record_review(
             input_path,
             message="Invalid review input",
             code="REVIEW_INPUT_INVALID",
-            error_cls=errors.ContractError,
+            error_cls=ContractError,
         )
         if isinstance(input_path, Path)
         else dict(input_path)
@@ -386,37 +408,24 @@ def record_review(
     _need(cand["revision"] == 1, "Initial revision must be 1", "REVIEW_REVISION_INVALID")
     validate_review_record(cand, ctx)
     rid, rev = str(cand["review_id"]), 1
-    c_chg = _write_immutable(
-        storage.resolve_task_path(
-            root, tid, Path("review-contexts") / f"{ctx['context_sha256']}.json"
-        ),
-        ctx,
+    ctx_rel = Path("review-contexts") / f"{ctx['context_sha256']}.json"
+    _write_immutable(resolve_task_path(root, tid, ctx_rel), ctx)
+    _write_immutable(_record_path(root, tid, rid, rev), cand)
+    ev_rec = _ensure_review_event(
+        root,
+        tid,
+        "review_recorded",
+        actor,
+        rid,
+        rev,
+        review_stage=stage,
+        context_sha256=ctx["context_sha256"],
     )
-    r_chg = _write_immutable(_record_path(root, tid, rid, rev), cand)
-    ev_rec = False
-    if (
-        c_chg
-        or r_chg
-        or not _review_event_exists(root, tid, et="review_recorded", rid=rid, rev=rev)
-    ):
-        record_task_event(
-            root,
-            tid,
-            event_type="review_recorded",
-            actor=actor,
-            payload={
-                "review_id": rid,
-                "revision": rev,
-                "review_stage": stage,
-                "context_sha256": ctx["context_sha256"],
-            },
-        )
-        ev_rec = True
     return ReviewResult(ctx, cand, ev_rec)
 
 
 def _load_rev_file(root: Path, tid: str, path: Path) -> tuple[dict[str, Any], str, int]:
-    val = storage.read_task_dict(
+    val = read_task_dict(
         root,
         tid,
         Path("reviews") / path.name,
@@ -428,14 +437,16 @@ def _load_rev_file(root: Path, tid: str, path: Path) -> tuple[dict[str, Any], st
     return val, rid, rev
 
 
-def _read_ctx(root: Path, tid: str, digest: object) -> dict[str, Any]:
-    _need(isinstance(digest, str), "Invalid review context", "REVIEW_CONTEXT_MISMATCH")
-    return storage.read_task_dict(
+def _read_ctx(
+    root: Path, tid: str, digest: object, code: str = "REVIEW_CONTEXT_MISMATCH"
+) -> dict[str, Any]:
+    _need(isinstance(digest, str), "Invalid review context", code)
+    return read_task_dict(
         root,
         tid,
         Path("review-contexts") / f"{digest}.json",
         contract_name="review-context",
-        code="REVIEW_CONTEXT_MISMATCH",
+        code=code,
     )
 
 
@@ -443,19 +454,9 @@ def list_review_records(
     repository_root: Path, task_id: str, *, stage: str | None = None
 ) -> tuple[Mapping[str, Any], ...]:
     """Return validated latest immutable revisions, optionally for one stage."""
-    sel_stage, root, tid = (
-        _stage(stage) if stage is not None else None,
-        repository_root.resolve(),
-        task_id,
-    )
-    rev_dir = storage.resolve_task_path(root, tid, "reviews")
-    if not rev_dir.is_dir():
-        return ()
-    latest: dict[str, dict[str, Any]] = {}
-    for p in sorted(rev_dir.glob("REV-*-r*.json")):
-        val, rid, rev = _load_rev_file(root, tid, p)
-        if rid not in latest or rev > int(latest[rid].get("revision", 0)):
-            latest[rid] = val
+    sel_stage = _stage(stage) if stage is not None else None
+    root, tid = repository_root.resolve(), task_id
+    latest = _latest_by_review_id(root, tid, validate_files=True)
     result: list[Mapping[str, Any]] = []
     for val in sorted(latest.values(), key=lambda i: str(i.get("review_id"))):
         if sel_stage is not None and val.get("review_stage") != sel_stage:
@@ -469,29 +470,22 @@ def validate_review_artifacts(repository_root: Path, task_id: str) -> None:
     """Validate every immutable context and record, including historical revisions."""
     root, tid = repository_root.resolve(), task_id
     contexts: dict[str, dict[str, Any]] = {}
-    ctx_dir = storage.resolve_task_path(root, tid, "review-contexts")
+    ctx_dir = resolve_task_path(root, tid, "review-contexts")
     if ctx_dir.is_dir():
         for p in sorted(ctx_dir.glob("*.json")):
-            val = storage.read_task_dict(
-                root,
-                tid,
-                Path("review-contexts") / p.name,
-                contract_name="review-context",
-                code="REVIEW_CONTEXT_INVALID",
-            )
+            val = _read_ctx(root, tid, p.stem, code="REVIEW_CONTEXT_INVALID")
             validate_review_context(val)
             d = str(val["context_sha256"])
             _need(p.name == f"{d}.json", "Invalid context filename", "REVIEW_CONTEXT_HASH_INVALID")
             contexts[d] = val
-    rev_dir = storage.resolve_task_path(root, tid, "reviews")
-    if not rev_dir.is_dir():
-        return
-    for p in sorted(rev_dir.glob("*.json")):
-        val, _, _ = _load_rev_file(root, tid, p)
-        ctx = contexts.get(str(val["context_sha256"]))
-        _need(ctx is not None, "Missing review context", "REVIEW_CONTEXT_MISMATCH")
-        assert ctx is not None
-        validate_review_record(val, ctx)
+    rev_dir = resolve_task_path(root, tid, "reviews")
+    if rev_dir.is_dir():
+        for p in sorted(rev_dir.glob("*.json")):
+            val, _, _ = _load_rev_file(root, tid, p)
+            ctx = contexts.get(str(val["context_sha256"]))
+            if ctx is None:
+                raise ContractError("Missing review context", code="REVIEW_CONTEXT_MISMATCH")
+            validate_review_record(val, ctx)
 
 
 def resolve_review_finding(
@@ -500,7 +494,7 @@ def resolve_review_finding(
     """Append a revision resolving one open finding without changing history."""
     n_act, n_rsn, root, tid = actor.strip(), reason.strip(), repository_root.resolve(), task_id
     _need(bool(n_act and n_rsn), "Invalid resolution", "REVIEW_RESOLUTION_INVALID")
-    rev_dir = storage.resolve_task_path(root, tid, "reviews")
+    rev_dir = resolve_task_path(root, tid, "reviews")
     recs = [
         v
         for p in (rev_dir.glob(f"{review_id}-r*.json") if rev_dir.is_dir() else ())
@@ -521,37 +515,25 @@ def resolve_review_finding(
                 isinstance(res, dict) and res.get("reason") == n_rsn and res.get("actor") == n_act
             )
             _need(same, "Finding already resolved", "REVIEW_FINDING_RESOLVED")
-            prev_rev = int(prev["revision"])
-            ev_rec = not _review_event_exists(
-                root, tid, et="review_finding_resolved", rid=review_id, rev=prev_rev, fid=finding_id
+            ev_rec = _ensure_review_event(
+                root,
+                tid,
+                "review_finding_resolved",
+                actor,
+                review_id,
+                int(prev["revision"]),
+                fid=finding_id,
             )
-            if ev_rec:
-                record_task_event(
-                    root,
-                    tid,
-                    event_type="review_finding_resolved",
-                    actor=actor,
-                    payload={
-                        "review_id": review_id,
-                        "revision": prev_rev,
-                        "finding_id": finding_id,
-                    },
-                )
             return ReviewResult(ctx, prev, ev_rec)
-        f["status"], f["resolution"] = (
-            "resolved",
-            {"reason": n_rsn, "actor": n_act, "resolved_at": cand["recorded_at"]},
-        )
+        f["status"] = "resolved"
+        f["resolution"] = {"reason": n_rsn, "actor": n_act, "resolved_at": cand["recorded_at"]}
         changed = True
     _need(changed, "Finding missing", "REVIEW_FINDING_MISSING")
     validate_review_record(cand, ctx)
-    _write_immutable(_record_path(root, tid, review_id, int(cand["revision"])), cand)
-    record_task_event(
-        root,
-        tid,
-        event_type="review_finding_resolved",
-        actor=actor,
-        payload={"review_id": review_id, "revision": cand["revision"], "finding_id": finding_id},
+    rev_num = int(cand["revision"])
+    _write_immutable(_record_path(root, tid, review_id, rev_num), cand)
+    _ensure_review_event(
+        root, tid, "review_finding_resolved", actor, review_id, rev_num, fid=finding_id
     )
     return ReviewResult(ctx, cand, True)
 
@@ -567,28 +549,15 @@ def latest_review_assessment(
     """Return the latest current, approvable review for one stage or raise a stable error."""
     rev_stage, root, tid = _stage(stage), repository_root.resolve(), task_id
     expected = build_review_context(root, tid, rev_stage)
-    rev_dir = storage.resolve_task_path(root, tid, "reviews")
-    cands = [
-        v
-        for p in (rev_dir.glob("REV-*-r*.json") if rev_dir.is_dir() else ())
-        if isinstance(v := json.loads(p.read_text(encoding="utf-8")), dict)
-        and v.get("review_stage") == rev_stage
-    ]
-    _need(bool(cands), "Current review missing", "REVIEW_RECORD_MISSING")
-    latest_by_id: dict[str, dict[str, Any]] = {}
-    for rec in cands:
-        rid = str(rec.get("review_id"))
-        if int(rec.get("revision", 0)) > int(latest_by_id.get(rid, {}).get("revision", 0)):
-            latest_by_id[rid] = rec
+    latest_by_id = _latest_by_review_id(root, tid, stage=rev_stage)
+    _need(bool(latest_by_id), "Current review missing", "REVIEW_RECORD_MISSING")
     by_rev = {
         (str(v.get("review_id")), int(v.get("revision", 0))): v for v in latest_by_id.values()
     }
-    ev_ref = latest_review_event_from_log(
-        task_service.read_task_record_strict(root, tid).events, rev_stage
-    )
+    ev_ref = latest_review_event_from_log(read_task_record_strict(root, tid).events, rev_stage)
     selected = by_rev.get(ev_ref) if ev_ref is not None else None
-    _need(selected is not None, "Current review missing", "REVIEW_RECORD_MISSING")
-    assert selected is not None
+    if selected is None:
+        raise ContractError("Current review missing", code="REVIEW_RECORD_MISSING")
     cur_ids = set(decision_unit_ids or expected["decision_unit_ids"])
     fresh_ok = (
         selected.get("context_sha256") == expected["context_sha256"]

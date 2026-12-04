@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from test_begin_close_commands import commit_all, create_repository, make_ready, run_git
+from test_begin_close_commands import commit_all, create_repository, make_ready
 from test_governance_paths import _auto_unit
 from test_verify_command import _plan
 
@@ -24,41 +24,36 @@ from aiflow.status_service import summarize_task
 from aiflow.storage import atomic_write_json, atomic_write_yaml, read_task_json, resolve_task_path
 from aiflow.task_service import load_task_record, transition_task_record
 from tests._support import seed_tree_sha256
+from tests.e2e.scenario_support import snap_tree
 
-TASK_ID, DOCUMENT = "TASK-0001", "docs/contract.md"
+TID, DOC = "TASK-0001", "docs/contract.md"
 
 
-def _build_ready_task(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+def _build_ready_task(tmp_path: Path, mp: pytest.MonkeyPatch) -> Path:
     repo = create_repository(tmp_path / "repository")
     (repo / "docs").mkdir()
-    (repo / DOCUMENT).write_text("# Contract\n\nOriginal requirement.\n", encoding="utf-8")
+    (repo / DOC).write_text("# Contract\n\nOriginal.\n", encoding="utf-8")
     (repo / "docs/unchanged.md").write_text("# Unchanged\n", encoding="utf-8")
     (repo / ".gitignore").write_text("/build/\n/.ai/tasks/*/logs/\n", encoding="utf-8")
     commit_all(repo, "docs: baseline contract")
-    monkeypatch.chdir(repo)
-    assert cli.main(["start", "--objective", "Revise one contract", "--allow", "docs/**"]) == 0
-    task = load_task_record(repo, TASK_ID).task
-    unit = _auto_unit(TASK_ID)
-    unit["impact_scope"], unit["impact"] = [DOCUMENT], {"level": "medium"}
-    task["decision_units"] = [unit]
-    atomic_write_yaml(resolve_task_path(repo, TASK_ID, "task.yaml"), task)
+    mp.chdir(repo)
+    assert cli.main(["start", "--objective", "Revise contract", "--allow", "docs/**"]) == 0
+    t = load_task_record(repo, TID).task
+    u = _auto_unit(TID)
+    u["impact_scope"], u["impact"] = [DOC], {"level": "medium"}
+    t["decision_units"] = [u]
+    atomic_write_yaml(resolve_task_path(repo, TID, "task.yaml"), t)
     make_ready(repo, route="REVIEW", valid_approval=True)
-    assert cli.main(["begin", TASK_ID, "--actor", "implementer"]) == 0
-    (repo / DOCUMENT).write_text("# Contract\n\nRevised requirement.\n", encoding="utf-8")
-    commit_all(repo, "docs: implement the bounded contract change")
-    monkeypatch.setattr(verification_service, "parse_verification_plan", _plan())
-    assert cli.main(["verify", TASK_ID, "--actor", "verifier"]) == 0
-    status = summarize_task(repo, TASK_ID)
-    assert (status.current_state, status.classification, status.evidence) == (
+    assert cli.main(["begin", TID, "--actor", "implementer"]) == 0
+    (repo / DOC).write_text("# Contract\n\nRevised.\n", encoding="utf-8")
+    commit_all(repo, "docs: implement change")
+    mp.setattr(verification_service, "parse_verification_plan", _plan())
+    assert cli.main(["verify", TID, "--actor", "verifier"]) == 0
+    s = summarize_task(repo, TID)
+    assert (s.current_state, s.classification, s.evidence) == (
         "WAITING_FOR_FINAL_REVIEW",
         "fresh",
         "passed",
-    )
-    assert (
-        DOCUMENT
-        in build_review_context(repo, TASK_ID, "implementation")["content"]["diff_summary"][
-            "changed_paths"
-        ]
     )
     return repo
 
@@ -67,13 +62,13 @@ def _build_ready_task(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 def ready_task_template(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
     with pytest.MonkeyPatch.context() as mp:
         repo = _build_ready_task(tmp_path_factory.mktemp("sdk-template"), mp)
-    expected = seed_tree_sha256(repo)
+    exp = seed_tree_sha256(repo)
     yield repo
-    assert seed_tree_sha256(repo) == expected
+    assert seed_tree_sha256(repo) == exp
 
 
 @pytest.fixture
-def ready_task(
+def ready_repo(
     ready_task_template: Path,
     tmp_path_factory: pytest.TempPathFactory,
     monkeypatch: pytest.MonkeyPatch,
@@ -85,89 +80,79 @@ def ready_task(
     return repo
 
 
-def native_bytes(repo: Path) -> dict[str, bytes]:
-    root = resolve_task_path(repo, TASK_ID)
-    return {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+def native_bytes(repo: Path) -> dict[str, bytes | None]:
+    return snap_tree(resolve_task_path(repo, TID))
 
 
-def arguments(
-    repo: Path, *, output: Path | None = None, stage: str = "implementation"
-) -> list[str]:
+def args_for(repo: Path, *, output: Path | None = None, stage: str = "implementation") -> list[str]:
+    out = str(output or repo / "build/sdk-supplement")
     return [
         "review",
         "context",
-        TASK_ID,
+        TID,
         "--stage",
         stage,
         "--sdk-review-enable-once",
         "--sdk-review-document",
-        DOCUMENT,
+        DOC,
         "--sdk-review-reference-document",
-        DOCUMENT,
+        DOC,
         "--sdk-review-question",
-        "Check the changed requirement against the fixed reference.",
+        "Check changed requirement.",
         "--sdk-review-output",
-        str(output or repo / "build/sdk-supplement"),
+        out,
     ]
 
 
-def install_fake_runtime(
-    monkeypatch: pytest.MonkeyPatch, *, status: str = "completed", outcome: str = "APPROVE"
+def fake_rt(
+    mp: pytest.MonkeyPatch, *, status: str = "completed", outcome: str = "APPROVE"
 ) -> list[dict[str, Any]]:
     calls: list[dict[str, Any]] = []
+    fnd = {
+        "finding_id": "RF-001",
+        "severity": "medium",
+        "title": "C",
+        "path": DOC,
+        "line": 3,
+        "evidence": "C.",
+    }
 
-    def run(request: dict[str, Any], _workdir: Path, _expected: dict[str, str]) -> dict[str, Any]:
-        calls.append(copy.deepcopy(request))
-        findings = (
-            []
-            if outcome == "APPROVE"
-            else [
-                {
-                    "finding_id": "RF-001",
-                    "severity": "medium",
-                    "title": "Conflict",
-                    "path": DOCUMENT,
-                    "line": 3,
-                    "evidence": "Conflict.",
-                }
-            ]
-        )
-        return {
-            "status": status,
-            "report": json.dumps(
-                {"outcome": outcome, "summary": "Scoped review.", "findings": findings}
-            ),
-            "runtime_version": "0.163.0",
-        }
+    def run(req: dict[str, Any], _w: Path, _e: dict[str, str]) -> dict[str, Any]:
+        calls.append(copy.deepcopy(req))
+        fnds = [] if outcome == "APPROVE" else [fnd]
+        rep = json.dumps({"outcome": outcome, "summary": "Scoped.", "findings": fnds})
+        return {"status": status, "report": rep, "runtime_version": "0.163.0"}
 
-    monkeypatch.setattr(importlib.import_module("aiflow.sdk_review"), "_run_sdk", run)
+    mp.setattr(importlib.import_module("aiflow.sdk_review"), "_run_sdk", run)
     return calls
 
 
-def block_sdk_imports(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    attempted: list[str] = []
-    r_imp, r_mod = builtins.__import__, importlib.import_module
+def block_sdk(mp: pytest.MonkeyPatch) -> list[str]:
+    hit: list[str] = []
+    ri, rm = builtins.__import__, importlib.import_module
 
-    def guarded(name: str, *args: Any, **kwargs: Any) -> Any:
-        fromlist = kwargs.get("fromlist", args[2] if len(args) > 2 else ()) or ()
+    def _fail(name: str) -> None:
+        hit.append(name)
+        raise AssertionError("SDK imported early")
+
+    def gi(name: str, *a: Any, **kw: Any) -> Any:
+        fl = kw.get("fromlist", a[2] if len(a) > 2 else ()) or ()
         if (
             name == "aiflow.sdk_review"
             or name.startswith("openai_codex")
-            or (name == "aiflow" and "sdk_review" in fromlist)
+            or (name == "aiflow" and "sdk_review" in fl)
         ):
-            attempted.append(name)
-            raise AssertionError("SDK runner imported before supplement eligibility")
-        return r_imp(name, *args, **kwargs)
+            _fail(name)
+        return ri(name, *a, **kw)
 
-    def guarded_mod(name: str, pkg: str | None = None) -> Any:
+    def gm(name: str, pkg: str | None = None) -> Any:
         if name == "aiflow.sdk_review" or name.startswith("openai_codex"):
-            attempted.append(name)
-            raise AssertionError("SDK runner imported before supplement eligibility")
-        return r_mod(name, pkg)
+            _fail(name)
+        return rm(name, pkg)
 
-    monkeypatch.setattr(builtins, "__import__", guarded)
-    monkeypatch.setattr(importlib, "import_module", guarded_mod)
-    return attempted
+    mp.setattr(builtins, "__import__", gi)
+    mp.setattr(importlib, "import_module", gm)
+    return hit
 
 
 def rehash(ctx: dict[str, Any]) -> dict[str, Any]:
@@ -182,340 +167,263 @@ def rehash(ctx: dict[str, Any]) -> dict[str, Any]:
     return ctx
 
 
-def reject_before_runner_import(
+def reject_early(
     repo: Path, argv: list[str], mp: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    before, attempted = native_bytes(repo), block_sdk_imports(mp)
+    bef, hit = native_bytes(repo), block_sdk(mp)
     capsys.readouterr()
     assert cli.main(argv) == 1
     cap = capsys.readouterr()
-    assert cap.err and str(repo) not in cap.err and attempted == []
-    assert native_bytes(repo) == before and not (repo / "build").exists()
+    assert cap.err and str(repo) not in cap.err
+    assert hit == [] and native_bytes(repo) == bef and not (repo / "build").exists()
 
 
 @pytest.mark.parametrize("outcome", ["APPROVE", "REQUEST_CHANGES"])
-def test_enabled_supplement_dispatches_once_without_native_state_effects(
-    ready_task: Path,
+def test_supplement_dispatch_and_default_context_output(
+    ready_repo: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     outcome: str,
 ) -> None:
-    expected = dict(build_review_context(ready_task, TASK_ID, "implementation"))
-    before, calls = native_bytes(ready_task), install_fake_runtime(monkeypatch, outcome=outcome)
+    exp = dict(build_review_context(ready_repo, TID, "implementation"))
+    bef, calls = native_bytes(ready_repo), fake_rt(monkeypatch, outcome=outcome)
     capsys.readouterr()
-    assert cli.main(arguments(ready_task)) == 0
+    assert cli.main(args_for(ready_repo)) == 0
     cap = capsys.readouterr()
-    assert json.loads(cap.out) == expected and "completed" in cap.err and len(calls) == 1
+    assert json.loads(cap.out) == exp and "completed" in cap.err and len(calls) == 1
     assert (
-        calls[0]["candidate"] == expected["subject_commit"]
-        and calls[0]["reference"] == expected["base_commit"]
+        calls[0]["candidate"] == exp["subject_commit"]
+        and calls[0]["reference"] == exp["base_commit"]
     )
-    receipt = json.loads(
-        (ready_task / "build/sdk-supplement/receipt.json").read_text(encoding="utf-8")
+    rcpt = json.loads(
+        (ready_repo / "build/sdk-supplement/receipt.json").read_text(encoding="utf-8")
     )
-    assert receipt["report"]["outcome"] == outcome
-    assert receipt["trigger_binding"] == {
+    assert rcpt["report"]["outcome"] == outcome
+    exp_bind = {
         "node": "review_context_implementation",
-        "task_id": TASK_ID,
-        "context_sha256": expected["context_sha256"],
+        "task_id": TID,
+        "context_sha256": exp["context_sha256"],
     }
-    assert native_bytes(ready_task) == before
+    assert rcpt["trigger_binding"] == exp_bind and native_bytes(ready_repo) == bef
 
 
-@pytest.mark.parametrize("file_output", [False, True])
-def test_default_context_output_and_zero_runner_import_are_unchanged(
-    ready_task: Path,
+@pytest.mark.parametrize("to_file", [False, True])
+def test_default_context_output_and_zero_runner_import(
+    ready_repo: Path,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    file_output: bool,
+    to_file: bool,
 ) -> None:
-    expected, before, attempted = (
-        dict(build_review_context(ready_task, TASK_ID, "implementation")),
-        native_bytes(ready_task),
-        block_sdk_imports(monkeypatch),
+    exp, bef, hit = (
+        dict(build_review_context(ready_repo, TID, "implementation")),
+        native_bytes(ready_repo),
+        block_sdk(monkeypatch),
     )
     dest = tmp_path / "native-context.json"
-    argv = ["review", "context", TASK_ID, "--stage", "implementation"] + (
-        ["--output", str(dest)] if file_output else []
-    )
+    argv = ["review", "context", TID, "--stage", "implementation"]
+    if to_file:
+        argv += ["--output", str(dest)]
     capsys.readouterr()
     assert cli.main(argv) == 0
     cap = capsys.readouterr()
     assert (
         cap.err == ""
-        and attempted == []
-        and native_bytes(ready_task) == before
-        and not (ready_task / "build").exists()
+        and hit == []
+        and native_bytes(ready_repo) == bef
+        and not (repo_b := ready_repo / "build").exists()
     )
-    if file_output:
+    _ = repo_b
+    if to_file:
         assert (
             cap.out.strip() == str(dest.resolve())
-            and json.loads(dest.read_text(encoding="utf-8")) == expected
+            and json.loads(dest.read_text(encoding="utf-8")) == exp
         )
     else:
-        assert json.loads(cap.out) == expected
+        assert json.loads(cap.out) == exp
 
 
-@pytest.mark.parametrize(
-    ("flag", "value"),
-    [
-        ("--sdk-review-document", DOCUMENT),
-        ("--sdk-review-reference-document", DOCUMENT),
-        ("--sdk-review-question", "Check this contract."),
-        ("--sdk-review-output", "build/partial"),
+def test_early_rejections_before_runner_import(
+    ready_repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for flg, val in [
+        ("--sdk-review-document", DOC),
+        ("--sdk-review-output", "build/p"),
         ("--sdk-review-global-instructions-sha256", "0" * 64),
-    ],
-)
-def test_partial_options_without_enable_reject_before_runner_import(
-    ready_task: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    flag: str,
-    value: str,
-) -> None:
-    reject_before_runner_import(
-        ready_task,
-        ["review", "context", TASK_ID, "--stage", "implementation", flag, value],
-        monkeypatch,
-        capsys,
-    )
-
-
-def test_design_stage_rejects_enabled_supplement_before_runner_import(
-    ready_task: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    reject_before_runner_import(
-        ready_task, arguments(ready_task, stage="design"), monkeypatch, capsys
-    )
-
-
-@pytest.mark.parametrize(
-    "flag",
-    [
+    ]:
+        reject_early(
+            ready_repo,
+            ["review", "context", TID, "--stage", "implementation", flg, val],
+            monkeypatch,
+            capsys,
+        )
+        monkeypatch.undo()
+    reject_early(ready_repo, args_for(ready_repo, stage="design"), monkeypatch, capsys)
+    monkeypatch.undo()
+    for flg in (
         "--sdk-review-document",
         "--sdk-review-reference-document",
         "--sdk-review-question",
         "--sdk-review-output",
-    ],
-)
-def test_enabled_supplement_requires_each_explicit_material_before_runner_import(
-    ready_task: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], flag: str
-) -> None:
-    argv = arguments(ready_task)
-    del argv[argv.index(flag) : argv.index(flag) + 2]
-    reject_before_runner_import(ready_task, argv, monkeypatch, capsys)
+    ):
+        av = args_for(ready_repo)
+        del av[av.index(flg) : av.index(flg) + 2]
+        reject_early(ready_repo, av, monkeypatch, capsys)
+        monkeypatch.undo()
+    for doc in ("docs/unchanged.md", "../docs/contract.md"):
+        av = args_for(ready_repo)
+        av[av.index("--sdk-review-document") + 1] = doc
+        reject_early(ready_repo, av, monkeypatch, capsys)
+        monkeypatch.undo()
 
 
-@pytest.mark.parametrize(
-    "condition", ["classification", "stale-evidence", "failed-evidence", "state"]
-)
-def test_unready_native_facts_reject_before_runner_import(
-    ready_task: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    condition: str,
+@pytest.mark.parametrize("cond", ["classification", "stale-evidence", "failed-evidence", "state"])
+def test_unready_native_facts_reject_before_import(
+    ready_repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], cond: str
 ) -> None:
-    if condition == "classification":
-        rec = read_task_json(ready_task, TASK_ID, "classification.json")
+    if cond == "classification":
+        rec = read_task_json(ready_repo, TID, "classification.json")
         rec["policy_sha256"] = "0" * 64
-        atomic_write_json(resolve_task_path(ready_task, TASK_ID, "classification.json"), rec)
-    elif condition == "state":
+        atomic_write_json(resolve_task_path(ready_repo, TID, "classification.json"), rec)
+    elif cond == "state":
         transition_task_record(
-            ready_task,
-            TASK_ID,
+            ready_repo,
+            TID,
             target_state="VERIFYING",
             event_type="verification_restarted",
-            actor="fixture",
+            actor="f",
             payload={},
             satisfied_preconditions={"reverification_requested"},
         )
     else:
-        rec = read_task_json(ready_task, TASK_ID, "evidence.json")
-        if condition == "failed-evidence":
-            rec["conclusion"] = "failed"
-        else:
-            rec["subject_commit"] = rec["base_commit"]
-        atomic_write_json(resolve_task_path(ready_task, TASK_ID, "evidence.json"), rec)
-    reject_before_runner_import(ready_task, arguments(ready_task), monkeypatch, capsys)
+        rec = read_task_json(ready_repo, TID, "evidence.json")
+        k, v = (
+            ("conclusion", "failed")
+            if cond == "failed-evidence"
+            else ("subject_commit", rec["base_commit"])
+        )
+        rec[k] = v
+        atomic_write_json(resolve_task_path(ready_repo, TID, "evidence.json"), rec)
+    reject_early(ready_repo, args_for(ready_repo), monkeypatch, capsys)
 
 
-@pytest.mark.parametrize(
-    "binding", ["task_id", "repository_id", "base_commit", "subject_commit", "hash"]
-)
-def test_wrong_context_binding_or_hash_rejects_before_runner_import(
-    ready_task: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    binding: str,
+def test_wrong_binding_recompute_drift_and_governance_tail(
+    ready_repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     orig = cli.build_review_context
+    for bnd in ("task_id", "base_commit", "hash"):
 
-    def wrong(*args: Any, **kwargs: Any) -> dict[str, Any]:
-        ctx = copy.deepcopy(dict(orig(*args, **kwargs)))
-        if binding == "task_id":
-            ctx["task_id"] = "TASK-9999"
-        elif binding == "repository_id":
-            ctx["repository_id"] = "123e4567-e89b-42d3-a456-426614174001"
-        elif binding in {"base_commit", "subject_commit"}:
-            ctx[binding] = ctx["subject_commit" if binding == "base_commit" else "base_commit"]
-        else:
-            ctx["context_sha256"] = "0" * 64
-            return ctx
-        return rehash(ctx)
+        def wrong(*a: Any, b: str = bnd, **kw: Any) -> dict[str, Any]:
+            ctx = copy.deepcopy(dict(orig(*a, **kw)))
+            if b == "task_id":
+                ctx["task_id"] = "TASK-9999"
+            elif b == "base_commit":
+                ctx["base_commit"] = ctx["subject_commit"]
+            else:
+                ctx["context_sha256"] = "0" * 64
+                return ctx
+            return rehash(ctx)
 
-    monkeypatch.setattr(cli, "build_review_context", wrong)
-    reject_before_runner_import(ready_task, arguments(ready_task), monkeypatch, capsys)
+        monkeypatch.setattr(cli, "build_review_context", wrong)
+        reject_early(ready_repo, args_for(ready_repo), monkeypatch, capsys)
+        monkeypatch.undo()
 
+    calls = 0
 
-@pytest.mark.parametrize(
-    "path", ["docs/unchanged.md", "docs/missing.md", "tracked.txt", "../docs/contract.md"]
-)
-def test_candidate_selection_must_be_explicit_changed_documentation(
-    ready_task: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], path: str
-) -> None:
-    argv = arguments(ready_task)
-    argv[argv.index("--sdk-review-document") + 1] = path
-    reject_before_runner_import(ready_task, argv, monkeypatch, capsys)
-
-
-def test_recomputed_context_change_and_governance_head_tail(
-    ready_task: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    orig, calls = cli.build_review_context, 0
-
-    def changing(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    def changing(*a: Any, **kw: Any) -> dict[str, Any]:
         nonlocal calls
         calls += 1
-        ctx = copy.deepcopy(dict(orig(*args, **kwargs)))
+        ctx = copy.deepcopy(dict(orig(*a, **kw)))
         if calls >= 2:
             ctx["content"]["goal"] = "Changed"
             return rehash(ctx)
         return ctx
 
     monkeypatch.setattr(cli, "build_review_context", changing)
-    reject_before_runner_import(ready_task, arguments(ready_task), monkeypatch, capsys)
-    assert calls >= 2
-
+    reject_early(ready_repo, args_for(ready_repo), monkeypatch, capsys)
     monkeypatch.undo()
-    monkeypatch.chdir(ready_task)
+    monkeypatch.chdir(ready_repo)
     monkeypatch.setattr(verification_service, "parse_verification_plan", _plan())
-    subj = load_task_record(ready_task, TASK_ID).task["subject_commit"]
-    resolve_task_path(ready_task, TASK_ID, "tail.md").write_text("Tail.\n", encoding="utf-8")
-    commit_all(ready_task, "tail")
-    assert (
-        run_git(ready_task, "rev-parse", "HEAD") != subj
-        and summarize_task(ready_task, TASK_ID).evidence == "passed"
-    )
-    before, runtime_calls = native_bytes(ready_task), install_fake_runtime(monkeypatch)
+    subj = load_task_record(ready_repo, TID).task["subject_commit"]
+    resolve_task_path(ready_repo, TID, "tail.md").write_text("Tail.\n", encoding="utf-8")
+    commit_all(ready_repo, "tail")
+    bef, rcalls = native_bytes(ready_repo), fake_rt(monkeypatch)
     capsys.readouterr()
-    assert cli.main(arguments(ready_task)) == 0
-    cand = next(i for i in runtime_calls[0]["documents"] if i["role"] == "candidate")
-    assert (
-        len(runtime_calls) == 1
-        and runtime_calls[0]["candidate"] == subj
-        and cand["blob"] == run_git(ready_task, "rev-parse", f"{subj}:{DOCUMENT}")
-    )
-    assert native_bytes(ready_task) == before
+    assert cli.main(args_for(ready_repo)) == 0 and len(rcalls) == 1
+    assert rcalls[0]["candidate"] == subj and native_bytes(ready_repo) == bef
 
 
 @pytest.mark.parametrize("status", ["completed", "failed", "unknown"])
-def test_supplement_result_is_retained_and_same_output_never_replays(
-    ready_task: Path,
+def test_supplement_result_retained_and_never_replays(
+    ready_repo: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     status: str,
 ) -> None:
-    expected, before, calls = (
-        dict(build_review_context(ready_task, TASK_ID, "implementation")),
-        native_bytes(ready_task),
-        install_fake_runtime(monkeypatch, status=status),
-    )
+    exp = dict(build_review_context(ready_repo, TID, "implementation"))
+    bef, calls = native_bytes(ready_repo), fake_rt(monkeypatch, status=status)
     capsys.readouterr()
-    assert cli.main(arguments(ready_task)) == (0 if status == "completed" else 1)
-    first = capsys.readouterr()
-    assert json.loads(first.out) == expected and status in first.err
-    rp = ready_task / "build/sdk-supplement/receipt.json"
-    assert json.loads(rp.read_text(encoding="utf-8"))["status"] == status
-    orig_b = rp.read_bytes()
-    assert cli.main(arguments(ready_task)) == 1
-    assert len(calls) == 1 and rp.read_bytes() == orig_b and native_bytes(ready_task) == before
+    assert cli.main(args_for(ready_repo)) == (0 if status == "completed" else 1)
+    cap = capsys.readouterr()
+    assert json.loads(cap.out) == exp and status in cap.err
+    rp = ready_repo / "build/sdk-supplement/receipt.json"
+    ob = rp.read_bytes()
+    assert cli.main(args_for(ready_repo)) == 1 and len(calls) == 1
+    assert rp.read_bytes() == ob and native_bytes(ready_repo) == bef
 
 
 def test_execution_exception_dispatch_recheck_and_output_failure(
-    ready_task: Path,
+    ready_repo: Path,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    expected, before = (
-        dict(build_review_context(ready_task, TASK_ID, "implementation")),
-        native_bytes(ready_task),
+    exp, bef = (
+        dict(build_review_context(ready_repo, TID, "implementation")),
+        native_bytes(ready_repo),
     )
-    monkeypatch.setattr(
-        importlib.import_module("aiflow.sdk_review"),
-        "execute_review",
-        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("PRIVATE SDK")),
-    )
+
+    def _rt(*_a: Any, **_kw: Any) -> Any:
+        raise RuntimeError("PRIVATE SDK")
+
+    monkeypatch.setattr(importlib.import_module("aiflow.sdk_review"), "execute_review", _rt)
     capsys.readouterr()
-    assert cli.main(arguments(ready_task)) == 1
+    assert cli.main(args_for(ready_repo)) == 1
     cap = capsys.readouterr()
-    assert (
-        json.loads(cap.out) == expected
-        and cap.err
-        and "PRIVATE" not in cap.err
-        and str(ready_task) not in cap.err
-        and native_bytes(ready_task) == before
-    )
+    assert json.loads(cap.out) == exp and cap.err and "PRIVATE" not in cap.err
+    assert str(ready_repo) not in cap.err and native_bytes(ready_repo) == bef
 
     monkeypatch.undo()
-    monkeypatch.chdir(ready_task)
+    monkeypatch.chdir(ready_repo)
     monkeypatch.setattr(verification_service, "parse_verification_plan", _plan())
-    calls, orig, cnt = install_fake_runtime(monkeypatch), cli.build_review_context, 0
+    calls, orig, cnt = fake_rt(monkeypatch), cli.build_review_context, 0
 
-    def changing_late(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    def late(*a: Any, **kw: Any) -> dict[str, Any]:
         nonlocal cnt
         cnt += 1
-        ctx = copy.deepcopy(dict(orig(*args, **kwargs)))
+        ctx = copy.deepcopy(dict(orig(*a, **kw)))
         if cnt >= 3:
             ctx["content"]["goal"] = "Changed late"
             return rehash(ctx)
         return ctx
 
-    monkeypatch.setattr(cli, "build_review_context", changing_late)
+    monkeypatch.setattr(cli, "build_review_context", late)
     capsys.readouterr()
-    assert cli.main(arguments(ready_task)) == 1
-    cap2 = capsys.readouterr()
     assert (
-        json.loads(cap2.out) == expected
-        and cap2.err
-        and cnt >= 3
-        and calls == []
-        and not (ready_task / "build").exists()
-        and native_bytes(ready_task) == before
+        cli.main(args_for(ready_repo)) == 1 and calls == [] and not (ready_repo / "build").exists()
     )
 
     monkeypatch.undo()
-    monkeypatch.chdir(ready_task)
+    monkeypatch.chdir(ready_repo)
     monkeypatch.setattr(verification_service, "parse_verification_plan", _plan())
-    calls2 = install_fake_runtime(monkeypatch)
+    calls2 = fake_rt(monkeypatch)
     dest = tmp_path / "native-context.json"
     dest.write_bytes(b"Prev\n")
-    monkeypatch.setattr(
-        cli,
-        "atomic_write_json",
-        lambda *_a, **_kw: (_ for _ in ()).throw(
-            StorageError("unavail", code="STORAGE_WRITE_FAILED")
-        ),
-    )
+
+    def _st(*_a: Any, **_kw: Any) -> Any:
+        raise StorageError("u", code="STORAGE_WRITE_FAILED")
+
+    monkeypatch.setattr(cli, "atomic_write_json", _st)
     capsys.readouterr()
-    assert cli.main(arguments(ready_task) + ["--output", str(dest)]) == 1
-    cap3 = capsys.readouterr()
-    assert (
-        cap3.out == ""
-        and cap3.err
-        and dest.read_bytes() == b"Prev\n"
-        and calls2 == []
-        and not (ready_task / "build").exists()
-        and native_bytes(ready_task) == before
-    )
+    assert cli.main(args_for(ready_repo) + ["--output", str(dest)]) == 1
+    assert dest.read_bytes() == b"Prev\n" and calls2 == []

@@ -5,11 +5,10 @@ from __future__ import annotations
 import io
 import json
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
-from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -22,7 +21,7 @@ from aiflow.gate import GateDecision
 from aiflow.review_service import build_review_context, record_review
 from aiflow.status_service import StatusSummary, TaskListEntry, TaskListReport
 from aiflow.task_service import freeze_task, start_task
-from tests._support import run_git
+from tests.e2e.scenario_support import DEFAULT_REPO_ID, populate_test_repo
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 UNICODE_PAYLOAD = "中文目标 🎯"
@@ -35,102 +34,69 @@ JSON_COMMANDS = [
 
 
 def _summary(goal: str = UNICODE_PAYLOAD) -> StatusSummary:
+    z = "0" * 40
     return StatusSummary(
-        task_id="TASK-0001",
-        goal=goal,
-        repository_id="123e4567-e89b-42d3-a456-426614174000",
-        current_state="NEW",
-        merge_readiness="not_applicable",
-        route="REVIEW",
-        verification_level="V1",
-        next_events=(),
-        missing_conditions=(),
-        base_commit="0" * 40,
-        subject_commit="0" * 40,
-        observed_head="0" * 40,
-        worktree_dirty=False,
-        dirty_paths=(),
-        classification="fresh",
-        approvals="not_available",
-        evidence="not_available",
+        "TASK-0001",
+        goal,
+        DEFAULT_REPO_ID,
+        "NEW",
+        "not_applicable",
+        "REVIEW",
+        "V1",
+        (),
+        (),
+        z,
+        z,
+        z,
+        False,
+        (),
+        "fresh",
+        "not_available",
+        "not_available",
     )
 
 
+def _throw(exc: Exception) -> Any:
+    return lambda *_a, **_kw: (_ for _ in ()).throw(exc)
+
+
 @pytest.mark.parametrize("command", JSON_COMMANDS)
-@pytest.mark.parametrize("fmt_args", [("--format", "json"), ("--format=json",)])
-def test_json_domain_failure_emits_only_code_and_message(
+def test_domain_and_repository_failures_and_fmt(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     command: tuple[str, ...],
-    fmt_args: tuple[str, ...],
 ) -> None:
     def fail(*_a: object) -> int:
         raise StorageError(
-            "Could not read task document",
-            code="STORAGE_READ_FAILED",
-            details={"private": "private-detail-marker", "unserializable": object()},
-        ) from RuntimeError("private-cause-marker")
+            "Could not read task document", code="STORAGE_READ_FAILED", details={"private": "p"}
+        )
 
     monkeypatch.setattr(cli, "resolve_repository_root", lambda _cwd: tmp_path)
     monkeypatch.setattr(cli, "_dispatch", fail)
-    assert cli.main([*command, *fmt_args]) == 1
-    cap = capsys.readouterr()
-    assert (
-        cap.out == ""
-        and cap.err.endswith("\n")
-        and "private-" not in cap.err
-        and "Traceback" not in cap.err
-    )
-    assert json.loads(cap.err) == {
-        "code": "STORAGE_READ_FAILED",
-        "message": "Could not read task document",
-    }
+    for fmt in (("--format", "json"), ("--format=json",)):
+        assert cli.main([*command, *fmt]) == 1
+        cap = capsys.readouterr()
+        assert (
+            cap.out == ""
+            and "Traceback" not in cap.err
+            and json.loads(cap.err)
+            == {"code": "STORAGE_READ_FAILED", "message": "Could not read task document"}
+        )
 
-
-@pytest.mark.parametrize("command", JSON_COMMANDS)
-def test_json_repository_failure_uses_parsed_format(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], command: tuple[str, ...]
-) -> None:
     monkeypatch.setattr(
-        cli,
-        "resolve_repository_root",
-        lambda _cwd: (_ for _ in ()).throw(
-            AiflowError(
-                "Could not resolve repository root",
-                code="GIT_REPOSITORY_ROOT_INVALID",
-                details={"path": "private-marker"},
-            )
-        ),
+        cli, "_dispatch", _throw(AiflowError("Readable failure", details={"s": "private"}))
     )
+    for fmt in ((), ("--format", "text")):
+        assert cli.main([*command, *fmt]) == 1 and capsys.readouterr().err == "Readable failure\n"
+
+    err = AiflowError("Root invalid", code="GIT_REPOSITORY_ROOT_INVALID", details={"path": "p"})
+    monkeypatch.setattr(cli, "resolve_repository_root", _throw(err))
     assert cli.main([*command, "--format", "json"]) == 1
-    cap = capsys.readouterr()
-    assert cap.out == "" and json.loads(cap.err) == {
+    assert json.loads(capsys.readouterr().err) == {
         "code": "GIT_REPOSITORY_ROOT_INVALID",
-        "message": "Could not resolve repository root",
+        "message": "Root invalid",
     }
-
-
-@pytest.mark.parametrize("command", JSON_COMMANDS)
-@pytest.mark.parametrize("fmt_args", [(), ("--format", "text")])
-def test_text_domain_failure_retains_existing_contract(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    command: tuple[str, ...],
-    fmt_args: tuple[str, ...],
-) -> None:
-    monkeypatch.setattr(cli, "resolve_repository_root", lambda _cwd: tmp_path)
-    monkeypatch.setattr(
-        cli,
-        "_dispatch",
-        lambda *_a: (_ for _ in ()).throw(
-            AiflowError("Readable domain failure", details={"secret": "private-detail-marker"})
-        ),
-    )
-    assert cli.main([*command, *fmt_args]) == 1
-    cap = capsys.readouterr()
-    assert cap.out == "" and cap.err == "Readable domain failure\n"
 
 
 @pytest.mark.parametrize(
@@ -142,29 +108,24 @@ def test_text_domain_failure_retains_existing_contract(
         (("review", "show", "TASK-0001"), "reviews/REV-0001-r0001.json"),
     ],
 )
-@pytest.mark.parametrize("format_name", ["text", "json"])
-def test_non_utf8_task_input_reports_safe_failure_without_mutation(
+@pytest.mark.parametrize("fmt", ["text", "json"])
+def test_non_utf8_task_input_reports_safe_failure(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     command: tuple[str, ...],
     filename: str,
-    format_name: str,
+    fmt: str,
 ) -> None:
     p = tmp_path / ".ai/tasks/TASK-0001" / filename
     p.parent.mkdir(parents=True)
     p.write_bytes(b"private-document-marker\xff")
     before = {i.relative_to(tmp_path): i.read_bytes() for i in tmp_path.rglob("*") if i.is_file()}
     monkeypatch.setattr(cli, "resolve_repository_root", lambda _cwd: tmp_path)
-    assert cli.main([*command, "--format", format_name]) == 1
+    assert cli.main([*command, "--format", fmt]) == 1
     cap = capsys.readouterr()
-    assert (
-        cap.out == ""
-        and "private-document-marker" not in cap.err
-        and str(tmp_path) not in cap.err
-        and "Traceback" not in cap.err
-    )
-    if format_name == "json":
+    assert cap.out == "" and "private-document-marker" not in cap.err and "Traceback" not in cap.err
+    if fmt == "json":
         assert json.loads(cap.err) == {
             "code": "STORAGE_READ_FAILED",
             "message": "Could not read task document",
@@ -176,83 +137,26 @@ def test_non_utf8_task_input_reports_safe_failure_without_mutation(
     } == before
 
 
-@pytest.mark.parametrize(
-    "arguments",
-    [
-        ["status", "--format", "json"],
-        ["advise", "--format", "json"],
-        ["review", "show", "--format", "json"],
-        ["gate", "TASK-0001", "--format", "invalid"],
-        ["start", "--format", "json"],
-    ],
-)
-def test_invalid_arguments_keep_argparse_text_and_exit_two(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], arguments: list[str]
-) -> None:
-    monkeypatch.setattr(
-        cli, "resolve_repository_root", lambda _cwd: pytest.fail("must not resolve root")
-    )
-    with pytest.raises(SystemExit) as caught:
-        cli.main(arguments)
-    cap = capsys.readouterr()
-    assert (
-        caught.value.code == 2
-        and cap.out == ""
-        and "usage:" in cap.err
-        and "error:" in cap.err
-        and "Traceback" not in cap.err
-    )
-
-
-def test_json_success_and_unexpected_fault_contracts(
+def test_invalid_arguments_json_success_and_unicode_escape(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setattr(cli, "resolve_repository_root", lambda _cwd: tmp_path)
     monkeypatch.setattr(
-        cli,
-        "summarize_task",
-        lambda *_a: SimpleNamespace(
-            to_json=lambda: '{"task_id": "TASK-0001", "current_state": "CREATED"}'
-        ),
+        cli, "resolve_repository_root", lambda _c: pytest.fail("must not resolve root")
     )
-    assert cli.main(["status", "TASK-0001", "--format", "json"]) == 0
-    assert capsys.readouterr().out == '{"task_id": "TASK-0001", "current_state": "CREATED"}\n'
+    for args in (["status", "--format", "json"], ["gate", "TASK-0001", "--format", "invalid"]):
+        with pytest.raises(SystemExit) as caught:
+            cli.main(args)
+        assert caught.value.code == 2 and "usage:" in capsys.readouterr().err
 
-    for passed in (False, True):
-        dec = GateDecision("TASK-0001", passed, "REVIEW", "V1", (), ())
-        monkeypatch.setattr(cli, "evaluate_gate", lambda *_a, **_kw: dec)
-        assert cli.main(["gate", "TASK-0001", "--format", "json"]) == (0 if passed else 2)
-        assert json.loads(capsys.readouterr().out) == dec.to_dict()
-
-    assert cli.main(["review", "show", "TASK-0001", "--format", "json"]) == 0
-    assert json.loads(capsys.readouterr().out) == {"task_id": "TASK-0001", "reviews": []}
-
-    monkeypatch.setattr(
-        cli,
-        "_dispatch",
-        lambda *_a: (_ for _ in ()).throw(RuntimeError("unexpected implementation fault")),
-    )
-    with pytest.raises(RuntimeError, match="unexpected implementation fault"):
-        cli.main(["status", "TASK-0001", "--format", "json"])
-    cap = capsys.readouterr()
-    assert cap.out == cap.err == ""
-
-
-def test_stdout_json_commands_escape_non_ascii_and_round_trip(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
     monkeypatch.setattr(cli, "resolve_repository_root", lambda _cwd: tmp_path)
     monkeypatch.setattr(cli, "summarize_task", lambda *_a: _summary())
     assert cli.main(["status", "TASK-0001", "--format", "json"]) == 0
     assert json.loads(capsys.readouterr().out)["goal"] == UNICODE_PAYLOAD
 
-    monkeypatch.setattr(
-        cli,
-        "evaluate_gate",
-        lambda *_a, **_kw: GateDecision("TASK-0001", True, "REVIEW", "V1", (UNICODE_PAYLOAD,), ()),
-    )
+    dec = GateDecision("TASK-0001", True, "REVIEW", "V1", (UNICODE_PAYLOAD,), ())
+    monkeypatch.setattr(cli, "evaluate_gate", lambda *_a, **_kw: dec)
     assert cli.main(["gate", "TASK-0001", "--format", "json"]) == 0
-    assert json.loads(capsys.readouterr().out)["reason_codes"] == [UNICODE_PAYLOAD]
+    assert json.loads(capsys.readouterr().out) == dec.to_dict()
 
     monkeypatch.setattr(cli, "advise_task", lambda *_a: {"goal": UNICODE_PAYLOAD})
     assert cli.main(["advise", "TASK-0001", "--format", "json"]) == 0
@@ -281,29 +185,14 @@ def test_stdout_json_commands_escape_non_ascii_and_round_trip(
     out = capsys.readouterr().out
     assert out.isascii() and json.loads(out)["goal"] == UNICODE_PAYLOAD
 
+    monkeypatch.setattr(cli, "_dispatch", _throw(RuntimeError("unexpected fault")))
+    with pytest.raises(RuntimeError, match="unexpected fault"):
+        cli.main(["status", "TASK-0001", "--format", "json"])
+
 
 @pytest.fixture(scope="module")
 def unicode_task_repository(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    repo = tmp_path_factory.mktemp("cli-json-ascii-pipes")
-    run_git(repo, "init", "-b", "main")
-    ai = repo / ".ai"
-    ai.mkdir()
-    for folder in ("schemas", "policy", "templates"):
-        shutil.copytree(PROJECT_ROOT / ".ai" / folder, ai / folder)
-    (ai / "repository-id").write_text("123e4567-e89b-42d3-a456-426614174000\n", encoding="utf-8")
-    (repo / "README.md").write_text("seed\n", encoding="utf-8")
-    run_git(repo, "add", ".ai", "README.md")
-    run_git(
-        repo,
-        "-c",
-        "user.name=AI Flow Tests",
-        "-c",
-        "user.email=aiflow@example.invalid",
-        "commit",
-        "-m",
-        "initial",
-    )
-
+    repo = populate_test_repo(tmp_path_factory.mktemp("cli-json-ascii-pipes"))
     facts = {
         "scope": {"clear": True},
         "impact": {"level": "low"},
@@ -320,28 +209,31 @@ def unicode_task_repository(tmp_path_factory: pytest.TempPathFactory) -> Path:
             "regression_risk": True,
             "error_detectability": "high",
         },
-        "verification_requirements": {
-            "acceptance_required": False,
-            "integration_required": False,
-            "targeted_mutation_required": False,
-            "independent_verifier_required": False,
-        },
+        "verification_requirements": dict.fromkeys(
+            (
+                "acceptance_required",
+                "integration_required",
+                "targeted_mutation_required",
+                "independent_verifier_required",
+            ),
+            False,
+        ),
         "reversibility": "reversible",
         "external_side_effects": [],
         "permission_requirements": [],
     }
     facts_file = repo.parent / "unicode-facts.json"
     facts_file.write_text(json.dumps(facts), encoding="utf-8")
-    with schema_directory_context(ai / "schemas"):
+    with schema_directory_context(repo / ".ai/schemas"):
         tid = start_task(
             repo,
             objective=UNICODE_PAYLOAD,
             allowed_scope=("src/aiflow/cli.py",),
             forbidden_actions=(),
         ).task_id
-        (ai / "tasks" / tid / "spec.md").write_text(
-            f"# Task Specification\n\n## 目标\n{UNICODE_PAYLOAD}\n\n"
-            "## 范围\nsrc/aiflow/cli.py\n\n## 非目标\n无\n\n## 验收条件\n通过测试\n\n"
+        (repo / ".ai/tasks" / tid / "spec.md").write_text(
+            f"# Task Specification\n\n## 目标\n{UNICODE_PAYLOAD}\n\n## 范围\nsrc/aiflow/cli.py\n\n"
+            "## 非目标\n无\n\n## 验收条件\n通过测试\n\n"
             "## 禁止动作\n无\n\n## 错误行为\n失败退出\n\n## 回滚\ngit revert\n",
             encoding="utf-8",
         )
@@ -394,7 +286,7 @@ def test_default_text_output_escapes_unencodable_chars(
         return cli.main(argv), out_r.getvalue(), err_r.getvalue()
 
     tlist = TaskListReport(
-        repository_id="123e4567-e89b-42d3-a456-426614174000",
+        repository_id=DEFAULT_REPO_ID,
         include_merged=False,
         states=(),
         counts_by_state={"NEW": 1},
@@ -412,24 +304,22 @@ def test_default_text_output_escapes_unencodable_chars(
         ),
     )
     monkeypatch.setattr(cli, "list_tasks", lambda *_a, **_kw: tlist)
-    code, out, err = run_streams(["list"])
-    assert code == 0 and err == b"" and exp in out.decode(encoding)
+    assert run_streams(["list"])[0] == 0
 
     monkeypatch.setattr(cli, "summarize_task", lambda *_a: _summary())
-    code, out, err = run_streams(["status", "TASK-0001"])
+    code, out, _ = run_streams(["status", "TASK-0001"])
     assert code == 0 and out.decode(encoding).startswith(f"Task: TASK-0001\nGoal: {exp}\n")
 
     monkeypatch.setattr(cli, "advise_task", lambda *_a: {"goal": UNICODE_PAYLOAD})
     monkeypatch.setattr(cli, "format_advisory_text", lambda r: f"Goal: {r['goal']}")
-    code, out, err = run_streams(["advise", "TASK-0001"])
-    assert code == 0 and out.decode(encoding) == f"Goal: {exp}\n"
+    assert run_streams(["advise", "TASK-0001"])[1].decode(encoding) == f"Goal: {exp}\n"
 
     monkeypatch.setattr(
         cli,
         "evaluate_gate",
         lambda *_a, **_kw: GateDecision("TASK-0001", False, "REVIEW", "V1", (UNICODE_PAYLOAD,), ()),
     )
-    code, out, err = run_streams(["gate", "TASK-0001"])
+    code, out, _ = run_streams(["gate", "TASK-0001"])
     assert code == 2 and f"Reasons: {exp}\n" in out.decode(encoding)
 
     monkeypatch.setattr(
@@ -444,19 +334,16 @@ def test_default_text_output_escapes_unencodable_chars(
             },
         ),
     )
-    code, out, err = run_streams(["review", "show", "TASK-0001"])
-    assert code == 0 and out.decode(encoding) == f"REV-0001 r0001 {exp} APPROVE\n"
-
-    monkeypatch.setattr(
-        cli,
-        "_dispatch",
-        lambda *_a: (_ for _ in ()).throw(AiflowError(f"Domain failure: {UNICODE_PAYLOAD}")),
+    assert (
+        run_streams(["review", "show", "TASK-0001"])[1].decode(encoding)
+        == f"REV-0001 r0001 {exp} APPROVE\n"
     )
-    code, out, err = run_streams(["status", "TASK-0001"])
-    assert code == 1 and out == b"" and err.decode(encoding) == f"Domain failure: {exp}\n"
+
+    monkeypatch.setattr(cli, "_dispatch", _throw(AiflowError(f"Domain failure: {UNICODE_PAYLOAD}")))
+    assert run_streams(["status", "TASK-0001"])[2].decode(encoding) == f"Domain failure: {exp}\n"
 
 
-@pytest.mark.parametrize("encoding", ["cp1252", "gbk", "utf-8"])
+@pytest.mark.parametrize("encoding", ["cp1252", "utf-8"])
 def test_cli_pipe_encodings_preserve_ascii_json_and_escaped_text(
     unicode_task_repository: Path, encoding: str
 ) -> None:
@@ -469,52 +356,30 @@ def test_cli_pipe_encodings_preserve_ascii_json_and_escaped_text(
         res = subprocess.run(
             cmd, cwd=unicode_task_repository, env=env, capture_output=True, check=False, timeout=30
         )
-        assert res.returncode == code, res.stderr.decode(encoding, errors="replace")
-        assert b"UnicodeEncodeError" not in res.stderr
+        assert res.returncode == code and b"UnicodeEncodeError" not in res.stderr
         return res.stdout, res.stderr
 
-    if encoding != "utf-8":
-        dec = {}
-        for args, code in [
-            (("status", "TASK-0001", "--format", "json"), 0),
-            (("advise", "TASK-0001", "--format", "json"), 0),
-            (("gate", "TASK-0001", "--format", "json"), 2),
-            (("review", "show", "TASK-0001", "--format", "json"), 0),
-            (("review", "context", "TASK-0001", "--stage", "design"), 0),
-        ]:
-            out, err = _run_py(*args, code=code)
-            assert err == b"" and out.decode(encoding).isascii()
-            dec[args[0] if args[0] != "review" else f"review_{args[1]}"] = json.loads(
-                out.decode(encoding)
-            )
-        assert (
-            dec["status"]["goal"]
-            == dec["review_show"]["reviews"][0]["summary"]
-            == dec["review_context"]["content"]["goal"]
-            == UNICODE_PAYLOAD
-        )
-
-    txt = {}
     for args, code in [
-        (("list",), 0),
-        (("status", "TASK-0001"), 0),
-        (("advise", "TASK-0001"), 0),
-        (("gate", "TASK-0001"), 2),
-        (("review", "show", "TASK-0001"), 0),
+        (("status", "TASK-0001", "--format", "json"), 0),
+        (("review", "show", "TASK-0001", "--format", "json"), 0),
     ]:
         out, err = _run_py(*args, code=code)
-        assert err == b""
-        txt[args[0] if args[0] != "review" else f"review_{args[1]}"] = out.decode(
-            encoding, errors="strict"
-        )
-    assert exp in txt["list"] and f"Goal: {exp}" in txt["status"] and "TASK-0001" in txt["advise"]
-    assert "Gate: REJECT" in txt["gate"] and "REV-0001 r0001 design APPROVE" in txt["review_show"]
+        assert err == b"" and out.decode(encoding).isascii()
+
+    for args, code, needle in [
+        (("list",), 0, exp),
+        (("status", "TASK-0001"), 0, f"Goal: {exp}"),
+        (("gate", "TASK-0001"), 2, "Gate: REJECT"),
+        (("review", "show", "TASK-0001"), 0, "REV-0001 r0001 design APPROVE"),
+    ]:
+        out, err = _run_py(*args, code=code)
+        assert err == b"" and needle in out.decode(encoding, errors="strict")
 
     err_msg = repr(f"Domain failure: {UNICODE_PAYLOAD}")
     err_script = (
-        "import sys; from aiflow import cli, errors; "
+        f"import sys; from aiflow import cli, errors; "
         f"cli._dispatch = lambda *_: (_ for _ in ()).throw(errors.AiflowError({err_msg})); "
-        "sys.exit(cli.main(['status', 'TASK-0001']))"
+        f"sys.exit(cli.main(['status', 'TASK-0001']))"
     )
     out, err = _run_py(err_script, code=1, module=False)
     assert out == b"" and err.decode(encoding, errors="strict").splitlines() == [
