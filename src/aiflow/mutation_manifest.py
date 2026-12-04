@@ -1,8 +1,4 @@
-"""Read and validate the fixed Phase 02 mutation declaration manifest.
-
-This module deliberately declares *what* later mutation work may exercise.  It
-does not execute a mutation, invoke pytest, or write any result/evidence file.
-"""
+"""Read and validate the fixed Phase 02 mutation declaration manifest."""
 
 from __future__ import annotations
 
@@ -16,16 +12,27 @@ from typing import Any
 from jsonschema.exceptions import SchemaError  # type: ignore[import-untyped]
 from referencing.exceptions import CannotDetermineSpecification, Unresolvable
 
-from aiflow.contracts import (
-    ContractValidationError,
-    require_valid_contract_with_schema_directory,
-)
+from aiflow.contracts import ContractValidationError, require_valid_contract_with_schema_directory
 from aiflow.errors import ContractError
+from aiflow.mutation_materials import (
+    DuplicateJsonKeyError,
+    has_bad_relative_parts,
+    unique_json_object,
+)
 
 CANONICAL_MANIFEST_PATH = Path(".ai/mutations/phase-02-critical-manifest.json")
-_SCHEMA_DIRECTORY = Path(".ai/schemas")
-_SCHEMA_PATH = _SCHEMA_DIRECTORY / "mutation-manifest.schema.json"
-_EXPECTED_DECLARATIONS = (
+_SCHEMA_DIR = Path(".ai/schemas")
+_SCHEMA_FILE = _SCHEMA_DIR / "mutation-manifest.schema.json"
+_FIELDS = (
+    "mutation_id",
+    "safeguard_id",
+    "target",
+    "target_symbol",
+    "operator",
+    "expected_detector",
+    "expected_outcome",
+)
+_EXPECTED = (
     (
         "MUT-V2-001",
         "V2_REQUIRED_CHECK_SET",
@@ -76,8 +83,6 @@ _EXPECTED_DECLARATIONS = (
 
 @dataclass(frozen=True)
 class MutationDeclaration:
-    """One immutable, declarative mutation target."""
-
     mutation_id: str
     safeguard_id: str
     target: str
@@ -89,86 +94,10 @@ class MutationDeclaration:
 
 @dataclass(frozen=True)
 class MutationManifest:
-    """The immutable, repository-owned Phase 02 mutation manifest."""
-
     schema_version: str
     manifest_id: str
     scope: str
     mutations: tuple[MutationDeclaration, ...]
-
-
-def _manifest_error(message: str, code: str) -> ContractError:
-    return ContractError(message, code=code)
-
-
-class _DuplicateJsonKeyError(ValueError):
-    """A JSON object used the same key more than once."""
-
-
-def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    value: dict[str, Any] = {}
-    for key, item in pairs:
-        if key in value:
-            raise _DuplicateJsonKeyError(key)
-        value[key] = item
-    return value
-
-
-def _read_manifest(path: Path) -> Any:
-    try:
-        value = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_json_object)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, _DuplicateJsonKeyError) as error:
-        raise _manifest_error(
-            "Mutation manifest could not be read", "MUTATION_MANIFEST_READ_FAILED"
-        ) from error
-    return value
-
-
-def _duplicates(manifest: Mapping[str, Any]) -> bool:
-    mutations = manifest["mutations"]
-    assert isinstance(mutations, list)
-    fields = ("mutation_id", "safeguard_id", "target", "operator", "expected_detector")
-    for field in fields:
-        values = [mutation[field] for mutation in mutations if isinstance(mutation, Mapping)]
-        if len(values) != len(set(values)):
-            return True
-    return False
-
-
-def _declaration_values(mutation: Mapping[str, Any]) -> tuple[str, ...]:
-    return (
-        str(mutation["mutation_id"]),
-        str(mutation["safeguard_id"]),
-        str(mutation["target"]),
-        str(mutation["target_symbol"]),
-        str(mutation["operator"]),
-        str(mutation["expected_detector"]),
-        str(mutation["expected_outcome"]),
-    )
-
-
-def _require_exact_declarations(mutations: list[Any]) -> None:
-    actual = tuple(
-        _declaration_values(mutation) for mutation in mutations if isinstance(mutation, Mapping)
-    )
-    if actual != _EXPECTED_DECLARATIONS:
-        raise ContractValidationError(
-            "mutation-manifest", ["/mutations: contract constraint failed (const)"]
-        )
-
-
-def _validate_target_lexically(target: str) -> None:
-    if (
-        "\\" in target
-        or target.startswith("/")
-        or PureWindowsPath(target).is_absolute()
-        or any(part in {"", ".", ".."} for part in target.split("/"))
-        or "::" in target
-        or len(target.split("/")) != 3
-        or not target.startswith("src/aiflow/")
-        or not target.endswith(".py")
-    ):
-        raise _manifest_error("Mutation target path is invalid", "MUTATION_MANIFEST_PATH_INVALID")
 
 
 def _resolve_path(path: Path) -> Path:
@@ -176,41 +105,49 @@ def _resolve_path(path: Path) -> Path:
     return path.resolve()
 
 
-def _resolve_repository_path(repository_root: Path, relative_path: str) -> Path:
-    """Resolve one validated path and reject any symlink escape."""
-    root = _resolve_path(repository_root)
-    candidate = _resolve_path(root / relative_path)
+def _resolve_repo_path(root: Path, relative: str) -> Path:
+    r = _resolve_path(root)
+    cand = _resolve_path(r / relative)
     try:
-        candidate.relative_to(root)
+        cand.relative_to(r)
     except ValueError as error:
-        raise _manifest_error(
-            "Mutation manifest path escapes repository", "MUTATION_MANIFEST_PATH_ESCAPE"
+        raise ContractError(
+            "Mutation manifest path escapes repository", code="MUTATION_MANIFEST_PATH_ESCAPE"
         ) from error
-    return candidate
+    return cand
 
 
-def _has_top_level_function(path: Path, symbol: str) -> bool:
+def _has_top_level_fn(path: Path, symbol: str) -> bool:
     try:
-        module = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        mod = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     except (OSError, UnicodeDecodeError, SyntaxError):
         return False
     return any(
-        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == symbol
-        for node in module.body
+        isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == symbol
+        for n in mod.body
     )
 
 
-def _split_detector(detector: str) -> tuple[str, str]:
-    path, separator, function = detector.partition("::")
-    if not separator or "::" in function:
-        raise _manifest_error("Mutation detector is missing", "MUTATION_MANIFEST_DETECTOR_MISSING")
-    return path, function
-
-
-def _require_valid_manifest_contract(value: object, schema_directory: Path) -> None:
-    """Validate with the contained schema while preserving manifest reason codes."""
+def load_mutation_manifest(repository_root: Path) -> MutationManifest:
+    """Load the fixed manifest from ``repository_root`` without executing it."""
+    root = Path(repository_root)
+    m_path = _resolve_repo_path(root, CANONICAL_MANIFEST_PATH.as_posix())
     try:
-        require_valid_contract_with_schema_directory("mutation-manifest", value, schema_directory)
+        value = json.loads(m_path.read_text(encoding="utf-8"), object_pairs_hook=unique_json_object)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, DuplicateJsonKeyError) as error:
+        raise ContractError(
+            "Mutation manifest could not be read", code="MUTATION_MANIFEST_READ_FAILED"
+        ) from error
+    schema_dir, schema_file = (
+        _resolve_repo_path(root, _SCHEMA_DIR.as_posix()),
+        _resolve_repo_path(root, _SCHEMA_FILE.as_posix()),
+    )
+    if not schema_dir.is_dir() or not schema_file.is_file():
+        raise ContractError(
+            "Mutation manifest schema could not be read", code="MUTATION_MANIFEST_READ_FAILED"
+        )
+    try:
+        require_valid_contract_with_schema_directory("mutation-manifest", value, schema_dir)
     except ContractValidationError:
         raise
     except (
@@ -222,87 +159,61 @@ def _require_valid_manifest_contract(value: object, schema_directory: Path) -> N
         CannotDetermineSpecification,
         Unresolvable,
     ) as error:
-        raise _manifest_error(
-            "Mutation manifest schema could not be read", "MUTATION_MANIFEST_READ_FAILED"
+        raise ContractError(
+            "Mutation manifest schema could not be read", code="MUTATION_MANIFEST_READ_FAILED"
         ) from error
-
-
-def load_mutation_manifest(repository_root: Path) -> MutationManifest:
-    """Load the fixed manifest from ``repository_root`` without executing it."""
-    root = Path(repository_root)
-    manifest_path = _resolve_repository_path(root, CANONICAL_MANIFEST_PATH.as_posix())
-    value = _read_manifest(manifest_path)
-    schema_directory = _resolve_repository_path(root, _SCHEMA_DIRECTORY.as_posix())
-    schema_path = _resolve_repository_path(root, _SCHEMA_PATH.as_posix())
-    if not schema_directory.is_dir() or not schema_path.is_file():
-        raise _manifest_error(
-            "Mutation manifest schema could not be read", "MUTATION_MANIFEST_READ_FAILED"
-        )
-    _require_valid_manifest_contract(value, schema_directory)
     assert isinstance(value, dict)
-    manifest: Mapping[str, Any] = value
-
-    if _duplicates(manifest):
-        raise _manifest_error(
-            "Mutation manifest contains duplicate declarations", "MUTATION_MANIFEST_DUPLICATE"
-        )
-
-    mutations = manifest["mutations"]
-    assert isinstance(mutations, list)
-    for mutation in mutations:
-        assert isinstance(mutation, Mapping)
-        _validate_target_lexically(str(mutation["target"]))
-
-    target_paths: list[Path] = []
-    detector_paths: list[tuple[Path, str]] = []
-    for mutation in mutations:
-        assert isinstance(mutation, Mapping)
-        target_paths.append(_resolve_repository_path(root, str(mutation["target"])))
-        detector_relative_path, detector_function = _split_detector(
-            str(mutation["expected_detector"])
-        )
-        detector_paths.append(
-            (_resolve_repository_path(root, detector_relative_path), detector_function)
-        )
-
-    for target_path in target_paths:
-        if not target_path.is_file():
-            raise _manifest_error(
-                "Mutation target does not exist", "MUTATION_MANIFEST_TARGET_MISSING"
+    rows = [m for m in value["mutations"] if isinstance(m, Mapping)]
+    for field in ("mutation_id", "safeguard_id", "target", "operator", "expected_detector"):
+        if len({m[field] for m in rows}) != len(rows):
+            raise ContractError(
+                "Mutation manifest contains duplicate declarations",
+                code="MUTATION_MANIFEST_DUPLICATE",
             )
-
-    for mutation, target_path in zip(mutations, target_paths, strict=True):
-        assert isinstance(mutation, Mapping)
-        if not _has_top_level_function(target_path, str(mutation["target_symbol"])):
-            raise _manifest_error(
-                "Mutation target symbol does not exist", "MUTATION_MANIFEST_SYMBOL_MISSING"
-            )
-
-    for detector_file_path, detector_function in detector_paths:
-        if not detector_file_path.is_file() or not _has_top_level_function(
-            detector_file_path, detector_function
+    targets: list[tuple[Mapping[str, Any], Path]] = []
+    detectors: list[tuple[Path, str]] = []
+    for m in rows:
+        t = str(m["target"])
+        if (
+            has_bad_relative_parts(t)
+            or PureWindowsPath(t).is_absolute()
+            or "::" in t
+            or len(t.split("/")) != 3
+            or not t.startswith("src/aiflow/")
+            or not t.endswith(".py")
         ):
-            raise _manifest_error(
-                "Mutation detector does not exist", "MUTATION_MANIFEST_DETECTOR_MISSING"
+            raise ContractError(
+                "Mutation target path is invalid", code="MUTATION_MANIFEST_PATH_INVALID"
             )
-
-    _require_exact_declarations(mutations)
-    declarations = tuple(
-        MutationDeclaration(
-            mutation_id=str(mutation["mutation_id"]),
-            safeguard_id=str(mutation["safeguard_id"]),
-            target=str(mutation["target"]),
-            target_symbol=str(mutation["target_symbol"]),
-            operator=str(mutation["operator"]),
-            expected_detector=str(mutation["expected_detector"]),
-            expected_outcome=str(mutation["expected_outcome"]),
+        targets.append((m, _resolve_repo_path(root, t)))
+        d_rel, sep, d_fn = str(m["expected_detector"]).partition("::")
+        if not sep or "::" in d_fn:
+            raise ContractError(
+                "Mutation detector is missing", code="MUTATION_MANIFEST_DETECTOR_MISSING"
+            )
+        detectors.append((_resolve_repo_path(root, d_rel), d_fn))
+    for _m, t_path in targets:
+        if not t_path.is_file():
+            raise ContractError(
+                "Mutation target does not exist", code="MUTATION_MANIFEST_TARGET_MISSING"
+            )
+    for m, t_path in targets:
+        if not _has_top_level_fn(t_path, str(m["target_symbol"])):
+            raise ContractError(
+                "Mutation target symbol does not exist", code="MUTATION_MANIFEST_SYMBOL_MISSING"
+            )
+    for d_path, d_fn in detectors:
+        if not d_path.is_file() or not _has_top_level_fn(d_path, d_fn):
+            raise ContractError(
+                "Mutation detector does not exist", code="MUTATION_MANIFEST_DETECTOR_MISSING"
+            )
+    if tuple(tuple(str(m[f]) for f in _FIELDS) for m in rows) != _EXPECTED:
+        raise ContractValidationError(
+            "mutation-manifest", ["/mutations: contract constraint failed (const)"]
         )
-        for mutation in mutations
-        if isinstance(mutation, Mapping)
-    )
     return MutationManifest(
-        schema_version=str(manifest["schema_version"]),
-        manifest_id=str(manifest["manifest_id"]),
-        scope=str(manifest["scope"]),
-        mutations=declarations,
+        str(value["schema_version"]),
+        str(value["manifest_id"]),
+        str(value["scope"]),
+        tuple(MutationDeclaration(**{f: str(m[f]) for f in _FIELDS}) for m in rows),
     )

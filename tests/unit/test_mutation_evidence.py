@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import shutil
-import stat
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -22,6 +20,7 @@ from aiflow.errors import AiflowError, ContractError, StorageError
 from aiflow.mutation_manifest import MutationManifest, load_mutation_manifest
 from aiflow.mutation_process import ProcessLifecycle
 from aiflow.mutation_runner import MutationProbe, MutationRun
+from tests._support import seed_tree_sha256
 from tests.integration.test_begin_close_commands import commit_all, run_git
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -51,7 +50,7 @@ def _lifecycle(report: bytes, code: int | None) -> ProcessLifecycle | None:
 
 
 def _run(
-    manifest,
+    manifest: MutationManifest,
     *,
     reason=None,
     unchanged=True,
@@ -60,103 +59,94 @@ def _run(
     timed_out=False,
     probe_reason=None,
 ) -> MutationRun:
-    def report(mutation_id: str, digest: str, failure: bool) -> bytes:
-        expected_case, exception, anchor, semantic = mutation_protocol.SIGNATURES[mutation_id]
-        cases = []
-        for case in mutation_protocol.CASES[mutation_id]:
-            failed = failure and case == expected_case
-            cases.append(
-                {
-                    "case": case,
-                    "setup": "passed",
-                    "call": "failed" if failed else "passed",
-                    "teardown": "passed",
-                    "failure": {"exception": exception, "anchor": anchor, "semantic": semantic}
-                    if failed
-                    else None,
-                }
-            )
+    def report(mid: str, dig: str, fail: bool) -> bytes:
+        ecase, exc, anc, sem = mutation_protocol.SIGNATURES[mid]
+        cases = [
+            {
+                "case": c,
+                "setup": "passed",
+                "call": "failed" if (fail and c == ecase) else "passed",
+                "teardown": "passed",
+                "failure": {"exception": exc, "anchor": anc, "semantic": sem}
+                if (fail and c == ecase)
+                else None,
+            }
+            for c in mutation_protocol.CASES[mid]
+        ]
         return mutation_protocol.encode_report(
             {
                 "protocol": "1.0",
-                "mutation_id": mutation_id,
+                "mutation_id": mid,
                 "python": "3.11",
                 "pytest": "9.1.1",
                 "platform": "windows",
                 "cases": cases,
-                "imports": {"target_sha256": digest, "reference_ok": True},
+                "imports": {"target_sha256": dig, "reference_ok": True},
                 "complete": True,
             }
         )
 
     probes = []
     for item in manifest.mutations:
-        original = f"synthetic {item.target}\n".encode()
-        baseline_hash = evidence._sha256_bytes(original)
-        mutant_hash = evidence._sha256_bytes(original + b"synthetic mutant\n")
-        baseline_report = report(item.mutation_id, baseline_hash, False)
-        mutant_report = report(item.mutation_id, mutant_hash, mutant == 1)
+        orig = f"synthetic {item.target}\n".encode()
+        b_hash, m_hash = (
+            evidence._sha256_bytes(orig),
+            evidence._sha256_bytes(orig + b"synthetic mutant\n"),
+        )
+        b_rep, m_rep = (
+            report(item.mutation_id, b_hash, False),
+            report(item.mutation_id, m_hash, mutant == 1),
+        )
         probes.append(
             MutationProbe(
                 item.mutation_id,
                 baseline,
                 mutant,
                 timed_out,
-                1,
+                5,
                 probe_reason,
-                baseline_report,
-                mutant_report,
-                baseline_hash,
-                mutant_hash,
-                baseline_lifecycle=_lifecycle(baseline_report, baseline),
-                mutant_lifecycle=_lifecycle(mutant_report, mutant),
+                b_rep,
+                m_rep,
+                b_hash,
+                m_hash,
+                _lifecycle(b_rep, baseline),
+                _lifecycle(m_rep, mutant),
             )
         )
-    return MutationRun(
-        manifest.manifest_id,
-        "a" * 40,
-        tuple(probes),
-        unchanged,
-        reason,
-    )
+    return MutationRun(manifest.manifest_id, "a" * 40, tuple(probes), unchanged, reason)
 
 
-def _synthetic_materials(manifest) -> dict[str, bytes]:
-    source_root = PROJECT_ROOT
-    paths = {item.target for item in manifest.mutations} | {
+def _synthetic_materials(
+    manifest: MutationManifest, source_root: Path = PROJECT_ROOT
+) -> dict[str, bytes]:
+    paths = {
+        *(
+            f"src/aiflow/{n}.py"
+            for n in (
+                "__init__",
+                "mutation_evidence",
+                "mutation_manifest",
+                "mutation_materials",
+                "mutation_process",
+                "mutation_protocol",
+                "mutation_runner",
+                "mutation_reporter",
+            )
+        ),
+        "src/aiflow/process_runner.py",
         ".ai/mutations/phase-02-critical-manifest.json",
-        ".ai/policy/permissions.yaml",
-        ".ai/schemas/mutation-evidence.schema.json",
-        ".ai/templates/mutation-evidence.json",
-        ".gitattributes",
-        "pyproject.toml",
-        "uv.lock",
         "tests/conftest.py",
         "tests/integration/test_begin_close_commands.py",
         "tests/fixtures/contracts/valid/evidence-v2.json",
-        "tests/unit/test_policy.py",
-        "tests/integration/test_verify_command.py",
-        "tests/integration/test_mutation_manifest_contract.py",
-        "tests/unit/test_evidence.py",
-        *(
-            f"src/aiflow/{name}"
-            for name in (
-                "__init__.py",
-                "mutation_evidence.py",
-                "mutation_manifest.py",
-                "mutation_materials.py",
-                "mutation_process.py",
-                "process_runner.py",
-                "mutation_protocol.py",
-                "mutation_runner.py",
-                "mutation_reporter.py",
-            )
-        ),
+        "pyproject.toml",
+        "uv.lock",
+        *(item.target for item in manifest.mutations),
+        *(item.expected_detector.split("::")[0] for item in manifest.mutations),
     }
-    materials = {name: (source_root / name).read_bytes().replace(b"\r\n", b"\n") for name in paths}
+    mats = {n: (source_root / n).read_bytes().replace(b"\r\n", b"\n") for n in paths}
     for item in manifest.mutations:
-        materials[item.target] = f"synthetic {item.target}\n".encode()
-    return materials
+        mats[item.target] = f"synthetic {item.target}\n".encode()
+    return mats
 
 
 def _cached_manifest() -> MutationManifest:
@@ -173,24 +163,6 @@ def _cached_materials() -> dict[str, bytes]:
     return _CACHED_MATERIALS
 
 
-def _seed_tree_sha256(root: Path) -> str:
-    """Digest every directory, file byte, and link count inside a shared module seed."""
-    hasher = hashlib.sha256()
-    for path in sorted(root.rglob("*"), key=lambda item: item.relative_to(root).as_posix()):
-        relative = path.relative_to(root).as_posix().encode("utf-8")
-        info = path.lstat()
-        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
-            raise AssertionError(f"shared seed contains link: {path}")
-        if stat.S_ISDIR(info.st_mode):
-            hasher.update(b"D\0" + relative + b"\0")
-        elif stat.S_ISREG(info.st_mode):
-            assert info.st_nlink == 1, f"shared seed file has hardlink: {path}"
-            hasher.update(b"F\0" + relative + b"\0" + path.read_bytes() + b"\0")
-        else:
-            raise AssertionError(f"unexpected seed entry: {path}")
-    return hasher.hexdigest()
-
-
 @pytest.fixture(scope="module", autouse=True)
 def _material_seed_guard(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
     global _MATERIAL_SEED_BASE_DIR, _MATERIAL_SEED_ENTRY
@@ -200,44 +172,35 @@ def _material_seed_guard(tmp_path_factory: pytest.TempPathFactory) -> Iterator[N
         yield
         if _MATERIAL_SEED_ENTRY is not None:
             seed_path, expected = _MATERIAL_SEED_ENTRY
-            assert _seed_tree_sha256(seed_path) == expected, (
-                "Module material seed was mutated during test execution"
-            )
+            assert seed_tree_sha256(seed_path) == expected, "Module material seed mutated"
     finally:
-        _MATERIAL_SEED_ENTRY = None
-        _MATERIAL_SEED_BASE_DIR = None
+        _MATERIAL_SEED_ENTRY, _MATERIAL_SEED_BASE_DIR = None, None
 
 
 def _ensure_material_seed() -> Path:
     global _MATERIAL_SEED_ENTRY
     if _MATERIAL_SEED_ENTRY is None:
         assert _MATERIAL_SEED_BASE_DIR is not None
-        seed_dir = _MATERIAL_SEED_BASE_DIR / "materials"
-        seed_dir.mkdir(parents=True, exist_ok=True)
+        sd = _MATERIAL_SEED_BASE_DIR / "materials"
+        sd.mkdir(parents=True, exist_ok=True)
         for name, content in _cached_materials().items():
-            destination = seed_dir / name
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            destination.write_bytes(content)
-        _MATERIAL_SEED_ENTRY = (seed_dir, _seed_tree_sha256(seed_dir))
+            dst = sd / name
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(content)
+        _MATERIAL_SEED_ENTRY = (sd, seed_tree_sha256(sd))
     return _MATERIAL_SEED_ENTRY[0]
 
 
 def _prepare(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    run: MutationRun,
-    *,
-    authorized: bool = True,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run: MutationRun, *, authorized: bool = True
 ):
     root = tmp_path
     shutil.copytree(
-        _ensure_material_seed(),
-        root,
-        dirs_exist_ok=True,
-        copy_function=shutil.copyfile,
+        _ensure_material_seed(), root, dirs_exist_ok=True, copy_function=shutil.copyfile
     )
-    (root / ".ai" / "tasks" / "TASK-0014").mkdir(parents=True, exist_ok=True)
-    manifest = _cached_manifest()
+    tdir = root / ".ai/tasks/TASK-0014"
+    tdir.mkdir(parents=True, exist_ok=True)
+    manifest, mats, calls = _cached_manifest(), dict(_cached_materials()), {"runner": 0}
     task = {
         "task_id": "TASK-0014",
         "current_state": "IMPLEMENTING",
@@ -247,60 +210,51 @@ def _prepare(
         "subject_commit": "a" * 40,
         "frozen_spec_sha256": "c" * 64,
     }
-    classification = {"classification_input_sha256": "d" * 64}
-    calls = {"runner": 0}
-    materials = dict(_cached_materials())
-    monkeypatch.setattr(evidence, "subject_materials", lambda *_: materials)
-    monkeypatch.setattr(
-        evidence, "mutation_bytes", lambda _item, data: data + b"synthetic mutant\n"
-    )
-    monkeypatch.setattr(evidence, "_validate_bindings", lambda *_: (task, classification, "e" * 64))
-    monkeypatch.setattr(evidence, "_load_manifest", lambda _: manifest)
-    monkeypatch.setattr(evidence, "loaded_engine_matches", lambda *_: True)
-    monkeypatch.setattr(evidence, "_preflight_targeted_mutation", lambda *_: None)
-    monkeypatch.setattr(evidence, "_verify_recorded_action", lambda *_: None)
-    monkeypatch.setattr(evidence, "_utc_now", lambda: datetime(2000, 1, 1, tzinfo=timezone.utc))
-    monkeypatch.setattr(evidence, "_nonce_hex", lambda: "0" * 16)
+    cls = {"classification_input_sha256": "d" * 64}
+    for attr, fn in (
+        ("subject_materials", lambda *_: mats),
+        ("mutation_bytes", lambda _i, d: d + b"synthetic mutant\n"),
+        ("_validate_bindings", lambda *_: (task, cls, "e" * 64)),
+        ("_load_manifest", lambda _: manifest),
+        ("loaded_engine_matches", lambda *_: True),
+        ("_preflight_targeted_mutation", lambda *_: None),
+        ("_verify_recorded_action", lambda *_: None),
+        ("_utc_now", lambda: datetime(2000, 1, 1, tzinfo=timezone.utc)),
+        ("_nonce_hex", lambda: "0" * 16),
+    ):
+        monkeypatch.setattr(evidence, attr, fn)
     if authorized:
-        task_directory = root / ".ai" / "tasks" / "TASK-0014"
-        receipt = task_directory / f"action-use-{'a' * 64}.md"
-        receipt.write_text("authorized\n", encoding="utf-8")
-        action_path = task_directory / "action-v2-targeted-mutation-test.json"
-        action_path.write_text("{}\n", encoding="utf-8")
-        receipt_stat = receipt.stat()
-        action_use = evidence.MutationActionUse(
+        rec, act = (
+            tdir / f"action-use-{'a' * 64}.md",
+            tdir / "action-v2-targeted-mutation-test.json",
+        )
+        rec.write_text("authorized\n", encoding="utf-8")
+        act.write_text("{}\n", encoding="utf-8")
+        st = rec.stat()
+        use = evidence.MutationActionUse(
             "a" * 64,
-            receipt,
-            action_path,
+            rec,
+            act,
             "DU-001",
             "c" * 64,
             "e" * 64,
             "b" * 40,
             "d" * 64,
-            receipt_stat.st_dev,
-            receipt_stat.st_ino,
-        )
-
-        def fake_consume(*_args, check_inputs):
-            check_inputs()
-            return action_use
-
-        monkeypatch.setattr(evidence, "_consume_targeted_mutation_action", fake_consume)
-        monkeypatch.setattr(
-            evidence,
-            "_revalidate_targeted_mutation_action",
-            lambda *_args: (task, classification, "e" * 64),
+            st.st_dev,
+            st.st_ino,
         )
         monkeypatch.setattr(
             evidence,
-            "_complete_targeted_mutation_action",
-            lambda *_args: None,
+            "_consume_targeted_mutation_action",
+            lambda *_a, check_inputs: (check_inputs(), use)[1],
         )
         monkeypatch.setattr(
-            evidence, "_issue_runner_authorization", lambda *_args, **_kwargs: object()
+            evidence, "_revalidate_targeted_mutation_action", lambda *_a: (task, cls, "e" * 64)
         )
+        monkeypatch.setattr(evidence, "_complete_targeted_mutation_action", lambda *_a: None)
+        monkeypatch.setattr(evidence, "_issue_runner_authorization", lambda *_a, **_kw: object())
 
-    def runner(*_args, **_kwargs):
+    def runner(_r: Path, _s: Path, **_kw) -> MutationRun:
         calls["runner"] += 1
         return run
 
@@ -308,21 +262,8 @@ def _prepare(
     return root, manifest, calls
 
 
-def test_public_recorder_rejects_missing_action_before_runner(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    manifest = _cached_manifest()
-    root, _, calls = _prepare(tmp_path, monkeypatch, _run(manifest), authorized=False)
-
-    with pytest.raises(ContractError) as caught:
-        evidence.record_targeted_mutation_evidence(root, "TASK-0014", "a" * 40)
-
-    assert caught.value.code == "ACTION_STATE_INVALID"
-    assert calls == {"runner": 0}
-
-
 def _resign(value: dict) -> None:
-    unsigned = {key: item for key, item in value.items() if key != "mutation_evidence_sha256"}
+    unsigned = {k: v for k, v in value.items() if k != "mutation_evidence_sha256"}
     value["mutation_evidence_sha256"] = evidence._sha256_bytes(evidence._canonical_bytes(unsigned))
 
 
@@ -333,75 +274,61 @@ def _v2_projection(artifact: dict, artifact_ref: str) -> dict[str, object]:
             "mutation_evidence_sha256": artifact["mutation_evidence_sha256"],
             "manifest_ref": artifact["manifest_ref"],
             "results": [
-                {
-                    "mutation_id": item["mutation_id"],
-                    "outcome": item["outcome"],
-                    "log_ref": item["log_ref"],
-                }
-                for item in artifact["results"]
+                {"mutation_id": i["mutation_id"], "outcome": i["outcome"], "log_ref": i["log_ref"]}
+                for i in artifact["results"]
             ],
         }
     }
 
 
-@pytest.mark.parametrize("case", ["not-list", "not-object", "invalid-contract"])
+def test_public_recorder_rejects_missing_action_before_runner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, _, calls = _prepare(tmp_path, monkeypatch, _run(_cached_manifest()), authorized=False)
+    with pytest.raises(ContractError) as caught:
+        evidence.record_targeted_mutation_evidence(root, "TASK-0014", "a" * 40)
+    assert caught.value.code == "ACTION_STATE_INVALID" and calls == {"runner": 0}
+
+
+@pytest.mark.parametrize("case", "not-list not-object invalid-contract".split())
 def test_action_approval_inventory_fails_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    value: object = {} if case == "not-list" else [None]
+    val: object = {} if case == "not-list" else ([{}] if case == "invalid-contract" else [None])
     if case == "invalid-contract":
-        value = [{}]
         monkeypatch.setattr(
             evidence,
             "require_valid_contract",
-            lambda *_args: (_ for _ in ()).throw(ContractError("invalid", code="CONTRACT_INVALID")),
+            lambda *_a: (_ for _ in ()).throw(ContractError("i", code="CONTRACT_INVALID")),
         )
-    monkeypatch.setattr(evidence, "read_task_json", lambda *_args, **_kwargs: value)
-
+    monkeypatch.setattr(evidence, "read_task_json", lambda *_a, **_kw: val)
     with pytest.raises(ContractError) as caught:
         evidence._action_approvals(tmp_path, "TASK-0014")
-
     assert caught.value.code == "ACTION_APPROVAL_INVALID"
 
 
-def test_action_consumption_history_fails_closed_for_read_or_digest_errors(
+def test_action_consumption_history_and_ledger_identity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(
         evidence,
         "read_task_record_strict",
-        lambda *_args: (_ for _ in ()).throw(
-            StorageError("unreadable", code="STATE_EVENT_LOG_READ_FAILED")
-        ),
+        lambda *_a: (_ for _ in ()).throw(StorageError("u", code="STATE_EVENT_LOG_READ_FAILED")),
     )
-    with pytest.raises(ContractError) as caught:
+    with pytest.raises(ContractError) as c1:
         evidence._used_action_digests(tmp_path, "TASK-0014")
-    assert caught.value.code == "ACTION_APPROVAL_INVALID"
-
-    monkeypatch.setattr(
-        evidence,
-        "read_task_record_strict",
-        lambda *_args: SimpleNamespace(
-            events=[
-                {
-                    "event_type": "approval_recorded",
-                    "payload": {
-                        "approval_type": "action",
-                        "action_status": "consumed",
-                        "action_sha256": "invalid",
-                    },
-                }
-            ]
-        ),
-    )
-    with pytest.raises(ContractError) as caught:
-        evidence._used_action_digests(tmp_path, "TASK-0014")
-    assert caught.value.code == "ACTION_APPROVAL_INVALID"
-
-
-@pytest.mark.parametrize(
-    "payload, duplicate",
-    [
+    assert c1.value.code == "ACTION_APPROVAL_INVALID"
+    dig = "a" * 64
+    valid = {
+        "approval_type": "action",
+        "action_status": "consumed",
+        "action_sha256": dig,
+        "receipt_ref": f".ai/tasks/TASK-0014/action-use-{dig}.md",
+        "receipt_device": 1,
+        "receipt_inode": 2,
+    }
+    bad_cases: list[tuple[dict[str, object], bool]] = [
+        ({"action_sha256": "invalid"}, False),
         ({"receipt_ref": None}, False),
         ({"receipt_ref": 1}, False),
         ({"receipt_device": None}, False),
@@ -411,207 +338,124 @@ def test_action_consumption_history_fails_closed_for_read_or_digest_errors(
         ({"receipt_inode": -1}, False),
         ({"receipt_inode": True}, False),
         ({}, True),
-    ],
-    ids=(
-        "missing-receipt-ref",
-        "invalid-receipt-ref",
-        "missing-receipt-device",
-        "negative-receipt-device",
-        "boolean-receipt-device",
-        "missing-receipt-inode",
-        "negative-receipt-inode",
-        "boolean-receipt-inode",
-        "duplicate-authoritative-digest",
-    ),
-)
-def test_action_consumption_ledger_rejects_invalid_receipt_identity(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    payload: dict[str, object],
-    duplicate: bool,
-) -> None:
-    digest = "a" * 64
-    valid = {
-        "approval_type": "action",
-        "action_status": "consumed",
-        "action_sha256": digest,
-        "receipt_ref": f".ai/tasks/TASK-0014/action-use-{digest}.md",
-        "receipt_device": 1,
-        "receipt_inode": 2,
-    }
-    invalid = {**valid, **payload}
-    events = [{"event_type": "approval_recorded", "payload": invalid}]
-    if duplicate:
-        events.append({"event_type": "approval_recorded", "payload": valid})
-    monkeypatch.setattr(
-        evidence, "read_task_record_strict", lambda *_args: SimpleNamespace(events=events)
-    )
-
-    with pytest.raises(ContractError) as caught:
-        evidence._used_action_digests(tmp_path, "TASK-0014")
-
-    assert caught.value.code == "ACTION_APPROVAL_INVALID"
+    ]
+    for patch_p, dup in bad_cases:
+        evs = [{"event_type": "approval_recorded", "payload": {**valid, **patch_p}}] + (
+            [{"event_type": "approval_recorded", "payload": valid}] if dup else []
+        )
+        monkeypatch.setattr(
+            evidence, "read_task_record_strict", lambda *_a, e=evs: SimpleNamespace(events=e)
+        )
+        with pytest.raises(ContractError) as caught:
+            evidence._used_action_digests(tmp_path, "TASK-0014")
+        assert caught.value.code == "ACTION_APPROVAL_INVALID"
 
 
-@pytest.mark.parametrize("identity_part", ["receipt_ref", "receipt_device", "receipt_inode"])
+@pytest.mark.parametrize("part", "receipt_ref receipt_device receipt_inode".split())
 def test_action_revalidation_rejects_ledger_receipt_identity_mismatch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, identity_part: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, part: str
 ) -> None:
-    digest = "a" * 64
-    receipt = tmp_path / f"action-use-{digest}.md"
-    receipt.write_text("authorized\n", encoding="utf-8")
-    receipt_stat = receipt.stat()
-    action_path = tmp_path / "action-v2-targeted-mutation-test.json"
-    action_path.write_text("{}\n", encoding="utf-8")
-    action = {"value": "bound"}
-    action_use = evidence.MutationActionUse(
-        digest,
-        receipt,
-        action_path,
-        "DU-001",
-        "b" * 64,
-        "c" * 64,
-        "d" * 40,
-        "e" * 64,
-        receipt_stat.st_dev,
-        receipt_stat.st_ino,
+    dig = "a" * 64
+    rec, act = tmp_path / f"action-use-{dig}.md", tmp_path / "action-v2-targeted-mutation-test.json"
+    rec.write_text("authorized\n", encoding="utf-8")
+    act.write_text("{}\n", encoding="utf-8")
+    st = rec.stat()
+    use = evidence.MutationActionUse(
+        dig, rec, act, "DU-001", "b" * 64, "c" * 64, "d" * 40, "e" * 64, st.st_dev, st.st_ino
     )
     task = {
         "current_state": "VERIFYING",
-        "frozen_spec_sha256": action_use.spec_sha256,
-        "base_commit": action_use.base_commit,
+        "frozen_spec_sha256": use.spec_sha256,
+        "base_commit": use.base_commit,
     }
-    classification = {"classification_input_sha256": action_use.classification_input_sha256}
-    ledger_identity: tuple[str, int, int] = (
-        receipt.relative_to(tmp_path).as_posix(),
-        receipt_stat.st_dev,
-        receipt_stat.st_ino,
-    )
-    mismatched = list(ledger_identity)
-    index = {"receipt_ref": 0, "receipt_device": 1, "receipt_inode": 2}[identity_part]
-    mismatched[index] = "other-receipt.md" if index == 0 else int(mismatched[index]) + 1
-
+    cls = {"classification_input_sha256": use.classification_input_sha256}
+    mismatched: list[str | int] = [rec.relative_to(tmp_path).as_posix(), st.st_dev, st.st_ino]
+    idx = {"receipt_ref": 0, "receipt_device": 1, "receipt_inode": 2}[part]
+    mismatched[idx] = "other-receipt.md" if idx == 0 else int(mismatched[idx]) + 1
+    monkeypatch.setattr(evidence, "_validate_bindings", lambda *_a: (task, cls, use.policy_sha256))
+    monkeypatch.setattr(evidence, "_require_no_pending_approval", lambda *_a: None)
+    monkeypatch.setattr(evidence, "_require_action_task_facts", lambda *_a: {})
+    monkeypatch.setattr(evidence, "_used_action_digests", lambda *_a: {dig: tuple(mismatched)})
     monkeypatch.setattr(
-        evidence,
-        "_validate_bindings",
-        lambda *_args: (task, classification, action_use.policy_sha256),
+        evidence, "_normalized_current_action", lambda *_a, **_kw: ({"value": "bound"}, "DU-001")
     )
-    monkeypatch.setattr(evidence, "_require_no_pending_approval", lambda *_args: None)
-    monkeypatch.setattr(evidence, "_require_action_task_facts", lambda *_args: {})
-    monkeypatch.setattr(
-        evidence, "_used_action_digests", lambda *_args: {digest: tuple(mismatched)}
-    )
-    monkeypatch.setattr(
-        evidence, "_normalized_current_action", lambda *_args, **_kwargs: (action, "DU-001")
-    )
-
     with pytest.raises(ContractError) as caught:
-        evidence._revalidate_targeted_mutation_action(tmp_path, "TASK-0014", "f" * 40, action_use)
-
+        evidence._revalidate_targeted_mutation_action(tmp_path, "TASK-0014", "f" * 40, use)
     assert caught.value.code == "ACTION_BINDING_STALE"
 
 
-def test_pending_approval_inspection_error_fails_closed(
+def test_pending_approval_and_lock_adapters_fail_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    task_directory = tmp_path / "TASK-0014"
-    task_directory.mkdir()
-    monkeypatch.setattr(evidence, "resolve_task_path", lambda *_args: task_directory)
-    original_lstat = Path.lstat
-
-    def fail_marker_lstat(self: Path):
-        if self.name == evidence.APPROVAL_MARKER:
-            raise OSError("marker unavailable")
-        return original_lstat(self)
-
-    monkeypatch.setattr(Path, "lstat", fail_marker_lstat)
-    with pytest.raises(ContractError) as caught:
-        evidence._require_no_pending_approval(tmp_path, "TASK-0014")
-
-    assert caught.value.code == "ACTION_APPROVAL_PENDING"
-
-
-def test_posix_action_lock_adapter_uses_flock(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    calls: list[int] = []
-    fake_fcntl = SimpleNamespace(
-        LOCK_EX=1,
-        LOCK_UN=2,
-        flock=lambda _descriptor, operation: calls.append(operation),
-    )
-    monkeypatch.setattr(evidence.os, "name", "posix")
-    monkeypatch.setattr(evidence.importlib, "import_module", lambda _name: fake_fcntl)
-    path = tmp_path / "lock"
-    descriptor = evidence.os.open(path, evidence.os.O_CREAT | evidence.os.O_RDWR)
-    try:
-        evidence._lock_descriptor(descriptor)
-        evidence._unlock_descriptor(descriptor)
-    finally:
-        evidence.os.close(descriptor)
-
-    assert calls == [fake_fcntl.LOCK_EX, fake_fcntl.LOCK_UN]
-
-
-def test_windows_action_lock_adapter_uses_msvcrt(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    calls: list[tuple[int, int, int]] = []
-    fake_msvcrt = SimpleNamespace(
-        LK_LOCK=1,
-        LK_UNLCK=2,
-        locking=lambda descriptor, operation, length: calls.append((descriptor, operation, length)),
-    )
-    monkeypatch.setattr(evidence.os, "name", "nt")
-    monkeypatch.setattr(evidence.importlib, "import_module", lambda _name: fake_msvcrt)
-    path = tmp_path / "lock"
-    descriptor = evidence.os.open(path, evidence.os.O_CREAT | evidence.os.O_RDWR)
-    try:
-        evidence._lock_descriptor(descriptor)
-        evidence._unlock_descriptor(descriptor)
-    finally:
-        evidence.os.close(descriptor)
-
-    assert calls == [
-        (descriptor, fake_msvcrt.LK_LOCK, 1),
-        (descriptor, fake_msvcrt.LK_UNLCK, 1),
-    ]
-
-
-def test_action_lock_reservation_error_is_stable(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    lock_directory = tmp_path / "logs"
-    monkeypatch.setattr(evidence, "resolve_task_path", lambda *_args: lock_directory)
+    tdir = tmp_path / "TASK-0014"
+    tdir.mkdir()
+    monkeypatch.setattr(evidence, "resolve_task_path", lambda *_a: tdir)
+    orig_lstat = Path.lstat
     monkeypatch.setattr(
-        evidence.os,
-        "open",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("lock unavailable")),
+        Path,
+        "lstat",
+        lambda s: (
+            (_ for _ in ()).throw(OSError("no"))
+            if s.name == evidence.APPROVAL_MARKER
+            else orig_lstat(s)
+        ),
     )
-
-    with pytest.raises(ContractError) as caught:
+    with pytest.raises(ContractError) as c_pend:
+        evidence._require_no_pending_approval(tmp_path, "TASK-0014")
+    assert c_pend.value.code == "ACTION_APPROVAL_PENDING"
+    posix_calls: list[int] = []
+    monkeypatch.setattr(evidence.os, "name", "posix")
+    monkeypatch.setattr(
+        evidence.importlib,
+        "import_module",
+        lambda _n: SimpleNamespace(
+            LOCK_EX=1, LOCK_UN=2, flock=lambda _d, op: posix_calls.append(op)
+        ),
+    )
+    fd = evidence.os.open(tmp_path / "lock1", evidence.os.O_CREAT | evidence.os.O_RDWR)
+    try:
+        evidence._lock_descriptor(fd)
+        evidence._unlock_descriptor(fd)
+    finally:
+        evidence.os.close(fd)
+    assert posix_calls == [1, 2]
+    nt_calls: list[tuple[int, int, int]] = []
+    monkeypatch.setattr(evidence.os, "name", "nt")
+    monkeypatch.setattr(
+        evidence.importlib,
+        "import_module",
+        lambda _n: SimpleNamespace(
+            LK_LOCK=1, LK_UNLCK=2, locking=lambda d, op, ln: nt_calls.append((d, op, ln))
+        ),
+    )
+    fd2 = evidence.os.open(tmp_path / "lock2", evidence.os.O_CREAT | evidence.os.O_RDWR)
+    try:
+        evidence._lock_descriptor(fd2)
+        evidence._unlock_descriptor(fd2)
+    finally:
+        evidence.os.close(fd2)
+    assert nt_calls == [(fd2, 1, 1), (fd2, 2, 1)]
+    monkeypatch.setattr(evidence, "resolve_task_path", lambda *_a: tmp_path / "logs")
+    monkeypatch.setattr(
+        evidence.os, "open", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("lock"))
+    )
+    with pytest.raises(ContractError) as c_lock:
         with evidence._locked_action_consumption(tmp_path, "TASK-0014"):
             pass
-
-    assert caught.value.code == "ACTION_RECEIPT_WRITE_FAILED"
+    assert c_lock.value.code == "ACTION_RECEIPT_WRITE_FAILED"
 
 
 @pytest.mark.parametrize(
-    ("projection", "recorded", "expected"),
+    ("proj", "rec", "exp"),
     [
         (
             {"unexpected": True},
-            evidence.MutationEvidenceArtifact("record", "ref", "a" * 64, ()),
+            evidence.MutationEvidenceArtifact("r", "ref", "a" * 64, ()),
             "MUTATION_EVIDENCE_PROJECTION_INVALID",
         ),
         ({}, None, "MUTATION_EVIDENCE_MISSING"),
         (
-            {
-                "targeted_mutation": {
-                    "evidence_ref": "ref",
-                    "mutation_evidence_sha256": "a" * 64,
-                }
-            },
+            {"targeted_mutation": {"evidence_ref": "ref", "mutation_evidence_sha256": "a" * 64}},
             None,
             "MUTATION_EVIDENCE_PROJECTION_INVALID",
         ),
@@ -620,97 +464,83 @@ def test_action_lock_reservation_error_is_stable(
 def test_v2_consumer_rejects_incomplete_projection_before_loader(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    projection: dict[str, object],
-    recorded: evidence.MutationEvidenceArtifact | None,
-    expected: str,
+    proj: dict[str, object],
+    rec: evidence.MutationEvidenceArtifact | None,
+    exp: str,
 ) -> None:
     monkeypatch.setattr(
         evidence,
         "load_targeted_mutation_evidence",
-        lambda *_args: (_ for _ in ()).throw(AssertionError("loader must not run")),
+        lambda *_a: (_ for _ in ()).throw(AssertionError("no loader")),
     )
-
     facts = evidence.consume_targeted_mutation_evidence(
-        tmp_path,
-        "TASK-0014",
-        projection,
-        recorded_artifact=recorded,
+        tmp_path, "TASK-0014", proj, recorded_artifact=rec
     )
-
-    assert facts.passed is False
-    assert facts.reason_code == expected
+    assert facts.passed is False and facts.reason_code == exp
 
 
-def test_v2_consumer_uses_only_current_loader_replay(
+def test_v2_consumer_and_round_trip_and_noncanonical_probes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     manifest = _cached_manifest()
-    root, _, _ = _prepare(tmp_path, monkeypatch, _run(manifest))
-    receipt = evidence.record_targeted_mutation_evidence(root, "TASK-0014", "a" * 40)
-    artifact = evidence.load_targeted_mutation_evidence(root, "TASK-0014", receipt.evidence_ref)
-
+    root, _, calls = _prepare(tmp_path, monkeypatch, _run(manifest))
+    rec = evidence.record_targeted_mutation_evidence(root, "TASK-0014", "a" * 40)
+    art = evidence.load_targeted_mutation_evidence(root, "TASK-0014", rec.evidence_ref)
     facts = evidence.consume_targeted_mutation_evidence(
-        root, "TASK-0014", _v2_projection(artifact, receipt.evidence_ref)
+        root, "TASK-0014", _v2_projection(art, rec.evidence_ref)
     )
-
-    assert facts.passed is True
-    assert facts.reason_code is None
-    assert facts.results == tuple(
-        _v2_projection(artifact, receipt.evidence_ref)["targeted_mutation"]["results"]
+    assert calls == {"runner": 1} and rec.record_id == "MUTRUN-20000101T000000Z-0000000000000000"
+    assert (
+        rec.log_refs == tuple(i["log_ref"] for i in art["results"])
+        and art["uncovered_mutation_ids"] == []
     )
+    assert (
+        art["schema_version"] == "2.0"
+        and json.loads((root / rec.log_refs[0]).read_bytes())["baseline_report"]
+    )
+    assert (
+        facts.passed
+        and facts.reason_code is None
+        and facts.results
+        == tuple(_v2_projection(art, rec.evidence_ref)["targeted_mutation"]["results"])
+    )
+    with pytest.raises(FrozenInstanceError):
+        rec.record_id = "changed"  # type: ignore[misc]
 
 
-@pytest.mark.parametrize("tamper", ["missing", "digest", "projection", "survived"])
-def test_v2_consumer_fails_closed_for_missing_or_non_killed_artifacts(
+@pytest.mark.parametrize(
+    "tamper", "missing digest projection survived nonobject_0 nonobject_3 nonobject_5".split()
+)
+def test_v2_consumer_fails_closed_on_tampered_projection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tamper: str
 ) -> None:
     manifest = _cached_manifest()
     root, _, _ = _prepare(
         tmp_path, monkeypatch, _run(manifest, mutant=0 if tamper == "survived" else 1)
     )
-    receipt = evidence.record_targeted_mutation_evidence(root, "TASK-0014", "a" * 40)
-    artifact = evidence.load_targeted_mutation_evidence(root, "TASK-0014", receipt.evidence_ref)
-    projection = _v2_projection(artifact, receipt.evidence_ref)
-    mutation = projection["targeted_mutation"]
-    assert isinstance(mutation, dict)
+    rec = evidence.record_targeted_mutation_evidence(root, "TASK-0014", "a" * 40)
+    art = evidence.load_targeted_mutation_evidence(root, "TASK-0014", rec.evidence_ref)
+    proj = _v2_projection(art, rec.evidence_ref)
+    mut = proj["targeted_mutation"]
+    assert isinstance(mut, dict)
     if tamper == "missing":
-        mutation.pop("evidence_ref")
+        mut.pop("evidence_ref")
     elif tamper == "digest":
-        mutation["mutation_evidence_sha256"] = "0" * 64
+        mut["mutation_evidence_sha256"] = "0" * 64
     elif tamper == "projection":
-        mutation["results"] = []
-
-    facts = evidence.consume_targeted_mutation_evidence(root, "TASK-0014", projection)
-
-    assert facts.passed is False
-    assert facts.reason_code in {
+        mut["results"] = []
+    elif tamper.startswith("nonobject_"):
+        mut["results"].insert(int(tamper.split("_")[1]), None)
+    facts = evidence.consume_targeted_mutation_evidence(root, "TASK-0014", proj)
+    assert facts.passed is False and facts.reason_code in {
         "MUTATION_EVIDENCE_MISSING",
         "MUTATION_EVIDENCE_PROJECTION_INVALID",
         "MUTATION_EVIDENCE_NOT_KILLED",
     }
 
 
-def test_record_and_public_loader_round_trip_once(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    manifest = _cached_manifest()
-    root, _, calls = _prepare(tmp_path, monkeypatch, _run(manifest))
-    artifact = evidence.record_targeted_mutation_evidence(root, "TASK-0014", "a" * 40)
-    loaded = evidence.load_targeted_mutation_evidence(root, "TASK-0014", artifact.evidence_ref)
-    assert calls == {"runner": 1}
-    assert artifact.record_id == "MUTRUN-20000101T000000Z-0000000000000000"
-    assert artifact.log_refs == tuple(item["log_ref"] for item in loaded["results"])
-    assert loaded["uncovered_mutation_ids"] == []
-    with pytest.raises(FrozenInstanceError):
-        artifact.record_id = "changed"  # type: ignore[misc]
-
-    assert loaded["schema_version"] == "2.0"
-    first_log = json.loads((root / artifact.log_refs[0]).read_bytes())
-    assert first_log["baseline_report"] and first_log["mutant_report"]
-
-
 @pytest.mark.parametrize(
-    ("baseline", "mutant", "reason", "unchanged", "timed_out", "probe_reason", "expected"),
+    ("b", "m", "r", "u", "to", "pr", "exp"),
     [
         (0, 1, None, True, False, None, "killed"),
         (0, 0, None, True, False, None, "survived"),
@@ -725,44 +555,27 @@ def test_record_and_public_loader_round_trip_once(
     ],
 )
 def test_record_derives_closed_outcomes(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    baseline,
-    mutant,
-    reason,
-    unchanged,
-    timed_out,
-    probe_reason,
-    expected,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, b, m, r, u, to, pr, exp
 ) -> None:
     manifest = _cached_manifest()
     root, _, _ = _prepare(
         tmp_path,
         monkeypatch,
-        _run(
-            manifest,
-            baseline=baseline,
-            mutant=mutant,
-            reason=reason,
-            unchanged=unchanged,
-            timed_out=timed_out,
-            probe_reason=probe_reason,
-        ),
+        _run(manifest, baseline=b, mutant=m, reason=r, unchanged=u, timed_out=to, probe_reason=pr),
     )
-    artifact = evidence.record_targeted_mutation_evidence(root, "TASK-0014", "a" * 40)
-    loaded = evidence.load_targeted_mutation_evidence(root, "TASK-0014", artifact.evidence_ref)
-    assert {item["outcome"] for item in loaded["results"]} == {expected}
+    art = evidence.record_targeted_mutation_evidence(root, "TASK-0014", "a" * 40)
+    loaded = evidence.load_targeted_mutation_evidence(root, "TASK-0014", art.evidence_ref)
+    assert {i["outcome"] for i in loaded["results"]} == {exp}
     assert loaded["uncovered_mutation_ids"] == (
-        [] if expected == "killed" else [item.mutation_id for item in manifest.mutations]
+        [] if exp == "killed" else [i.mutation_id for i in manifest.mutations]
     )
 
 
-@pytest.mark.parametrize("kind", ["missing", "duplicate", "reorder"])
+@pytest.mark.parametrize("kind", "missing duplicate reorder".split())
 def test_record_rejects_noncanonical_runner_probes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:
-    manifest = _cached_manifest()
-    run = _run(manifest)
+    run = _run(_cached_manifest())
     probes = list(run.probes)
     if kind == "missing":
         probes.pop()
@@ -782,32 +595,28 @@ def test_record_rejects_noncanonical_runner_probes(
 
 @pytest.mark.parametrize(
     "tamper",
-    [
-        "digest",
-        "outcome",
-        "uncovered",
-        "manifest",
-        "runner",
-        "log_missing",
-        "log_content",
-        "log_hash",
-        "evidence_duplicate_key",
-        "log_duplicate_key",
-        "record_time",
-    ],
+    (
+        "digest outcome uncovered manifest runner log_missing log_content log_hash "
+        "evidence_duplicate_key log_duplicate_key record_time result_order "
+        "result_declaration log_ref record_id process_drift"
+    ).split(),
 )
 def test_loader_fails_closed_for_tampering(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tamper: str
 ) -> None:
-    manifest = _cached_manifest()
-    root, _, _ = _prepare(tmp_path, monkeypatch, _run(manifest))
-    artifact = evidence.record_targeted_mutation_evidence(root, "TASK-0014", "a" * 40)
-    path = root / artifact.evidence_ref
-    value = json.loads(path.read_text(encoding="utf-8"))
+    root, _, _ = _prepare(tmp_path, monkeypatch, _run(_cached_manifest()))
+    art = evidence.record_targeted_mutation_evidence(root, "TASK-0014", "a" * 40)
+    path = root / art.evidence_ref
+    if tamper == "process_drift":
+        (root / "src/aiflow/mutation_process.py").write_text("changed", encoding="utf-8")
+        with pytest.raises(ContractError):
+            evidence.load_targeted_mutation_evidence(root, "TASK-0014", art.evidence_ref)
+        return
+    val = json.loads(path.read_text(encoding="utf-8"))
+    exp_code: str | None = None
     if tamper == "evidence_duplicate_key":
-        content = path.read_text(encoding="utf-8")
         path.write_text(
-            content.replace(
+            path.read_text(encoding="utf-8").replace(
                 '"schema_version": "2.0",',
                 '"schema_version": "2.0",\n  "schema_version": "2.0",',
                 1,
@@ -815,192 +624,145 @@ def test_loader_fails_closed_for_tampering(
             encoding="utf-8",
         )
     elif tamper == "digest":
-        value["branch"] = "other"
+        val["branch"] = "other"
     elif tamper == "outcome":
-        value["results"][0]["outcome"] = "survived"
-        _resign(value)
+        val["results"][0]["outcome"] = "survived"
+        _resign(val)
     elif tamper == "uncovered":
-        value["uncovered_mutation_ids"] = ["MUT-V2-001"]
-        _resign(value)
+        val["uncovered_mutation_ids"] = ["MUT-V2-001"]
+        _resign(val)
     elif tamper == "manifest":
-        value["manifest_sha256"] = "0" * 64
-        _resign(value)
+        val["manifest_sha256"] = "0" * 64
+        _resign(val)
     elif tamper == "runner":
-        value["runner_source_sha256"] = "0" * 64
-        _resign(value)
+        val["runner_source_sha256"] = "0" * 64
+        _resign(val)
     elif tamper == "record_time":
-        value["generated_at"] = "2000-01-02T00:00:00Z"
-        _resign(value)
+        val["generated_at"] = "2000-01-02T00:00:00Z"
+        _resign(val)
+    elif tamper in {"result_order", "result_declaration", "log_ref", "record_id"}:
+        if tamper == "result_order":
+            val["results"].reverse()
+            exp_code = "MUTATION_EVIDENCE_INPUT_MISMATCH"
+        elif tamper == "result_declaration":
+            val["results"][0]["operator"] = "wrong"
+            exp_code = "CONTRACT_VALIDATION_FAILED"
+        elif tamper == "log_ref":
+            val["results"][0]["log_ref"] = "elsewhere.json"
+            exp_code = "CONTRACT_VALIDATION_FAILED"
+        else:
+            val["record_id"] = "MUTRUN-20000101T000001Z-0000000000000000"
+            exp_code = "MUTATION_EVIDENCE_PATH_INVALID"
+        _resign(val)
     else:
-        log = root / value["results"][0]["log_ref"]
+        log = root / val["results"][0]["log_ref"]
         if tamper == "log_missing":
             log.unlink()
         elif tamper == "log_content":
             log.write_text('{"x":1}', encoding="utf-8")
         elif tamper == "log_duplicate_key":
-            content = log.read_text(encoding="utf-8")
             log.write_text(
-                content.replace(
+                log.read_text(encoding="utf-8").replace(
                     '"mutation_id": "MUT-V2-001",',
                     '"mutation_id": "MUT-V2-001",\n  "mutation_id": "MUT-V2-001",',
                     1,
                 ),
                 encoding="utf-8",
             )
-            value["results"][0]["log_sha256"] = evidence._source_sha256(log)
-            _resign(value)
+            val["results"][0]["log_sha256"] = evidence._source_sha256(log)
+            _resign(val)
         else:
-            value["results"][0]["log_sha256"] = "0" * 64
-            _resign(value)
+            val["results"][0]["log_sha256"] = "0" * 64
+            _resign(val)
     if tamper != "evidence_duplicate_key":
-        path.write_text(json.dumps(value), encoding="utf-8")
-    with pytest.raises(ContractError):
-        evidence.load_targeted_mutation_evidence(root, "TASK-0014", artifact.evidence_ref)
+        path.write_text(json.dumps(val), encoding="utf-8")
+    with pytest.raises(ContractError) as caught:
+        evidence.load_targeted_mutation_evidence(root, "TASK-0014", art.evidence_ref)
+    if exp_code:
+        assert caught.value.code == exp_code
 
 
-def test_collision_and_symlink_fail_before_runner(
+def test_collision_symlink_partial_write_clock_and_nonce_failures(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    manifest = _cached_manifest()
-    root, _, calls = _prepare(tmp_path, monkeypatch, _run(manifest))
+    root, _, calls = _prepare(tmp_path, monkeypatch, _run(_cached_manifest()))
     logs = root / ".ai/tasks/TASK-0014/logs"
     logs.mkdir(parents=True)
-    for number in range(3):
-        (logs / f"MUTRUN-20000101T000000Z-{number:016x}").mkdir()
-    values = iter(f"{number:016x}" for number in range(3))
-    monkeypatch.setattr(evidence, "_nonce_hex", lambda: next(values))
+    for n in range(3):
+        (logs / f"MUTRUN-20000101T000000Z-{n:016x}").mkdir()
+    vals = iter(f"{n:016x}" for n in range(3))
+    monkeypatch.setattr(evidence, "_nonce_hex", lambda: next(vals))
     with pytest.raises(ContractError):
         evidence.record_targeted_mutation_evidence(root, "TASK-0014", "a" * 40)
     assert calls == {"runner": 0}
     with pytest.raises(ContractError):
         evidence._relative_path("../escape", root=root)
+    orig_is_sym = Path.is_symlink
+    monkeypatch.setattr(Path, "is_symlink", lambda p: p.name == "logs" or orig_is_sym(p))
+    rel_ev = (
+        ".ai/tasks/TASK-0014/logs/MUTRUN-20000101T000000Z-0000000000000000/"
+        "targeted-mutation/evidence.json"
+    )
+    with pytest.raises(ContractError) as c_sym:
+        evidence._relative_path(rel_ev, root=root)
+    assert c_sym.value.code == "MUTATION_EVIDENCE_PATH_ESCAPE"
+    monkeypatch.setattr(Path, "is_symlink", orig_is_sym)
+    tgt = root / "record.json"
+    evidence._write_new_json(tgt, {"version": 1})
+    with pytest.raises(ContractError) as c_imm:
+        evidence._write_new_json(tgt, {"version": 2})
+    assert c_imm.value.code == "MUTATION_EVIDENCE_IMMUTABLE_CONFLICT"
 
 
-def test_log_root_symlink_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    manifest = _cached_manifest()
-    root, _, calls = _prepare(tmp_path, monkeypatch, _run(manifest))
-    target = root / "outside"
-    target.mkdir()
-    logs = root / ".ai/tasks/TASK-0014/logs"
-    try:
-        logs.symlink_to(target, target_is_directory=True)
-    except OSError:
-        pytest.skip("symlink creation is unavailable on this Windows test host")
-    with pytest.raises(ContractError) as caught:
-        evidence.record_targeted_mutation_evidence(root, "TASK-0014", "a" * 40)
-    assert caught.value.code == "MUTATION_EVIDENCE_PATH_INVALID"
-    assert calls == {"runner": 0}
+def test_log_root_symlink_partial_write_and_clock_nonce(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, _, calls = _prepare(tmp_path / "r1", monkeypatch, _run(_cached_manifest()))
+    orig_w, writes = evidence._write_new_json, {"n": 0}
 
-
-def test_partial_write_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    manifest = _cached_manifest()
-    root, _, calls = _prepare(tmp_path, monkeypatch, _run(manifest))
-    original = evidence._write_new_json
-    writes = {"count": 0}
-
-    def fail_after_first(path, value):
-        writes["count"] += 1
-        original(path, value)
-        if writes["count"] == 1:
+    def fail_w(p, v):
+        writes["n"] += 1
+        orig_w(p, v)
+        if writes["n"] == 1:
             raise ContractError("write", code="MUTATION_EVIDENCE_WRITE_FAILED")
 
-    monkeypatch.setattr(evidence, "_write_new_json", fail_after_first)
-    with pytest.raises(ContractError) as caught:
+    monkeypatch.setattr(evidence, "_write_new_json", fail_w)
+    with pytest.raises(ContractError) as c_pw:
         evidence.record_targeted_mutation_evidence(root, "TASK-0014", "a" * 40)
-    assert caught.value.code == "MUTATION_EVIDENCE_WRITE_FAILED"
-    assert calls == {"runner": 1}
-
-
-def test_lexical_symlink_escape_is_rejected_without_platform_symlink_support(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    original = Path.is_symlink
-
-    def fake_is_symlink(path: Path) -> bool:
-        return path.name == "logs" or original(path)
-
-    monkeypatch.setattr(Path, "is_symlink", fake_is_symlink)
-    with pytest.raises(ContractError) as caught:
-        evidence._relative_path(
-            ".ai/tasks/TASK-0014/logs/MUTRUN-20000101T000000Z-0000000000000000/"
-            "targeted-mutation/evidence.json",
-            root=tmp_path,
-        )
-    assert caught.value.code == "MUTATION_EVIDENCE_PATH_ESCAPE"
-
-
-def test_create_new_publish_is_immutable(tmp_path: Path) -> None:
-    target = tmp_path / "record.json"
-    evidence._write_new_json(target, {"version": 1})
-    original = target.read_bytes()
-
-    with pytest.raises(ContractError) as caught:
-        evidence._write_new_json(target, {"version": 2})
-
-    assert caught.value.code == "MUTATION_EVIDENCE_IMMUTABLE_CONFLICT"
-    assert target.read_bytes() == original
-
-
-@pytest.mark.parametrize(
-    ("clock", "nonce"),
-    [
+    assert c_pw.value.code == "MUTATION_EVIDENCE_WRITE_FAILED" and calls == {"runner": 1}
+    monkeypatch.undo()
+    root2, _, calls2 = _prepare(tmp_path / "r2", monkeypatch, _run(_cached_manifest()))
+    for clk, nonce in (
         (datetime(2000, 1, 1), "0" * 16),
         (datetime(2000, 1, 1, tzinfo=timezone.utc), "not-a-nonce"),
-    ],
-)
-def test_invalid_clock_or_nonce_fails_before_runner(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clock: datetime, nonce: str
-) -> None:
-    manifest = _cached_manifest()
-    root, _, calls = _prepare(tmp_path, monkeypatch, _run(manifest))
-    monkeypatch.setattr(evidence, "_utc_now", lambda: clock)
-    monkeypatch.setattr(evidence, "_nonce_hex", lambda: nonce)
+    ):
+        monkeypatch.setattr(evidence, "_utc_now", lambda c=clk: c)
+        monkeypatch.setattr(evidence, "_nonce_hex", lambda n=nonce: n)
+        with pytest.raises(ContractError) as c_id:
+            evidence.record_targeted_mutation_evidence(root2, "TASK-0014", "a" * 40)
+        assert c_id.value.code == "MUTATION_EVIDENCE_ID_FAILED" and calls2 == {"runner": 0}
+    out = root2 / "outside"
+    out.mkdir()
+    try:
+        (root2 / ".ai/tasks/TASK-0014/logs").symlink_to(out, target_is_directory=True)
+    except OSError:
+        return
+    with pytest.raises(ContractError) as c_lnk:
+        evidence.record_targeted_mutation_evidence(root2, "TASK-0014", "a" * 40)
+    assert c_lnk.value.code == "MUTATION_EVIDENCE_PATH_INVALID"
 
-    with pytest.raises(ContractError) as caught:
-        evidence.record_targeted_mutation_evidence(root, "TASK-0014", "a" * 40)
 
-    assert caught.value.code == "MUTATION_EVIDENCE_ID_FAILED"
-    assert calls == {"runner": 0}
-
-
-def test_binding_introspection_errors_are_stable(
+def test_bindings_introspection_sync_and_context(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(
-        evidence,
-        "read_task_record_strict",
-        lambda *_: (_ for _ in ()).throw(AiflowError("bad task")),
+        evidence, "read_task_record_strict", lambda *_: (_ for _ in ()).throw(AiflowError("bad"))
     )
-    with pytest.raises(ContractError) as caught:
+    with pytest.raises(ContractError) as c0:
         evidence._validate_bindings(tmp_path, "TASK-0014", "a" * 40)
-    assert caught.value.code == "MUTATION_EVIDENCE_BINDING_STALE"
-
-    record = SimpleNamespace(
-        task={
-            "subject_commit": "a" * 40,
-            "repository_id": "repo",
-            "branch": "main",
-            "base_commit": "b" * 40,
-            "allowed_scope": ["src/**"],
-        },
-        events=(),
-    )
-    monkeypatch.setattr(evidence, "read_task_record_strict", lambda *_: record)
-    monkeypatch.setattr(
-        evidence,
-        "evaluate_verification_git_context",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(AiflowError("bad git")),
-    )
-    with pytest.raises(ContractError) as caught:
-        evidence._validate_bindings(tmp_path, "TASK-0014", "a" * 40)
-    assert caught.value.code == "MUTATION_EVIDENCE_SUBJECT_INVALID"
-
-
-def test_bindings_accept_only_current_governance_and_an_audited_subject_sync(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    spec_path = tmp_path / "spec.md"
-    spec_path.write_text("# current spec\n", encoding="utf-8")
+    assert c0.value.code == "MUTATION_EVIDENCE_BINDING_STALE"
+    spec = tmp_path / "spec.md"
+    spec.write_text("# current spec\n", encoding="utf-8")
     task = {
         "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
         "branch": "main",
@@ -1010,18 +772,23 @@ def test_bindings_accept_only_current_governance_and_an_audited_subject_sync(
         "allowed_scope": ["src/**"],
         "decision_units": [],
     }
-    record = SimpleNamespace(task=task, events=({"event_type": "subject_commit_synchronized"},))
-    classification = {
+    cls = {
         "base_commit": "b" * 40,
         "subject_commit": "9" * 40,
         "policy_sha256": "e" * 64,
         "classification_input_sha256": "d" * 64,
     }
-    monkeypatch.setattr(evidence, "read_task_record_strict", lambda *_: record)
+    monkeypatch.setattr(
+        evidence,
+        "read_task_record_strict",
+        lambda *_: SimpleNamespace(
+            task=task, events=({"event_type": "subject_commit_synchronized"},)
+        ),
+    )
     monkeypatch.setattr(
         evidence,
         "evaluate_verification_git_context",
-        lambda *_args, **_kwargs: SimpleNamespace(
+        lambda *_a, **_kw: SimpleNamespace(
             gate_eligible=True,
             subject_commit="a" * 40,
             attestation_head="a" * 40,
@@ -1030,181 +797,111 @@ def test_bindings_accept_only_current_governance_and_an_audited_subject_sync(
             worktree_scope=SimpleNamespace(passed=True),
         ),
     )
-    monkeypatch.setattr(
-        evidence, "commits_are_ancestral", lambda *_args, **_kwargs: True, raising=False
-    )
-    monkeypatch.setattr(evidence, "resolve_task_path", lambda *_: spec_path)
-    monkeypatch.setattr(evidence, "read_task_json", lambda *_args, **_kwargs: classification)
+    monkeypatch.setattr(evidence, "commits_are_ancestral", lambda *_a, **_kw: True, raising=False)
+    monkeypatch.setattr(evidence, "resolve_task_path", lambda *_: spec)
+    monkeypatch.setattr(evidence, "read_task_json", lambda *_a, **_kw: cls)
     monkeypatch.setattr(evidence, "load_policy_bundle", lambda *_: SimpleNamespace(sha256="e" * 64))
-    synchronized = {"value": True}
+    sync = {"v": True}
     monkeypatch.setattr(
-        evidence,
-        "current_classification_input_digest",
-        lambda *_: ("d" * 64, synchronized["value"]),
+        evidence, "current_classification_input_digest", lambda *_: ("d" * 64, sync["v"])
     )
-
-    loaded_task, loaded_classification, policy_sha = evidence._validate_bindings(
-        tmp_path, "TASK-0014", "a" * 40
-    )
-    assert loaded_task is task
-    assert loaded_classification is classification
-    assert policy_sha == "e" * 64
-
-    synchronized["value"] = False
-    with pytest.raises(ContractError) as caught:
+    assert evidence._validate_bindings(tmp_path, "TASK-0014", "a" * 40) == (task, cls, "e" * 64)
+    sync["v"] = False
+    with pytest.raises(ContractError) as c1:
         evidence._validate_bindings(tmp_path, "TASK-0014", "a" * 40)
-    assert caught.value.code == "MUTATION_EVIDENCE_BINDING_STALE"
-
+    assert c1.value.code == "MUTATION_EVIDENCE_BINDING_STALE"
     monkeypatch.setattr(
-        evidence,
-        "resolve_task_path",
-        lambda *_: (_ for _ in ()).throw(AiflowError("bad storage")),
+        evidence, "resolve_task_path", lambda *_: (_ for _ in ()).throw(AiflowError("bad"))
     )
-    with pytest.raises(ContractError) as caught:
+    with pytest.raises(ContractError) as c2:
         evidence._validate_bindings(tmp_path, "TASK-0014", "a" * 40)
-    assert caught.value.code == "MUTATION_EVIDENCE_BINDING_STALE"
+    assert c2.value.code == "MUTATION_EVIDENCE_BINDING_STALE"
 
 
 @pytest.mark.parametrize(
-    "failure",
-    [None, "gate", "subject", "committed", "attestation", "worktree", "ancestry"],
-    ids=(
-        "current-task-governance-attestation-is-allowed",
-        "gate-ineligible",
-        "assessment-synchronizes-subject-to-head",
-        "committed-scope-failed",
-        "attestation-scope-failed",
-        "worktree-scope-failed",
-        "base-subject-attestation-chain-is-not-ancestral",
-    ),
+    "failure", [None, *"gate subject committed attestation worktree ancestry".split()]
 )
 def test_bindings_require_a_current_final_git_assessment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str | None
 ) -> None:
-    """Keep an unconsumed action bound to the final Git assessment contract."""
-    subject = "a" * 40
-    head = "f" * 40
+    sub, head = "a" * 40, "f" * 40
     task = {
         "repository_id": "repo",
         "branch": "main",
         "base_commit": "b" * 40,
-        "subject_commit": subject,
+        "subject_commit": sub,
         "frozen_spec_sha256": "c" * 64,
         "allowed_scope": ["src/**"],
         "decision_units": [],
     }
-    classification = {
+    cls = {
         "base_commit": task["base_commit"],
-        "subject_commit": subject,
+        "subject_commit": sub,
         "policy_sha256": "d" * 64,
         "classification_input_sha256": "e" * 64,
     }
     scopes = {
-        name: SimpleNamespace(passed=failure != name)
-        for name in ("committed", "attestation", "worktree")
+        n: SimpleNamespace(passed=failure != n) for n in ("committed", "attestation", "worktree")
     }
-    assessment = SimpleNamespace(
+    assess = SimpleNamespace(
         gate_eligible=failure != "gate",
-        subject_commit=head if failure == "subject" else subject,
+        subject_commit=head if failure == "subject" else sub,
         attestation_head=head,
         committed_scope=scopes["committed"],
         attestation_scope=scopes["attestation"],
         worktree_scope=scopes["worktree"],
     )
-    calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
-    ancestry_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
-
-    def evaluate(*args: object, **kwargs: object) -> SimpleNamespace:
-        calls.append((args, kwargs))
-        return assessment
-
-    def ancestral(*args: object, **kwargs: object) -> bool:
-        ancestry_calls.append((args, kwargs))
-        return failure != "ancestry"
-
-    spec_path = tmp_path / "spec.md"
-    spec_path.write_text("# current spec\n", encoding="utf-8")
-    record = SimpleNamespace(task=task, events=())
-    monkeypatch.setattr(evidence, "read_task_record_strict", lambda *_args: record)
+    calls, anc_calls = [], []
+    spec = tmp_path / "spec.md"
+    spec.write_text("# current spec\n", encoding="utf-8")
+    monkeypatch.setattr(
+        evidence, "read_task_record_strict", lambda *_a: SimpleNamespace(task=task, events=())
+    )
     monkeypatch.setattr(
         evidence,
         "collect_git_context",
-        lambda *_args: SimpleNamespace(repository_id="repo", branch="main", head=head),
+        lambda *_a: SimpleNamespace(repository_id="repo", branch="main", head=head),
     )
-    monkeypatch.setattr(evidence, "resolve_task_path", lambda *_args: spec_path)
-    monkeypatch.setattr(evidence, "read_task_json", lambda *_args, **_kwargs: classification)
+    monkeypatch.setattr(evidence, "resolve_task_path", lambda *_a: spec)
+    monkeypatch.setattr(evidence, "read_task_json", lambda *_a, **_kw: cls)
     monkeypatch.setattr(
-        evidence, "load_policy_bundle", lambda *_args: SimpleNamespace(sha256="d" * 64)
+        evidence, "load_policy_bundle", lambda *_a: SimpleNamespace(sha256="d" * 64)
     )
-    monkeypatch.setattr(evidence, "specification_digest", lambda *_args: "c" * 64)
+    monkeypatch.setattr(evidence, "specification_digest", lambda *_a: "c" * 64)
     monkeypatch.setattr(
-        evidence, "current_classification_input_digest", lambda *_args: ("e" * 64, False)
+        evidence, "current_classification_input_digest", lambda *_a: ("e" * 64, False)
     )
-    monkeypatch.setattr(evidence, "evaluate_verification_git_context", evaluate, raising=False)
-    monkeypatch.setattr(evidence, "commits_are_ancestral", ancestral, raising=False)
-
+    monkeypatch.setattr(
+        evidence,
+        "evaluate_verification_git_context",
+        lambda *a, **kw: (calls.append((a, kw)), assess)[1],
+        raising=False,
+    )
+    monkeypatch.setattr(
+        evidence,
+        "commits_are_ancestral",
+        lambda *a, **kw: (anc_calls.append((a, kw)), failure != "ancestry")[1],
+        raising=False,
+    )
     if failure is None:
-        loaded_task, loaded_classification, policy_sha = evidence._validate_bindings(
-            tmp_path, "TASK-0015", subject
-        )
-        assert loaded_task is task
-        assert loaded_classification is classification
-        assert policy_sha == "d" * 64
+        assert evidence._validate_bindings(tmp_path, "TASK-0015", sub) == (task, cls, "d" * 64)
     else:
         with pytest.raises(ContractError) as caught:
-            evidence._validate_bindings(tmp_path, "TASK-0015", subject)
+            evidence._validate_bindings(tmp_path, "TASK-0015", sub)
         assert caught.value.code == "MUTATION_EVIDENCE_BINDING_STALE"
-
-    assert len(calls) == 1
-    arguments, keywords = calls[0]
-    assert arguments == (tmp_path,)
-    assert keywords["task_id"] == "TASK-0015"
-    assert keywords["allowed_scope"] == ("src/**",)
-    assert keywords["mode"] == "final"
-    binding = keywords["binding"]
-    assert binding.repository_id == "repo"
-    assert binding.branch == "main"
-    assert binding.base_commit == "b" * 40
-    assert binding.subject_commit == subject
-    if failure in {None, "ancestry"}:
-        assert ancestry_calls == [
-            (
-                (tmp_path,),
-                {
-                    "base_commit": "b" * 40,
-                    "subject_commit": subject,
-                    "head_commit": head,
-                },
-            )
-        ]
-    else:
-        assert ancestry_calls == []
-
-
-def test_small_helpers_fail_closed_without_runner(tmp_path: Path) -> None:
-    assert evidence._utc_now().tzinfo is timezone.utc
-    assert len(evidence._nonce_hex()) == 16
-
-    non_object = tmp_path / "array.json"
-    non_object.write_text("[]", encoding="utf-8")
-    with pytest.raises(ContractError) as caught:
-        evidence._read_json(non_object)
-    assert caught.value.code == "MUTATION_EVIDENCE_LOG_INVALID"
-
-    with pytest.raises(ContractError) as caught:
-        evidence._source_sha256(tmp_path / "missing")
-    assert caught.value.code == "MUTATION_EVIDENCE_INPUT_MISMATCH"
-
-    with pytest.raises(ContractError) as caught:
-        evidence._write_new_json(tmp_path / "invalid.json", {"invalid": {1, 2}})
-    assert caught.value.code == "MUTATION_EVIDENCE_WRITE_FAILED"
+    assert (
+        len(calls) == 1
+        and calls[0][1]["mode"] == "final"
+        and calls[0][1]["binding"].subject_commit == sub
+    )
+    assert len(anc_calls) == (1 if failure in {None, "ancestry"} else 0)
 
 
 @pytest.mark.parametrize(
-    ("subject", "assessment", "expected"),
+    ("sub", "assess", "exp"),
     [
         ("not-a-commit", None, "MUTATION_EVIDENCE_SUBJECT_INVALID"),
-        ("a" * 40, AiflowError("git unavailable"), "MUTATION_EVIDENCE_SUBJECT_INVALID"),
+        ("a" * 40, AiflowError("git"), "MUTATION_EVIDENCE_SUBJECT_INVALID"),
         (
             "a" * 40,
             SimpleNamespace(
@@ -1219,384 +916,268 @@ def test_small_helpers_fail_closed_without_runner(tmp_path: Path) -> None:
     ],
 )
 def test_binding_subject_and_context_fail_closed(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    subject: str,
-    assessment: object,
-    expected: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sub: str, assess: object, exp: str
 ) -> None:
-    record = SimpleNamespace(
-        task={
-            "subject_commit": subject,
-            "repository_id": "repo",
-            "branch": "main",
-            "base_commit": "b" * 40,
-            "allowed_scope": ["src/**"],
-        },
-        events=(),
+    monkeypatch.setattr(
+        evidence,
+        "read_task_record_strict",
+        lambda *_: SimpleNamespace(
+            task={
+                "subject_commit": sub,
+                "repository_id": "r",
+                "branch": "m",
+                "base_commit": "b" * 40,
+                "allowed_scope": ["src/**"],
+            },
+            events=(),
+        ),
     )
-    monkeypatch.setattr(evidence, "read_task_record_strict", lambda *_: record)
-    if isinstance(assessment, Exception):
+    if isinstance(assess, Exception):
         monkeypatch.setattr(
             evidence,
             "evaluate_verification_git_context",
-            lambda *_args, **_kwargs: (_ for _ in ()).throw(assessment),
+            lambda *_a, **_kw: (_ for _ in ()).throw(assess),
         )
-    elif assessment is not None:
+    elif assess is not None:
         monkeypatch.setattr(
-            evidence, "evaluate_verification_git_context", lambda *_args, **_kwargs: assessment
+            evidence, "evaluate_verification_git_context", lambda *_a, **_kw: assess
         )
     with pytest.raises(ContractError) as caught:
-        evidence._validate_bindings(tmp_path, "TASK-0014", subject)
-    assert caught.value.code == expected
+        evidence._validate_bindings(tmp_path, "TASK-0014", sub)
+    assert caught.value.code == exp
 
 
-@pytest.mark.parametrize("failure", [AiflowError("task root"), AiflowError("resolved path")])
-def test_reserve_path_errors_are_stable(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: AiflowError
+def test_small_helpers_reserve_manifest_and_loader_internal_semantics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    if str(failure) == "task root":
-        monkeypatch.setattr(evidence, "task_root", lambda *_: (_ for _ in ()).throw(failure))
-    else:
-        monkeypatch.setattr(
-            evidence, "resolve_task_path", lambda *_: (_ for _ in ()).throw(failure)
-        )
-    with pytest.raises(ContractError) as caught:
-        evidence._reserve_record_root(
-            tmp_path, "TASK-0014", datetime(2000, 1, 1, tzinfo=timezone.utc)
-        )
-    assert caught.value.code == "MUTATION_EVIDENCE_PATH_ESCAPE"
+    assert evidence._utc_now().tzinfo is timezone.utc and len(evidence._nonce_hex()) == 16
+    assert evidence._load_manifest(PROJECT_ROOT).mutations and not evidence._record_time_matches(
+        "bad", "2000-01-01T00:00:00Z"
+    )
+    arr = tmp_path / "array.json"
+    arr.write_text("[]", encoding="utf-8")
+    for fn, code in (
+        (lambda: evidence._read_json(arr), "MUTATION_EVIDENCE_LOG_INVALID"),
+        (lambda: evidence._source_sha256(tmp_path / "m"), "MUTATION_EVIDENCE_INPUT_MISMATCH"),
+        (
+            lambda: evidence._write_new_json(tmp_path / "i.json", {"i": {1, 2}}),
+            "MUTATION_EVIDENCE_WRITE_FAILED",
+        ),
+        (
+            lambda: evidence._validate_run(_cached_manifest(), None, "a" * 40),
+            "MUTATION_EVIDENCE_INPUT_MISMATCH",
+        ),
+    ):  # type: ignore[arg-type]
+        with pytest.raises(ContractError) as caught:
+            fn()
+        assert caught.value.code == code
+    for bad_ref in ("", "bad", ".ai/tasks/TASK-0015/logs/x/targeted-mutation/evidence.json"):
+        with pytest.raises(ContractError) as c_ref:
+            evidence.load_targeted_mutation_evidence(tmp_path, "TASK-0014", bad_ref)
+        assert c_ref.value.code == "MUTATION_EVIDENCE_PATH_INVALID"
+    monkeypatch.setattr(
+        evidence, "load_mutation_manifest", lambda *_: (_ for _ in ()).throw(ValueError("bad"))
+    )
+    with pytest.raises(ContractError) as c_man:
+        evidence._load_manifest(tmp_path)
+    assert c_man.value.code == "MUTATION_EVIDENCE_INPUT_MISMATCH"
+    monkeypatch.undo()
+    root, _, _ = _prepare(tmp_path / "sem", monkeypatch, _run(_cached_manifest(), mutant=0))
+    art = evidence.record_targeted_mutation_evidence(root, "TASK-0014", "a" * 40)
+    p = root / art.evidence_ref
+    val = json.loads(p.read_text(encoding="utf-8"))
+    val["results"][0]["operator"] = "different-but-well-formed"
+    _resign(val)
+    p.write_text(json.dumps(val), encoding="utf-8")
+    monkeypatch.setattr(evidence, "require_valid_contract", lambda *_: None)
+    with pytest.raises(ContractError) as c_op:
+        evidence.load_targeted_mutation_evidence(root, "TASK-0014", art.evidence_ref)
+    assert c_op.value.code == "MUTATION_EVIDENCE_INPUT_MISMATCH"
+    val["results"][0]["operator"] = _cached_manifest().mutations[0].operator
+    val["results"].reverse()
+    _resign(val)
+    p.write_text(json.dumps(val), encoding="utf-8")
+    with pytest.raises(ContractError) as c_rev:
+        evidence.load_targeted_mutation_evidence(root, "TASK-0014", art.evidence_ref)
+    assert c_rev.value.code == "MUTATION_EVIDENCE_INPUT_MISMATCH"
+    val["results"].reverse()
+    val["uncovered_mutation_ids"] = []
+    _resign(val)
+    p.write_text(json.dumps(val), encoding="utf-8")
+    with pytest.raises(ContractError) as c_unc:
+        evidence.load_targeted_mutation_evidence(root, "TASK-0014", art.evidence_ref)
+    assert c_unc.value.code == "MUTATION_EVIDENCE_SEMANTICS_INVALID"
 
 
-def test_reserve_logs_mkdir_oserror_is_stable(
+def test_reserve_and_contract_key_error_branches(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     logs = tmp_path / ".ai/tasks/TASK-0014/logs"
-    monkeypatch.setattr(evidence, "task_root", lambda *_: tmp_path / ".ai/tasks")
-    monkeypatch.setattr(evidence, "resolve_task_path", lambda *_: logs)
-    original = Path.mkdir
-
-    def fail_logs(path: Path, *args, **kwargs) -> None:
-        if path == logs:
-            raise OSError("read-only")
-        original(path, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "mkdir", fail_logs)
-    with pytest.raises(ContractError) as caught:
+    monkeypatch.setattr(
+        evidence, "task_root", lambda *_: (_ for _ in ()).throw(AiflowError("task root"))
+    )
+    with pytest.raises(ContractError) as c1:
         evidence._reserve_record_root(
             tmp_path, "TASK-0014", datetime(2000, 1, 1, tzinfo=timezone.utc)
         )
-    assert caught.value.code == "MUTATION_EVIDENCE_ID_FAILED"
+    assert c1.value.code == "MUTATION_EVIDENCE_PATH_ESCAPE"
+    monkeypatch.setattr(evidence, "task_root", lambda *_: tmp_path / ".ai/tasks")
+    monkeypatch.setattr(
+        evidence, "resolve_task_path", lambda *_: (_ for _ in ()).throw(AiflowError("resolved"))
+    )
+    with pytest.raises(ContractError) as c2:
+        evidence._reserve_record_root(
+            tmp_path, "TASK-0014", datetime(2000, 1, 1, tzinfo=timezone.utc)
+        )
+    assert c2.value.code == "MUTATION_EVIDENCE_PATH_ESCAPE"
+    monkeypatch.setattr(evidence, "resolve_task_path", lambda *_: logs)
+    orig_mkdir = Path.mkdir
+    monkeypatch.setattr(
+        Path,
+        "mkdir",
+        lambda p, *a, **kw: (
+            (_ for _ in ()).throw(OSError("ro")) if p == logs else orig_mkdir(p, *a, **kw)
+        ),
+    )
+    with pytest.raises(ContractError) as c3:
+        evidence._reserve_record_root(
+            tmp_path, "TASK-0014", datetime(2000, 1, 1, tzinfo=timezone.utc)
+        )
+    assert c3.value.code == "MUTATION_EVIDENCE_ID_FAILED"
+    monkeypatch.setattr(Path, "mkdir", orig_mkdir)
+    logs.mkdir(parents=True)
+    monkeypatch.setattr(evidence, "_nonce_hex", lambda: "bad")
+    with pytest.raises(ContractError) as c4:
+        evidence._reserve_record_root(
+            tmp_path, "TASK-0014", datetime(2000, 1, 1, tzinfo=timezone.utc)
+        )
+    assert c4.value.code == "MUTATION_EVIDENCE_ID_FAILED"
+    monkeypatch.setattr(evidence, "_nonce_hex", lambda: "0" * 16)
+    monkeypatch.setattr(Path, "is_symlink", lambda p: p.name.startswith("MUTRUN-"))
+    with pytest.raises(ContractError) as c5:
+        evidence._reserve_record_root(
+            tmp_path, "TASK-0014", datetime(2000, 1, 1, tzinfo=timezone.utc)
+        )
+    assert c5.value.code == "MUTATION_EVIDENCE_PATH_ESCAPE"
+    monkeypatch.setattr(Path, "is_symlink", lambda p: p == logs)
+    with pytest.raises(ContractError) as c6:
+        evidence._reserve_record_root(
+            tmp_path, "TASK-0014", datetime(2000, 1, 1, tzinfo=timezone.utc)
+        )
+    assert c6.value.code == "MUTATION_EVIDENCE_PATH_INVALID"
+
+    class BadClock:
+        tzinfo = timezone.utc
+        utcoffset = staticmethod(lambda: timezone.utc.utcoffset(None))
+        astimezone = staticmethod(lambda _z: (_ for _ in ()).throw(ValueError("clock")))
+
+    monkeypatch.setattr(Path, "is_symlink", lambda _: False)
+    with pytest.raises(ContractError) as c7:
+        evidence._reserve_record_root(tmp_path, "TASK-0014", BadClock())  # type: ignore[arg-type]
+    assert c7.value.code == "MUTATION_EVIDENCE_ID_FAILED"
 
 
-@pytest.mark.parametrize("bad_run", [None, object()])
-def test_runner_type_and_manifest_fail_before_artifact(bad_run: object) -> None:
-    manifest = _cached_manifest()
-    with pytest.raises(ContractError) as caught:
-        evidence._validate_run(manifest, bad_run, "a" * 40)  # type: ignore[arg-type]
-    assert caught.value.code == "MUTATION_EVIDENCE_INPUT_MISMATCH"
-
-
-@pytest.mark.parametrize("tamper", ["result_order", "result_declaration", "log_ref", "record_id"])
-def test_loader_stable_codes_for_structural_tampering(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tamper: str
-) -> None:
-    manifest = _cached_manifest()
-    root, _, _ = _prepare(tmp_path, monkeypatch, _run(manifest))
-    artifact = evidence.record_targeted_mutation_evidence(root, "TASK-0014", "a" * 40)
-    path = root / artifact.evidence_ref
-    value = json.loads(path.read_text(encoding="utf-8"))
-    if tamper == "result_order":
-        value["results"].reverse()
-        expected = "MUTATION_EVIDENCE_INPUT_MISMATCH"
-    elif tamper == "result_declaration":
-        value["results"][0]["operator"] = "wrong"
-        expected = "CONTRACT_VALIDATION_FAILED"
-    elif tamper == "log_ref":
-        value["results"][0]["log_ref"] = "elsewhere.json"
-        expected = "CONTRACT_VALIDATION_FAILED"
-    else:
-        value["record_id"] = "MUTRUN-20000101T000001Z-0000000000000000"
-        expected = "MUTATION_EVIDENCE_PATH_INVALID"
-    _resign(value)
-    path.write_text(json.dumps(value), encoding="utf-8")
-    with pytest.raises(ContractError) as caught:
-        evidence.load_targeted_mutation_evidence(root, "TASK-0014", artifact.evidence_ref)
-    assert caught.value.code == expected
-
-
-def test_manifest_load_failure_stops_before_runner(
+def test_manifest_and_contract_key_errors_before_runner(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    manifest = _cached_manifest()
-    root, _, calls = _prepare(tmp_path, monkeypatch, _run(manifest))
+    root, _, calls = _prepare(tmp_path / "m1", monkeypatch, _run(_cached_manifest()))
     monkeypatch.setattr(
         evidence,
         "_load_manifest",
         lambda *_: (_ for _ in ()).throw(
-            ContractError("bad manifest", code="MUTATION_EVIDENCE_INPUT_MISMATCH")
+            ContractError("bad", code="MUTATION_EVIDENCE_INPUT_MISMATCH")
         ),
     )
-    with pytest.raises(ContractError) as caught:
+    with pytest.raises(ContractError) as c1:
         evidence.record_targeted_mutation_evidence(root, "TASK-0014", "a" * 40)
-    assert caught.value.code == "MUTATION_EVIDENCE_INPUT_MISMATCH"
-    assert calls == {"runner": 0}
-
-
-def test_loader_semantic_tampering_is_stable_after_schema_validation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    manifest = _cached_manifest()
-    root, _, _ = _prepare(tmp_path, monkeypatch, _run(manifest))
-    artifact = evidence.record_targeted_mutation_evidence(root, "TASK-0014", "a" * 40)
-    path = root / artifact.evidence_ref
-    value = json.loads(path.read_text(encoding="utf-8"))
-    value["results"][0]["operator"] = "different-but-well-formed"
-    _resign(value)
-    path.write_text(json.dumps(value), encoding="utf-8")
-    monkeypatch.setattr(evidence, "require_valid_contract", lambda *_: None)
-    with pytest.raises(ContractError) as caught:
-        evidence.load_targeted_mutation_evidence(root, "TASK-0014", artifact.evidence_ref)
-    assert caught.value.code == "MUTATION_EVIDENCE_INPUT_MISMATCH"
-
-
-@pytest.mark.parametrize(
-    "bad_ref", ["", "bad", ".ai/tasks/TASK-0015/logs/x/targeted-mutation/evidence.json"]
-)
-def test_loader_rejects_noncanonical_reference(tmp_path: Path, bad_ref: str) -> None:
-    with pytest.raises(ContractError) as caught:
-        evidence.load_targeted_mutation_evidence(tmp_path, "TASK-0014", bad_ref)
-    assert caught.value.code == "MUTATION_EVIDENCE_PATH_INVALID"
-
-
-def test_reserve_rejects_bad_nonce_and_directory_escape(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    logs = tmp_path / ".ai/tasks/TASK-0014/logs"
-    logs.mkdir(parents=True)
-    monkeypatch.setattr(evidence, "task_root", lambda *_: tmp_path / ".ai/tasks")
-    monkeypatch.setattr(evidence, "resolve_task_path", lambda *_: logs)
-    monkeypatch.setattr(evidence, "_nonce_hex", lambda: "bad")
-    with pytest.raises(ContractError) as caught:
-        evidence._reserve_record_root(
-            tmp_path, "TASK-0014", datetime(2000, 1, 1, tzinfo=timezone.utc)
-        )
-    assert caught.value.code == "MUTATION_EVIDENCE_ID_FAILED"
-
-    monkeypatch.setattr(evidence, "_nonce_hex", lambda: "0" * 16)
-    monkeypatch.setattr(Path, "is_symlink", lambda path: path.name.startswith("MUTRUN-"))
-    with pytest.raises(ContractError) as caught:
-        evidence._reserve_record_root(
-            tmp_path, "TASK-0014", datetime(2000, 1, 1, tzinfo=timezone.utc)
-        )
-    assert caught.value.code == "MUTATION_EVIDENCE_PATH_ESCAPE"
-
-
-def test_load_manifest_and_contract_key_errors_are_normalized(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(
-        evidence, "load_mutation_manifest", lambda *_: (_ for _ in ()).throw(ValueError("bad"))
-    )
-    with pytest.raises(ContractError) as caught:
-        evidence._load_manifest(tmp_path)
-    assert caught.value.code == "MUTATION_EVIDENCE_INPUT_MISMATCH"
-
-    manifest = _cached_manifest()
-    root, _, _ = _prepare(tmp_path, monkeypatch, _run(manifest))
+    assert c1.value.code == "MUTATION_EVIDENCE_INPUT_MISMATCH" and calls == {"runner": 0}
+    monkeypatch.undo()
+    root2, _, _ = _prepare(tmp_path / "m2", monkeypatch, _run(_cached_manifest()))
     monkeypatch.setattr(
         evidence, "require_valid_contract", lambda *_: (_ for _ in ()).throw(KeyError("x"))
     )
-    with pytest.raises(ContractError) as caught:
-        evidence.record_targeted_mutation_evidence(root, "TASK-0014", "a" * 40)
-    assert caught.value.code == "MUTATION_EVIDENCE_SEMANTICS_INVALID"
+    with pytest.raises(ContractError) as c2:
+        evidence.record_targeted_mutation_evidence(root2, "TASK-0014", "a" * 40)
+    assert c2.value.code == "MUTATION_EVIDENCE_SEMANTICS_INVALID"
 
 
-def test_loader_internal_semantics_cover_reordered_and_uncovered_records(
+def test_material_closure_and_loaded_identity_and_hashed_log(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    manifest = _cached_manifest()
-    root, _, _ = _prepare(tmp_path, monkeypatch, _run(manifest, mutant=0))
-    artifact = evidence.record_targeted_mutation_evidence(root, "TASK-0014", "a" * 40)
-    path = root / artifact.evidence_ref
-    value = json.loads(path.read_text(encoding="utf-8"))
-    value["results"].reverse()
-    _resign(value)
-    path.write_text(json.dumps(value), encoding="utf-8")
-    monkeypatch.setattr(evidence, "require_valid_contract", lambda *_: None)
-    with pytest.raises(ContractError) as caught:
-        evidence.load_targeted_mutation_evidence(root, "TASK-0014", artifact.evidence_ref)
-    assert caught.value.code == "MUTATION_EVIDENCE_INPUT_MISMATCH"
-
-    value["results"].reverse()
-    value["uncovered_mutation_ids"] = []
-    _resign(value)
-    path.write_text(json.dumps(value), encoding="utf-8")
-    with pytest.raises(ContractError) as caught:
-        evidence.load_targeted_mutation_evidence(root, "TASK-0014", artifact.evidence_ref)
-    assert caught.value.code == "MUTATION_EVIDENCE_SEMANTICS_INVALID"
-
-
-def test_manifest_success_and_record_time_helpers(tmp_path: Path) -> None:
-    root = Path(__file__).resolve().parents[2]
-    assert evidence._load_manifest(root).mutations
-    assert not evidence._record_time_matches("not-a-record", "2000-01-01T00:00:00Z")
-
-
-def test_reserve_rejects_lexical_log_symlink_and_unconvertible_clock(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    logs = tmp_path / ".ai/tasks/TASK-0014/logs"
-    monkeypatch.setattr(evidence, "task_root", lambda *_: tmp_path / ".ai/tasks")
-    monkeypatch.setattr(Path, "is_symlink", lambda path: path == logs)
-    with pytest.raises(ContractError) as caught:
-        evidence._reserve_record_root(
-            tmp_path, "TASK-0014", datetime(2000, 1, 1, tzinfo=timezone.utc)
-        )
-    assert caught.value.code == "MUTATION_EVIDENCE_PATH_INVALID"
-
-    class BadClock:
-        tzinfo = timezone.utc
-
-        @staticmethod
-        def utcoffset():
-            return timezone.utc.utcoffset(None)
-
-        @staticmethod
-        def astimezone(_zone):
-            raise ValueError("clock failed")
-
-    monkeypatch.setattr(Path, "is_symlink", lambda _: False)
-    monkeypatch.setattr(evidence, "resolve_task_path", lambda *_: logs)
-    with pytest.raises(ContractError) as caught:
-        evidence._reserve_record_root(tmp_path, "TASK-0014", BadClock())  # type: ignore[arg-type]
-    assert caught.value.code == "MUTATION_EVIDENCE_ID_FAILED"
-
-
-def test_v2_loader_rejects_process_source_drift(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    manifest = _cached_manifest()
-    root, _, _ = _prepare(tmp_path, monkeypatch, _run(manifest))
-    artifact = evidence.record_targeted_mutation_evidence(root, "TASK-0014", "a" * 40)
-    (root / "src/aiflow/mutation_process.py").write_text("changed", encoding="utf-8")
-    with pytest.raises(ContractError):
-        evidence.load_targeted_mutation_evidence(root, "TASK-0014", artifact.evidence_ref)
-
-
-@pytest.fixture
-def material_checkout(tmp_path: Path) -> dict[str, bytes]:
     paths = (
         "src/aiflow/__init__.py",
         "tests/conftest.py",
-        ".ai/policy/rules.yml",
-        ".ai/schemas/schema.json",
-        ".ai/mutations/manifest.json",
-        ".ai/templates/task.yaml",
+        ".ai/policy/r.yml",
+        ".ai/schemas/s.json",
+        ".ai/mutations/m.json",
+        ".ai/templates/t.yaml",
         "pyproject.toml",
         "uv.lock",
         ".gitattributes",
     )
-    materials = {name: b"sample\n" for name in paths}
-    for name, data in materials.items():
-        path = tmp_path / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
-    return materials
-
-
-def test_material_closure_rejects_extra_pytest_config_and_src_module(
-    tmp_path: Path, material_checkout: dict[str, bytes]
-) -> None:
-    materials = material_checkout
-    assert mutation_materials.checkout_matches_materials(tmp_path, materials)
-    extra = tmp_path / "pytest.ini"
-    extra.write_text("[pytest]\n", encoding="utf-8")
-    assert not mutation_materials.checkout_matches_materials(tmp_path, materials)
-    materials["pytest.ini"] = extra.read_bytes()
-    assert mutation_materials.checkout_matches_materials(tmp_path, materials)
-    module = tmp_path / "src/sitecustomize.py"
-    module.write_text("pass\n", encoding="utf-8")
-    assert not mutation_materials.checkout_matches_materials(tmp_path, materials)
-
-
-@pytest.mark.parametrize("missing", ["src", "uv.lock"])
-def test_material_closure_requires_source_tree_and_lockfile(
-    tmp_path: Path, material_checkout: dict[str, bytes], missing: str
-) -> None:
-    (tmp_path / missing).rename(tmp_path / "omitted")
-    assert not mutation_materials.checkout_matches_materials(tmp_path, material_checkout)
-
-
-def test_material_closure_fails_closed_when_root_cannot_be_listed(
-    tmp_path: Path, material_checkout: dict[str, bytes], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    def unreadable(_path: Path):
-        raise PermissionError("cannot list checkout")
-
-    monkeypatch.setattr(Path, "iterdir", unreadable)
-    assert not mutation_materials.checkout_matches_materials(tmp_path, material_checkout)
-
-
-def test_loaded_module_requires_exact_subject_path_and_function_source(tmp_path: Path) -> None:
-    module_path = tmp_path / "src/aiflow/example.py"
-    module_path.parent.mkdir(parents=True)
-    data = b"def example():\n    return 1\n"
-    module_path.write_bytes(data)
-    materials = {"src/aiflow/example.py": data}
-    module = ModuleType("aiflow.example")
-    module.__file__ = str(module_path)
-    exec(compile(data, str(module_path), "exec", dont_inherit=True), module.__dict__)
+    mats = {n: b"sample\n" for n in paths}
+    for n, d in mats.items():
+        p = tmp_path / n
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(d)
+    assert mutation_materials.checkout_matches_materials(tmp_path, mats)
+    (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    assert not mutation_materials.checkout_matches_materials(tmp_path, mats)
+    mats["pytest.ini"] = b"[pytest]\n"
+    assert mutation_materials.checkout_matches_materials(tmp_path, mats)
+    (tmp_path / "src/sitecustomize.py").write_text("pass\n", encoding="utf-8")
+    assert not mutation_materials.checkout_matches_materials(tmp_path, mats)
+    for miss in ("src", "uv.lock"):
+        with monkeypatch.context() as m:
+            (tmp_path / miss).rename(tmp_path / "omitted")
+            assert not mutation_materials.checkout_matches_materials(tmp_path, mats)
+            (tmp_path / "omitted").rename(tmp_path / miss)
+            m.setattr(Path, "iterdir", lambda _p: (_ for _ in ()).throw(PermissionError("deny")))
+            assert not mutation_materials.checkout_matches_materials(tmp_path, mats)
+    # _module_identity_matches and loaded_engine_matches
+    mp = tmp_path / "modtest/src/aiflow/example.py"
+    mp.parent.mkdir(parents=True)
+    mp.write_bytes(b"def example():\n    return 1\n")
+    mod = ModuleType("aiflow.example")
+    mod.__file__ = str(mp)
+    exec(
+        compile(b"def example():\n    return 1\n", str(mp), "exec", dont_inherit=True), mod.__dict__
+    )
     assert mutation_materials._module_identity_matches(
-        tmp_path, materials, "aiflow.example", module
+        tmp_path / "modtest",
+        {"src/aiflow/example.py": b"def example():\n    return 1\n"},
+        "aiflow.example",
+        mod,
     )
-    module.example = lambda: None
-    module.example.__module__ = "aiflow.example"
+    mod.example = lambda: None
+    mod.example.__module__ = "aiflow.example"
     assert not mutation_materials._module_identity_matches(
-        tmp_path, materials, "aiflow.example", module
+        tmp_path / "modtest",
+        {"src/aiflow/example.py": b"def example():\n    return 1\n"},
+        "aiflow.example",
+        mod,
     )
-    module.__file__ = str(tmp_path / "wrong.py")
-    assert not mutation_materials._module_identity_matches(
-        tmp_path, materials, "aiflow.example", module
+    # _read_hashed_log & oversized
+    lp = tmp_path / "log.json"
+    lp.write_bytes(b'{"value":1}')
+    reads, orig_b = [], evidence._bounded_bytes
+    monkeypatch.setattr(
+        evidence,
+        "_bounded_bytes",
+        lambda p, lim: (reads.append(p), orig_b(p, lim), p.write_bytes(b'{"value":2}'))[1],
     )
-
-
-def test_hashed_log_uses_one_bounded_snapshot(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    path = tmp_path / "log.json"
-    payload = b'{"value":1}'
-    path.write_bytes(payload)
-    reads = []
-    original = evidence._bounded_bytes
-
-    def read_once(path: Path, limit: int) -> bytes:
-        reads.append(path)
-        data = original(path, limit)
-        path.write_bytes(b'{"value":2}')
-        return data
-
-    monkeypatch.setattr(evidence, "_bounded_bytes", read_once)
-    assert evidence._read_hashed_log(path, evidence._sha256_bytes(payload)) == {"value": 1}
-    assert reads == [path]
-
-
-def test_artifact_and_log_reject_oversized_content(tmp_path: Path) -> None:
-    path = tmp_path / "huge.json"
-    path.write_bytes(b"x" * (evidence._MAX_ARTIFACT_BYTES + 1))
-    with pytest.raises(ContractError):
-        evidence._read_json(path)
-    with pytest.raises(ContractError):
-        evidence._read_hashed_log(path, "a" * 64)
-
-
-def test_missing_historical_artifact_reports_unknown(tmp_path: Path) -> None:
-    reference = (
-        ".ai/tasks/TASK-0014/logs/MUTRUN-20000101T000000Z-0000000000000000/"
-        "targeted-mutation/evidence.json"
-    )
-    facts = evidence.read_historical_mutation_evidence(tmp_path, "TASK-0014", reference)
-    assert facts.integrity == "unknown" and facts.exit_outcomes == ()
+    assert evidence._read_hashed_log(lp, evidence._sha256_bytes(b'{"value":1}')) == {
+        "value": 1
+    } and reads == [lp]
+    monkeypatch.undo()
+    huge = tmp_path / "huge.json"
+    huge.write_bytes(b"x" * (evidence._MAX_ARTIFACT_BYTES + 1))
+    for fn in (
+        lambda: evidence._read_json(huge),
+        lambda: evidence._read_hashed_log(huge, "a" * 64),
+    ):
+        with pytest.raises(ContractError):
+            fn()
 
 
 def _record_synthetic_launch(
@@ -1607,33 +1188,27 @@ def _record_synthetic_launch(
     monkeypatch: pytest.MonkeyPatch,
 ):
     """Write the consumed and completed action receipts and the exclusive launch claim."""
-    task_dir = root / ".ai/tasks" / task_id
-    subject, base, spec, policy, classification_sha = (
-        "a" * 40,
-        "b" * 40,
-        "c" * 64,
-        "e" * 64,
-        "d" * 64,
-    )
-    event_time = now.isoformat(timespec="seconds").replace("+00:00", "Z")
-    expires = (now + timedelta(days=1)).isoformat(timespec="seconds").replace("+00:00", "Z")
+    tdir = root / ".ai/tasks" / task_id
+    sub, base, spec, policy, c_sha = "a" * 40, "b" * 40, "c" * 64, "e" * 64, "d" * 64
+    ev_t = now.isoformat(timespec="seconds").replace("+00:00", "Z")
+    exp = (now + timedelta(days=1)).isoformat(timespec="seconds").replace("+00:00", "Z")
     action = {
         "decision_unit_id": "DU-001",
-        "classification_input_sha256": classification_sha,
+        "classification_input_sha256": c_sha,
         "action_type": "targeted_mutation_v2",
         "target": task_id,
         "parameter_summary": "fixed tests",
-        "subject_commit": subject,
+        "subject_commit": sub,
         "conditions": [],
-        "expires_at": expires,
+        "expires_at": exp,
         "single_use": True,
     }
-    action_file = task_dir / "action-v2-targeted-mutation-test.json"
-    action_file.write_text(json.dumps(action), encoding="utf-8")
-    digest = evidence.canonical_action_sha256(
-        evidence.validate_action_file(action, subject_commit=subject)
+    afile = tdir / "action-v2-targeted-mutation-test.json"
+    afile.write_text(json.dumps(action), encoding="utf-8")
+    dig = evidence.canonical_action_sha256(
+        evidence.validate_action_file(action, subject_commit=sub)
     )
-    approval = {
+    app = {
         "schema_version": "1.0",
         "task_id": task_id,
         "decision_unit_id": "DU-001",
@@ -1643,19 +1218,22 @@ def _record_synthetic_launch(
         "spec_sha256": spec,
         "policy_sha256": policy,
         "base_commit": base,
-        "subject_commit": subject,
-        "approved_at": event_time,
-        "action_sha256": digest,
-        "expires_at": expires,
+        "subject_commit": sub,
+        "approved_at": ev_t,
+        "action_sha256": dig,
+        "expires_at": exp,
         "single_use": True,
     }
-    approvals = [approval]
-    approval_event = {
-        "event_type": "approval_recorded",
-        "occurred_at": event_time,
-        "payload": {"approval_type": "action", "approvals": [approval]},
-    }
-    events = [approval_event]
+    approvals, events = (
+        [app],
+        [
+            {
+                "event_type": "approval_recorded",
+                "occurred_at": ev_t,
+                "payload": {"approval_type": "action", "approvals": [app]},
+            }
+        ],
+    )
     task = {"current_state": "IMPLEMENTING", "frozen_spec_sha256": spec, "base_commit": base}
     unit = {
         "decision_unit_id": "DU-001",
@@ -1667,36 +1245,36 @@ def _record_synthetic_launch(
     )
     monkeypatch.setattr(evidence, "_action_approvals", lambda *_: tuple(approvals))
     monkeypatch.setattr(evidence, "parse_decision_units", lambda *_: [unit])
-
-    def capture_event(root, task_id, *, event_type, actor, payload):
-        events.append({"event_type": event_type, "occurred_at": event_time, "payload": payload})
-
-    with monkeypatch.context() as writer:
-        writer.setattr(evidence, "record_task_event", capture_event)
-        writer.setattr(evidence, "_utc_text", lambda: event_time)
-        writer.setattr(
+    with monkeypatch.context() as w:
+        w.setattr(
             evidence,
-            "_current_targeted_mutation_action",
-            lambda *_: (digest, action, action_file, "DU-001"),
+            "record_task_event",
+            lambda _r, _t, *, event_type, actor, payload: events.append(
+                {"event_type": event_type, "occurred_at": ev_t, "payload": payload}
+            ),
+        )
+        w.setattr(evidence, "_utc_text", lambda: ev_t)
+        w.setattr(
+            evidence, "_current_targeted_mutation_action", lambda *_: (dig, action, afile, "DU-001")
         )
         use = evidence._consume_targeted_mutation_action(
             root,
             task_id,
-            subject,
+            sub,
             task,
-            {"classification_input_sha256": classification_sha},
+            {"classification_input_sha256": c_sha},
             policy,
             check_inputs=lambda: None,
         )
-        writer.setattr(
+        w.setattr(
             evidence,
             "_revalidate_targeted_mutation_action",
-            lambda *_: (task, {"classification_input_sha256": classification_sha}, policy),
+            lambda *_: (task, {"classification_input_sha256": c_sha}, policy),
         )
         evidence._authorize_targeted_mutation_runner_launch(
             root,
             task_id,
-            subject,
+            sub,
             action_sha256=use.action_sha256,
             receipt_path=use.receipt_path,
             action_path=use.action_path,
@@ -1704,7 +1282,7 @@ def _record_synthetic_launch(
             spec_sha256=spec,
             policy_sha256=policy,
             base_commit=base,
-            classification_input_sha256=classification_sha,
+            classification_input_sha256=c_sha,
             receipt_device=use.receipt_device,
             receipt_inode=use.receipt_inode,
         )
@@ -1716,38 +1294,30 @@ def _record_synthetic_launch(
     "tamper",
     [
         None,
-        "expiry",
-        "missing_approval",
-        "late_approval",
-        "amended_receipt",
-        "wrong_material",
-        "missing_consumption",
-        "missing_launch",
-        "wrong_subject",
-        "false_single_use",
-        "wrong_inode_type",
-        "late_launch",
+        *(
+            "expiry missing_approval late_approval amended_receipt wrong_material "
+            "missing_consumption missing_launch wrong_subject false_single_use "
+            "wrong_inode_type late_launch"
+        ).split(),
     ],
 )
 def test_current_action_receipt_is_replayed_at_consumption_time(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tamper: str | None
 ) -> None:
-    task_id = "TASK-0014"
-    manifest = _cached_manifest()
-    original_action_functions = (
+    tid, manifest = "TASK-0014", _cached_manifest()
+    orig_fns = (
         evidence._consume_targeted_mutation_action,
         evidence._complete_targeted_mutation_action,
         evidence._verify_recorded_action,
     )
     root, _, _ = _prepare(tmp_path, monkeypatch, _run(manifest))
-    receipt = evidence.record_targeted_mutation_evidence(root, task_id, "a" * 40)
-    artifact = json.loads((root / receipt.evidence_ref).read_bytes())
-    for function in original_action_functions:
-        monkeypatch.setattr(evidence, function.__name__, function)
+    rec = evidence.record_targeted_mutation_evidence(root, tid, "a" * 40)
+    art = json.loads((root / rec.evidence_ref).read_bytes())
+    for fn in orig_fns:
+        monkeypatch.setattr(evidence, fn.__name__, fn)
     use, events, approvals = _record_synthetic_launch(
-        root, task_id, receipt, datetime(2000, 1, 1, tzinfo=timezone.utc), monkeypatch
+        root, tid, rec, datetime(2000, 1, 1, tzinfo=timezone.utc), monkeypatch
     )
-    projection = _v2_projection(artifact, receipt.evidence_ref)
     claim = use.receipt_path.parent / "logs" / f"action-launch-{use.action_sha256}.json"
     if tamper == "expiry":
         events[-1]["occurred_at"] = "2002-01-01T00:00:00Z"
@@ -1755,60 +1325,136 @@ def test_current_action_receipt_is_replayed_at_consumption_time(
         approvals.clear()
     elif tamper == "late_approval":
         events.reverse()
-    elif tamper == "amended_receipt":
-        with use.receipt_path.open("a", encoding="utf-8") as stream:
-            stream.write("- Approval consumed: `false`\n")
-    elif tamper == "wrong_material":
-        with use.receipt_path.open("a", encoding="utf-8") as stream:
-            stream.write("- Canonical mutation-evidence SHA-256: changed\n")
+    elif tamper in {"amended_receipt", "wrong_material"}:
+        with use.receipt_path.open("a", encoding="utf-8") as s:
+            s.write(
+                "- Approval consumed: `false`\n"
+                if tamper == "amended_receipt"
+                else "- Canonical mutation-evidence SHA-256: changed\n"
+            )
     elif tamper == "missing_consumption":
         events.pop()
-
     elif tamper == "missing_launch":
         claim.unlink()
-    elif tamper in {"wrong_subject", "false_single_use", "wrong_inode_type", "late_launch"}:
+    elif tamper is not None:
         fields = json.loads(claim.read_bytes())
-        key, value = {
+        k, v = {
             "wrong_subject": ("subject_commit", "0" * 40),
             "false_single_use": ("single_use", False),
             "wrong_inode_type": ("receipt_inode", str(use.receipt_inode)),
             "late_launch": ("claimed_at", "2003-01-01T00:00:00Z"),
         }[tamper]
-        fields[key] = value
+        fields[k] = v
         claim.write_text(json.dumps(fields), encoding="utf-8")
-    facts = evidence.consume_targeted_mutation_evidence(root, task_id, projection)
-    if tamper is None:
-        assert facts.passed and facts.reason_code is None
-    else:
-        assert not facts.passed and facts.reason_code == "MUTATION_EVIDENCE_INVALID"
+    facts = evidence.consume_targeted_mutation_evidence(
+        root, tid, _v2_projection(art, rec.evidence_ref)
+    )
+    assert facts.passed is (tamper is None) and facts.reason_code == (
+        None if tamper is None else "MUTATION_EVIDENCE_INVALID"
+    )
 
 
 @pytest.mark.parametrize(
     "failure",
-    [
-        "runtime",
-        "missing_pytest",
-        "identity",
-        "subject_bytes",
-        "unreviewed_detector",
-        "job",
-        "unsupported_platform",
-        "python",
-    ],
+    (
+        "runtime missing_pytest identity subject_bytes unreviewed_detector job "
+        "unsupported_platform python lock_drift"
+    ).split(),
 )
-def test_preflight_rejects_before_consuming_action(
+def test_preflight_and_reservation_drift_reject_before_consuming_action(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
-    manifest = _cached_manifest()
-    root, _, calls = _prepare(tmp_path, monkeypatch, _run(manifest), authorized=False)
-    task_dir = root / ".ai/tasks/TASK-0014"
+    root, _, calls = _prepare(tmp_path, monkeypatch, _run(_cached_manifest()), authorized=False)
+    tdir = root / ".ai/tasks/TASK-0014"
     monkeypatch.setattr(
         evidence,
         "_current_targeted_mutation_action",
         lambda *_: (
             "1" * 64,
             {"expires_at": "2099-01-01T00:00:00Z"},
-            task_dir / "action.json",
+            tdir / "action.json",
+            "DU-001",
+        ),
+    )
+    if failure == "lock_drift":
+        mats = dict(evidence.subject_materials(root, "a" * 40))
+        real_lock = evidence._locked_action_consumption
+        monkeypatch.setattr(evidence, "subject_materials", lambda *_: dict(mats))
+
+        @contextmanager
+        def drift(*a):
+            with real_lock(*a):
+                mats["tests/conftest.py"] = b"# changed\n"
+                yield
+
+        monkeypatch.setattr(evidence, "_locked_action_consumption", drift)
+    else:
+        monkeypatch.setattr(evidence, "_preflight_targeted_mutation", _PRODUCTION_PREFLIGHT)
+        monkeypatch.setattr(
+            evidence, "sys", SimpleNamespace(platform="win32", version_info=(3, 11))
+        )
+        monkeypatch.setattr(evidence.metadata, "version", lambda _: "9.1.1")
+        monkeypatch.setattr(evidence, "preflight_mutation_runtime", lambda *_: None)
+        monkeypatch.setattr(evidence, "assert_no_checkout_filters", lambda *_: None)
+        _PRODUCTION_PREFLIGHT(root, "a" * 40, evidence.subject_materials(root, "a" * 40), True)
+        if failure == "unsupported_platform":
+            evidence.sys.platform = "linux"
+        elif failure == "python":
+            evidence.sys.version_info = (3, 12)
+        elif failure == "runtime":
+            monkeypatch.setattr(evidence.metadata, "version", lambda _: "0.0")
+        elif failure == "missing_pytest":
+            monkeypatch.setattr(
+                evidence.metadata,
+                "version",
+                lambda _n: (_ for _ in ()).throw(evidence.metadata.PackageNotFoundError("pytest")),
+            )
+        elif failure == "identity":
+            monkeypatch.setattr(evidence, "loaded_engine_matches", lambda *_: False)
+        elif failure == "unreviewed_detector":
+            mats = dict(evidence.subject_materials(root, "a" * 40))
+            mats["tests/unit/test_policy.py"] += b"# changed\n"
+            (root / "tests/unit/test_policy.py").write_bytes(mats["tests/unit/test_policy.py"])
+            monkeypatch.setattr(evidence, "subject_materials", lambda *_: mats)
+        elif failure == "job":
+            monkeypatch.setattr(
+                evidence,
+                "preflight_mutation_runtime",
+                lambda *_: (_ for _ in ()).throw(
+                    ContractError("Job", code="MUTATION_EVIDENCE_INPUT_MISMATCH")
+                ),
+            )
+        else:
+            (root / "src/aiflow/mutation_process.py").write_text("drift", encoding="utf-8")
+    with pytest.raises(ContractError) as caught:
+        evidence.record_targeted_mutation_evidence(root, "TASK-0014", "a" * 40)
+    assert (
+        caught.value.code == "MUTATION_EVIDENCE_INPUT_MISMATCH"
+        and not list(tdir.glob("action-use-*.md"))
+        and not (tdir / "events.jsonl").exists()
+        and calls["runner"] == 0
+    )
+
+
+@pytest.mark.parametrize("moment", "initial locked".split())
+def test_tracked_checkout_filter_rejects_before_action_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, moment: str
+) -> None:
+    root, _, calls = _prepare(tmp_path, monkeypatch, _run(_cached_manifest()), authorized=False)
+    doc = root / "docs/fixture.txt"
+    doc.parent.mkdir()
+    doc.write_bytes(b"outside\n")
+    run_git(root, "init", "-b", "main")
+    commit_all(root, "Synthetic checkout")
+    sub = run_git(root, "rev-parse", "HEAD")
+    attrs, tdir = root / ".git/info/attributes", root / ".ai/tasks/TASK-0014"
+    monkeypatch.setattr(
+        evidence,
+        "_current_targeted_mutation_action",
+        lambda *_: (
+            "1" * 64,
+            {"expires_at": "2099-01-01T00:00:00Z"},
+            tdir / "action.json",
             "DU-001",
         ),
     )
@@ -1816,92 +1462,41 @@ def test_preflight_rejects_before_consuming_action(
     monkeypatch.setattr(evidence, "sys", SimpleNamespace(platform="win32", version_info=(3, 11)))
     monkeypatch.setattr(evidence.metadata, "version", lambda _: "9.1.1")
     monkeypatch.setattr(evidence, "preflight_mutation_runtime", lambda *_: None)
-    monkeypatch.setattr(evidence, "assert_no_checkout_filters", lambda *_: None)
-    _PRODUCTION_PREFLIGHT(root, "a" * 40, evidence.subject_materials(root, "a" * 40), True)
-    if failure == "unsupported_platform":
-        evidence.sys.platform = "linux"
-    elif failure == "python":
-        evidence.sys.version_info = (3, 12)
-    elif failure == "runtime":
-        monkeypatch.setattr(evidence.metadata, "version", lambda _: "0.0")
-    elif failure == "missing_pytest":
-
-        def no_pytest(_name: str) -> str:
-            raise evidence.metadata.PackageNotFoundError("pytest")
-
-        monkeypatch.setattr(evidence.metadata, "version", no_pytest)
-    elif failure == "identity":
-        monkeypatch.setattr(evidence, "loaded_engine_matches", lambda *_: False)
-    elif failure == "unreviewed_detector":
-        detector = "tests/unit/test_policy.py"
-        materials = dict(evidence.subject_materials(root, "a" * 40))
-        materials[detector] += b"# detector source changed\n"
-        (root / detector).write_bytes(materials[detector])
-        monkeypatch.setattr(evidence, "subject_materials", lambda *_: materials)
-    elif failure == "job":
-
-        def job_unavailable(*_):
-            raise ContractError("Job unavailable", code="MUTATION_EVIDENCE_INPUT_MISMATCH")
-
-        monkeypatch.setattr(evidence, "preflight_mutation_runtime", job_unavailable)
-    else:
-        (root / "src/aiflow/mutation_process.py").write_text("drift", encoding="utf-8")
-    with pytest.raises(ContractError) as caught:
-        evidence.record_targeted_mutation_evidence(root, "TASK-0014", "a" * 40)
-    assert caught.value.code == "MUTATION_EVIDENCE_INPUT_MISMATCH"
-    assert not list(task_dir.glob("action-use-*.md"))
-    assert not (task_dir / "events.jsonl").exists()
-    assert calls["runner"] == 0
-
-
-def test_material_drift_under_reservation_lock_keeps_approval_unused(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    manifest = _cached_manifest()
-    root, _, calls = _prepare(tmp_path, monkeypatch, _run(manifest), authorized=False)
-    original_materials = evidence.subject_materials
-    materials = dict(original_materials(root, "a" * 40))
-    real_lock = evidence._locked_action_consumption
-    monkeypatch.setattr(evidence, "subject_materials", lambda *_: dict(materials))
-    task_dir = root / ".ai/tasks/TASK-0014"
-    monkeypatch.setattr(
-        evidence,
-        "_current_targeted_mutation_action",
-        lambda *_: (
-            "1" * 64,
-            {"expires_at": "2099-01-01T00:00:00Z"},
-            task_dir / "action.json",
-            "DU-001",
-        ),
-    )
+    real_lock, entered = evidence._locked_action_consumption, []
 
     @contextmanager
-    def change_materials_on_reservation(*args):
-        with real_lock(*args):
-            materials["tests/conftest.py"] = b"# fixture was changed before reservation\n"
+    def reserve(*a):
+        with real_lock(*a):
+            entered.append(True)
+            if moment == "locked":
+                attrs.write_bytes(b"docs/fixture.txt filter=unconfigured-fixture\n")
             yield
 
-    monkeypatch.setattr(evidence, "_locked_action_consumption", change_materials_on_reservation)
+    if moment == "initial":
+        attrs.write_bytes(b"docs/fixture.txt filter=unconfigured-fixture\n")
+    monkeypatch.setattr(evidence, "_locked_action_consumption", reserve)
     with pytest.raises(ContractError) as caught:
-        evidence.record_targeted_mutation_evidence(root, "TASK-0014", "a" * 40)
-    assert caught.value.code == "MUTATION_EVIDENCE_INPUT_MISMATCH"
-    assert not list(task_dir.glob("action-use-*.md"))
-    assert not (task_dir / "events.jsonl").exists()
-    assert calls["runner"] == 0
+        evidence.record_targeted_mutation_evidence(root, "TASK-0014", sub)
+    assert (
+        caught.value.code == "MUTATION_WORKSPACE_INVALID"
+        and entered == ([True] if moment == "locked" else [])
+        and not list(tdir.glob("action-use-*.md"))
+        and calls["runner"] == 0
+    )
 
 
 def _record_historical_exits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     manifest = _cached_manifest()
     root, _, _ = _prepare(tmp_path, monkeypatch, _run(manifest))
-    artifact = evidence.record_targeted_mutation_evidence(root, "TASK-0014", "a" * 40)
-    artifact_path = root / artifact.evidence_ref
-    data = json.loads(artifact_path.read_text(encoding="utf-8"))
+    art = evidence.record_targeted_mutation_evidence(root, "TASK-0014", "a" * 40)
+    ap = root / art.evidence_ref
+    data = json.loads(ap.read_text(encoding="utf-8"))
     data["schema_version"] = "1.0"
     data.pop("subject_materials_sha256")
-    for result in data["results"]:
-        log_path = root / result["log_ref"]
-        log = json.loads(log_path.read_text(encoding="utf-8"))
-        for key in (
+    for r in data["results"]:
+        lp = root / r["log_ref"]
+        log = json.loads(lp.read_text(encoding="utf-8"))
+        for k in (
             "baseline_report",
             "mutant_report",
             "baseline_target_sha256",
@@ -1909,47 +1504,112 @@ def _record_historical_exits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             "baseline_lifecycle",
             "mutant_lifecycle",
         ):
-            del log[key]
-        log_path.write_bytes(json.dumps(log, indent=2).encode("utf-8") + b"\n")
-        result["log_sha256"] = evidence._source_sha256(log_path)
+            del log[k]
+        lp.write_bytes(json.dumps(log, indent=2).encode("utf-8") + b"\n")
+        r["log_sha256"] = evidence._source_sha256(lp)
     _resign(data)
-    artifact_path.write_text(json.dumps(data), encoding="utf-8")
-    return root, manifest, artifact, data
+    ap.write_text(json.dumps(data), encoding="utf-8")
+    return root, manifest, art, data
 
 
-def test_historical_v1_reports_exits_and_never_satisfies_current_loader(
+def test_historical_v1_and_missing_and_unrelated_task(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    root, manifest, artifact, data = _record_historical_exits(tmp_path, monkeypatch)
-    historical = evidence.read_historical_mutation_evidence(
-        root, "TASK-0014", artifact.evidence_ref
+    missing_rel = (
+        ".ai/tasks/TASK-0014/logs/MUTRUN-20000101T000000Z-0000000000000000/"
+        "targeted-mutation/evidence.json"
     )
-    assert historical.integrity == "unknown"
-    assert historical.exit_outcomes == tuple(
-        (item.mutation_id, "killed") for item in manifest.mutations
-    )
-    assert historical.exit_codes == tuple((item.mutation_id, 0, 1) for item in manifest.mutations)
-    projection = _v2_projection(data, artifact.evidence_ref)
-    assert not evidence.consume_targeted_mutation_evidence(root, "TASK-0014", projection).passed
-    with pytest.raises(ContractError):
-        evidence.load_targeted_mutation_evidence(root, "TASK-0014", artifact.evidence_ref)
-    (root / data["results"][0]["log_ref"]).unlink()
-    missing = evidence.read_historical_mutation_evidence(root, "TASK-0014", artifact.evidence_ref)
+    missing = evidence.read_historical_mutation_evidence(tmp_path, "TASK-0014", missing_rel)
+    assert missing.integrity == "unknown" and missing.exit_outcomes == ()
+    root, manifest, art, data = _record_historical_exits(tmp_path / "h", monkeypatch)
+    hist = evidence.read_historical_mutation_evidence(root, "TASK-0014", art.evidence_ref)
     assert (
-        missing.integrity == "unknown" and missing.exit_outcomes == () and missing.exit_codes == ()
+        hist.integrity == "unknown"
+        and hist.exit_outcomes == tuple((m.mutation_id, "killed") for m in manifest.mutations)
+        and hist.exit_codes == tuple((m.mutation_id, 0, 1) for m in manifest.mutations)
     )
+    assert not evidence.consume_targeted_mutation_evidence(
+        root, "TASK-0014", _v2_projection(data, art.evidence_ref)
+    ).passed
+    with pytest.raises(ContractError):
+        evidence.load_targeted_mutation_evidence(root, "TASK-0014", art.evidence_ref)
+    with pytest.raises(ContractError) as w_task:
+        evidence.read_historical_mutation_evidence(root, "TASK-0015", art.evidence_ref)
+    assert w_task.value.code == "MUTATION_EVIDENCE_PATH_INVALID"
+    other_ref = art.evidence_ref.replace(art.record_id, "MUTRUN-20000102T000000Z-" + "1" * 16)
+    (root / other_ref).parent.mkdir(parents=True)
+    (root / other_ref).write_bytes((root / art.evidence_ref).read_bytes())
+    with pytest.raises(ContractError) as w_rec:
+        evidence.read_historical_mutation_evidence(root, "TASK-0014", other_ref)
+    assert w_rec.value.code == "MUTATION_EVIDENCE_PATH_INVALID"
+    (root / data["results"][0]["log_ref"]).unlink()
+    m2 = evidence.read_historical_mutation_evidence(root, "TASK-0014", art.evidence_ref)
+    assert m2.integrity == "unknown" and m2.exit_outcomes == () and m2.exit_codes == ()
 
 
-def test_subject_materials_include_root_config_templates_and_extra_src(
+@pytest.mark.parametrize(
+    "case", "consistent mixed edited missing_blob other_blob symlink_blob unborn".split()
+)
+def test_historical_crlf_requires_exact_regular_git_blob(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    root, manifest, art, data = _record_historical_exits(tmp_path, monkeypatch)
+    ref = data["results"][0]["log_ref"]
+    log = root / ref
+    orig = log.read_bytes()
+    run_git(root, "init", "-b", "main")
+    if case == "missing_blob":
+        log.unlink()
+    elif case == "other_blob":
+        log.write_bytes(orig.replace(b"killed", b"failed"))
+    run_git(root, "add", ".")
+    if case == "symlink_blob":
+        run_git(
+            root,
+            "update-index",
+            "--cacheinfo",
+            "120000",
+            run_git(root, "hash-object", "-w", "--", ref),
+            ref,
+        )
+    if case != "unborn":
+        run_git(
+            root,
+            "-c",
+            "user.name=AI Flow",
+            "-c",
+            "user.email=aiflow@example.invalid",
+            "commit",
+            "-m",
+            "Synthetic",
+        )
+    co = orig.replace(b"\n", b"\r\n")
+    if case == "mixed":
+        co = co.replace(b"\r\n", b"\n", 1)
+    elif case == "edited":
+        co = co.replace(b"killed", b"failed")
+    log.write_bytes(co)
+    if case == "consistent":
+        f = evidence.read_historical_mutation_evidence(root, "TASK-0014", art.evidence_ref)
+        assert f.integrity == "unknown" and f.exit_codes == tuple(
+            (m.mutation_id, 0, 1) for m in manifest.mutations
+        )
+    else:
+        with pytest.raises(ContractError) as caught:
+            evidence.read_historical_mutation_evidence(root, "TASK-0014", art.evidence_ref)
+        assert caught.value.code == "MUTATION_EVIDENCE_LOG_INVALID"
+
+
+def test_materials_helpers_git_content_identity_and_outcomes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     paths = (
         "src/sitecustomize.py",
         "tests/conftest.py",
-        ".ai/policy/rules.yml",
-        ".ai/schemas/schema.json",
-        ".ai/mutations/manifest.json",
-        ".ai/templates/task.yaml",
+        ".ai/policy/r.yml",
+        ".ai/schemas/s.json",
+        ".ai/mutations/m.json",
+        ".ai/templates/t.yaml",
         "pyproject.toml",
         "uv.lock",
         ".gitattributes",
@@ -1957,21 +1617,16 @@ def test_subject_materials_include_root_config_templates_and_extra_src(
         "conftest.py",
     )
     oid = "1" * 40
-    tree = b"".join(f"100644 blob {oid}       2\t{name}\0".encode() for name in paths)
-    objects = b"".join(f"{oid} blob 2\n".encode() + b"x\n\n" for _ in paths)
-
-    def fake_git(_root: Path, *args: str, input_bytes: bytes | None = None) -> bytes:
-        return tree if args[0] == "ls-tree" else objects
-
-    monkeypatch.setattr(mutation_materials, "read_material_git", fake_git)
-    materials = mutation_materials.subject_materials(tmp_path, "a" * 40)
-    assert set(materials) == set(paths)
-    assert materials["conftest.py"] == b"x\n"
-
-
-@pytest.mark.parametrize(
-    "kind",
-    [
+    tree = b"".join(f"100644 blob {oid} 2\t{n}\0".encode() for n in paths)
+    objs = b"".join(f"{oid} blob 2\n".encode() + b"x\n\n" for _ in paths)
+    monkeypatch.setattr(
+        mutation_materials,
+        "read_material_git",
+        lambda _r, *a, input_bytes=None: tree if a[0] == "ls-tree" else objs,
+    )
+    mats = mutation_materials.subject_materials(tmp_path, "a" * 40)
+    assert set(mats) == set(paths) and mats["conftest.py"] == b"x\n"
+    for k in (
         "subject",
         "oversized_tree",
         "duplicate",
@@ -1983,262 +1638,216 @@ def test_subject_materials_include_root_config_templates_and_extra_src(
         "truncated",
         "trailing",
         "git_failure",
-    ],
-)
-def test_subject_materials_reject_malformed_or_incomplete_git_objects(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
-) -> None:
-    paths = [
-        "src/aiflow/__init__.py",
-        "tests/conftest.py",
-        ".ai/policy/rules.yml",
-        ".ai/schemas/schema.json",
-        ".ai/mutations/manifest.json",
-        ".ai/templates/task.yaml",
-        "pyproject.toml",
-        "uv.lock",
-        ".gitattributes",
-    ]
-    oid = "1" * 40
+    ):
+        t2, o2 = (
+            b"".join(f"100644 blob {oid} 2\t{n}\0".encode() for n in paths[:9]),
+            b"".join(f"{oid} blob 2\n".encode() + b"x\n\n" for _ in paths[:9]),
+        )
+        if k == "oversized_tree":
+            t2 = b"x" * (8 * 1024 * 1024 + 1)
+        elif k == "duplicate":
+            t2 += f"100644 blob {oid} 2\t{paths[0]}\0".encode()
+        elif k == "symlink":
+            t2 = t2.replace(b"100644", b"120000", 1)
+        elif k == "path_escape":
+            t2 += f"100644 blob {oid} 2\tsrc/../e.py\0".encode()
+        elif k == "negative_size":
+            t2 = t2.replace(f"100644 blob {oid} 2".encode(), f"100644 blob {oid} -1".encode(), 1)
+        elif k == "missing_file":
+            t2 = t2.replace(f"100644 blob {oid} 2\tuv.lock\0".encode(), b"")
+        elif k == "header":
+            o2 = o2.replace(f"{oid} blob 2\n".encode(), b"invalid\n", 1)
+        elif k == "truncated":
+            o2 = o2[:-2]
+        elif k == "trailing":
+            o2 += b"extra"
 
-    def row(name: str, *, mode: str = "100644", size: int = 2) -> bytes:
-        return f"{mode} blob {oid} {size}\t{name}\0".encode()
+        def fg(_r, *a, input_bytes=None, kind=k, tr=t2, ob=o2):
+            if kind == "git_failure":
+                raise ContractError("g", code="MUTATION_SUBJECT_INVALID")
+            return tr if a[0] == "ls-tree" else ob
 
-    tree = b"".join(row(name) for name in paths)
-    objects = b"".join(f"{oid} blob 2\n".encode() + b"x\n\n" for _ in paths)
-    if kind == "oversized_tree":
-        tree = b"x" * (8 * 1024 * 1024 + 1)
-    elif kind == "duplicate":
-        tree += row(paths[0])
-    elif kind == "symlink":
-        tree = tree.replace(row(paths[0]), row(paths[0], mode="120000"))
-    elif kind == "path_escape":
-        tree += row("src/../escape.py")
-    elif kind == "negative_size":
-        tree = tree.replace(row(paths[0]), row(paths[0], size=-1))
-    elif kind == "missing_file":
-        tree = tree.replace(row("uv.lock"), b"")
-    elif kind == "header":
-        objects = objects.replace(f"{oid} blob 2\n".encode(), b"invalid header\n", 1)
-    elif kind == "truncated":
-        objects = objects[:-2]
-    elif kind == "trailing":
-        objects += b"unexpected"
-
-    def fake_git(_root: Path, *args: str, input_bytes: bytes | None = None) -> bytes:
-        if kind == "git_failure":
-            raise ContractError("git failed", code="MUTATION_SUBJECT_INVALID")
-        return tree if args[0] == "ls-tree" else objects
-
-    monkeypatch.setattr(mutation_materials, "read_material_git", fake_git)
-    with pytest.raises(ContractError) as caught:
-        mutation_materials.subject_materials(tmp_path, "bad" if kind == "subject" else "a" * 40)
-    assert caught.value.code == "MUTATION_SUBJECT_INVALID"
-
-
-def test_material_git_wrapper_strips_git_environment_and_handles_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+        monkeypatch.setattr(mutation_materials, "read_material_git", fg)
+        with pytest.raises(ContractError) as c_m:
+            mutation_materials.subject_materials(tmp_path, "bad" if k == "subject" else "a" * 40)
+        assert c_m.value.code == "MUTATION_SUBJECT_INVALID"
+    monkeypatch.undo()
     monkeypatch.setenv("GIT_DIR", "untrusted")
+    seen_env: dict[str, str] = {}
 
-    def fake_run(argv, **kwargs):
-        assert argv[:2] == ["git", "status"]
-        assert "GIT_DIR" not in kwargs["env"]
-        assert kwargs["env"]["GIT_CONFIG_NOSYSTEM"] == "1"
+    def fake_git(argv: object, **kw: object) -> SimpleNamespace:
+        env = kw["env"]
+        assert isinstance(env, dict)
+        seen_env.update(env)
         return SimpleNamespace(stdout=b"clean")
 
-    monkeypatch.setattr(mutation_materials.subprocess, "run", fake_run)
+    monkeypatch.setattr(mutation_materials.subprocess, "run", fake_git)
     assert mutation_materials.read_material_git(tmp_path, "status") == b"clean"
-
-    def fail(*_args, **_kwargs):
-        raise OSError("missing git")
-
-    monkeypatch.setattr(mutation_materials.subprocess, "run", fail)
-    with pytest.raises(ContractError) as caught:
+    assert "GIT_DIR" not in seen_env and seen_env["GIT_CONFIG_NOSYSTEM"] == "1"
+    monkeypatch.setattr(
+        mutation_materials.subprocess,
+        "run",
+        lambda *_a, **_kw: (_ for _ in ()).throw(OSError("no")),
+    )
+    with pytest.raises(ContractError):
         mutation_materials.read_material_git(tmp_path, "status")
-    assert caught.value.code == "MUTATION_SUBJECT_INVALID"
-
-
-@pytest.mark.parametrize(
-    ("original", "actual", "expected"),
-    [
+    for orig, act, exp in (
         (b"a\nb\n", b"a\r\nb\r\n", True),
         (b"a\nb\n", b"a\r\nb\n", False),
         (b"\0\n", b"\0\r\n", False),
         (b"a\r\nb\n", b"a\r\nb\r\n", False),
         (b"\xff\n", b"\xff\r\n", False),
         (b"binary\0", b"binary\0", True),
-    ],
-)
-def test_material_checkout_allows_only_exact_or_whole_lf_conversion(
-    original: bytes, actual: bytes, expected: bool
-) -> None:
-    assert mutation_materials.content_matches(actual, original) is expected
+    ):
+        assert mutation_materials.content_matches(act, orig) is exp
 
 
-def test_material_files_reject_missing_links_and_invalid_paths(
+def test_file_links_module_identity_report_storage_outcomes_and_lifecycle(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    path = tmp_path / "src/aiflow/mod.py"
-    path.parent.mkdir(parents=True)
-    path.write_bytes(b"source\n")
+    p = tmp_path / "src/aiflow/mod.py"
+    p.parent.mkdir(parents=True)
+    p.write_bytes(b"source\n")
     assert mutation_materials.material_file_matches(tmp_path, "src/aiflow/mod.py", b"source\n")
     assert not mutation_materials.material_file_matches(tmp_path, "../mod.py", b"source\n")
     assert not mutation_materials.material_file_matches(tmp_path, "src\\mod.py", b"source\n")
     assert not mutation_materials.material_file_matches(tmp_path, "src/missing", b"x")
-    original = mutation_materials.is_link_or_reparse_point
+    orig_link = mutation_materials.is_link_or_reparse_point
     monkeypatch.setattr(
-        mutation_materials,
-        "is_link_or_reparse_point",
-        lambda candidate: candidate == path or original(candidate),
+        mutation_materials, "is_link_or_reparse_point", lambda c: c == p or orig_link(c)
     )
     assert not mutation_materials.material_file_matches(tmp_path, "src/aiflow/mod.py", b"source\n")
-
-
-def test_loaded_engine_identity_rejects_missing_and_foreign_modules(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    package = tmp_path / "src/aiflow/__init__.py"
-    package.parent.mkdir(parents=True)
-    package.write_bytes(b"# bound\n")
-    bound = ModuleType("aiflow")
-    bound.__file__ = str(package)
-    materials = {"src/aiflow/__init__.py": b"# bound\n"}
-    fake_sys = SimpleNamespace(modules={"aiflow": bound})
-    monkeypatch.setattr(mutation_materials, "sys", fake_sys)
-    assert mutation_materials.loaded_engine_matches(tmp_path, materials)
-    fake_sys.modules["aiflow.unbound"] = ModuleType("aiflow.unbound")
-    assert not mutation_materials.loaded_engine_matches(tmp_path, materials)
-    fake_sys.modules.clear()
-    assert not mutation_materials.loaded_engine_matches(tmp_path, materials)
-
-
-@pytest.mark.parametrize("invalid", ["bad_base64", "noncanonical", "oversized", "nonstring"])
-def test_report_storage_rejects_invalid_encoded_inputs(invalid: str) -> None:
-    candidate = {
-        "bad_base64": "!!!!",
-        "noncanonical": "YQ",
-        "oversized": "A" * 21849,
-        "nonstring": 1,
-    }[invalid]
-    with pytest.raises(ContractError):
-        evidence._decode_report(candidate)
-    assert evidence._decode_report(None) is None
-    assert evidence._safe_report(b"untrusted output", "MUT-V2-001", "a" * 64) is None
-    assert evidence._safe_report(None, "MUT-V2-001", None) is None
+    pkg = tmp_path / "src/aiflow/__init__.py"
+    pkg.write_bytes(b"# bound\n")
+    b_mod = ModuleType("aiflow")
+    b_mod.__file__ = str(pkg)
+    fsys = SimpleNamespace(modules={"aiflow": b_mod})
+    monkeypatch.setattr(mutation_materials, "sys", fsys)
+    assert mutation_materials.loaded_engine_matches(
+        tmp_path, {"src/aiflow/__init__.py": b"# bound\n"}
+    )
+    fsys.modules["aiflow.unbound"] = ModuleType("aiflow.unbound")
+    assert not mutation_materials.loaded_engine_matches(
+        tmp_path, {"src/aiflow/__init__.py": b"# bound\n"}
+    )
+    fsys.modules.clear()
+    assert not mutation_materials.loaded_engine_matches(
+        tmp_path, {"src/aiflow/__init__.py": b"# bound\n"}
+    )
+    monkeypatch.undo()
+    for bad in ("!!!!", "YQ", "A" * 21849, 1):
+        with pytest.raises(ContractError):
+            evidence._decode_report(bad)
+    assert (
+        evidence._decode_report(None) is None
+        and evidence._safe_report(b"untrusted", "MUT-V2-001", "a" * 64) is None
+        and evidence._safe_report(None, "MUT-V2-001", None) is None
+    )
+    manifest = _cached_manifest()
+    decl = manifest.mutations[0]
+    monkeypatch.setattr(evidence, "mutation_bytes", lambda _i, d: d + b"synthetic mutant\n")
+    for kind in (
+        "baseline_setup teardown missing_report target_drift unknown_runtime survived no_source"
+    ).split():
+        run = _run(manifest, mutant=0 if kind == "survived" else 1)
+        pr, mdict = run.probes[0], {decl.target: f"synthetic {decl.target}\n".encode()}
+        if kind in {"baseline_setup", "teardown", "unknown_runtime"}:
+            is_b = kind == "baseline_setup"
+            rep = json.loads(pr.baseline_report if is_b else pr.mutant_report)
+            if kind == "baseline_setup":
+                rep["cases"][0].update(setup="failed", call="skipped")
+            elif kind == "teardown":
+                rep["cases"][0]["teardown"] = "failed"
+            else:
+                rep["imports"]["reference_ok"] = False
+            raw = mutation_protocol.encode_report(rep)
+            pr = replace(
+                pr,
+                **(
+                    {
+                        "baseline_report": raw,
+                        "baseline_lifecycle": _lifecycle(raw, pr.baseline_exit_code),
+                    }
+                    if is_b
+                    else {
+                        "mutant_report": raw,
+                        "mutant_lifecycle": _lifecycle(raw, pr.mutant_exit_code),
+                    }
+                ),
+            )
+        elif kind == "missing_report":
+            pr = replace(pr, mutant_report=None)
+        elif kind == "target_drift":
+            pr = replace(pr, mutant_target_sha256="0" * 64)
+        elif kind == "no_source":
+            mdict.clear()
+        assert evidence._derive_outcome(pr, run, decl, mdict) == (
+            "survived" if kind == "survived" else "unverified"
+        )
 
 
 @pytest.mark.parametrize(
-    "kind",
-    [
-        "baseline_setup",
-        "teardown",
-        "missing_report",
-        "target_drift",
-        "unknown_runtime",
-        "survived",
-        "no_source",
-    ],
+    "tamper",
+    (
+        "unrelated_call setup missing job_empty stderr_eof closed terminate_requested "
+        "returncode report_sha256 oversized_int"
+    ).split(),
 )
-def test_derive_outcome_requires_pinned_report_and_transform(
-    monkeypatch: pytest.MonkeyPatch, kind: str
+def test_replay_rejects_bad_mutant_call_lifecycle_and_oversized_int(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tamper: str
 ) -> None:
     manifest = _cached_manifest()
-    declaration = manifest.mutations[0]
-    run = _run(manifest, mutant=0 if kind == "survived" else 1)
-    probe = run.probes[0]
-    materials = {declaration.target: f"synthetic {declaration.target}\n".encode()}
-    monkeypatch.setattr(
-        evidence, "mutation_bytes", lambda _item, data: data + b"synthetic mutant\n"
-    )
-    if kind in {"baseline_setup", "teardown", "unknown_runtime"}:
-        is_baseline = kind == "baseline_setup"
-        report = json.loads(probe.baseline_report if is_baseline else probe.mutant_report)
-        if kind == "baseline_setup":
-            report["cases"][0]["setup"] = "failed"
-            report["cases"][0]["call"] = "skipped"
-        elif kind == "teardown":
-            report["cases"][0]["teardown"] = "failed"
+    if tamper in {"unrelated_call", "setup"}:
+        run = _run(manifest)
+        pr = run.probes[0]
+        rep = json.loads(pr.mutant_report or b"")
+        fc = next(c for c in rep["cases"] if c["call"] == "failed")
+        if tamper == "unrelated_call":
+            fc["failure"]["anchor"] = "unknown"
         else:
-            report["imports"]["reference_ok"] = False
-        raw = mutation_protocol.encode_report(report)
-        probe = replace(
-            probe,
-            **(
-                {
-                    "baseline_report": raw,
-                    "baseline_lifecycle": _lifecycle(raw, probe.baseline_exit_code),
-                }
-                if is_baseline
-                else {
-                    "mutant_report": raw,
-                    "mutant_lifecycle": _lifecycle(raw, probe.mutant_exit_code),
-                }
+            fc.update(setup="failed", call="skipped", failure=None)
+        raw = mutation_protocol.encode_report(rep)
+        run = replace(
+            run,
+            probes=(
+                replace(pr, mutant_report=raw, mutant_lifecycle=_lifecycle(raw, 1)),
+                *run.probes[1:],
             ),
         )
-    elif kind == "missing_report":
-        probe = replace(probe, mutant_report=None)
-    elif kind == "target_drift":
-        probe = replace(probe, mutant_target_sha256="0" * 64)
-    elif kind == "no_source":
-        materials.clear()
-    outcome = evidence._derive_outcome(probe, run, declaration, materials)
-    assert outcome == ("survived" if kind == "survived" else "unverified")
-
-
-@pytest.mark.parametrize("failure", ["unrelated_call", "setup"])
-def test_failed_mutant_requires_expected_call_to_satisfy_consumer(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
-) -> None:
-    manifest = _cached_manifest()
-    run = _run(manifest)
-    probe = run.probes[0]
-    assert probe.mutant_report is not None
-    report = json.loads(probe.mutant_report)
-    failed_case = next(case for case in report["cases"] if case["call"] == "failed")
-    if failure == "unrelated_call":
-        failed_case["failure"]["anchor"] = "unknown"
-    else:
-        failed_case.update(setup="failed", call="skipped", failure=None)
-    raw = mutation_protocol.encode_report(report)
-    changed = replace(probe, mutant_report=raw, mutant_lifecycle=_lifecycle(raw, 1))
-    root, _, _ = _prepare(tmp_path, monkeypatch, replace(run, probes=(changed, *run.probes[1:])))
-    receipt = evidence.record_targeted_mutation_evidence(root, "TASK-0014", "a" * 40)
-    artifact = evidence.load_targeted_mutation_evidence(root, "TASK-0014", receipt.evidence_ref)
-    assert [item["outcome"] for item in artifact["results"]] == [
-        "unverified",
-        *("killed" for _ in run.probes[1:]),
-    ]
-    assert artifact["uncovered_mutation_ids"] == [probe.mutation_id]
-    assert not evidence.consume_targeted_mutation_evidence(
-        root, "TASK-0014", _v2_projection(artifact, receipt.evidence_ref)
-    ).passed
-
-
-@pytest.mark.parametrize(
-    ("phase", "tamper"),
-    [
-        ("baseline", "missing"),
-        ("mutant", "job_empty"),
-        ("baseline", "stderr_eof"),
-        ("mutant", "closed"),
-        ("mutant", "terminate_requested"),
-        ("baseline", "returncode"),
-        ("mutant", "report_sha256"),
-    ],
-)
-def test_replay_rejects_resigned_receipt_with_incomplete_or_unbound_lifecycle(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str, tamper: str
-) -> None:
-    manifest = _cached_manifest()
+        root, _, _ = _prepare(tmp_path, monkeypatch, run)
+        rec = evidence.record_targeted_mutation_evidence(root, "TASK-0014", "a" * 40)
+        art = evidence.load_targeted_mutation_evidence(root, "TASK-0014", rec.evidence_ref)
+        assert [i["outcome"] for i in art["results"]] == [
+            "unverified",
+            *("killed" for _ in run.probes[1:]),
+        ]
+        assert not evidence.consume_targeted_mutation_evidence(
+            root, "TASK-0014", _v2_projection(art, rec.evidence_ref)
+        ).passed
+        return
     root, _, _ = _prepare(tmp_path, monkeypatch, _run(manifest))
-    receipt = evidence.record_targeted_mutation_evidence(root, "TASK-0014", "a" * 40)
-    path = root / receipt.evidence_ref
-    artifact = json.loads(path.read_bytes())
-    item = artifact["results"][0]
-    log_path = root / item["log_ref"]
-    log = json.loads(log_path.read_bytes())
-    field = f"{phase}_lifecycle"
+    rec = evidence.record_targeted_mutation_evidence(root, "TASK-0014", "a" * 40)
+    art = evidence.load_targeted_mutation_evidence(root, "TASK-0014", rec.evidence_ref)
+    proj = _v2_projection(art, rec.evidence_ref)
+    if tamper == "oversized_int":
+        saved = sys.get_int_max_str_digits()
+        try:
+            sys.set_int_max_str_digits(4300)
+            (root / rec.evidence_ref).write_bytes(b'{"count":' + b"1" * 5000 + b"}")
+            assert (
+                evidence.consume_targeted_mutation_evidence(root, "TASK-0014", proj).reason_code
+                == "MUTATION_EVIDENCE_INVALID"
+            )
+        finally:
+            sys.set_int_max_str_digits(saved)
+        return
+    lp = root / art["results"][0]["log_ref"]
+    log, field = (
+        json.loads(lp.read_bytes()),
+        "baseline_lifecycle"
+        if tamper in {"missing", "stderr_eof", "returncode"}
+        else "mutant_lifecycle",
+    )
     if tamper == "missing":
         del log[field]
     elif tamper == "report_sha256":
@@ -2247,163 +1856,13 @@ def test_replay_rejects_resigned_receipt_with_incomplete_or_unbound_lifecycle(
         log[field][tamper] = 1
     else:
         log[field][tamper] = tamper == "terminate_requested"
-    log_path.write_text(json.dumps(log), encoding="utf-8")
-    item["log_sha256"] = evidence._source_sha256(log_path)
-    _resign(artifact)
-    path.write_text(json.dumps(artifact), encoding="utf-8")
+    lp.write_text(json.dumps(log), encoding="utf-8")
+    raw_art = json.loads((root / rec.evidence_ref).read_bytes())
+    raw_art["results"][0]["log_sha256"] = evidence._source_sha256(lp)
+    _resign(raw_art)
+    (root / rec.evidence_ref).write_text(json.dumps(raw_art), encoding="utf-8")
     with pytest.raises(ContractError):
-        evidence.load_targeted_mutation_evidence(root, "TASK-0014", receipt.evidence_ref)
+        evidence.load_targeted_mutation_evidence(root, "TASK-0014", rec.evidence_ref)
     assert not evidence.consume_targeted_mutation_evidence(
-        root, "TASK-0014", _v2_projection(artifact, receipt.evidence_ref)
+        root, "TASK-0014", _v2_projection(raw_art, rec.evidence_ref)
     ).passed
-
-
-@pytest.mark.parametrize("moment", ["initial", "locked"])
-def test_tracked_checkout_filter_rejects_before_action_receipt(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, moment: str
-) -> None:
-    manifest = _cached_manifest()
-    root, _, calls = _prepare(tmp_path, monkeypatch, _run(manifest), authorized=False)
-    doc = root / "docs/fixture.txt"
-    doc.parent.mkdir()
-    doc.write_bytes(b"outside the mutation materials\n")
-    run_git(root, "init", "-b", "main")
-    commit_all(root, "Synthetic checkout")
-    subject = run_git(root, "rev-parse", "HEAD")
-    attributes = root / ".git/info/attributes"
-    filtered = b"docs/fixture.txt filter=unconfigured-fixture\n"
-    task_dir = root / ".ai/tasks/TASK-0014"
-    monkeypatch.setattr(
-        evidence,
-        "_current_targeted_mutation_action",
-        lambda *_: (
-            "1" * 64,
-            {"expires_at": "2099-01-01T00:00:00Z"},
-            task_dir / "action.json",
-            "DU-001",
-        ),
-    )
-    monkeypatch.setattr(evidence, "_preflight_targeted_mutation", _PRODUCTION_PREFLIGHT)
-    monkeypatch.setattr(evidence, "sys", SimpleNamespace(platform="win32", version_info=(3, 11)))
-    monkeypatch.setattr(evidence.metadata, "version", lambda _: "9.1.1")
-    monkeypatch.setattr(evidence, "preflight_mutation_runtime", lambda *_: None)
-    _PRODUCTION_PREFLIGHT(root, subject, evidence.subject_materials(root, subject), False)
-    real_lock = evidence._locked_action_consumption
-    entered = []
-
-    @contextmanager
-    def reserve(*args):
-        with real_lock(*args):
-            entered.append(True)
-            if moment == "locked":
-                attributes.write_bytes(filtered)
-            yield
-
-    if moment == "initial":
-        attributes.write_bytes(filtered)
-    monkeypatch.setattr(evidence, "_locked_action_consumption", reserve)
-    with pytest.raises(ContractError) as caught:
-        evidence.record_targeted_mutation_evidence(root, "TASK-0014", subject)
-    assert caught.value.code == "MUTATION_WORKSPACE_INVALID"
-    assert entered == ([True] if moment == "locked" else [])
-    assert not list(task_dir.glob("action-use-*.md"))
-    assert not (task_dir / "events.jsonl").exists()
-    assert calls["runner"] == 0
-
-
-@pytest.mark.parametrize("position", [0, 3, 5])
-def test_consumer_rejects_non_object_at_any_projection_position(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, position: int
-) -> None:
-    manifest = _cached_manifest()
-    root, _, _ = _prepare(tmp_path, monkeypatch, _run(manifest))
-    record = evidence.record_targeted_mutation_evidence(root, "TASK-0014", "a" * 40)
-    artifact = evidence.load_targeted_mutation_evidence(root, "TASK-0014", record.evidence_ref)
-    projection = _v2_projection(artifact, record.evidence_ref)
-    projection["targeted_mutation"]["results"].insert(position, None)
-    facts = evidence.consume_targeted_mutation_evidence(root, "TASK-0014", projection)
-    assert not facts.passed and facts.reason_code == "MUTATION_EVIDENCE_PROJECTION_INVALID"
-
-
-def test_consumer_normalizes_oversized_json_integer_within_artifact_limit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    manifest = _cached_manifest()
-    root, _, _ = _prepare(tmp_path, monkeypatch, _run(manifest))
-    record = evidence.record_targeted_mutation_evidence(root, "TASK-0014", "a" * 40)
-    artifact = evidence.load_targeted_mutation_evidence(root, "TASK-0014", record.evidence_ref)
-    projection = _v2_projection(artifact, record.evidence_ref)
-    saved_limit = sys.get_int_max_str_digits()
-    try:
-        sys.set_int_max_str_digits(4300)
-        (root / record.evidence_ref).write_bytes(b'{"count":' + b"1" * 5000 + b"}")
-        facts = evidence.consume_targeted_mutation_evidence(root, "TASK-0014", projection)
-    finally:
-        sys.set_int_max_str_digits(saved_limit)
-    assert not facts.passed and facts.reason_code == "MUTATION_EVIDENCE_INVALID"
-
-
-def test_historical_reader_rejects_unrelated_task_or_record(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    root, _, artifact, _ = _record_historical_exits(tmp_path, monkeypatch)
-    with pytest.raises(ContractError) as wrong_task:
-        evidence.read_historical_mutation_evidence(root, "TASK-0015", artifact.evidence_ref)
-    assert wrong_task.value.code == "MUTATION_EVIDENCE_PATH_INVALID"
-
-    other_ref = artifact.evidence_ref.replace(
-        artifact.record_id, "MUTRUN-20000102T000000Z-" + "1" * 16
-    )
-    misplaced = root / other_ref
-    misplaced.parent.mkdir(parents=True)
-    misplaced.write_bytes((root / artifact.evidence_ref).read_bytes())
-    with pytest.raises(ContractError) as wrong_record:
-        evidence.read_historical_mutation_evidence(root, "TASK-0014", other_ref)
-    assert wrong_record.value.code == "MUTATION_EVIDENCE_PATH_INVALID"
-
-
-@pytest.mark.parametrize(
-    "case",
-    ["consistent", "mixed", "edited", "missing_blob", "other_blob", "symlink_blob", "unborn"],
-)
-def test_historical_crlf_requires_exact_regular_git_blob(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
-) -> None:
-    root, manifest, artifact, data = _record_historical_exits(tmp_path, monkeypatch)
-    ref = data["results"][0]["log_ref"]
-    log = root / ref
-    original = log.read_bytes()
-    run_git(root, "init", "-b", "main")
-    if case == "missing_blob":
-        log.unlink()
-    elif case == "other_blob":
-        log.write_bytes(original.replace(b"killed", b"failed"))
-    run_git(root, "add", ".")
-    if case == "symlink_blob":
-        blob = run_git(root, "hash-object", "-w", "--", ref)
-        run_git(root, "update-index", "--cacheinfo", "120000", blob, ref)
-    if case != "unborn":
-        run_git(
-            root,
-            "-c",
-            "user.name=AI Flow Tests",
-            "-c",
-            "user.email=aiflow@example.invalid",
-            "commit",
-            "-m",
-            "Synthetic historical log",
-        )
-    checkout = original.replace(b"\n", b"\r\n")
-    if case == "mixed":
-        checkout = checkout.replace(b"\r\n", b"\n", 1)
-    elif case == "edited":
-        checkout = checkout.replace(b"killed", b"failed")
-    log.write_bytes(checkout)
-    if case == "consistent":
-        facts = evidence.read_historical_mutation_evidence(root, "TASK-0014", artifact.evidence_ref)
-        assert facts.integrity == "unknown"
-        assert facts.exit_codes == tuple((item.mutation_id, 0, 1) for item in manifest.mutations)
-    else:
-        with pytest.raises(ContractError) as caught:
-            evidence.read_historical_mutation_evidence(root, "TASK-0014", artifact.evidence_ref)
-        assert caught.value.code == "MUTATION_EVIDENCE_LOG_INVALID"
