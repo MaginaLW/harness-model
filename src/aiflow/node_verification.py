@@ -217,6 +217,13 @@ def _line_numbers(value: object, lines: list[str]) -> tuple[int, ...]:
     return tuple(result)
 
 
+def _check_deadline(deadline: float) -> None:
+    if monotonic() > deadline:
+        raise ContractError(
+            "TypeScript coverage calculation timed out", code="NODE_COVERAGE_TIMEOUT"
+        )
+
+
 def _position(
     value: object,
     lines: list[str],
@@ -225,10 +232,7 @@ def _position(
     *,
     allow_line_end: bool = False,
 ) -> tuple[int, int]:
-    if monotonic() > deadline:
-        raise ContractError(
-            "TypeScript coverage calculation timed out", code="NODE_COVERAGE_TIMEOUT"
-        )
+    _check_deadline(deadline)
     if not isinstance(value, Mapping) or set(value) != {"line", "column"}:
         raise _coverage_invalid("Statement coordinate is invalid")
     line, column = value["line"], value["column"]
@@ -243,10 +247,8 @@ def _position(
         boundaries = {0}
         offset = 0
         for index, character in enumerate(lines[line - 1]):
-            if index % 4096 == 0 and monotonic() > deadline:
-                raise ContractError(
-                    "TypeScript coverage calculation timed out", code="NODE_COVERAGE_TIMEOUT"
-                )
+            if index % 4096 == 0:
+                _check_deadline(deadline)
             offset += 2 if ord(character) > 0xFFFF else 1
             boundaries.add(offset)
         boundaries_cache[line] = boundaries
@@ -282,10 +284,7 @@ def _auxiliary_source_map(
         raise _coverage_invalid("Coverage auxiliary source map is invalid")
     allowed_ends: set[tuple[object, ...]] = set()
     for identity, entry in value.items():
-        if monotonic() > deadline:
-            raise ContractError(
-                "TypeScript coverage calculation timed out", code="NODE_COVERAGE_TIMEOUT"
-            )
+        _check_deadline(deadline)
         if not isinstance(identity, str) or not isinstance(entry, Mapping):
             raise _coverage_invalid("Coverage auxiliary source entry is invalid")
         for role in ("decl", "loc") if name == "fnMap" else ("loc",):
@@ -302,10 +301,7 @@ def _auxiliary_source_map(
         (entry, (identity,)) for identity, entry in value.items()
     ]
     while pending:
-        if monotonic() > deadline:
-            raise ContractError(
-                "TypeScript coverage calculation timed out", code="NODE_COVERAGE_TIMEOUT"
-            )
+        _check_deadline(deadline)
         entry, path = pending.pop()
         if isinstance(entry, Mapping):
             if "line" in entry and "column" in entry:
@@ -327,35 +323,21 @@ def _auxiliary_source_map(
             raise _coverage_invalid("Coverage auxiliary null is not a source range end")
 
 
-def validate_node_line_coverage(
+def _prepare_coverage_scope(
     reports: Mapping[str, object],
-    *,
     tracked_sources: Mapping[str, bytes],
     changed_lines: Mapping[str, Sequence[int]],
     deleted_sources: Sequence[str],
-    expected_executable_lines: Mapping[str, Sequence[int]],
-) -> dict[str, object]:
-    """Recompute Istanbul line coverage from complete, independently bound maps.
-
-    This pure function does not prove provenance of the originals. The execution
-    service binds their bytes and the complete Git source and diff inventories.
-    """
-    deadline = monotonic() + 30
-    if not all(
-        isinstance(value, Mapping)
-        for value in (reports, tracked_sources, expected_executable_lines, changed_lines)
-    ):
+    *extra_mappings: object,
+) -> tuple[tuple[str, ...], dict[str, tuple[int, ...]]]:
+    mappings = (reports, tracked_sources, changed_lines, *extra_mappings)
+    if not all(isinstance(value, Mapping) for value in mappings):
         raise _coverage_invalid("Coverage inputs must be complete mappings")
-    if any(
-        len(value) > MAX_PATHS
-        for value in (reports, tracked_sources, changed_lines, expected_executable_lines)
-    ):
+    if any(len(cast(Mapping[object, object], value)) > MAX_PATHS for value in mappings):
         raise _coverage_invalid("Coverage inventory exceeds the item limit")
     source_paths = _ordered_paths(
         sorted((_path(path) for path in tracked_sources), key=lambda path: path.encode("utf-8"))
     )
-    if set(reports) != set(source_paths) or set(expected_executable_lines) != set(source_paths):
-        raise _coverage_invalid("Coverage and executable maps must include every tracked source")
     if any(not path.startswith("src/local/") or not path.endswith(".ts") for path in source_paths):
         raise _coverage_invalid("Coverage scope is restricted to production local TypeScript")
     deleted = _ordered_paths(deleted_sources)
@@ -376,12 +358,85 @@ def validate_node_line_coverage(
         elif path not in deleted and re.search(r"\.(?:[cm]?[jt]sx?|ps1|cs)$", path, re.IGNORECASE):
             if not path.startswith("tests/local/") or not path.endswith(".ts"):
                 raise _coverage_invalid("Changed production execution input is not covered")
+    return source_paths, changed
+
+
+def _finalize_coverage_totals(
+    scope_files: int, total: int, covered: int, diff_total: int, diff_covered: int, method: str
+) -> dict[str, object]:
+    if total and covered * 100 < total * 85:
+        raise ContractError(
+            "Total TypeScript line coverage is below 85%", code="NODE_TOTAL_COVERAGE_LOW"
+        )
+    if diff_total and diff_covered * 100 < diff_total * 90:
+        raise ContractError(
+            "Changed TypeScript line coverage is below 90%", code="NODE_DIFF_COVERAGE_LOW"
+        )
+    return {
+        "scope_files": scope_files,
+        "total": {"covered": covered, "executable": total, "threshold": 85},
+        "changed": {
+            "covered": diff_covered,
+            "executable": diff_total,
+            "threshold": 90,
+            "applicability": "applicable" if diff_total else "not_applicable",
+        },
+        "method": method,
+    }
+
+
+def _accumulate_line_hits(
+    statements: Mapping[str, object],
+    hits: Mapping[str, object],
+    lines: list[str],
+    boundaries: dict[int, set[int]],
+    deadline: float,
+    expected: tuple[int, ...],
+    changed_lines: tuple[int, ...],
+    mismatch_message: str,
+    *,
+    strict_keys: bool = False,
+) -> tuple[int, int, int, int]:
+    line_hits: dict[int, int] = {}
+    for identity, statement in statements.items():
+        _check_deadline(deadline)
+        if strict_keys and (not isinstance(identity, str) or not isinstance(statement, Mapping)):
+            raise _coverage_invalid("Coverage statement is invalid")
+        start = _source_range(statement, lines, boundaries, deadline)
+        line_hits[start[0]] = max(line_hits.get(start[0], 0), _hit(hits[identity]))
+    if set(line_hits) != set(expected):
+        raise _coverage_invalid(mismatch_message)
+    candidates = set(changed_lines) & set(expected)
+    return (
+        len(expected),
+        sum(count > 0 for count in line_hits.values()),
+        len(candidates),
+        sum(line_hits[line] > 0 for line in candidates),
+    )
+
+
+def validate_node_line_coverage(
+    reports: Mapping[str, object],
+    *,
+    tracked_sources: Mapping[str, bytes],
+    changed_lines: Mapping[str, Sequence[int]],
+    deleted_sources: Sequence[str],
+    expected_executable_lines: Mapping[str, Sequence[int]],
+) -> dict[str, object]:
+    """Recompute Istanbul line coverage from complete, independently bound maps.
+
+    This pure function does not prove provenance of the originals. The execution
+    service binds their bytes and the complete Git source and diff inventories.
+    """
+    deadline = monotonic() + 30
+    source_paths, changed = _prepare_coverage_scope(
+        reports, tracked_sources, changed_lines, deleted_sources, expected_executable_lines
+    )
+    if set(reports) != set(source_paths) or set(expected_executable_lines) != set(source_paths):
+        raise _coverage_invalid("Coverage and executable maps must include every tracked source")
     total = covered = diff_total = diff_covered = 0
     for path in source_paths:
-        if monotonic() > deadline:
-            raise ContractError(
-                "TypeScript coverage calculation timed out", code="NODE_COVERAGE_TIMEOUT"
-            )
+        _check_deadline(deadline)
         lines = _source_lines(tracked_sources[path])
         boundaries_cache: dict[int, set[int]] = {}
         expected = _line_numbers(expected_executable_lines[path], lines)
@@ -405,49 +460,25 @@ def validate_node_line_coverage(
             raise _coverage_invalid("Coverage statement map is missing")
         if set(statement_map) != set(hits) or len(statement_map) > 1_000_000:
             raise _coverage_invalid("Coverage statement identities do not match")
-        line_hits: dict[int, int] = {}
-        for identity, statement in statement_map.items():
-            if monotonic() > deadline:
-                raise ContractError(
-                    "TypeScript coverage calculation timed out", code="NODE_COVERAGE_TIMEOUT"
-                )
-            if not isinstance(identity, str) or not isinstance(statement, Mapping):
-                raise _coverage_invalid("Coverage statement is invalid")
-            start = _source_range(statement, lines, boundaries_cache, deadline)
-            count = hits[identity]
-            if type(count) is not int or not 0 <= count <= _MAX_HITS:
-                raise _coverage_invalid("Coverage statement range or count is invalid")
-            line_hits[start[0]] = max(line_hits.get(start[0], 0), count)
-        if set(line_hits) != set(expected):
-            raise _coverage_invalid("Coverage executable lines differ from the independent map")
-        candidates = set(changed.get(path, ())) & set(expected)
-        total += len(expected)
-        covered += sum(count > 0 for count in line_hits.values())
-        diff_total += len(candidates)
-        diff_covered += sum(line_hits[line] > 0 for line in candidates)
-    if monotonic() > deadline:
-        raise ContractError(
-            "TypeScript coverage calculation timed out", code="NODE_COVERAGE_TIMEOUT"
+        t, c, dt, dc = _accumulate_line_hits(
+            statement_map,
+            hits,
+            lines,
+            boundaries_cache,
+            deadline,
+            expected,
+            changed.get(path, ()),
+            "Coverage executable lines differ from the independent map",
+            strict_keys=True,
         )
-    if total and covered * 100 < total * 85:
-        raise ContractError(
-            "Total TypeScript line coverage is below 85%", code="NODE_TOTAL_COVERAGE_LOW"
-        )
-    if diff_total and diff_covered * 100 < diff_total * 90:
-        raise ContractError(
-            "Changed TypeScript line coverage is below 90%", code="NODE_DIFF_COVERAGE_LOW"
-        )
-    return {
-        "scope_files": len(source_paths),
-        "total": {"covered": covered, "executable": total, "threshold": 85},
-        "changed": {
-            "covered": diff_covered,
-            "executable": diff_total,
-            "threshold": 90,
-            "applicability": "applicable" if diff_total else "not_applicable",
-        },
-        "method": COVERAGE_METHOD,
-    }
+        total += t
+        covered += c
+        diff_total += dt
+        diff_covered += dc
+    _check_deadline(deadline)
+    return _finalize_coverage_totals(
+        len(source_paths), total, covered, diff_total, diff_covered, COVERAGE_METHOD
+    )
 
 
 def _closed_istanbul(value: object, fields: set[str]) -> dict[str, Any]:
@@ -508,46 +539,16 @@ def validate_node_istanbul_line_coverage(
         or domain["producer"] != "@vitest/coverage-istanbul@4.1.10"
         or domain["transform"] != "vite@8.2.1-oxc-es2024"
         or domain["typescript_parser"] != "@babel/parser@7.29.12"
-        or not all(isinstance(x, Mapping) for x in (reports, tracked_sources, changed_lines))
-        or not isinstance(domain["files"], Mapping)
-        or any(
-            len(x) > MAX_PATHS for x in (reports, tracked_sources, changed_lines, domain["files"])
-        )
     ):
         raise _coverage_invalid("Independent Istanbul catalog contract is invalid")
-    sources = _ordered_paths(
-        sorted((_path(path) for path in tracked_sources), key=lambda path: path.encode("utf-8"))
+    sources, changed = _prepare_coverage_scope(
+        reports, tracked_sources, changed_lines, deleted_sources, domain["files"]
     )
-    if (
-        set(domain["files"]) != set(sources)
-        or not set(reports).issubset(sources)
-        or any(not path.startswith("src/local/") or not path.endswith(".ts") for path in sources)
-    ):
+    if set(domain["files"]) != set(sources) or not set(reports).issubset(sources):
         raise _coverage_invalid("Istanbul source inventories disagree")
-    deleted = _ordered_paths(deleted_sources)
-    if set(deleted) & set(sources):
-        raise _coverage_invalid("A deleted source remains in the Istanbul subject")
-    changed: dict[str, tuple[int, ...]] = {}
-    for path, numbers in changed_lines.items():
-        _path(path)
-        if (
-            not isinstance(numbers, (list, tuple))
-            or len(numbers) > MAX_PATHS
-            or any(type(number) is not int or number < 1 for number in numbers)
-            or list(numbers) != sorted(set(numbers))
-        ):
-            raise _coverage_invalid("Changed lines must be ordered unique positive integers")
-        if path in tracked_sources:
-            changed[path] = _line_numbers(numbers, _source_lines(tracked_sources[path]))
-        elif path not in deleted and re.search(r"\.(?:[cm]?[jt]sx?|ps1|cs)$", path, re.IGNORECASE):
-            if not path.startswith("tests/local/") or not path.endswith(".ts"):
-                raise _coverage_invalid("Changed production execution input is not covered")
     total = covered = diff_total = diff_covered = 0
     for path in sources:
-        if monotonic() > deadline:
-            raise ContractError(
-                "TypeScript coverage calculation timed out", code="NODE_COVERAGE_TIMEOUT"
-            )
+        _check_deadline(deadline)
         data = tracked_sources[path]
         lines = _source_lines(data)
         boundaries: dict[int, set[int]] = {}
@@ -664,37 +665,23 @@ def validate_node_istanbul_line_coverage(
                     _source_range(location, lines, boundaries, deadline)
         if consumed != allowed:
             raise _coverage_invalid("Istanbul implicit-else catalog is incomplete or unused")
-        line_hits: dict[int, int] = {}
-        for identity, statement in statements.items():
-            start = _source_range(statement, lines, boundaries, deadline)
-            count = _hit(hits[identity])
-            line_hits[start[0]] = max(line_hits.get(start[0], 0), count)
-        if set(line_hits) != set(expected):
-            raise _coverage_invalid("Istanbul executable lines differ from the independent domain")
-        candidates = set(changed.get(path, ())) & set(expected)
-        total += len(expected)
-        covered += sum(count > 0 for count in line_hits.values())
-        diff_total += len(candidates)
-        diff_covered += sum(line_hits[line] > 0 for line in candidates)
-    if total and covered * 100 < total * 85:
-        raise ContractError(
-            "Total TypeScript line coverage is below 85%", code="NODE_TOTAL_COVERAGE_LOW"
+        t, c, dt, dc = _accumulate_line_hits(
+            statements,
+            hits,
+            lines,
+            boundaries,
+            deadline,
+            expected,
+            changed.get(path, ()),
+            "Istanbul executable lines differ from the independent domain",
         )
-    if diff_total and diff_covered * 100 < diff_total * 90:
-        raise ContractError(
-            "Changed TypeScript line coverage is below 90%", code="NODE_DIFF_COVERAGE_LOW"
-        )
-    return {
-        "scope_files": len(sources),
-        "total": {"covered": covered, "executable": total, "threshold": 85},
-        "changed": {
-            "covered": diff_covered,
-            "executable": diff_total,
-            "threshold": 90,
-            "applicability": "applicable" if diff_total else "not_applicable",
-        },
-        "method": COVERAGE_ISTANBUL_METHOD,
-    }
+        total += t
+        covered += c
+        diff_total += dt
+        diff_covered += dc
+    return _finalize_coverage_totals(
+        len(sources), total, covered, diff_total, diff_covered, COVERAGE_ISTANBUL_METHOD
+    )
 
 
 PRODUCT_TESTS = (
@@ -734,6 +721,69 @@ PRODUCT_TESTS = (
 )
 
 
+def _vitest_timing(number: object) -> float:
+    if type(number) not in (int, float):
+        raise _coverage_invalid("Vitest timing is not finite and nonnegative")
+    try:
+        value = float(cast(Any, number))
+    except OverflowError as error:
+        raise _coverage_invalid("Vitest timing exceeds its finite range") from error
+    if not math.isfinite(value) or value < 0:
+        raise _coverage_invalid("Vitest timing is not finite and nonnegative")
+    return value
+
+
+_VITEST_ZERO_COUNTERS = (
+    "numFailedTestSuites",
+    "numFailedTests",
+    "numPendingTestSuites",
+    "numPendingTests",
+    "numTodoTests",
+)
+_VITEST_REPORT_FIELDS = {
+    "coverageMap",
+    "numPassedTestSuites",
+    "numPassedTests",
+    "numTotalTestSuites",
+    "numTotalTests",
+    "snapshot",
+    "startTime",
+    "success",
+    "testResults",
+    *_VITEST_ZERO_COUNTERS,
+}
+_VITEST_SNAPSHOT_ZERO = (
+    "added",
+    "filesAdded",
+    "filesRemoved",
+    "filesUnmatched",
+    "filesUpdated",
+    "unchecked",
+    "unmatched",
+    "updated",
+)
+_VITEST_SNAPSHOT_FIELDS = {
+    "didUpdate",
+    "failure",
+    "filesRemovedList",
+    "matched",
+    "total",
+    "uncheckedKeysByFile",
+    *_VITEST_SNAPSHOT_ZERO,
+}
+_VITEST_FILE_FIELDS = {"assertionResults", "endTime", "message", "name", "startTime", "status"}
+_VITEST_CASE_FIELDS = {
+    "ancestorTitles",
+    "duration",
+    "failureMessages",
+    "fullName",
+    "meta",
+    "status",
+    "tags",
+    "title",
+}
+
+
 def validate_node_product_tests(
     report: Mapping[str, object],
     *,
@@ -744,76 +794,20 @@ def validate_node_product_tests(
     """Read the fixed full Vitest JSON protocol; process provenance is separate."""
     if len(_node_json(report)) > 16 * 1024 * 1024:
         raise _coverage_invalid("Vitest JSON exceeds its byte limit")
-    fields = {
-        "coverageMap",
-        "numFailedTestSuites",
-        "numFailedTests",
-        "numPassedTestSuites",
-        "numPassedTests",
-        "numPendingTestSuites",
-        "numPendingTests",
-        "numTodoTests",
-        "numTotalTestSuites",
-        "numTotalTests",
-        "snapshot",
-        "startTime",
-        "success",
-        "testResults",
-    }
-    value = _closed_istanbul(report, fields)
+    value = _closed_istanbul(report, _VITEST_REPORT_FIELDS)
     if value["success"] is not True or _node_json(value["coverageMap"]) != _node_json(
         expected_coverage
     ):
         raise _coverage_invalid("Vitest report failed or its same-run coverage differs")
-    for name in fields:
+    for name in _VITEST_REPORT_FIELDS:
         if name.startswith("num"):
             _hit(value[name])
-    if (
-        any(
-            value[name] != 0
-            for name in (
-                "numFailedTestSuites",
-                "numFailedTests",
-                "numPendingTestSuites",
-                "numPendingTests",
-                "numTodoTests",
-            )
-        )
-        or not 0 < value["numTotalTestSuites"] == value["numPassedTestSuites"]
+    if any(value[n] != 0 for n in _VITEST_ZERO_COUNTERS) or (
+        not 0 < value["numTotalTestSuites"] == value["numPassedTestSuites"]
     ):
         raise _coverage_invalid("Vitest reports incomplete or failed suites/tests")
-
-    def timing(number: object) -> float:
-        if type(number) not in (int, float):
-            raise _coverage_invalid("Vitest timing is not finite and nonnegative")
-        try:
-            value = float(cast(Any, number))
-        except OverflowError as error:
-            raise _coverage_invalid("Vitest timing exceeds its finite range") from error
-        if not math.isfinite(value) or value < 0:
-            raise _coverage_invalid("Vitest timing is not finite and nonnegative")
-        return value
-
-    timing(value["startTime"])
-    snapshot = _closed_istanbul(
-        value["snapshot"],
-        {
-            "added",
-            "didUpdate",
-            "failure",
-            "filesAdded",
-            "filesRemoved",
-            "filesRemovedList",
-            "filesUnmatched",
-            "filesUpdated",
-            "matched",
-            "total",
-            "unchecked",
-            "uncheckedKeysByFile",
-            "unmatched",
-            "updated",
-        },
-    )
+    _vitest_timing(value["startTime"])
+    snapshot = _closed_istanbul(value["snapshot"], _VITEST_SNAPSHOT_FIELDS)
     for name, number in snapshot.items():
         if name not in {"didUpdate", "failure", "filesRemovedList", "uncheckedKeysByFile"}:
             _hit(number)
@@ -823,25 +817,13 @@ def validate_node_product_tests(
         or snapshot["filesRemovedList"] != []
         or snapshot["uncheckedKeysByFile"] != []
         or snapshot["matched"] != snapshot["total"]
-        or any(
-            snapshot[name] != 0
-            for name in (
-                "added",
-                "filesAdded",
-                "filesRemoved",
-                "filesUnmatched",
-                "filesUpdated",
-                "unchecked",
-                "unmatched",
-                "updated",
-            )
-        )
+        or any(snapshot[n] != 0 for n in _VITEST_SNAPSHOT_ZERO)
     ):
         raise _coverage_invalid("Vitest snapshot results are incomplete or modified")
     paths = _ordered_paths(
-        sorted((_path(path) for path in tracked_tests), key=lambda path: path.encode("utf8"))
+        sorted((_path(p) for p in tracked_tests), key=lambda p: p.encode("utf8"))
     )
-    if any(not path.startswith("tests/local/") or not path.endswith(".test.ts") for path in paths):
+    if any(not p.startswith("tests/local/") or not p.endswith(".test.ts") for p in paths):
         raise _coverage_invalid("Vitest expected test inventory is outside the fixed full suite")
     inventory = []
     for path in paths:
@@ -852,13 +834,12 @@ def validate_node_product_tests(
     files = value["testResults"]
     if not isinstance(files, list) or not files or len(files) > MAX_PATHS:
         raise _coverage_invalid("Vitest file inventory is missing or too large")
-    selected = {(file, ancestor + " " + title): 0 for _, file, ancestor, title in PRODUCT_TESTS}
+    product_ancestors = {(f, a + " " + t): a for _, f, a, t in PRODUCT_TESTS}
+    selected = dict.fromkeys(product_ancestors, 0)
     found: set[str] = set()
     assertion_count = 0
     for raw_file in files:
-        file = _closed_istanbul(
-            raw_file, {"assertionResults", "endTime", "message", "name", "startTime", "status"}
-        )
+        file = _closed_istanbul(raw_file, _VITEST_FILE_FIELDS)
         if not isinstance(file["name"], str):
             raise _coverage_invalid("Vitest file name is invalid")
         absolute = Path(file["name"])
@@ -871,37 +852,23 @@ def validate_node_product_tests(
         if (
             file["status"] != "passed"
             or file["message"] != ""
-            or timing(file["endTime"]) < timing(file["startTime"])
+            or _vitest_timing(file["endTime"]) < _vitest_timing(file["startTime"])
         ):
             raise _coverage_invalid("Vitest file did not completely pass")
         assertions = file["assertionResults"]
         if not isinstance(assertions, list) or len(assertions) > 1_000_000:
             raise _coverage_invalid("Vitest assertion inventory is invalid")
         for raw_case in assertions:
-            case = _closed_istanbul(
-                raw_case,
-                {
-                    "ancestorTitles",
-                    "duration",
-                    "failureMessages",
-                    "fullName",
-                    "meta",
-                    "status",
-                    "tags",
-                    "title",
-                },
-            )
-            ancestors = case["ancestorTitles"]
+            case = _closed_istanbul(raw_case, _VITEST_CASE_FIELDS)
+            ancestors, title = case["ancestorTitles"], case["title"]
             if (
                 not isinstance(ancestors, list)
                 or len(ancestors) > MAX_PATHS
-                or not all(
-                    isinstance(title, str) and len(title) <= 16 * 1024 * 1024 for title in ancestors
-                )
-                or not isinstance(case["title"], str)
-                or not case["title"]
-                or len(case["title"]) > 16 * 1024 * 1024
-                or case["fullName"] != " ".join([*ancestors, case["title"]])
+                or not all(isinstance(t, str) and len(t) <= 16 * 1024 * 1024 for t in ancestors)
+                or not isinstance(title, str)
+                or not title
+                or len(title) > 16 * 1024 * 1024
+                or case["fullName"] != " ".join([*ancestors, title])
                 or case["status"] != "passed"
                 or case["failureMessages"] != []
                 or not isinstance(case["meta"], dict)
@@ -909,14 +876,11 @@ def validate_node_product_tests(
                 or case["tags"] != []
             ):
                 raise _coverage_invalid("Vitest assertion is malformed or did not pass")
-            timing(case["duration"])
+            _vitest_timing(case["duration"])
             selector = (path, case["fullName"])
             if selector in selected:
                 selected[selector] += 1
-                expected_ancestor = next(
-                    a for _, f, a, title in PRODUCT_TESTS if (f, a + " " + title) == selector
-                )
-                if ancestors != [expected_ancestor]:
+                if ancestors != [product_ancestors[selector]]:
                     raise _coverage_invalid("Vitest product tuple has a different ancestry")
             assertion_count += 1
             if assertion_count > 1_000_000:

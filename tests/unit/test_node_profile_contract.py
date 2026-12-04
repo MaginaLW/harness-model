@@ -1,10 +1,4 @@
-"""Synthetic public contracts for the proposed closed Node 3.1 profile.
-
-The line-coverage validator consumes already-bound, normalized originals, including
-the independent zero-hit map's complete executable-line set for every source.
-These tests establish arithmetic and rejection behavior, never runtime provenance
-or a second TypeScript parser.
-"""
+"""Synthetic public contracts for the closed Node 3.1/3.2 profiles."""
 
 from __future__ import annotations
 
@@ -14,12 +8,10 @@ import hashlib
 import json
 import os
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
-
-# ruff: noqa: E402 -- Candidate imports follow the source-absence-only guard.
+from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,27 +19,23 @@ from typing import Any
 
 import pytest
 import yaml
-
-ROOT = next(
-    parent
-    for parent in Path(__file__).resolve().parents
-    if (parent / "pyproject.toml").is_file() and (parent / "src/aiflow/__init__.py").is_file()
+from _support import run_git
+from node_helpers import (
+    ROOT,
+    apply_ops,
+    assert_checkout_module,
+    build_public_node_evidence,
+    forbid_calls,
+    init_git_repo,
+    make_process_receipt,
+    node_policy_documents,
+    observe_errors,
+    rebind_evidence,
+    write_review_files,
+    write_tree,
 )
-NODE_SOURCE = ROOT / "src/aiflow/node_verification.py"
-try:
-    NODE_SOURCE_INFO = NODE_SOURCE.lstat()
-except FileNotFoundError:
-    pytest.skip(
-        "Node implementation is absent: test-preparation baseline only, not feature PASS",
-        allow_module_level=True,
-    )
-if (
-    not stat.S_ISREG(NODE_SOURCE_INFO.st_mode)
-    or getattr(NODE_SOURCE_INFO, "st_file_attributes", 0)
-    & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
-    or not NODE_SOURCE.resolve().is_relative_to(ROOT.resolve())
-):
-    raise ImportError("Node source is not a regular checkout module")
+from node_helpers import canonical_sha256 as _evidence_hash
+from node_helpers import set_nested as _replace_evidence_value_base
 
 import aiflow
 import aiflow.node_verification as node
@@ -66,13 +54,7 @@ from aiflow.verification import (
 )
 from aiflow.verification_level import determine_verification_level
 
-if (
-    aiflow.__file__ is None
-    or Path(aiflow.__file__).resolve() != (ROOT / "src/aiflow/__init__.py").resolve()
-    or node.__file__ is None
-    or Path(node.__file__).resolve() != NODE_SOURCE.resolve()
-):
-    raise ImportError("Node contracts were not imported from this tested checkout")
+assert_checkout_module(node, "src/aiflow/node_verification.py")
 
 LOW_RISK = {
     "mechanical": True,
@@ -82,14 +64,6 @@ LOW_RISK = {
     "regression_risk": False,
     "error_detectability": "high",
 }
-V0 = (
-    ("contract", 30),
-    ("scope", 30),
-    ("smoke", 30),
-    ("node_build", 300),
-    ("node_check", 600),
-    ("diff_whitespace", 30),
-)
 SOURCE = "src/local/example.ts"
 _NATIVE_OWNERSHIP_UNIT_BYTES = {
     "scripts/windows-owned-launcher.cs": b"// public synthetic CS role, never compiled\n",
@@ -97,55 +71,65 @@ _NATIVE_OWNERSHIP_UNIT_BYTES = {
 }
 
 
+def _init_git(root: Path) -> None:
+    init_git_repo(root)
+
+
+@contextmanager
+def _baseline_root_and_checkout_guard(runtime, monkeypatch, *, guard_when_empty: bool = False):
+    """Hold real baseline root/checkout invariants constant across synthetic process loops."""
+    check_root, checkout_files = runtime._check_root, runtime._checkout_files
+    captured: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    checkout_captured: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    checkout_baseline: list[dict[str, object]] = []
+
+    def check_baseline(*args, **kwargs):
+        arguments = deepcopy((args, kwargs))
+        check_root(*args, **kwargs) if not captured else assert_eq(
+            arguments, captured[0], "Baseline root guard inputs changed"
+        )
+        captured.append(arguments)
+
+    def checkout_snapshot(*args, **kwargs):
+        arguments = deepcopy((args, kwargs))
+        if not checkout_captured:
+            checkout_baseline.append(deepcopy(checkout_files(*args, **kwargs)))
+        else:
+            assert arguments == checkout_captured[0], "Baseline checkout inputs changed"
+        checkout_captured.append(arguments)
+        return deepcopy(checkout_baseline[0])
+
+    with monkeypatch.context() as mp:
+        mp.setattr(runtime, "_check_root", check_baseline)
+        mp.setattr(runtime, "_checkout_files", checkout_snapshot)
+        yield captured, checkout_captured, checkout_baseline
+        if captured or not guard_when_empty:
+            assert captured and checkout_captured
+            check_root(*captured[0][0], **captured[0][1])
+            assert (
+                checkout_files(*checkout_captured[0][0], **checkout_captured[0][1])
+                == checkout_baseline[0]
+            )
+
+
+def assert_eq(actual: object, expected: object, msg: str) -> None:
+    assert actual == expected, msg
+
+
 @pytest.fixture
 def tmp_path(tmp_path_factory: pytest.TempPathFactory, request) -> Path:
-    """Keep nested transaction originals within Windows pathname limits."""
-    if getattr(request, "param", None) == "native-owned":
-        # Only new native transaction cases use a short sibling inside the same
-        # controlled runner TEMP. Preserve every original; never remove it here.
-        return Path(tempfile.mkdtemp(prefix="n", dir=tmp_path_factory.getbasetemp().parent))
-    return tmp_path_factory.mktemp("n")
+    prefix = (
+        "n-" + request.param + "-" if getattr(request, "param", None) == "native-owned" else "n"
+    )
+    return tmp_path_factory.mktemp(prefix)
 
 
 def _build_node_policy_seed_bytes() -> tuple[tuple[str, bytes], ...]:
-    seeds = []
-    checks = [{"id": name, "required": True, "timeout_seconds": timeout} for name, timeout in V0]
-    for name in POLICY_FILES:
-        document = yaml.safe_load((ROOT / ".ai/policy" / name).read_text(encoding="utf-8"))
-        document["policy_version"] = "3.1.0"
-        if name == "verification-levels.yaml":
-            document = {
-                "schema_version": "1.0",
-                "policy_version": "3.1.0",
-                "policy_kind": "verification_levels",
-                "profile": {"id": "agent-bridge-node", "revision": 1},
-                "levels": [
-                    {"id": "V0", "checks": deepcopy(checks)},
-                    {
-                        "id": "V1",
-                        "checks": [
-                            *deepcopy(checks),
-                            {"id": "ts_coverage", "required": True, "timeout_seconds": 600},
-                            {
-                                "id": "ts_total_lines",
-                                "required": True,
-                                "timeout_seconds": 30,
-                                "threshold": 85,
-                            },
-                            {
-                                "id": "ts_diff_lines",
-                                "required": True,
-                                "timeout_seconds": 30,
-                                "threshold": 90,
-                            },
-                        ],
-                    },
-                ],
-            }
-        # Preserve the host newline conversion of the original Path.write_text.
-        data = yaml.safe_dump(document, sort_keys=False).replace("\n", os.linesep).encode("utf-8")
-        seeds.append((name, data))
-    return tuple(seeds)
+    documents = node_policy_documents(1)
+    return tuple(
+        (name, yaml.safe_dump(documents[name], sort_keys=False).encode("utf-8"))
+        for name in POLICY_FILES
+    )
 
 
 @pytest.fixture(scope="module")
@@ -157,77 +141,82 @@ def node_policy_seed_bytes() -> tuple[tuple[str, bytes], ...]:
 def node_policy_directory(
     tmp_path: Path, node_policy_seed_bytes: tuple[tuple[str, bytes], ...]
 ) -> Path:
-    directory = tmp_path / ".ai/policy"
-    directory.mkdir(parents=True)
+    directory = tmp_path / "node-policy"
+    directory.mkdir(parents=True, exist_ok=True)
     for name, data in node_policy_seed_bytes:
         (directory / name).write_bytes(data)
     return directory
 
 
-@pytest.mark.parametrize("level", ["V0", "V1", "V2"])
-def test_closed_profile_preserves_required_level(
-    tmp_path: Path, node_policy_directory: Path, level: str
+def test_closed_profile_and_ci_contracts(
+    tmp_path: Path, node_policy_directory: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     policy = load_policy_bundle(tmp_path, policy_directory=node_policy_directory)
-    unit = {"decision_unit_id": "DU-001", "change_characteristics": deepcopy(LOW_RISK)}
-    if level == "V1":
-        unit["change_characteristics"].update(code_modified=True, mechanical=False)
-    elif level == "V2":
-        unit["verification_requirements"] = {"targeted_mutation_required": True}
-    decision = determine_verification_level(unit, policy)
-    assert decision.level == level
-    assert bool(decision.blocking_reasons) is (level == "V2")
+    for level in ("V0", "V1", "V2"):
+        unit = {"decision_unit_id": "DU-001", "change_characteristics": deepcopy(LOW_RISK)}
+        if level == "V1":
+            unit["change_characteristics"].update(code_modified=True, mechanical=False)
+        elif level == "V2":
+            unit["verification_requirements"] = {"targeted_mutation_required": True}
+        decision = determine_verification_level(unit, policy)
+        assert decision.level == level and bool(decision.blocking_reasons) is (level == "V2")
 
+    orig = (node_policy_directory / "verification-levels.yaml").read_bytes()
+    for mut in (
+        lambda d: d["levels"][1]["checks"][-2].__setitem__("threshold", 84),
+        lambda d: d["levels"][1]["checks"][-1].__setitem__("threshold", 89),
+        lambda d: d["profile"].__setitem__("revision", 2),
+        lambda d: d["levels"][1]["checks"].pop(),
+        lambda d: d["levels"][1]["checks"][3].__setitem__("command", ["arbitrary-shell"]),
+        lambda d: d["levels"][1]["checks"][3].__setitem__(
+            "environment", {"NODE_OPTIONS": "--import=unreviewed"}
+        ),
+    ):
+        doc = yaml.safe_load(orig)
+        mut(doc)
+        (node_policy_directory / "verification-levels.yaml").write_text(
+            yaml.safe_dump(doc, sort_keys=False), encoding="utf-8"
+        )
+        with pytest.raises(AiflowError):
+            load_policy_bundle(tmp_path, policy_directory=node_policy_directory)
+    (node_policy_directory / "verification-levels.yaml").write_bytes(orig)
 
-@pytest.mark.parametrize(
-    "variant",
-    [
-        "lower_total",
-        "lower_diff",
-        "wrong_revision",
-        "missing_check",
-        "extra_command",
-        "environment",
-    ],
-)
-def test_closed_profile_rejects_quality_or_execution_drift(
-    tmp_path: Path, node_policy_directory: Path, variant: str
-) -> None:
-    path = node_policy_directory / "verification-levels.yaml"
-    document = yaml.safe_load(path.read_text(encoding="utf-8"))
-    checks = document["levels"][1]["checks"]
-    if variant == "lower_total":
-        checks[-2]["threshold"] = 84
-    elif variant == "lower_diff":
-        checks[-1]["threshold"] = 89
-    elif variant == "wrong_revision":
-        document["profile"]["revision"] = 2
-    elif variant == "missing_check":
-        checks.pop()
-    elif variant == "extra_command":
-        checks[3]["command"] = ["arbitrary-shell"]
-    else:
-        checks[3]["environment"] = {"NODE_OPTIONS": "--import=unreviewed"}
-    path.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
-    with pytest.raises(AiflowError):
-        load_policy_bundle(tmp_path, policy_directory=node_policy_directory)
+    shutil.copytree(node_policy_directory, tmp_path / ".ai/policy")
+    forbid_calls(
+        monkeypatch,
+        (verification_service, "load_task_record"),
+        (verification_service, "read_task_record_strict"),
+        (verification_service, "_execute_plan"),
+    )
+    for options in ({}, {"finalize": True}, {"abandon": True}):
+        with pytest.raises(AiflowError) as caught:
+            verification_service.verify_task(tmp_path, "TASK-0001", ci=True, **options)
+        assert caught.value.code == "VERIFY_NODE_CI_UNSUPPORTED"
+
+    py_policy = load_policy_bundle(ROOT)
+    digest = py_policy.sha256
+    ctx = VerificationContext(ROOT, "TASK-0001", "a" * 40, "b" * 40, sys.executable, "node-test")
+    for level, expected in (("V0", V0_CHECK_IDS), ("V1", V1_CHECK_IDS), ("V2", V2_CHECK_IDS)):
+        plan = parse_verification_plan(py_policy, ctx, level=level, tool_available=lambda _a: True)
+        assert tuple(c.check_id for c in plan.checks) == expected
+        if level != "V0":
+            chk = next(i for i in plan.checks if i.check_id == "diff_coverage")
+            assert chk.threshold == 90 and any("tools/ci/check_coverage.py" in p for p in chk.argv)
+    assert load_policy_bundle(ROOT).sha256 == digest
 
 
 def source(lines: int) -> bytes:
-    return "".join(f"export const value{index} = {index};\n" for index in range(lines)).encode()
+    return "".join(f"export const value{i} = {i};\n" for i in range(lines)).encode()
 
 
 def report(path: str, hits: list[int]) -> dict:
     return {
         "path": path,
         "statementMap": {
-            str(index): {
-                "start": {"line": index + 1, "column": 0},
-                "end": {"line": index + 1, "column": 24},
-            }
-            for index in range(len(hits))
+            str(i): {"start": {"line": i + 1, "column": 0}, "end": {"line": i + 1, "column": 24}}
+            for i in range(len(hits))
         },
-        "s": {str(index): count for index, count in enumerate(hits)},
+        "s": {str(i): count for i, count in enumerate(hits)},
         "fnMap": {},
         "f": {},
         "branchMap": {},
@@ -235,335 +224,200 @@ def report(path: str, hits: list[int]) -> dict:
     }
 
 
-def validate(hits: list[int], changed: list[int]) -> None:
-    # Proposed small pure API: production binds these originals before calling it.
-    node.validate_node_line_coverage(
-        {SOURCE: report(SOURCE, hits)},
-        tracked_sources={SOURCE: source(len(hits))},
-        expected_executable_lines={SOURCE: list(range(1, len(hits) + 1))},
-        changed_lines={SOURCE: changed},
-        deleted_sources=(),
+def _cov(
+    reports: dict,
+    *,
+    sources: dict | None = None,
+    expected: dict | None = None,
+    changed: dict | None = None,
+    deleted: tuple[str, ...] = (),
+) -> dict[str, object]:
+    return node.validate_node_line_coverage(
+        reports,
+        tracked_sources={SOURCE: source(1)} if sources is None else sources,
+        expected_executable_lines={SOURCE: [1]} if expected is None else expected,
+        changed_lines={} if changed is None else changed,
+        deleted_sources=deleted,
     )
-
-
-def test_exact_total_and_changed_line_boundaries_are_accepted() -> None:
-    validate([1] * 85 + [0] * 15, [1, 2, 3, 4, 5, 6, 7, 8, 9, 86])
-
-
-@pytest.mark.parametrize("covered,total", [(84, 100), (8499, 10000)])
-def test_total_coverage_below_85_is_rejected_without_rounding(covered: int, total: int) -> None:
-    with pytest.raises(AiflowError):
-        validate([1] * covered + [0] * (total - covered), [1])
-
-
-@pytest.mark.parametrize("covered,total", [(8, 9), (8999, 10000)])
-def test_changed_line_coverage_below_90_is_rejected_without_rounding(
-    covered: int, total: int
-) -> None:
-    with pytest.raises(AiflowError):
-        validate([1] * covered + [0] * (total - covered), list(range(1, total + 1)))
-
-
-def test_same_line_uses_maximum_statement_hits_not_statement_percentage() -> None:
-    data = report(SOURCE, [0, 1])
-    data["statementMap"]["1"]["start"]["line"] = 1
-    data["statementMap"]["1"]["end"]["line"] = 1
-    data["statementMap"]["1"]["start"]["column"] = 25
-    data["statementMap"]["1"]["end"]["column"] = 49
-    node.validate_node_line_coverage(
-        {SOURCE: data},
-        tracked_sources={SOURCE: b"export const value0 = 0; export const value1 = 1;\n"},
-        expected_executable_lines={SOURCE: [1]},
-        changed_lines={SOURCE: [1]},
-        deleted_sources=(),
-    )
-
-
-@pytest.mark.parametrize("newline", ["\n", "\r\n"])
-def test_v8_columns_use_utf16_units_and_exclude_line_endings(newline: str) -> None:
-    data = report(SOURCE, [0, 1])
-    # The astral character occupies UTF-16 columns 21..23. The two statements
-    # end at columns 25 and 49, although the complete line has 48 code points.
-    data["statementMap"] = {
-        "0": {"start": {"line": 1, "column": 0}, "end": {"line": 1, "column": 25}},
-        "1": {"start": {"line": 1, "column": 26}, "end": {"line": 1, "column": 49}},
-    }
-    contents = ('export const face = "😀"; export const value = 1;' + newline).encode("utf-8")
-    node.validate_node_line_coverage(
-        {SOURCE: data},
-        tracked_sources={SOURCE: contents},
-        expected_executable_lines={SOURCE: [1]},
-        changed_lines={SOURCE: [1]},
-        deleted_sources=(),
-    )
-
-
-@pytest.mark.parametrize("newline", ["\n", "\r\n"])
-@pytest.mark.parametrize("variant", ["split_surrogate", "past_content", "utf8_byte_column"])
-def test_v8_columns_reject_split_characters_and_newline_or_byte_offsets(
-    newline: str, variant: str
-) -> None:
-    data = report(SOURCE, [1])
-    data["statementMap"]["0"]["end"]["column"] = 49
-    if variant == "split_surrogate":
-        data["statementMap"]["0"]["start"]["column"] = 22
-    else:
-        data["statementMap"]["0"]["end"]["column"] = 50 if variant == "past_content" else 51
-    contents = ('export const face = "😀"; export const value = 1;' + newline).encode("utf-8")
-    with pytest.raises(AiflowError):
-        node.validate_node_line_coverage(
-            {SOURCE: data},
-            tracked_sources={SOURCE: contents},
-            expected_executable_lines={SOURCE: [1]},
-            changed_lines={SOURCE: [1]},
-            deleted_sources=(),
-        )
-
-
-def test_invalid_utf8_source_is_unknown_mapping_not_zero_executable_lines() -> None:
-    with pytest.raises(AiflowError):
-        node.validate_node_line_coverage(
-            {SOURCE: report(SOURCE, [1])},
-            tracked_sources={SOURCE: b'export const value = "\xff";\r\n'},
-            expected_executable_lines={SOURCE: [1]},
-            changed_lines={},
-            deleted_sources=(),
-        )
 
 
 def _coverage_with_auxiliary_range(role: str) -> tuple[dict, dict]:
     data = report(SOURCE, [1])
-    location = {"start": {"line": 1, "column": 0}, "end": {"line": 1, "column": None}}
+    loc = {"start": {"line": 1, "column": 0}, "end": {"line": 1, "column": None}}
     if role == "statement":
-        data["statementMap"]["0"] = location
+        data["statementMap"]["0"] = loc
     elif role.startswith("fn_"):
-        data["fnMap"] = {"0": {role.removeprefix("fn_"): location}}
+        data["fnMap"] = {"0": {role.removeprefix("fn_"): loc}}
     elif role == "branch_loc":
-        data["branchMap"] = {"0": {"loc": location}}
+        data["branchMap"] = {"0": {"loc": loc}}
     else:
-        data["branchMap"] = {"0": {"locations": [location]}}
-    return data, location
+        data["branchMap"] = {"0": {"locations": [loc]}}
+    return data, loc
 
 
-@pytest.mark.parametrize(
-    "role", ["statement", "fn_decl", "fn_loc", "branch_loc", "branch_locations"]
-)
-@pytest.mark.parametrize("newline", ["\n", "\r\n"])
-def test_bound_converter_null_end_uses_original_utf16_line_end_without_mutation(
-    role: str, newline: str
+def test_coverage_boundaries_utf16_auxiliary_and_mapping_contracts(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    contents = ('export const face = "😀";' + newline).encode()
-    data, location = _coverage_with_auxiliary_range(role)
-    data["statementMap"]["0"]["end"]["column"] = 25
-    location["end"]["column"] = None
-    # UTF-16 offset 25 is beyond the line's 24 Python characters. Deriving a
-    # character count instead would reverse this valid range ending at line end.
-    location["start"]["column"] = 25
-    original = deepcopy(data)
-    result = node.validate_node_line_coverage(
-        {SOURCE: data},
-        tracked_sources={SOURCE: contents},
-        expected_executable_lines={SOURCE: [1]},
-        changed_lines={SOURCE: [1]},
-        deleted_sources=(),
-    )
-    assert result["total"] == {"covered": 1, "executable": 1, "threshold": 85}
-    assert result["changed"] == {
-        "covered": 1,
-        "executable": 1,
-        "threshold": 90,
-        "applicability": "applicable",
-    }
-    assert data == original
-
-
-@pytest.mark.parametrize(
-    "role", ["statement", "fn_decl", "fn_loc", "branch_loc", "branch_locations"]
-)
-@pytest.mark.parametrize(
-    "field,value",
-    [
-        ("start_column", None),
-        ("end_line", None),
-        ("end_line", True),
-        ("end_line", 1.0),
-        ("end_line", 0),
-        ("end_line", 999),
-        ("end_column", False),
-        ("end_column", 24.0),
-        ("end_column", float("inf")),
-        ("end_column", float("nan")),
-        ("end_column", "Infinity"),
-        ("end_column", -1),
-    ],
-)
-def test_null_end_exception_preserves_strict_coordinate_types_and_bounds(
-    role: str, field: str, value: object
-) -> None:
-    data, location = _coverage_with_auxiliary_range(role)
-    position, coordinate = field.split("_")
-    location[position][coordinate] = value
-    with pytest.raises(AiflowError) as caught:
-        node.validate_node_line_coverage(
-            {SOURCE: data},
-            tracked_sources={SOURCE: source(1)},
-            expected_executable_lines={SOURCE: [1]},
-            changed_lines={},
-            deleted_sources=(),
-        )
-    assert caught.value.code == "NODE_COVERAGE_INVALID"
-
-
-@pytest.mark.parametrize("map_name", ["fnMap", "branchMap"])
-@pytest.mark.parametrize("nesting", ["direct", "unknown", "list", "shared_object"])
-def test_unknown_nested_end_key_never_receives_converter_null_exception(
-    map_name: str, nesting: str
-) -> None:
-    data, location = _coverage_with_auxiliary_range(
-        "fn_loc" if map_name == "fnMap" else "branch_loc"
-    )
-    unknown = deepcopy(location)
-    if nesting == "direct":
-        data[map_name]["0"] = unknown
-    elif nesting == "unknown":
-        data[map_name]["0"]["unknown"] = unknown
-    elif nesting == "list":
-        data[map_name]["0"]["unknown"] = [unknown]
-    else:
-        # A pure caller sharing objects must not transfer a known path's role.
-        data[map_name]["0"]["unknown"] = location
-    with pytest.raises(AiflowError):
-        node.validate_node_line_coverage(
-            {SOURCE: data},
-            tracked_sources={SOURCE: source(1)},
-            expected_executable_lines={SOURCE: [1]},
-            changed_lines={},
-            deleted_sources=(),
-        )
-
-
-@pytest.mark.parametrize(
-    "role", ["statement", "fn_decl", "fn_loc", "branch_loc", "branch_locations"]
-)
-def test_null_end_does_not_allow_reversed_source_ranges(role: str) -> None:
-    data, location = _coverage_with_auxiliary_range(role)
-    location["start"]["line"] = 2
-    with pytest.raises(AiflowError):
-        node.validate_node_line_coverage(
-            {SOURCE: data},
-            tracked_sources={SOURCE: source(2)},
-            expected_executable_lines={SOURCE: [1]},
-            changed_lines={},
-            deleted_sources=(),
-        )
-
-
-@pytest.mark.parametrize("missing_report", [False, True])
-def test_unimported_tracked_source_is_not_excluded_from_total(missing_report: bool) -> None:
-    unused = "src/local/unimported.ts"
-    reports = {SOURCE: report(SOURCE, [1])}
-    if not missing_report:
-        reports[unused] = report(unused, [0] * 99)
-    with pytest.raises(AiflowError):
-        node.validate_node_line_coverage(
-            reports,
-            tracked_sources={SOURCE: source(1), unused: source(99)},
-            expected_executable_lines={SOURCE: [1], unused: list(range(1, 100))},
-            changed_lines={SOURCE: [1]},
-            deleted_sources=(),
-        )
-
-
-@pytest.mark.parametrize(
-    "variant",
-    ["missing_statement", "out_of_source", "unknown_statement", "negative", "bool", "wrong_path"],
-)
-def test_unknown_or_inconsistent_source_mapping_never_becomes_empty_diff(variant: str) -> None:
-    data = report(SOURCE, [1])
-    if variant == "missing_statement":
-        data["statementMap"] = {}
-    elif variant == "out_of_source":
-        data["statementMap"]["0"]["start"]["line"] = 999
-    elif variant == "unknown_statement":
-        data["s"]["unknown"] = 1
-    elif variant == "negative":
-        data["s"]["0"] = -1
-    elif variant == "bool":
-        data["s"]["0"] = True
-    else:
-        data["path"] = "../outside.ts"
-    with pytest.raises(AiflowError):
-        node.validate_node_line_coverage(
-            {SOURCE: data},
-            tracked_sources={SOURCE: source(1)},
-            expected_executable_lines={SOURCE: [1]},
-            changed_lines={},
-            deleted_sources=(),
-        )
-
-
-@pytest.mark.parametrize("path", ["scripts/build.mjs", "scripts/native.ps1", "scripts/owner.cs"])
-def test_uncovered_production_language_change_is_unverified(path: str) -> None:
-    with pytest.raises(AiflowError):
-        node.validate_node_line_coverage(
-            {SOURCE: report(SOURCE, [1])},
-            tracked_sources={SOURCE: source(1)},
-            expected_executable_lines={SOURCE: [1]},
-            changed_lines={path: [1]},
-            deleted_sources=(),
-        )
-
-
-def test_known_empty_changed_line_set_is_distinct_from_missing_mapping() -> None:
-    node.validate_node_line_coverage(
-        {SOURCE: report(SOURCE, [1])},
-        tracked_sources={SOURCE: source(1)},
-        expected_executable_lines={SOURCE: [1]},
-        changed_lines={},
-        deleted_sources=("src/local/deleted.ts",),
-    )
-    with pytest.raises(AiflowError):
-        node.validate_node_line_coverage(
-            {},
-            tracked_sources={SOURCE: source(1)},
-            expected_executable_lines={SOURCE: [1]},
-            changed_lines={},
-            deleted_sources=(),
-        )
-
-
-@pytest.mark.parametrize("variant", ["missing_line", "extra_line"])
-def test_nonempty_report_must_match_independent_executable_line_set(variant: str) -> None:
-    contents = source(3)
-    expected = [1, 2, 3]
-    hits = [1, 1]
-    if variant == "extra_line":
-        contents = source(2) + b"export type Example = number;\n"
-        expected = [1, 2]
-        hits = [1, 1, 1]
-    with pytest.raises(AiflowError):
-        node.validate_node_line_coverage(
+    def validate(hits: list[int], changed: list[int]) -> None:
+        _cov(
             {SOURCE: report(SOURCE, hits)},
-            tracked_sources={SOURCE: contents},
-            expected_executable_lines={SOURCE: expected},
-            changed_lines={},
-            deleted_sources=(),
+            sources={SOURCE: source(len(hits))},
+            expected={SOURCE: list(range(1, len(hits) + 1))},
+            changed={SOURCE: changed},
         )
 
+    validate([1] * 85 + [0] * 15, [1, 2, 3, 4, 5, 6, 7, 8, 9, 86])
+    for cov, tot in ((84, 100), (8499, 10000)):
+        with pytest.raises(AiflowError):
+            validate([1] * cov + [0] * (tot - cov), [1])
+    for cov, tot in ((8, 9), (8999, 10000)):
+        with pytest.raises(AiflowError):
+            validate([1] * cov + [0] * (tot - cov), list(range(1, tot + 1)))
 
-def test_independent_executable_map_cannot_omit_a_tracked_file() -> None:
+    same = report(SOURCE, [0, 1])
+    same["statementMap"]["1"].update(start={"line": 1, "column": 25}, end={"line": 1, "column": 49})
+    _cov(
+        {SOURCE: same},
+        sources={SOURCE: b"export const value0 = 0; export const value1 = 1;\n"},
+        changed={SOURCE: [1]},
+    )
+
+    for nl in ("\n", "\r\n"):
+        u16 = report(SOURCE, [0, 1])
+        u16["statementMap"] = {
+            "0": {"start": {"line": 1, "column": 0}, "end": {"line": 1, "column": 25}},
+            "1": {"start": {"line": 1, "column": 26}, "end": {"line": 1, "column": 49}},
+        }
+        contents = ('export const face = "😀"; export const value = 1;' + nl).encode("utf-8")
+        _cov({SOURCE: u16}, sources={SOURCE: contents}, changed={SOURCE: [1]})
+        for variant in ("split_surrogate", "past_content", "utf8_byte_column"):
+            bad = report(SOURCE, [1])
+            bad["statementMap"]["0"]["end"]["column"] = (
+                49 if variant == "split_surrogate" else (50 if variant == "past_content" else 51)
+            )
+            if variant == "split_surrogate":
+                bad["statementMap"]["0"]["start"]["column"] = 22
+            with pytest.raises(AiflowError):
+                _cov({SOURCE: bad}, sources={SOURCE: contents}, changed={SOURCE: [1]})
+
+    with pytest.raises(AiflowError):
+        _cov({SOURCE: report(SOURCE, [1])}, sources={SOURCE: b'export const value = "\xff";\r\n'})
+
+    roles = ("statement", "fn_decl", "fn_loc", "branch_loc", "branch_locations")
+    for role in roles:
+        for nl in ("\n", "\r\n"):
+            contents = ('export const face = "😀";' + nl).encode()
+            data, loc = _coverage_with_auxiliary_range(role)
+            data["statementMap"]["0"]["end"]["column"] = 25
+            loc["end"]["column"], loc["start"]["column"] = None, 25
+            original = deepcopy(data)
+            res = _cov({SOURCE: data}, sources={SOURCE: contents}, changed={SOURCE: [1]})
+            assert res["total"] == {"covered": 1, "executable": 1, "threshold": 85}
+            assert (
+                res["changed"]
+                == {"covered": 1, "executable": 1, "threshold": 90, "applicability": "applicable"}
+                and data == original
+            )
+
+        for field, val in (
+            ("start_column", None),
+            ("end_line", None),
+            ("end_line", True),
+            ("end_line", 1.0),
+            ("end_line", 0),
+            ("end_line", 999),
+            ("end_column", False),
+            ("end_column", 24.0),
+            ("end_column", float("inf")),
+            ("end_column", float("nan")),
+            ("end_column", "Infinity"),
+            ("end_column", -1),
+        ):
+            data, loc = _coverage_with_auxiliary_range(role)
+            pos, coord = field.split("_")
+            loc[pos][coord] = val
+            with pytest.raises(AiflowError) as caught:
+                _cov({SOURCE: data})
+            assert caught.value.code == "NODE_COVERAGE_INVALID"
+
+        data, loc = _coverage_with_auxiliary_range(role)
+        loc["start"]["line"] = 2
+        with pytest.raises(AiflowError):
+            _cov({SOURCE: data}, sources={SOURCE: source(2)})
+
+    for map_name in ("fnMap", "branchMap"):
+        for nesting in ("direct", "unknown", "list", "shared_object"):
+            data, loc = _coverage_with_auxiliary_range(
+                "fn_loc" if map_name == "fnMap" else "branch_loc"
+            )
+            unk = deepcopy(loc)
+            if nesting == "direct":
+                data[map_name]["0"] = unk
+            else:
+                data[map_name]["0"]["unknown"] = (
+                    unk if nesting == "unknown" else ([unk] if nesting == "list" else loc)
+                )
+            with pytest.raises(AiflowError):
+                _cov({SOURCE: data})
+
+    unused = "src/local/unimported.ts"
+    for missing_rep in (False, True):
+        reps = {SOURCE: report(SOURCE, [1])}
+        if not missing_rep:
+            reps[unused] = report(unused, [0] * 99)
+        with pytest.raises(AiflowError):
+            _cov(
+                reps,
+                sources={SOURCE: source(1), unused: source(99)},
+                expected={SOURCE: [1], unused: list(range(1, 100))},
+                changed={SOURCE: [1]},
+            )
+
+    for variant in (
+        "missing_statement",
+        "out_of_source",
+        "unknown_statement",
+        "negative",
+        "bool",
+        "wrong_path",
+    ):
+        data = report(SOURCE, [1])
+        if variant == "missing_statement":
+            data["statementMap"] = {}
+        elif variant == "out_of_source":
+            data["statementMap"]["0"]["start"]["line"] = 999
+        elif variant == "unknown_statement":
+            data["s"]["unknown"] = 1
+        elif variant == "negative":
+            data["s"]["0"] = -1
+        elif variant == "bool":
+            data["s"]["0"] = True
+        else:
+            data["path"] = "../outside.ts"
+        with pytest.raises(AiflowError):
+            _cov({SOURCE: data})
+
+    for p in ("scripts/build.mjs", "scripts/native.ps1", "scripts/owner.cs"):
+        with pytest.raises(AiflowError):
+            _cov({SOURCE: report(SOURCE, [1])}, changed={p: [1]})
+
+    _cov({SOURCE: report(SOURCE, [1])}, deleted=("src/local/deleted.ts",))
+    with pytest.raises(AiflowError):
+        _cov({})
+
+    for contents, exp, hits in (
+        (source(3), [1, 2, 3], [1, 1]),
+        (source(2) + b"export type Example = number;\n", [1, 2], [1, 1, 1]),
+    ):
+        with pytest.raises(AiflowError):
+            _cov({SOURCE: report(SOURCE, hits)}, sources={SOURCE: contents}, expected={SOURCE: exp})
+
     other = "src/local/other.ts"
     with pytest.raises(AiflowError):
-        node.validate_node_line_coverage(
+        _cov(
             {SOURCE: report(SOURCE, [1]), other: report(other, [1])},
-            tracked_sources={SOURCE: source(1), other: source(1)},
-            expected_executable_lines={SOURCE: [1]},
-            changed_lines={},
-            deleted_sources=(),
+            sources={SOURCE: source(1), other: source(1)},
         )
-
-
-def test_independent_executable_map_is_a_required_argument() -> None:
     with pytest.raises(TypeError):
         node.validate_node_line_coverage(
             {SOURCE: report(SOURCE, [1])},
@@ -572,10 +426,7 @@ def test_independent_executable_map_is_a_required_argument() -> None:
             deleted_sources=(),
         )
 
-
-@pytest.mark.parametrize(
-    "lines,hits",
-    [
+    for lines_v, hits in (
         ([1, 1], [1]),
         ([2, 1], [1, 1]),
         ([True], [1]),
@@ -583,256 +434,104 @@ def test_independent_executable_map_is_a_required_argument() -> None:
         ([0], [1]),
         ([-1], [1]),
         ([999], [1]),
-    ],
-)
-def test_independent_executable_lines_are_sorted_unique_in_source_integers(
-    lines: list, hits: list[int]
-) -> None:
-    with pytest.raises(AiflowError):
-        node.validate_node_line_coverage(
-            {SOURCE: report(SOURCE, hits)},
-            tracked_sources={SOURCE: source(len(hits))},
-            expected_executable_lines={SOURCE: lines},
-            changed_lines={},
-            deleted_sources=(),
-        )
+    ):
+        with pytest.raises(AiflowError):
+            _cov(
+                {SOURCE: report(SOURCE, hits)},
+                sources={SOURCE: source(len(hits))},
+                expected={SOURCE: lines_v},
+            )
 
-
-def test_type_only_source_requires_explicit_empty_executable_set() -> None:
-    # An independently mapped type-only file remains a known 1-file/0-line input.
-    # This does not assert a fabricated 100% value for an empty denominator.
-    node.validate_node_line_coverage(
+    _cov(
         {SOURCE: report(SOURCE, [])},
-        tracked_sources={SOURCE: b"export type Example = number;\n"},
-        expected_executable_lines={SOURCE: []},
-        changed_lines={SOURCE: [1]},
-        deleted_sources=(),
+        sources={SOURCE: b"export type Example = number;\n"},
+        expected={SOURCE: []},
+        changed={SOURCE: [1]},
     )
+    for reps, exp in (
+        ({SOURCE: report(SOURCE, [])}, {}),
+        ({}, {SOURCE: []}),
+        ({SOURCE: report(SOURCE, [])}, {SOURCE: [1]}),
+    ):
+        with pytest.raises(AiflowError):
+            _cov(reps, sources={SOURCE: b"export type Example = number;\n"}, expected=exp)
 
+    for partial in (False, True):
+        with pytest.raises(AiflowError):
+            validate_node_evidence(
+                {
+                    "schema_version": "3.1",
+                    "mode": "local",
+                    "conclusion": "passed",
+                    "verification_level": "V1",
+                    "partial": partial,
+                    "checks": [
+                        {"check_id": "ts_total_lines", "required": True, "status": "passed"}
+                    ],
+                },
+                require_passed=True,
+            )
 
-@pytest.mark.parametrize("variant", ["missing_map", "missing_report", "claimed_executable"])
-def test_type_only_source_cannot_be_assumed_from_missing_or_inconsistent_data(
-    variant: str,
-) -> None:
-    reports = {SOURCE: report(SOURCE, [])}
-    expected = {SOURCE: []}
-    if variant == "missing_map":
-        expected = {}
-    elif variant == "missing_report":
-        reports = {}
-    else:
-        expected = {SOURCE: [1]}
-    with pytest.raises(AiflowError):
-        node.validate_node_line_coverage(
-            reports,
-            tracked_sources={SOURCE: b"export type Example = number;\n"},
-            expected_executable_lines=expected,
-            changed_lines={},
-            deleted_sources=(),
+    with monkeypatch.context() as mp:
+        mp.setattr(node, "monotonic", lambda: 2.0)
+        cache, sr = (
+            {1: {0, 1}},
+            {"start": {"line": 1, "column": 0}, "end": {"line": 1, "column": None}},
         )
+        for args in (
+            lambda: node._position(sr["end"], ["x"], cache, 1.0, allow_line_end=True),
+            lambda: node._auxiliary_source_map({"0": {"decl": sr}}, "fnMap", ["x"], cache, 1.0),
+            lambda: node._auxiliary_source_map({"0": {"loc": sr}}, "branchMap", ["x"], cache, 1.0),
+        ):
+            with pytest.raises(AiflowError) as caught:
+                args()
+            assert caught.value.code == "NODE_COVERAGE_TIMEOUT"
 
+    with monkeypatch.context() as mp:
+        clock = SimpleNamespace(now=0.0)
+        mp.setattr(node, "monotonic", lambda: clock.now)
 
-@pytest.mark.parametrize("partial", [False, True])
-def test_forged_passed_evidence_cannot_replace_bound_required_results(partial: bool) -> None:
-    forged = {
-        "schema_version": "3.1",
-        "mode": "local",
-        "conclusion": "passed",
-        "verification_level": "V1",
-        "checks": [{"check_id": "ts_total_lines", "required": True, "status": "passed"}],
-        "partial": partial,
-    }
-    with pytest.raises(AiflowError):
-        validate_node_evidence(forged, require_passed=True)
+        class TimedEntries(dict):
+            def items(self):
+                yield "0", {}
+                clock.now = 2.0
+                yield "1", {}
 
-
-@pytest.mark.parametrize("options", [{}, {"finalize": True}, {"abandon": True}])
-def test_node_ci_rejects_before_recovery_or_execution(
-    tmp_path: Path, node_policy_directory: Path, monkeypatch: pytest.MonkeyPatch, options: dict
-) -> None:
-    def forbidden(*_args: object, **_kwargs: object) -> None:
-        pytest.fail("Unsupported Node CI reached a recovery or execution boundary")
-
-    monkeypatch.setattr(verification_service, "load_task_record", forbidden)
-    monkeypatch.setattr(verification_service, "read_task_record_strict", forbidden)
-    monkeypatch.setattr(verification_service, "_execute_plan", forbidden)
-    with pytest.raises(AiflowError) as caught:
-        verification_service.verify_task(tmp_path, "TASK-0001", ci=True, **options)
-    assert caught.value.code == "VERIFY_NODE_CI_UNSUPPORTED"
-
-
-def test_native_python_policy_plans_remain_unchanged() -> None:
-    policy = load_policy_bundle(ROOT)
-    digest = policy.sha256
-    context = VerificationContext(
-        ROOT, "TASK-0001", "a" * 40, "b" * 40, sys.executable, "node-test"
-    )
-    for level, expected in (("V0", V0_CHECK_IDS), ("V1", V1_CHECK_IDS), ("V2", V2_CHECK_IDS)):
-        plan = parse_verification_plan(
-            policy, context, level=level, tool_available=lambda _argv: True
-        )
-        assert tuple(check.check_id for check in plan.checks) == expected
-        if level != "V0":
-            check = next(item for item in plan.checks if item.check_id == "diff_coverage")
-            assert check.threshold == 90
-            assert any("tools/ci/check_coverage.py" in part for part in check.argv)
-    assert load_policy_bundle(ROOT).sha256 == digest
-
-
-def _evidence_hash(value: object) -> str:
-    return hashlib.sha256(
-        json.dumps(
-            value,
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-            allow_nan=False,
-        ).encode()
-    ).hexdigest()
+        with pytest.raises(AiflowError) as caught:
+            node._auxiliary_source_map(TimedEntries(), "fnMap", ["x"], {1: {0, 1}}, 1.0)
+        assert caught.value.code == "NODE_COVERAGE_TIMEOUT"
 
 
 @pytest.fixture
 def node_public_evidence(tmp_path: Path, node_policy_directory: Path):
-    """Synthetic observations from the real fixed plan, never runtime provenance."""
-    from aiflow.node_execution import _public_execution, node_execution_contract
-    from aiflow.verification import NodePlanBindings
-
-    policy = load_policy_bundle(tmp_path, policy_directory=node_policy_directory)
-    owned = tmp_path / "owned"
-    context = VerificationContext(
-        tmp_path,
-        "TASK-0001",
-        "a" * 40,
-        "b" * 40,
-        sys.executable,
-        "node-evidence",
-        node_bindings=NodePlanBindings(
-            str(tmp_path / "roles/node.exe"),
-            str(tmp_path / "roles/npm-cli.js"),
-            str(tmp_path / "roles/git.exe"),
-            owned,
-            owned / "user.npmrc",
-            owned / "global.npmrc",
-            owned / "coverage",
-            owned / "expected.json",
-            owned / "source.json",
-        ),
+    return lambda level="V1": build_public_node_evidence(
+        tmp_path, level=level, revision=1, policy_directory=node_policy_directory
     )
-
-    def build(level="V1"):
-        plan = parse_verification_plan(policy, context, level=level)
-        receipt = {
-            "returncode": 0,
-            "timed_out": False,
-            "duration_ms": 1,
-            "stdout_size": 0,
-            "stderr_size": 0,
-            "stdout_sha256": hashlib.sha256(b"").hexdigest(),
-            "stderr_sha256": hashlib.sha256(b"").hexdigest(),
-            "stdout_overflow": False,
-            "stderr_overflow": False,
-            "cleanup": "confirmed",
-            "execution_error": False,
-        }
-        checks = [
-            {
-                "check_id": check.check_id,
-                "required": True,
-                "status": "passed",
-                "executions": [
-                    _public_execution(execution, receipt, context)
-                    for execution in plan.executions
-                    if check.check_id in execution.check_ids
-                ],
-            }
-            for check in plan.checks
-        ]
-        binding = {
-            "profile": {"id": "agent-bridge-node", "revision": 1},
-            "subject_tree": "c" * 40,
-            "prepared": {
-                "ref": "logs/node-prepared/" + "d" * 64 + "/prepared.json",
-                "size": 1,
-                "sha256": "d" * 64,
-            },
-            "run": {"ref": "logs/node-evidence/node/run.json", "size": 1, "sha256": "e" * 64},
-            "materials_sha256": "f" * 64,
-            "semantic_contract_sha256": "1" * 64,
-            "execution_contract_sha256": _evidence_hash(node_execution_contract(plan, context)),
-            "environment_sha256": "2" * 64,
-            "coverage": None
-            if level == "V0"
-            else {
-                "scope_files": 2,
-                "total": {"covered": 85, "executable": 100, "threshold": 85},
-                "changed": {
-                    "covered": 9,
-                    "executable": 10,
-                    "threshold": 90,
-                    "applicability": "applicable",
-                },
-                "method": node.COVERAGE_METHOD,
-            },
-        }
-        return {
-            "schema_version": "3.1",
-            "task_id": "TASK-0001",
-            "decision_unit_ids": ["DU-001"],
-            "repository_id": "11111111-2222-3333-4444-555555555555",
-            "branch": "codex/synthetic",
-            "base_commit": "a" * 40,
-            "subject_commit": "b" * 40,
-            "spec_sha256": "3" * 64,
-            "policy_sha256": "4" * 64,
-            "classification_input_sha256": "5" * 64,
-            "verification_level": level,
-            "mode": "local",
-            "checks": checks,
-            "unverified_scenarios": [],
-            "conclusion": "passed",
-            "generated_at": "2026-10-31T00:00:00Z",
-            "reproduce_command": [
-                "python",
-                "-m",
-                "aiflow",
-                "verify",
-                "TASK-0001",
-                "--actor",
-                "synthetic-agent",
-                "--node-materials",
-                "d" * 64,
-            ],
-            "node_binding": binding,
-            "node_binding_sha256": _evidence_hash(binding),
-        }
-
-    return build
-
-
-@pytest.mark.parametrize("level", ["V0", "V1"])
-def test_public_evidence_matches_real_plan_and_closed_schema(node_public_evidence, level) -> None:
-    from aiflow.contracts import require_valid_contract
-
-    evidence = node_public_evidence(level)
-    before = deepcopy(evidence)
-    validate_node_evidence(evidence, require_passed=True)
-    require_valid_contract("evidence", evidence)
-    assert evidence == before
-    assert sum(len(row["executions"]) for row in evidence["checks"]) == (8 if level == "V0" else 10)
 
 
 def _replace_evidence_value(evidence, path, value):
-    target = evidence
-    for key in path[:-1]:
-        target = target[key]
-    target[path[-1]] = value
+    _replace_evidence_value_base(evidence, path, value)
     if path[0] == "node_binding":
         evidence["node_binding_sha256"] = _evidence_hash(evidence["node_binding"])
 
 
-@pytest.mark.parametrize(
-    ("path", "value"),
-    [
+def test_public_evidence_contracts_mutations_prefixes_and_schemas(
+    node_public_evidence, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import aiflow.evidence as module
+    from aiflow.contracts import require_valid_contract
+
+    for level in ("V0", "V1"):
+        ev = node_public_evidence(level)
+        before = deepcopy(ev)
+        validate_node_evidence(ev, require_passed=True)
+        require_valid_contract("evidence", ev)
+        assert ev == before and sum(len(r["executions"]) for r in ev["checks"]) == (
+            8 if level == "V0" else 10
+        )
+
+    base_v1 = node_public_evidence("V1")
+    mutations = [
         (("schema_version",), "3.0"),
         (("mode",), "ci"),
         (("verification_level",), "V2"),
@@ -918,20 +617,14 @@ def _replace_evidence_value(evidence, path, value):
         (("node_binding", "coverage", "changed", "executable"), 101),
         (("node_binding", "coverage", "changed", "applicability"), "not_applicable"),
         (("node_binding", "coverage"), None),
-    ],
-)
-def test_public_evidence_rejects_independent_contract_mutations(
-    node_public_evidence, path, value
-) -> None:
-    evidence = node_public_evidence()
-    _replace_evidence_value(evidence, path, value)
-    with pytest.raises(AiflowError):
-        validate_node_evidence(evidence)
+    ]
+    for path, val in mutations:
+        ev = deepcopy(base_v1)
+        _replace_evidence_value(ev, path, val)
+        with pytest.raises(AiflowError):
+            validate_node_evidence(ev)
 
-
-@pytest.mark.parametrize(
-    "path",
-    [
+    for path in (
         (),
         ("node_binding",),
         ("node_binding", "profile"),
@@ -939,167 +632,113 @@ def test_public_evidence_rejects_independent_contract_mutations(
         ("checks", 0),
         ("checks", 0, "executions", 0),
         ("checks", 0, "executions", 0, "stdout"),
-    ],
-)
-def test_public_evidence_objects_are_closed(node_public_evidence, path) -> None:
-    evidence = node_public_evidence()
-    target = evidence
-    for key in path:
-        target = target[key]
-    target["unknown"] = True
-    with pytest.raises(AiflowError):
-        validate_node_evidence(evidence)
+    ):
+        ev = deepcopy(base_v1)
+        t = ev
+        for k in path:
+            t = t[k]
+        t["unknown"] = True
+        with pytest.raises(AiflowError):
+            validate_node_evidence(ev)
 
+    for prefix in (0, 1, 5, 6, 8, 9, 10):
+        ev, rem = deepcopy(base_v1), prefix
+        for chk in ev["checks"]:
+            exp = len(chk["executions"])
+            chk["executions"] = chk["executions"][:rem]
+            rem = max(0, rem - exp)
+            chk["status"] = "passed" if exp and len(chk["executions"]) == exp else "unverified"
+        ev["node_binding"]["coverage"] = None
+        if prefix == 10:
+            ev["checks"][6]["status"] = "failed"
+        ev["unverified_scenarios"] = [
+            r["check_id"] for r in ev["checks"] if r["status"] == "unverified"
+        ]
+        ev["conclusion"] = "failed"
+        ev["node_binding_sha256"] = _evidence_hash(ev["node_binding"])
+        validate_node_evidence(ev)
+        with pytest.raises(AiflowError, match="not passed"):
+            validate_node_evidence(ev, require_passed=True)
 
-@pytest.mark.parametrize("prefix", [0, 1, 5, 6, 8, 9, 10])
-def test_failed_public_evidence_retains_only_an_observed_execution_prefix(
-    node_public_evidence, prefix
-) -> None:
-    evidence = node_public_evidence()
-    remaining = prefix
-    for check in evidence["checks"]:
-        expected = len(check["executions"])
-        check["executions"] = check["executions"][:remaining]
-        remaining = max(0, remaining - expected)
-        check["status"] = (
-            "passed" if expected and len(check["executions"]) == expected else "unverified"
-        )
-    evidence["node_binding"]["coverage"] = None
-    if prefix == 10:
-        evidence["checks"][6]["status"] = "failed"
-    evidence["unverified_scenarios"] = [
-        row["check_id"] for row in evidence["checks"] if row["status"] == "unverified"
-    ]
-    evidence["conclusion"] = "failed"
-    evidence["node_binding_sha256"] = _evidence_hash(evidence["node_binding"])
-    validate_node_evidence(evidence)
-    with pytest.raises(AiflowError, match="not passed"):
-        validate_node_evidence(evidence, require_passed=True)
+    for mut in (
+        lambda e: e["checks"][0]["executions"][0].__setitem__("returncode", 7),
+        lambda e: e["checks"][0]["executions"][0].update(cleanup="unknown", execution_error=True),
+        lambda e: e["checks"][0]["executions"][0].__setitem__("timed_out", True),
+        lambda e: (
+            e["checks"][0]["executions"][0].__setitem__("stdout_overflow", True)
+            or e["checks"][0]["executions"][0]["stdout"].update(bytes=1048576, sha256="a" * 64)
+        ),
+        lambda e: e["checks"][0]["executions"][0].update(
+            cleanup="not_started", returncode=None, execution_error=True
+        ),
+    ):
+        ev = deepcopy(base_v1)
+        mut(ev)
+        ev["checks"][0]["status"] = "failed"
+        for chk in ev["checks"][1:]:
+            chk.update(executions=[], status="unverified")
+        ev["node_binding"]["coverage"] = None
+        ev["unverified_scenarios"] = [r["check_id"] for r in ev["checks"][1:]]
+        ev["conclusion"] = "failed"
+        rebind_evidence(ev)
+        validate_node_evidence(ev)
+        ev["checks"][1]["executions"] = deepcopy(base_v1["checks"][1]["executions"])
+        with pytest.raises(AiflowError):
+            validate_node_evidence(ev)
 
-
-@pytest.mark.parametrize("mode", ["nonzero", "unknown", "timeout", "overflow", "not_started"])
-def test_execution_failure_blocks_following_public_executions(node_public_evidence, mode) -> None:
-    evidence = node_public_evidence()
-    execution = evidence["checks"][0]["executions"][0]
-    if mode == "nonzero":
-        execution["returncode"] = 7
-    elif mode == "unknown":
-        execution["cleanup"] = "unknown"
-        execution["execution_error"] = True
-    elif mode == "timeout":
-        execution["timed_out"] = True
-    elif mode == "overflow":
-        execution["stdout_overflow"] = True
-        execution["stdout"]["bytes"] = 1048576
-        execution["stdout"]["sha256"] = "a" * 64
-    else:
-        execution["cleanup"] = "not_started"
-        execution["returncode"] = None
-        execution["execution_error"] = True
-    evidence["checks"][0]["status"] = "failed"
-    for check in evidence["checks"][1:]:
-        check["executions"] = []
-        check["status"] = "unverified"
-    evidence["node_binding"]["coverage"] = None
-    evidence["node_binding_sha256"] = _evidence_hash(evidence["node_binding"])
-    evidence["unverified_scenarios"] = [row["check_id"] for row in evidence["checks"][1:]]
-    evidence["conclusion"] = "failed"
-    validate_node_evidence(evidence)
-    # A process after the observed failure cannot be smuggled into the same receipt.
-    next_execution = node_public_evidence()["checks"][1]["executions"]
-    evidence["checks"][1]["executions"] = next_execution
-    with pytest.raises(AiflowError):
-        validate_node_evidence(evidence)
-
-
-def test_no_changed_executable_lines_are_explicitly_not_applicable(node_public_evidence) -> None:
-    evidence = node_public_evidence()
-    evidence["node_binding"]["coverage"]["changed"].update(
-        covered=0,
-        executable=0,
-        applicability="not_applicable",
+    na = deepcopy(base_v1)
+    na["node_binding"]["coverage"]["changed"].update(
+        covered=0, executable=0, applicability="not_applicable"
     )
-    evidence["node_binding_sha256"] = _evidence_hash(evidence["node_binding"])
-    validate_node_evidence(evidence, require_passed=True)
+    na["node_binding_sha256"] = _evidence_hash(na["node_binding"])
+    validate_node_evidence(na, require_passed=True)
+
+    with monkeypatch.context() as mp:
+        forbid_calls(
+            mp,
+            (module, "require_valid_contract"),
+            (Path, "open"),
+            (verification_service, "verify_task"),
+        )
+        validate_node_evidence(deepcopy(base_v1), require_passed=True)
+
+    dest, arch = tmp_path / "node-evidence.json", tmp_path / "node-archive.json"
+    module.save_evidence(dest, deepcopy(base_v1), archive_path=arch)
+    assert json.loads(dest.read_text()) == json.loads(arch.read_text()) == base_v1
+    with monkeypatch.context() as mp:
+        forbid_calls(mp, (module, "atomic_write_json"))
+        bad = deepcopy(base_v1)
+        _replace_evidence_value(bad, ("node_binding", "profile", "revision"), 1.0)
+        with pytest.raises(AiflowError):
+            module.save_evidence(dest, bad, archive_path=arch)
+
+    for base_lvl, mut in (
+        ("V1", lambda e: e.__setitem__("arbitrary", True)),
+        ("V1", lambda e: e.__setitem__("phase", "final")),
+        ("V1", lambda e: e["node_binding"].__setitem__("arbitrary", True)),
+        ("V1", lambda e: e["checks"][0].__setitem__("category", "contract")),
+        ("V1", lambda e: e["checks"].pop()),
+        ("V1", lambda e: e["checks"].append(deepcopy(e["checks"][0]))),
+        (
+            "V0",
+            lambda e: e["node_binding"].__setitem__(
+                "coverage", deepcopy(base_v1["node_binding"]["coverage"])
+            ),
+        ),
+    ):
+        ev = node_public_evidence("V0") if base_lvl == "V0" else deepcopy(base_v1)
+        mut(ev)
+        with pytest.raises(AiflowError):
+            require_valid_contract("evidence", ev)
 
 
-def test_public_node_validation_does_not_read_write_or_execute(
-    node_public_evidence, monkeypatch
-) -> None:
-    import aiflow.evidence as module
-
-    evidence = node_public_evidence()
-
-    def forbidden(*_args, **_kwargs):
-        pytest.fail("Pure public validation attempted an I/O or execution boundary")
-
-    monkeypatch.setattr(module, "require_valid_contract", forbidden)
-    monkeypatch.setattr(Path, "open", forbidden)
-    monkeypatch.setattr(verification_service, "verify_task", forbidden)
-    validate_node_evidence(evidence, require_passed=True)
-
-
-def test_node_save_validates_before_any_write(node_public_evidence, tmp_path, monkeypatch) -> None:
-    import aiflow.evidence as module
-
-    evidence = node_public_evidence()
-    destination = tmp_path / "node-evidence.json"
-    archive = tmp_path / "node-archive.json"
-    module.save_evidence(destination, evidence, archive_path=archive)
-    assert json.loads(destination.read_text()) == json.loads(archive.read_text()) == evidence
-
-    def forbidden(*_args, **_kwargs):
-        pytest.fail("Invalid Node evidence reached a persistence boundary")
-
-    monkeypatch.setattr(module, "atomic_write_json", forbidden)
-    _replace_evidence_value(evidence, ("node_binding", "profile", "revision"), 1.0)
-    with pytest.raises(AiflowError):
-        module.save_evidence(destination, evidence, archive_path=archive)
-
-
-@pytest.mark.parametrize(
-    "variant",
-    [
-        "extra-top",
-        "native-v2",
-        "extra-binding",
-        "native-check",
-        "missing-check",
-        "extra-check",
-        "V0-coverage",
-    ],
-)
-def test_node_schema_is_separate_and_closed(node_public_evidence, variant) -> None:
-    from aiflow.contracts import require_valid_contract
-
-    evidence = node_public_evidence("V0" if variant == "V0-coverage" else "V1")
-    if variant == "extra-top":
-        evidence["arbitrary"] = True
-    elif variant == "native-v2":
-        evidence["phase"] = "final"
-    elif variant == "extra-binding":
-        evidence["node_binding"]["arbitrary"] = True
-    elif variant == "native-check":
-        evidence["checks"][0]["category"] = "contract"
-    elif variant == "missing-check":
-        evidence["checks"].pop()
-    elif variant == "extra-check":
-        evidence["checks"].append(deepcopy(evidence["checks"][0]))
-    else:
-        evidence["node_binding"]["coverage"] = node_public_evidence()["node_binding"]["coverage"]
-    with pytest.raises(AiflowError):
-        require_valid_contract("evidence", evidence)
-
-
-@pytest.fixture
-def synthetic_installed_engine(tmp_path, monkeypatch):
-    """Controlled metadata over real temporary files, only for rejection-path tests."""
+def _setup_synthetic_engine(root: Path, mp: pytest.MonkeyPatch):
     import aiflow.node_execution as runtime
 
-    site = tmp_path / "site-packages"
-    monkeypatch.delitem(sys.modules, "sitecustomize", raising=False)
-    monkeypatch.delitem(sys.modules, "usercustomize", raising=False)
-    monkeypatch.setattr(
+    site = root / "site-packages"
+    for mod in ("sitecustomize", "usercustomize"):
+        mp.delitem(sys.modules, mod, raising=False)
+    mp.setattr(
         runtime,
         "_engine_site_facts",
         lambda: {
@@ -1121,144 +760,305 @@ def synthetic_installed_engine(tmp_path, monkeypatch):
         "rpds-py": "rpds",
         "typing_extensions": "typing_extensions",
     }
-    distributions = {}
-    modules = {}
+    dists, mods = {}, {}
     for name, module in names.items():
-        relative = Path(module) / "__init__.py"
-        path = site / relative
-        path.parent.mkdir(parents=True)
-        path.write_bytes(b"# controlled unit fixture; never imported\n")
-        distributions[name] = SimpleNamespace(
-            files=[relative],
+        rel = Path(module) / "__init__.py"
+        p = site / rel
+        p.parent.mkdir(parents=True)
+        p.write_bytes(b"# controlled unit fixture; never imported\n")
+        dists[name] = SimpleNamespace(
+            files=[rel],
             metadata={"Name": name},
             version="1.0",
-            locate_file=lambda value, base=site: base / value,
-            read_text=lambda _name: None,
+            locate_file=lambda v, b=site: b / v,
+            read_text=lambda _n: None,
         )
-        modules[module] = SimpleNamespace(
-            __file__=str(path), __spec__=SimpleNamespace(origin=str(path))
-        )
-    original_distribution = runtime.importlib.metadata.distribution
-    original_import = runtime.importlib.import_module
-
-    def distribution(name):
-        if name in distributions:
-            value = distributions[name]
-            if value is None:
-                raise runtime.importlib.metadata.PackageNotFoundError(name)
-            return value
-        return original_distribution(name)
-
-    monkeypatch.setattr(runtime.importlib.metadata, "distribution", distribution)
-    monkeypatch.setattr(
-        runtime.importlib,
-        "import_module",
-        lambda name: modules[name] if name in modules else original_import(name),
+        mods[module] = SimpleNamespace(__file__=str(p), __spec__=SimpleNamespace(origin=str(p)))
+    orig_dist, orig_imp = runtime.importlib.metadata.distribution, runtime.importlib.import_module
+    mp.setattr(
+        runtime.importlib.metadata,
+        "distribution",
+        lambda n: (
+            (_ for _ in ()).throw(runtime.importlib.metadata.PackageNotFoundError(n))
+            if n in dists and dists[n] is None
+            else (dists[n] if n in dists else orig_dist(n))
+        ),
     )
-    monkeypatch.setattr(aiflow, "__file__", str(site / "aiflow/__init__.py"))
-    return runtime, site, distributions, modules
+    mp.setattr(runtime.importlib, "import_module", lambda n: mods[n] if n in mods else orig_imp(n))
+    mp.setattr(aiflow, "__file__", str(site / "aiflow/__init__.py"))
+    return runtime, site, dists, mods
 
 
-@pytest.mark.parametrize(
-    "mutation",
-    [
-        "extra_py",
-        "extra_pyc",
-        "editable",
-        "missing_dependency",
-        "missing_inventory",
-        "loaded_origin",
-        "loaded_spec",
-        "engine_origin",
-        "entry_budget",
-        "byte_budget",
-        "optional_missing_then_bad_origin",
-    ],
-)
-def test_ordinary_engine_rejects_incomplete_or_mutated_installation(
-    synthetic_installed_engine, mutation
+@pytest.fixture
+def synthetic_installed_engine(tmp_path, monkeypatch):
+    return _setup_synthetic_engine(tmp_path, monkeypatch)
+
+
+def test_ordinary_engine_and_startup_contracts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    runtime, site, distributions, modules = synthetic_installed_engine
-    budget = None
-    if mutation in {"extra_py", "extra_pyc"}:
-        path = (
-            site
-            / "aiflow"
-            / ("unexpected.py" if mutation == "extra_py" else "__pycache__/unexpected.pyc")
+    import site as std_site
+
+    import aiflow.node_execution as rt
+
+    facts_now = rt._engine_site_facts()
+    assert set(facts_now) == {
+        "prefix",
+        "base_prefix",
+        "site_roots",
+        "active_site_roots",
+        "enable_user_site",
+    }
+    assert facts_now["prefix"] == str(Path(sys.prefix).absolute()) and facts_now[
+        "base_prefix"
+    ] == str(Path(sys.base_prefix).absolute())
+    assert facts_now["enable_user_site"] is std_site.ENABLE_USER_SITE and facts_now[
+        "site_roots"
+    ] == [str(Path(v).absolute()) for v in std_site.getsitepackages()]
+
+    for idx, (mut, msg) in enumerate(
+        (
+            (
+                ("write", "s", "aiflow/unexpected.py", b"unrecorded installation bytes"),
+                "unrecorded file",
+            ),
+            (
+                (
+                    "write",
+                    "s",
+                    "aiflow/__pycache__/unexpected.pyc",
+                    b"unrecorded installation bytes",
+                ),
+                "unrecorded file",
+            ),
+            (
+                (
+                    "attr",
+                    "d",
+                    "aiflow",
+                    "read_text",
+                    lambda _e: lambda _n: '{"dir_info":{"editable":true}}',
+                ),
+                "",
+            ),
+            (("set", "d", "PyYAML", None), ""),
+            (("attr", "d", "PyYAML", "files", []), ""),
+            (("attr", "m", "yaml", "__file__", lambda e: str(e["s"] / "outside.py")), ""),
+            (("attr", "m", "yaml", "__spec__", None), ""),
+            (
+                ("attr", "aiflow", "__file__", lambda e: str(e["s"] / "jsonschema/__init__.py")),
+                "does not belong",
+            ),
+            (
+                (
+                    ("set", "d", "typing_extensions", None),
+                    (
+                        "attr",
+                        "aiflow",
+                        "__file__",
+                        lambda e: str(e["s"] / "jsonschema/__init__.py"),
+                    ),
+                ),
+                "does not belong",
+            ),
+            (lambda _e: [1, 4096], "Combined material inventory"),
+            (lambda _e: [4096, 1], "Combined material inventory"),
         )
-        path.parent.mkdir(exist_ok=True)
-        path.write_bytes(b"unrecorded installation bytes")
-    elif mutation == "editable":
-        distributions["aiflow"].read_text = lambda _name: '{"dir_info":{"editable":true}}'
-    elif mutation == "missing_dependency":
-        distributions["PyYAML"] = None
-    elif mutation == "missing_inventory":
-        distributions["PyYAML"].files = []
-    elif mutation == "loaded_origin":
-        modules["yaml"].__file__ = str(site / "outside.py")
-    elif mutation == "loaded_spec":
-        modules["yaml"].__spec__ = None
-    elif mutation in {"engine_origin", "optional_missing_then_bad_origin"}:
-        aiflow.__file__ = str(site / "jsonschema/__init__.py")
-        if mutation.startswith("optional"):
-            distributions["typing_extensions"] = None
-    elif mutation == "entry_budget":
-        budget = [1, 4096]
-    else:
-        budget = [4096, 1]
-    with pytest.raises(AiflowError) as caught:
-        runtime._engine(budget=budget)
-    if mutation in {"extra_py", "extra_pyc"}:
-        assert "unrecorded file" in str(caught.value)
-    elif mutation in {"entry_budget", "byte_budget"}:
-        assert "Combined material inventory" in str(caught.value)
-    elif mutation in {"engine_origin", "optional_missing_then_bad_origin"}:
-        assert "does not belong" in str(caught.value)
+    ):
+        with monkeypatch.context() as mp:
+            runtime, site, dists, mods = _setup_synthetic_engine(tmp_path / f"eng-{idx}", mp)
+            res = apply_ops({"s": site, "d": dists, "m": mods, "aiflow": aiflow}, mut)
+            with pytest.raises(AiflowError) as caught:
+                runtime._engine(budget=res if isinstance(res, list) else None)
+            if msg:
+                assert msg in str(caught.value)
+
+    def setup_setuptools(root: Path, mp: pytest.MonkeyPatch):
+        runtime, site, dists, mods = _setup_synthetic_engine(root, mp)
+        data = runtime._DISTUTILS_PTH + b"\n"
+        hook = site / "distutils-precedence.pth"
+        hook.write_bytes(data)
+        record = runtime.importlib.metadata.PackagePath(hook.name)
+        record.hash = SimpleNamespace(
+            mode="sha256",
+            value=base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode().rstrip("="),
+        )
+        record.size = len(data)
+        files: list[Any] = [record]
+        for mod in ("setuptools", "_distutils_hack"):
+            rel = Path(mod) / "__init__.py"
+            p = site / rel
+            p.parent.mkdir()
+            p.write_bytes(b"# controlled startup dependency; never imported\n")
+            files.append(rel)
+            mods[mod] = SimpleNamespace(__file__=str(p), __spec__=SimpleNamespace(origin=str(p)))
+        dist = SimpleNamespace(
+            files=files,
+            metadata={"Name": "setuptools"},
+            version="1.0",
+            locate_file=lambda v, s=site: s / v,
+            read_text=lambda _n: None,
+        )
+        dists["setuptools"] = dist
+        return runtime, site, dist, mods, record, hook
+
+    for nl in (b"\n", b"\r\n"):
+        with monkeypatch.context() as mp:
+            runtime, site, _d, _m, record, hook = setup_setuptools(tmp_path / f"st-{len(nl)}", mp)
+            data = runtime._DISTUTILS_PTH + nl
+            hook.write_bytes(data)
+            record.hash.value = (
+                base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode().rstrip("=")
+            )
+            record.size = len(data)
+            budget = [1000, 1024 * 1024]
+            startup = runtime._engine_startup(site, budget)
+            assert (
+                startup["setuptools"] is True
+                and len(startup["files"]) == 1
+                and startup["files"][0]["sha256"] == hashlib.sha256(data).hexdigest()
+                and startup["files"][0]["identity"] == runtime._identity(hook.lstat())
+                and budget == [998, 1024 * 1024 - len(data)]
+            )
+            inv = runtime._engine()
+            assert (
+                inv["startup"]["setuptools"] is True
+                and inv["distributions"][-1]["name"] == "setuptools"
+                and {Path(r["path"]).parent.name for r in inv["distributions"][-1]["files"]}
+                >= {"setuptools", "_distutils_hack"}
+            )
+
+    for idx, mut in enumerate(
+        (
+            lambda e: e["hk"].write_bytes(e["hk"].read_bytes().replace(b"local", b"wrong")),
+            lambda e: e["hk"].write_bytes(e["hk"].read_bytes() + b"import unbound_startup_code\n"),
+            lambda e: e["hk"].rename(e["hk"].with_name("unbound.pth")),
+            ("attr", "d", "files", lambda e: e["d"].files[1:]),
+            ("attr", "r", "hash", None),
+            ("attr", "r", "hash", "mode", "md5"),
+            ("attr", "r", "hash", "value", "unbound"),
+            ("attr", "r", "size", True),
+            ("attr", "r", "size", lambda e: float(e["r"].size)),
+            ("attr", "r", "size", lambda e: e["r"].size + 1),
+            (
+                "attr",
+                "d",
+                "locate_file",
+                lambda e: lambda v, st=e["s"]: st.parent / "other-installation" / v,
+            ),
+            lambda e: e["mp"].setitem(sys.modules, "sitecustomize", SimpleNamespace()),
+            (
+                "write",
+                "s",
+                "__pycache__/sitecustomize.cpython-311.pyc",
+                b"unbound bytecode, never executed",
+            ),
+            ("write", "s", "setuptools/unbound.pyc", b"unrecorded"),
+            ("write", "s", "_distutils_hack/unbound.py", b"unrecorded"),
+            ("attr", "m", "_distutils_hack", "__file__", lambda e: str(e["s"] / "unbound.py")),
+            lambda _e: [0, 1024 * 1024],
+            lambda _e: [1000, 1],
+        )
+    ):
+        with monkeypatch.context() as mp:
+            runtime, site, dist, mods, record, hook = setup_setuptools(tmp_path / f"sm-{idx}", mp)
+            res = apply_ops(
+                {"mp": mp, "s": site, "d": dist, "m": mods, "r": record, "hk": hook}, mut
+            )
+            with pytest.raises(AiflowError):
+                runtime._engine(budget=res if isinstance(res, list) else None)
+
+    with monkeypatch.context() as mp:
+        runtime, site, _d, _m = _setup_synthetic_engine(tmp_path / "sf", mp)
+        base_facts = runtime._engine_site_facts()
+        for field, val in (
+            ("prefix", "relative"),
+            ("prefix", None),
+            ("enable_user_site", True),
+            ("enable_user_site", None),
+            ("enable_user_site", 0),
+            ("site_roots", []),
+            ("site_roots", ()),
+            ("site_roots", ["relative"]),
+            ("site_roots", [1]),
+            ("active_site_roots", "unbound"),
+            ("active_site_roots", ["relative"]),
+        ):
+            f = deepcopy(base_facts)
+            f[field] = val
+            mp.setattr(runtime, "_engine_site_facts", lambda fl=f: fl)
+            with pytest.raises(AiflowError):
+                runtime._engine_startup(site, [1000, 1024 * 1024])
+
+    for idx, mut in enumerate(
+        (
+            lambda _mp, _s, p, f: f["site_roots"].append(str(p / "outside-installation")),
+            lambda _mp, _s, p, f: f["active_site_roots"].append(str(p / "outside-installation")),
+            lambda _mp, s, _p, f: f["site_roots"].append(str(s)),
+            lambda mp, _s, _p, _f: mp.setitem(sys.modules, "usercustomize", SimpleNamespace()),
+            *(
+                lambda _mp, _s, p, f, fn=fn: (
+                    f["site_roots"].append(str(p))
+                    or (p / fn).write_bytes(runtime._DISTUTILS_PTH + b"\n")
+                )
+                for fn in ("unbound.pth", "sitecustomize.py", "distutils-precedence.pth")
+            ),
+        )
+    ):
+        with monkeypatch.context() as mp:
+            runtime, site, _d, _m = _setup_synthetic_engine(tmp_path / f"sr-{idx}", mp)
+            f = runtime._engine_site_facts()
+            mut(mp, site, site.parent, f)
+            mp.setattr(runtime, "_engine_site_facts", lambda fl=f: fl)
+            with pytest.raises(AiflowError):
+                runtime._engine_startup(site, [1000, 1024 * 1024])
+
+    with monkeypatch.context() as mp:
+        runtime, site, _d, _m = _setup_synthetic_engine(tmp_path / "pyvenv", mp)
+        cfg = site.parent / "pyvenv.cfg"
+        for bad_cfg in (
+            b"include-system-site-packages=true\n",
+            b"home=controlled\n",
+            b"include-system-site-packages=false\ninclude-system-site-packages=false\n",
+            b"\xff",
+        ):
+            cfg.write_bytes(bad_cfg)
+            with pytest.raises(AiflowError):
+                runtime._engine_startup(site, [1000, 1024 * 1024])
+        cfg.unlink()
+        absent = runtime._engine()
+        assert absent["startup"]["pyvenv_configuration"] is None
+        first = b"include-system-site-packages=false\nhome=controlled-a\n"
+        cfg.write_bytes(first)
+        initial = runtime._engine()
+        assert (
+            initial["startup"]["pyvenv_configuration"]["sha256"]
+            == hashlib.sha256(first).hexdigest()
+        )
+        cfg.write_bytes(b"include-system-site-packages=false\nhome=controlled-b\n")
+        changed = runtime._engine()
+        assert (
+            runtime._canonical(changed) != runtime._canonical(initial) != runtime._canonical(absent)
+        )
+        cfg.unlink()
+        removed = runtime._engine()
+        assert removed["startup"]["pyvenv_configuration"] is None and runtime._canonical(
+            removed
+        ) != runtime._canonical(changed)
 
 
 def _negative_process_original(runtime, directory, argv, cwd, environment, stdout):
-    """Synthetic observations can test rejection, never establish a feature PASS."""
-    directory.mkdir(parents=True)
-    observed = dict.fromkeys(
-        (
-            "created_suspended",
-            "assigned",
-            "initial_membership",
-            "resumed",
-            "job_empty",
-            "stdout_eof",
-            "stderr_eof",
-            "closed",
-        ),
-        True,
+    receipt = make_process_receipt(argv, cwd, environment, stdout)
+    write_tree(
+        directory,
+        {
+            "stdout.raw": stdout,
+            "stdout.log": stdout,
+            "stderr.raw": b"",
+            "stderr.log": b"",
+            "receipt.json": runtime._canonical(receipt),
+        },
     )
-    observed.update(process_id=123, creation_time_filetime=456, terminate_requested=False)
-    receipt = {
-        "returncode": 0,
-        "timed_out": False,
-        "stdout_overflow": False,
-        "stderr_overflow": False,
-        "cleanup": "confirmed",
-        "execution_error": False,
-        "receipt": observed,
-        "stdout_sha256": runtime._sha(stdout),
-        "stderr_sha256": runtime._sha(b""),
-        "stdout_size": len(stdout),
-        "stderr_size": 0,
-        "argv": list(argv),
-        "cwd": str(cwd),
-        "environment_sha256": runtime._sha(runtime._canonical(environment)),
-        "timeout_seconds": 30,
-        "duration_ms": 0,
-    }
-    for name, data in (
-        ("stdout.raw", stdout),
-        ("stdout.log", stdout),
-        ("stderr.raw", b""),
-        ("stderr.log", b""),
-        ("receipt.json", runtime._canonical(receipt)),
-    ):
-        (directory / name).write_bytes(data)
     return receipt
 
 
@@ -1278,65 +1078,66 @@ def _get_negative_material_payload_seed() -> Path:
     node_root = payload / "node"
     npm_root = node_root / "node_modules/npm"
     (npm_root / "bin").mkdir(parents=True)
-    package = {"name": "npm", "version": runtime.VERSIONS["npm"]}
-    (npm_root / "package.json").write_bytes(runtime._canonical(package))
-    # Non-executable synthetic x64 PE header for negative material-role probes only.
-    pe_header = bytearray(128)
-    pe_header[:2] = b"MZ"
-    pe_header[60:64] = (64).to_bytes(4, "little")
-    pe_header[64:68] = b"PE\0\0"
-    pe_header[68:70] = (0x8664).to_bytes(2, "little")
-    pe_header[88:90] = (0x20B).to_bytes(2, "little")
-    (node_root / "node.exe").write_bytes(pe_header)
-    for path in (node_root / "npm.cmd", npm_root / "bin/npm.cmd", npm_root / "bin/npm-cli.js"):
-        path.write_bytes(b"fixed synthetic fixture bytes")
+    (npm_root / "package.json").write_bytes(
+        runtime._canonical({"name": "npm", "version": runtime.VERSIONS["npm"]})
+    )
+    pe = bytearray(128)
+    pe[:2], pe[60:64], pe[64:68], pe[68:70], pe[88:90] = (
+        b"MZ",
+        (64).to_bytes(4, "little"),
+        b"PE\0\0",
+        (0x8664).to_bytes(2, "little"),
+        (0x20B).to_bytes(2, "little"),
+    )
+    (node_root / "node.exe").write_bytes(pe)
+    for p in (node_root / "npm.cmd", npm_root / "bin/npm.cmd", npm_root / "bin/npm-cli.js"):
+        p.write_bytes(b"fixed synthetic fixture bytes")
     deps = payload / "dependencies/node_modules"
-    for name, version in (
+    for name, ver in (
         ("vitest", runtime.VERSIONS["vitest"]),
         ("@vitest/coverage-v8", runtime.VERSIONS["vitest"]),
         ("vite", runtime.VERSIONS["vite"]),
     ):
         folder = deps / name
         folder.mkdir(parents=True)
-        (folder / "package.json").write_bytes(
-            runtime._canonical({"name": name, "version": version})
-        )
+        (folder / "package.json").write_bytes(runtime._canonical({"name": name, "version": ver}))
     _NEGATIVE_MATERIAL_PAYLOAD_SEED_CACHE.append(payload)
     return payload
 
 
-@pytest.fixture
-def negative_material_originals(tmp_path, monkeypatch):
-    """Real file inventories, with upstream Git/host trust seams held constant."""
+def _build_negative_materials(root: Path, monkeypatch: pytest.MonkeyPatch):
     import aiflow.node_execution as runtime
 
-    payload = tmp_path / ".ai/tasks/TASK-0001/logs/node-payload/preparation"
+    payload = root / ".ai/tasks/TASK-0001/logs/node-payload/preparation"
     payload.parent.mkdir(parents=True, exist_ok=True)
     shutil.copytree(_get_negative_material_payload_seed(), payload)
     node_root = payload / "node"
     npm_root = node_root / "node_modules/npm"
     package = {"name": "npm", "version": runtime.VERSIONS["npm"]}
     deps = payload / "dependencies/node_modules"
-    packages = {}
-    for name, version in (
-        ("vitest", runtime.VERSIONS["vitest"]),
-        ("@vitest/coverage-v8", runtime.VERSIONS["vitest"]),
-        ("vite", runtime.VERSIONS["vite"]),
-    ):
-        packages["node_modules/" + name] = {
-            "version": version,
+    packages = {
+        "node_modules/" + n: {
+            "version": v,
             "resolved": "https://registry.npmjs.org/synthetic/-/synthetic.tgz",
             "integrity": "sha512-synthetic",
         }
-    source = {"files": [], "subject": "synthetic"}
-    engine = {"distributions": []}
-    host = {"git": {"path": str(tmp_path / "Git/cmd/git.exe")}}
-    monkeypatch.setattr(runtime, "_source", lambda *_args, **_kwargs: source)
-    monkeypatch.setattr(
-        runtime, "_source_contract", lambda *_args, **_kwargs: ({}, {"packages": packages})
+        for n, v in (
+            ("vitest", runtime.VERSIONS["vitest"]),
+            ("@vitest/coverage-v8", runtime.VERSIONS["vitest"]),
+            ("vite", runtime.VERSIONS["vite"]),
+        )
+    }
+    source, engine, host = (
+        {"files": [], "subject": "synthetic"},
+        {"distributions": []},
+        {"git": {"path": str(root / "Git/cmd/git.exe")}},
     )
-    monkeypatch.setattr(runtime, "_engine", lambda **_kwargs: engine)
-    monkeypatch.setattr(runtime, "_host_tools", lambda **_kwargs: host)
+    monkeypatch.setattr(runtime, "_source", lambda *_a, **_kw: source)
+    monkeypatch.setattr(
+        runtime, "_source_contract", lambda *_a, **_kw: ({}, {"packages": packages})
+    )
+    monkeypatch.setattr(runtime, "_engine", lambda **_kw: engine)
+    monkeypatch.setattr(runtime, "_host_tools", lambda **_kw: host)
     inventory = runtime._inventory(node_root)
     manifests = {
         "source.json": deepcopy(source),
@@ -1368,349 +1169,319 @@ def negative_material_originals(tmp_path, monkeypatch):
             runtime.VERSIONS["npm"],
         ),
     ):
-        directory = preflight_root / name
-        receipt = _negative_process_original(
-            runtime, directory, argv, payload, environment, expected.encode() + b"\n"
+        d = preflight_root / name
+        rec = _negative_process_original(
+            runtime, d, argv, payload, environment, expected.encode() + b"\n"
         )
         manifests["preflight.json"][name] = {
-            "directory": str(directory),
-            "receipt": receipt,
+            "directory": str(d),
+            "receipt": rec,
             "expected": expected,
         }
     return runtime, payload, prepared, manifests
 
 
-@pytest.mark.parametrize(
-    "mutation",
-    [
-        "extra_role",
-        "missing_role",
-        "dependencies_extra_root",
-        "node_selected",
-        "node_extra_field",
-        "node_outside_root",
-        "dependencies_outside_root",
-        "npm_extra_field",
-        "npm_digest",
-        "npm_entry",
-        "npm_shim",
-        "npm_name",
-        "npm_version",
-        "npm_package",
-        "npm_shim_bytes",
-        "runtime_neighbor",
-        "missing_node",
-        "runtime_drift",
-        "dependencies_drift",
-        "source_drift",
-        "engine_drift",
-        "host_drift",
-        "preflight_missing",
-        "preflight_extra",
-        "preflight_directory",
-        "preflight_expected",
-        "preflight_timeout_bool",
-        "preflight_timeout_float",
-        "preflight_extra_field",
-        "preflight_argv",
-        "preflight_cwd",
-        "preflight_env",
-        "preflight_returncode_bool",
-        "preflight_size_float",
-        "preflight_size_negative",
-        "preflight_duration_negative",
-        "preflight_boolean",
-        "preflight_eof",
-        "preflight_pid",
-        "preflight_filetime",
-        "preflight_terminated",
-        "preflight_missing_raw",
-        "preflight_changed_raw",
-        "preflight_changed_log",
-        "preflight_wrong_version",
-    ],
-)
-def test_material_recheck_rejects_role_and_preflight_rebindings(
-    negative_material_originals, mutation
-) -> None:
-    runtime, payload, prepared, manifests = negative_material_originals
-    node_manifest = manifests["node.json"]
-    npm = manifests["npm.json"]
-    preflights = manifests["preflight.json"]
-    node_probe = preflights["node"]
-    receipt = node_probe["receipt"]
-    probe_dir = Path(node_probe["directory"])
-    if mutation == "extra_role":
-        (payload / "unowned").mkdir()
-    elif mutation == "missing_role":
-        prepared["payload"]["path"] = str(payload / "node")
-    elif mutation == "dependencies_extra_root":
-        (payload / "dependencies/unowned").mkdir()
-    elif mutation == "node_selected":
-        node_manifest["selected"] = "other.exe"
-    elif mutation == "node_extra_field":
-        node_manifest["extra"] = True
-    elif mutation == "node_outside_root":
-        node_manifest["runtime"]["root"] = str(payload)
-    elif mutation == "dependencies_outside_root":
-        manifests["dependencies.json"]["root"] = str(payload)
-    elif mutation == "npm_extra_field":
-        npm["extra"] = True
-    elif mutation == "npm_digest":
-        npm["runtime_sha256"] = "0" * 64
-    elif mutation in {"npm_entry", "npm_shim"}:
-        npm[mutation.removeprefix("npm_")] = "../outside"
-    elif mutation in {"npm_name", "npm_version"}:
-        npm["package"][mutation.removeprefix("npm_")] = "wrong"
-        (payload / "node/node_modules/npm/package.json").write_bytes(
-            runtime._canonical(npm["package"])
-        )
-    elif mutation == "npm_package":
-        npm["package"] = {"name": "other", "version": "0"}
-    elif mutation == "npm_shim_bytes":
-        (payload / "node/npm.cmd").write_bytes(b"different shim")
-    elif mutation == "runtime_neighbor":
-        node_manifest["runtime"]["entries"].append({"path": "outside.exe", "kind": "file"})
-        npm["runtime_sha256"] = runtime._sha(runtime._canonical(node_manifest["runtime"]))
-    elif mutation == "missing_node":
-        node_manifest["runtime"]["entries"] = [
-            row for row in node_manifest["runtime"]["entries"] if row["path"] != "node.exe"
-        ]
-        npm["runtime_sha256"] = runtime._sha(runtime._canonical(node_manifest["runtime"]))
-    elif mutation == "runtime_drift":
-        executable = payload / "node/node.exe"
-        changed = bytearray(executable.read_bytes())
-        changed[-1] = 1
-        executable.write_bytes(changed)
-    elif mutation == "dependencies_drift":
-        (payload / "dependencies/node_modules/vite/unknown.js").write_bytes(
-            b"extra dependency file"
-        )
-    elif mutation in {"source_drift", "engine_drift", "host_drift"}:
-        manifests[
-            {
-                "source_drift": "source.json",
-                "engine_drift": "engine.json",
-                "host_drift": "host-tools.json",
-            }[mutation]
-        ]["extra"] = True
-    elif mutation == "preflight_missing":
-        del preflights["npm"]
-    elif mutation == "preflight_extra":
-        preflights["other"] = {}
-    elif mutation == "preflight_directory":
-        node_probe["directory"] = str(payload)
-    elif mutation == "preflight_expected":
-        node_probe["expected"] = "0"
-    elif mutation == "preflight_timeout_bool":
-        receipt["timeout_seconds"] = True
-    elif mutation == "preflight_timeout_float":
-        receipt["timeout_seconds"] = 30.0
-    elif mutation == "preflight_extra_field":
-        node_probe["extra"] = True
-    elif mutation == "preflight_argv":
-        receipt["argv"] = ["unbound.exe"]
-    elif mutation == "preflight_cwd":
-        receipt["cwd"] = str(payload / "node")
-    elif mutation == "preflight_env":
-        receipt["environment_sha256"] = "0" * 64
-    elif mutation == "preflight_returncode_bool":
-        receipt["returncode"] = False
-    elif mutation == "preflight_size_float":
-        receipt["stdout_size"] = float(receipt["stdout_size"])
-    elif mutation == "preflight_size_negative":
-        receipt["stdout_size"] = -1
-    elif mutation == "preflight_duration_negative":
-        receipt["duration_ms"] = -1
-    elif mutation == "preflight_boolean":
-        receipt["timed_out"] = 0
-    elif mutation == "preflight_eof":
-        receipt["receipt"]["stdout_eof"] = False
-    elif mutation == "preflight_pid":
-        receipt["receipt"]["process_id"] = True
-    elif mutation == "preflight_filetime":
-        receipt["receipt"]["creation_time_filetime"] = 0
-    elif mutation == "preflight_terminated":
-        receipt["cleanup"] = "unknown"
-        receipt["execution_error"] = True
-    elif mutation == "preflight_missing_raw":
-        (probe_dir / "stdout.raw").unlink()
-    elif mutation == "preflight_changed_raw":
-        (probe_dir / "stdout.raw").write_bytes(b"replaced")
-    elif mutation == "preflight_changed_log":
-        (probe_dir / "stdout.log").write_bytes(b"rewritten display")
-    elif mutation == "preflight_wrong_version":
-        data = b"v0.0.0\n"
-        (probe_dir / "stdout.raw").write_bytes(data)
-        (probe_dir / "stdout.log").write_bytes(data)
-        receipt["stdout_size"], receipt["stdout_sha256"] = len(data), runtime._sha(data)
-    (probe_dir / "receipt.json").write_bytes(runtime._canonical(receipt))
-    with pytest.raises((AiflowError, FileNotFoundError)) as caught:
-        runtime._check_materials(payload.parents[5], prepared, manifests)
-    assert isinstance(caught.value, AiflowError)
-    if mutation == "preflight_missing_raw":
-        assert caught.value.code == "NODE_MATERIALS_INVALID"
-        assert "missing or unreadable" in str(caught.value)
-    if mutation == "preflight_wrong_version":
-        assert "preflight version changed" in str(caught.value)
-    elif mutation == "preflight_changed_log":
-        assert "display log differs" in str(caught.value)
-    elif mutation == "engine_drift":
-        assert caught.value.code == "NODE_ENGINE_DRIFT"
-    elif mutation in {"source_drift", "runtime_drift", "dependencies_drift", "host_drift"}:
-        assert caught.value.code == "NODE_MATERIALS_DRIFT"
-
-
 @pytest.fixture
-def governance_originals(tmp_path):
-    import aiflow.node_execution as runtime
-
-    task = tmp_path / ".ai/tasks/TASK-0001"
-    (task / "reviews").mkdir(parents=True)
-    (task / "review-contexts").mkdir()
-    context = {
-        "schema_version": "1.0",
-        "review_stage": "design",
-        "task_id": "TASK-0001",
-        "decision_unit_ids": ["DU-001"],
-        "repository_id": "11111111-2222-3333-4444-555555555555",
-        "branch": "codex/synthetic",
-        "base_commit": "a" * 40,
-        "spec_sha256": "b" * 64,
-        "policy_sha256": "c" * 64,
-        "classification_input_sha256": "d" * 64,
-        "content": {},
-    }
-    digest = runtime._sha(runtime._canonical(context))
-    context["context_sha256"] = digest
-    review = {
-        "schema_version": "1.0",
-        "review_id": "REV-0001",
-        "revision": 1,
-        "task_id": "TASK-0001",
-        "review_stage": "design",
-        "reviewer": "synthetic-reviewer",
-        "recorded_at": "2026-10-31T00:00:00Z",
-        "context_sha256": digest,
-        "outcome": "APPROVE",
-        "summary": "Synthetic audit original",
-        "findings": [],
-    }
-    approval = json.loads((ROOT / "tests/fixtures/contracts/valid/approval.json").read_text())
-    review_path = task / "reviews/REV-0001-r0001.json"
-    context_path = task / f"review-contexts/{digest}.json"
-    review_path.write_bytes(runtime._canonical(review))
-    context_path.write_bytes(runtime._canonical(context))
-    (task / "approvals.json").write_bytes(runtime._canonical([approval]))
-    events = [
-        {
-            "event_type": "review_recorded",
-            "payload": {
-                "review_id": "REV-0001",
-                "revision": 1,
-                "review_stage": "design",
-                "context_sha256": digest,
-            },
-        }
-    ]
-    return runtime, task, events, review, context, review_path, context_path
+def negative_material_originals(tmp_path, monkeypatch):
+    return _build_negative_materials(tmp_path, monkeypatch)
 
 
-def test_governance_paths_are_derived_from_validated_exact_audit_originals(
-    governance_originals,
+def test_material_recheck_governance_advancement_and_bounded_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, node_policy_directory, node_public_evidence
 ) -> None:
-    runtime, task, events, _review, _context, review_path, context_path = governance_originals
-    (task / "reviews/unrelated.json").write_bytes(b"unknown file must remain protected")
-    snapshot = runtime._governance_snapshot(task.parents[2], "TASK-0001", events)
-    prefix = ".ai/tasks/TASK-0001/"
-    assert set(snapshot["immutable"]) == {
-        prefix + "reviews/" + review_path.name,
-        prefix + "review-contexts/" + context_path.name,
-    }
-    assert prefix + "reviews/unrelated.json" not in snapshot["paths"]
-    assert all(
-        snapshot["immutable"][str(path.relative_to(task.parents[2])).replace("\\", "/")]
-        == runtime._sha(path.read_bytes())
-        for path in (review_path, context_path)
-    )
-    assert len(snapshot["approvals"]) == 1
+    import aiflow.approval as approval
+    import aiflow.node_execution as runtime
+    from aiflow.process_runner import NodeProcessResult
 
+    def _set_raw_v(e: dict[str, Any]) -> None:
+        (e["pd"] / "stdout.raw").write_bytes(b"v0.0.0\n")
+        (e["pd"] / "stdout.log").write_bytes(b"v0.0.0\n")
+        e["rec"].update(stdout_size=7, stdout_sha256=e["rt"]._sha(b"v0.0.0\n"))
 
-@pytest.mark.parametrize(
-    "mutation",
-    [
-        "event_id",
-        "event_digest",
-        "event_bool_revision",
-        "event_float_revision",
-        "event_zero_revision",
-        "event_missing_stage",
-        "event_wrong_stage",
-        "review_task",
-        "review_id",
-        "review_revision",
-        "review_digest",
-        "context_task",
-        "context_content",
-        "approval_object",
-        "approval_invalid",
-        "missing_review",
-        "missing_context",
-    ],
-)
-def test_governance_originals_reject_rebinding_or_rewrite(governance_originals, mutation) -> None:
-    runtime, task, events, review, context, review_path, context_path = governance_originals
-    if mutation == "event_id":
-        events[0]["payload"]["review_id"] = "../outside"
-    elif mutation == "event_digest":
-        events[0]["payload"]["context_sha256"] = "not-a-digest"
-    elif mutation == "event_bool_revision":
-        events[0]["payload"]["revision"] = True
-    elif mutation == "event_float_revision":
-        events[0]["payload"]["revision"] = 1.0
-    elif mutation == "event_zero_revision":
-        events[0]["payload"]["revision"] = 0
-    elif mutation == "event_missing_stage":
-        events[0]["payload"].pop("review_stage")
-    elif mutation == "event_wrong_stage":
-        events[0]["payload"]["review_stage"] = "implementation"
-    elif mutation.startswith("review_"):
-        key = {
-            "review_task": "task_id",
-            "review_id": "review_id",
-            "review_revision": "revision",
-            "review_digest": "context_sha256",
-        }[mutation]
-        review[key] = {
-            "task_id": "TASK-0002",
-            "review_id": "REV-0002",
-            "revision": 2,
-            "context_sha256": "0" * 64,
-        }[key]
-        review_path.write_bytes(runtime._canonical(review))
-    elif mutation.startswith("context_"):
-        context["task_id" if mutation == "context_task" else "content"] = (
-            "TASK-0002" if mutation == "context_task" else {"changed": True}
+    def _node_rt(e: dict[str, Any], fn: Any) -> None:
+        m = e["m"]
+        fn(m["node.json"]["runtime"]["entries"])
+        m["npm.json"]["runtime_sha256"] = runtime._sha(
+            runtime._canonical(m["node.json"]["runtime"])
         )
-        context_path.write_bytes(runtime._canonical(context))
-    elif mutation == "approval_object":
-        (task / "approvals.json").write_bytes(b"{}")
-    elif mutation == "approval_invalid":
-        (task / "approvals.json").write_bytes(b"[{}]")
-    elif mutation == "missing_review":
-        review_path.unlink()
-    else:
-        context_path.unlink()
-    with pytest.raises((AiflowError, FileNotFoundError)):
-        runtime._governance_snapshot(task.parents[2], "TASK-0001", events)
 
+    def _rewrite_npm_pkg(e: dict[str, Any], field: str, val: str) -> None:
+        pkg = e["m"]["npm.json"]["package"]
+        pkg[field] = val
+        (e["p"] / "node/node_modules/npm/package.json").write_bytes(e["rt"]._canonical(pkg))
 
-def _controlled_git(root, *arguments):
-    return (
-        subprocess.run(("git", *arguments), cwd=root, check=True, capture_output=True, timeout=30)
-        .stdout.decode()
-        .strip()
+    mat_muts = (
+        (("mkdir", "p", "unowned"), None, None),
+        (("set", "pr", "payload", "path", lambda e: str(e["p"] / "node")), None, None),
+        (("mkdir", "p", "dependencies/unowned"), None, None),
+        (("set", "m", "node.json", "selected", "other.exe"), None, None),
+        (("set", "m", "node.json", "extra", True), None, None),
+        (("set", "m", "node.json", "runtime", "root", lambda e: str(e["p"])), None, None),
+        (("set", "m", "dependencies.json", "root", lambda e: str(e["p"])), None, None),
+        (("set", "m", "npm.json", "extra", True), None, None),
+        (("set", "m", "npm.json", "runtime_sha256", "0" * 64), None, None),
+        (("set", "m", "npm.json", "entry", "../outside"), None, None),
+        (("set", "m", "npm.json", "shim", "../outside"), None, None),
+        ((lambda e: _rewrite_npm_pkg(e, "name", "wrong")), None, None),
+        ((lambda e: _rewrite_npm_pkg(e, "version", "wrong")), None, None),
+        (("set", "m", "npm.json", "package", {"name": "other", "version": "0"}), None, None),
+        (("write", "p", "node/npm.cmd", b"different shim"), None, None),
+        (
+            (lambda e: _node_rt(e, lambda x: x.append({"path": "outside.exe", "kind": "file"}))),
+            None,
+            None,
+        ),
+        (
+            (
+                lambda e: _node_rt(
+                    e,
+                    lambda x: e["m"]["node.json"]["runtime"].__setitem__(
+                        "entries", [r for r in x if r["path"] != "node.exe"]
+                    ),
+                )
+            ),
+            None,
+            None,
+        ),
+        (("corrupt", "p", "node/node.exe"), "NODE_MATERIALS_DRIFT", None),
+        (
+            ("write", "p", "dependencies/node_modules/vite/unknown.js", b"extra dependency file"),
+            "NODE_MATERIALS_DRIFT",
+            None,
+        ),
+        (("set", "m", "source.json", "extra", True), "NODE_MATERIALS_DRIFT", None),
+        (("set", "m", "engine.json", "extra", True), "NODE_ENGINE_DRIFT", None),
+        (("set", "m", "host-tools.json", "extra", True), "NODE_MATERIALS_DRIFT", None),
+        (("pop", "m", "preflight.json", "npm"), None, None),
+        (("set", "m", "preflight.json", "other", {}), None, None),
+        (("set", "m", "preflight.json", "node", "directory", lambda e: str(e["p"])), None, None),
+        (("set", "m", "preflight.json", "node", "expected", "0"), None, None),
+        (("set", "rec", "timeout_seconds", True), None, None),
+        (("set", "rec", "timeout_seconds", 30.0), None, None),
+        (("set", "m", "preflight.json", "node", "extra", True), None, None),
+        (("set", "rec", "argv", ["unbound.exe"]), None, None),
+        (("set", "rec", "cwd", lambda e: str(e["p"] / "node")), None, None),
+        (("set", "rec", "environment_sha256", "0" * 64), None, None),
+        (("set", "rec", "returncode", False), None, None),
+        (("set", "rec", "stdout_size", lambda e: float(e["rec"]["stdout_size"])), None, None),
+        (("set", "rec", "stdout_size", -1), None, None),
+        (("set", "rec", "duration_ms", -1), None, None),
+        (("set", "rec", "timed_out", 0), None, None),
+        (("set", "rec", "receipt", "stdout_eof", False), None, None),
+        (("set", "rec", "receipt", "process_id", True), None, None),
+        (("set", "rec", "receipt", "creation_time_filetime", 0), None, None),
+        ((lambda e: e["rec"].update(cleanup="unknown", execution_error=True)), None, None),
+        (("unlink", "pd", "stdout.raw"), "NODE_MATERIALS_INVALID", "missing or unreadable"),
+        (("write", "pd", "stdout.raw", b"replaced"), None, None),
+        (("write", "pd", "stdout.log", b"rewritten display"), None, "display log differs"),
+        ((_set_raw_v), None, "preflight version changed"),
     )
+    for idx, (mut, code, msg) in enumerate(mat_muts):
+        with monkeypatch.context() as mp:
+            rt, payload, prepared, manifests = _build_negative_materials(tmp_path / f"mr-{idx}", mp)
+            np = manifests["preflight.json"]["node"]
+            receipt, probe_dir = np["receipt"], Path(np["directory"])
+            apply_ops(
+                {
+                    "rt": rt,
+                    "p": payload,
+                    "pr": prepared,
+                    "m": manifests,
+                    "rec": receipt,
+                    "pd": probe_dir,
+                },
+                mut,
+            )
+            (probe_dir / "receipt.json").write_bytes(rt._canonical(receipt))
+            with pytest.raises((AiflowError, FileNotFoundError)) as caught:
+                rt._check_materials(payload.parents[5], prepared, manifests)
+            assert isinstance(caught.value, AiflowError)
+            if code:
+                assert caught.value.code == code
+            if msg:
+                assert msg in str(caught.value)
+
+    # Unrecorded site startup hooks invalidate bound engine
+    for hook in ("unit-injected.pth", "sitecustomize.py", "sitecustomize/__init__.py"):
+        with monkeypatch.context() as mp:
+            rt_e, site, _d, _m = _setup_synthetic_engine(
+                tmp_path / f"sh-e-{hook.replace('/', '_')}", mp
+            )
+            _rt_m, payload, prepared, manifests = _build_negative_materials(
+                tmp_path / f"sh-m-{hook.replace('/', '_')}", mp
+            )
+            manifests["engine.json"] = _transaction_engine()
+            mp.setattr(rt_e, "_engine", _transaction_engine)
+            hp = site / hook
+            hp.parent.mkdir(exist_ok=True)
+            hp.write_bytes(b"# unrecorded startup input, never executed\n")
+            with pytest.raises(AiflowError):
+                rt_e._check_materials(payload.parents[5], prepared, manifests)
+
+    # Governance audit paths & mutations
+    gov_approval = json.loads((ROOT / "tests/fixtures/contracts/valid/approval.json").read_text())
+    gov_muts = (
+        None,
+        ("set", "ev", 0, "payload", "review_id", "../outside"),
+        ("set", "ev", 0, "payload", "context_sha256", "not-a-digest"),
+        ("set", "ev", 0, "payload", "revision", True),
+        ("set", "ev", 0, "payload", "revision", 1.0),
+        ("set", "ev", 0, "payload", "revision", 0),
+        ("pop", "ev", 0, "payload", "review_stage"),
+        ("set", "ev", 0, "payload", "review_stage", "implementation"),
+        (("set", "rv", "task_id", "TASK-0002"), ("save", "rv", "rp")),
+        (("set", "rv", "review_id", "REV-0002"), ("save", "rv", "rp")),
+        (("set", "rv", "revision", 2), ("save", "rv", "rp")),
+        (("set", "rv", "context_sha256", "0" * 64), ("save", "rv", "rp")),
+        (("set", "ctx", "task_id", "TASK-0002"), ("save", "ctx", "cp")),
+        (("set", "ctx", "content", {"changed": True}), ("save", "ctx", "cp")),
+        ("write", "tk", "approvals.json", b"{}"),
+        ("write", "tk", "approvals.json", b"[{}]"),
+        ("unlink", "tk", "reviews/REV-0001-r0001.json"),
+        ("unlink", "cp_dir", "ctx.json"),
+    )
+    for idx, mut in enumerate(gov_muts):
+        task = tmp_path / f"gov-{idx}" / ".ai/tasks/TASK-0001"
+        ctx, rev, rp, cp, ev0 = write_review_files(task)
+        ev0.pop("actor", None)
+        (task / "approvals.json").write_bytes(runtime._canonical([gov_approval]))
+        events = [ev0]
+        if mut is None:
+            (task / "reviews/unrelated.json").write_bytes(b"unknown file must remain protected")
+            snap = runtime._governance_snapshot(task.parents[2], "TASK-0001", events)
+            prefix = ".ai/tasks/TASK-0001/"
+            assert set(snap["immutable"]) == {
+                prefix + "reviews/" + rp.name,
+                prefix + "review-contexts/" + cp.name,
+            }
+            assert (
+                prefix + "reviews/unrelated.json" not in snap["paths"]
+                and len(snap["approvals"]) == 1
+            )
+            assert all(
+                snap["immutable"][str(p.relative_to(task.parents[2])).replace("\\", "/")]
+                == runtime._sha(p.read_bytes())
+                for p in (rp, cp)
+            )
+            continue
+        apply_ops(
+            {
+                "tk": task,
+                "ev": events,
+                "rv": rev,
+                "ctx": ctx,
+                "rp": rp,
+                "cp": cp,
+                "cp_dir": cp.parent,
+            },
+            ("unlink", "cp_dir", cp.name) if mut == ("unlink", "cp_dir", "ctx.json") else mut,
+        )
+        with pytest.raises((AiflowError, FileNotFoundError)):
+            runtime._governance_snapshot(task.parents[2], "TASK-0001", events)
+
+    # Bounded read identity checks
+    for boundary in ("open", "read", "final", "grew"):
+        with monkeypatch.context() as mp:
+            p = tmp_path / f"br-{boundary}.bin"
+            p.write_bytes(b"data")
+            orig_id, count = runtime._identity, 0
+
+            def identity(info, b=boundary):
+                nonlocal count
+                count += 1
+                res = orig_id(info)
+                if count == {"open": 1, "read": 3, "final": 5}.get(b):
+                    res["inode"] += 1
+                return res
+
+            if boundary == "grew":
+                orig_fstat = runtime.os.fstat
+
+                def fstat(desc, pth=p, of=orig_fstat):
+                    nonlocal count
+                    info = of(desc)
+                    count += 1
+                    if count == 1:
+                        with pth.open("ab") as s:
+                            s.write(b"growth beyond initial size")
+                    return info
+
+                mp.setattr(runtime.os, "fstat", fstat)
+            else:
+                mp.setattr(runtime, "_identity", identity)
+            with pytest.raises(AiflowError):
+                runtime._read(p, limit=4)
+
+    # Actual process wrapper retains failed observations
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            runtime,
+            "run_node_process",
+            lambda *_a, **_kw: NodeProcessResult(
+                None,
+                True,
+                b"token=unit-secret\n",
+                b"failed",
+                False,
+                False,
+                "unknown",
+                True,
+                {"job_empty": False},
+            ),
+        )
+        out = tmp_path / "failed-process"
+        rec = runtime._process(
+            (sys.executable, "-I", "-c", "never launched"),
+            cwd=tmp_path,
+            environment={},
+            timeout=1,
+            output=out,
+        )
+        assert (
+            not runtime._successful(rec)
+            and rec["cleanup"] == "unknown"
+            and rec["timed_out"] is True
+        )
+        assert (
+            rec["receipt"] == {"job_empty": False}
+            and (out / "stdout.raw").read_bytes() == b"token=unit-secret\n"
+        )
+        assert (
+            b"unit-secret" not in (out / "stdout.log").read_bytes()
+            and runtime._json(out / "receipt.json") == rec
+        )
+
+    # Approval reuses trusted policy while still rechecking node evidence
+    bundle = load_policy_bundle(tmp_path, policy_directory=node_policy_directory)
+    for current, passed in ((False, False), (True, False), (False, True)):
+        with monkeypatch.context() as mp:
+            asub = tmp_path / f"ap-{current}-{passed}"
+            ev_p = asub / ".ai/tasks/TASK-0001/evidence.json"
+            ev_p.parent.mkdir(parents=True)
+            ev = node_public_evidence()
+            ev_p.write_text(json.dumps(ev), encoding="utf8")
+            calls = []
+            forbid_calls(mp, (approval, "load_policy_bundle"))
+            mp.setattr(
+                runtime,
+                "recheck_node_evidence",
+                lambda r, t, v, cl=calls, c=current, p=passed: (
+                    cl.append((r, t, v))
+                    or SimpleNamespace(current=c, passed=p, evidence_sha256="c" * 64)
+                ),
+            )
+            assert approval._evidence(
+                asub,
+                "TASK-0001",
+                task={},
+                classification={},
+                spec_sha256="d" * 64,
+                policy=bundle,
+                review_ids=set(),
+                events=[],
+                policy_checks=[],
+            ) == (False, "c" * 64, ev)
+            assert calls == [(asub, "TASK-0001", ev)]
 
 
 @pytest.fixture(scope="module")
@@ -1718,149 +1489,82 @@ def _governance_advancement_seed(tmp_path_factory: pytest.TempPathFactory) -> tu
     import aiflow.node_execution as runtime
 
     seed = tmp_path_factory.mktemp("governance-advancement-seed")
-    _controlled_git(seed, "init", "--quiet")
-    _controlled_git(seed, "config", "user.name", "Synthetic Test")
-    _controlled_git(seed, "config", "user.email", "synthetic@example.invalid")
-    _controlled_git(seed, "config", "core.autocrlf", "false")
+    _init_git(seed)
     task = seed / ".ai/tasks/TASK-0001"
     task.mkdir(parents=True)
     (task / "approvals.json").write_bytes(b"[]")
     (seed / "protected.txt").write_bytes(b"protected input\n")
-    _controlled_git(seed, "add", ".")
-    _controlled_git(seed, "commit", "--quiet", "-m", "Synthetic baseline")
+    run_git(seed, "add", ".")
+    run_git(seed, "commit", "--quiet", "-m", "Synthetic baseline")
     return seed, runtime._sha((seed / "protected.txt").read_bytes())
 
 
-@pytest.fixture
-def governance_advancement(tmp_path, monkeypatch, _governance_advancement_seed):
+def test_governance_advancement_append_and_rejections(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _governance_advancement_seed: tuple[Path, str]
+) -> None:
     import aiflow.node_execution as runtime
 
     seed, protected_sha256 = _governance_advancement_seed
-    shutil.copytree(seed, tmp_path, dirs_exist_ok=True)
-    task = tmp_path / ".ai/tasks/TASK-0001"
-    before = {
-        "identity": runtime._identity(tmp_path.lstat()),
-        "files": [
-            {
-                "path": "protected.txt",
-                "sha256": protected_sha256,
-            }
-        ],
-        "task": {"task_id": "TASK-0001"},
-        "git": runtime._git_state(tmp_path),
-        # This seam exercises governance deltas; real metadata drift uses the
-        # independently enumerated filesystem cases in test_node_v0_outputs.
-        "metadata": [],
-        "git_audit": runtime._git_audit_inputs(tmp_path),
-        "events": [{"event_type": "verification_passed", "payload": {}}],
-        "governance": {
-            "paths": [".ai/tasks/TASK-0001/approvals.json"],
-            "immutable": {"review": "a" * 64},
-            "approvals": [{"bound": "original"}],
-        },
-    }
-    after = deepcopy(before)
-    monkeypatch.setattr(runtime, "_root_snapshot", lambda *_args: after)
-    return runtime, tmp_path, task, before, after
 
+    def setup(sub: Path, mp: pytest.MonkeyPatch):
+        shutil.copytree(seed, sub, dirs_exist_ok=True)
+        before = {
+            "identity": runtime._identity(sub.lstat()),
+            "files": [{"path": "protected.txt", "sha256": protected_sha256}],
+            "task": {"task_id": "TASK-0001"},
+            "git": runtime._git_state(sub),
+            "metadata": [],
+            "git_audit": runtime._git_audit_inputs(sub),
+            "events": [{"event_type": "verification_passed", "payload": {}}],
+            "governance": {
+                "paths": [".ai/tasks/TASK-0001/approvals.json"],
+                "immutable": {"review": "a" * 64},
+                "approvals": [{"bound": "original"}],
+            },
+        }
+        after = deepcopy(before)
+        mp.setattr(runtime, "_root_snapshot", lambda *_a, af=after: af)
+        return sub, sub / ".ai/tasks/TASK-0001", before, after
 
-def test_legal_governance_append_keeps_old_facts_and_protected_inputs(
-    governance_advancement,
-) -> None:
-    runtime, root, task, before, after = governance_advancement
-    (task / "approvals.json").write_bytes(b"[{},{}]")
-    _controlled_git(root, "add", ".ai/tasks/TASK-0001/approvals.json")
-    _controlled_git(root, "commit", "--quiet", "-m", "Synthetic governance append")
-    after["git"] = runtime._git_state(root)
-    after["git_audit"] = runtime._git_audit_inputs(root)
-    after["events"].extend([{"event_type": "code_approved"}, {"event_type": "review_recorded"}])
-    after["governance"]["approvals"].append({"bound": "appended"})
-    after["governance"]["immutable"]["new-review"] = "b" * 64
-    runtime._check_root(root, "TASK-0001", before)
-    assert (root / "protected.txt").read_bytes() == b"protected input\n"
-
-
-@pytest.mark.parametrize(
-    "mutation",
-    [
-        "identity",
-        "files",
-        "task",
-        "review_rewrite",
-        "approval_rewrite",
-        "event_rewrite",
-        "unapproved_event",
-        "committed_protected",
-        "staged_protected",
-        "divergent_head",
-    ],
-)
-def test_root_advancement_rejects_rewrites_and_non_governance_git_changes(
-    governance_advancement, mutation
-) -> None:
-    runtime, root, _task, before, after = governance_advancement
-    if mutation == "identity":
-        after["identity"]["inode"] += 1
-    elif mutation == "files":
-        after["files"][0]["sha256"] = "0" * 64
-    elif mutation == "task":
-        after["task"]["subject_commit"] = "new-subject"
-    elif mutation == "review_rewrite":
-        after["governance"]["immutable"]["review"] = "0" * 64
-    elif mutation == "approval_rewrite":
-        after["governance"]["approvals"][0]["bound"] = "rewritten"
-    elif mutation == "event_rewrite":
-        after["events"][0]["payload"] = {"rewritten": True}
-    elif mutation == "unapproved_event":
-        after["events"].append({"event_type": "task_started"})
-    else:
-        if mutation == "divergent_head":
-            _controlled_git(root, "checkout", "--orphan", "synthetic-divergent")
-        (root / "protected.txt").write_bytes(b"changed input\n")
-        _controlled_git(root, "add", "protected.txt")
-        if mutation != "staged_protected":
-            _controlled_git(root, "commit", "--quiet", "-m", "Synthetic forbidden advancement")
-        after["git"] = runtime._git_state(root)
-    with pytest.raises(AiflowError):
+    with monkeypatch.context() as mp:
+        root, task, before, after = setup(tmp_path / "append", mp)
+        (task / "approvals.json").write_bytes(b"[{},{}]")
+        run_git(root, "add", ".ai/tasks/TASK-0001/approvals.json")
+        run_git(root, "commit", "--quiet", "-m", "Synthetic governance append")
+        after["git"], after["git_audit"] = runtime._git_state(root), runtime._git_audit_inputs(root)
+        after["events"].extend([{"event_type": "code_approved"}, {"event_type": "review_recorded"}])
+        after["governance"]["approvals"].append({"bound": "appended"})
+        after["governance"]["immutable"]["new-review"] = "b" * 64
         runtime._check_root(root, "TASK-0001", before)
+        assert (root / "protected.txt").read_bytes() == b"protected input\n"
 
+    def _git_bad(r: Path, diverge: bool, commit: bool) -> None:
+        if diverge:
+            run_git(r, "checkout", "--orphan", "synthetic-divergent")
+        (r / "protected.txt").write_bytes(b"changed input\n")
+        run_git(r, "add", "protected.txt")
+        if commit:
+            run_git(r, "commit", "--quiet", "-m", "Synthetic forbidden advancement")
 
-@pytest.mark.parametrize("boundary", ["open", "read", "final", "grew"])
-def test_bounded_file_read_detects_identity_changes_at_every_boundary(
-    tmp_path, monkeypatch, boundary
-) -> None:
-    import aiflow.node_execution as runtime
-
-    path = tmp_path / "material.bin"
-    path.write_bytes(b"data")
-    original_identity = runtime._identity
-    count = 0
-
-    def identity(info):
-        nonlocal count
-        count += 1
-        result = original_identity(info)
-        if count == {"open": 1, "read": 3, "final": 5}.get(boundary):
-            result["inode"] += 1
-        return result
-
-    if boundary == "grew":
-        original_fstat = runtime.os.fstat
-
-        def fstat(descriptor):
-            nonlocal count
-            info = original_fstat(descriptor)
-            count += 1
-            if count == 1:
-                with path.open("ab") as stream:
-                    stream.write(b"growth beyond initial size")
-            return info
-
-        monkeypatch.setattr(runtime.os, "fstat", fstat)
-    else:
-        monkeypatch.setattr(runtime, "_identity", identity)
-    with pytest.raises(AiflowError):
-        runtime._read(path, limit=4)
+    for idx, mut in enumerate(
+        (
+            lambda _r, a: a["identity"].__setitem__("inode", a["identity"]["inode"] + 1),
+            lambda _r, a: a["files"][0].__setitem__("sha256", "0" * 64),
+            lambda _r, a: a["task"].__setitem__("subject_commit", "new-subject"),
+            lambda _r, a: a["governance"]["immutable"].__setitem__("review", "0" * 64),
+            lambda _r, a: a["governance"]["approvals"][0].__setitem__("bound", "rewritten"),
+            lambda _r, a: a["events"][0].__setitem__("payload", {"rewritten": True}),
+            lambda _r, a: a["events"].append({"event_type": "task_started"}),
+            lambda r, a: _git_bad(r, False, True) or a.__setitem__("git", runtime._git_state(r)),
+            lambda r, a: _git_bad(r, False, False) or a.__setitem__("git", runtime._git_state(r)),
+            lambda r, a: _git_bad(r, True, True) or a.__setitem__("git", runtime._git_state(r)),
+        )
+    ):
+        with monkeypatch.context() as mp:
+            root, _t, before, after = setup(tmp_path / f"rej-{idx}", mp)
+            mut(root, after)
+            with pytest.raises(AiflowError):
+                runtime._check_root(root, "TASK-0001", before)
 
 
 @pytest.mark.parametrize(
@@ -1884,9 +1588,9 @@ def test_preparation_late_failure_never_publishes_a_usable_selection(
     monkeypatch.setattr(
         runtime,
         "_binding",
-        lambda *_args: ({"subject_commit": "b" * 40, "profile": runtime.PROFILE}, None),
+        lambda *_a: ({"subject_commit": "b" * 40, "profile": runtime.PROFILE}, None),
     )
-    calls = []
+    calls: list[str] = []
 
     def process(argv, *, cwd, environment, timeout, output):
         calls.append(output.name)
@@ -1900,24 +1604,26 @@ def test_preparation_late_failure_never_publishes_a_usable_selection(
             receipt.update(returncode=None, cleanup="unknown", execution_error=True)
             (output / "receipt.json").write_bytes(runtime._canonical(receipt))
         if fault == "runtime_drift" and output.name == "npm":
-            executable = payload / "node/node.exe"
-            executable.write_bytes(executable.read_bytes() + b"changed after preflight")
+            exe = payload / "node/node.exe"
+            exe.write_bytes(exe.read_bytes() + b"changed after preflight")
         return receipt
 
     monkeypatch.setattr(runtime, "_process", process)
-    if fault == "json_limit":
-        monkeypatch.setattr(runtime, "MAX_JSON_BYTES", 1)
-    elif fault == "selector_limit":
-        monkeypatch.setattr(runtime, "MAX_PREPARED_BYTES", 1)
+    if fault in {"json_limit", "selector_limit"}:
+        monkeypatch.setattr(
+            runtime, "MAX_JSON_BYTES" if fault == "json_limit" else "MAX_PREPARED_BYTES", 1
+        )
     elif fault == "publish_write":
         write = runtime._write_new
-
-        def failed_write(path, data):
-            if path.name == "prepared.json":
-                raise OSError("controlled publication failure")
-            write(path, data)
-
-        monkeypatch.setattr(runtime, "_write_new", failed_write)
+        monkeypatch.setattr(
+            runtime,
+            "_write_new",
+            lambda p, d: (
+                (_ for _ in ()).throw(OSError("controlled publication failure"))
+                if p.name == "prepared.json"
+                else write(p, d)
+            ),
+        )
     with pytest.raises((AiflowError, OSError)):
         runtime.prepare_node_materials(root, "TASK-0001", payload_root=payload)
     assert calls == ["node", "npm"]
@@ -1941,64 +1647,59 @@ def _get_negative_transaction_git_seed(
     import aiflow.node_execution as runtime
 
     seed_dir = tempfile.TemporaryDirectory(
-        prefix=f"aiflow-neg-tx-r{revision}-n{int(native_sources)}-",
-        ignore_cleanup_errors=True,
+        prefix=f"aiflow-neg-tx-seed-r{revision}-", ignore_cleanup_errors=True
     )
     atexit.register(seed_dir.cleanup)
     root = Path(seed_dir.name)
     policy_dir = root / ".ai/policy"
     policy_dir.mkdir(parents=True)
     if revision == 2:
-        from test_node_v2_contract import node_documents
-
-        for name, document in node_documents().items():
-            (policy_dir / name).write_text(
-                yaml.safe_dump(document, sort_keys=False), encoding="utf-8"
-            )
+        for name, doc in node_policy_documents().items():
+            (policy_dir / name).write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
     else:
         for name, data in _build_node_policy_seed_bytes():
             (policy_dir / name).write_bytes(data)
-    task_id = "TASK-0001"
-    task_dir = root / ".ai/tasks" / task_id
+    task_dir = root / ".ai/tasks/TASK-0001"
     task_dir.mkdir(parents=True)
     (task_dir / "approvals.json").write_bytes(b"[]")
-    spec_text = "# Controlled negative transaction specification\n"
-    (task_dir / "spec.md").write_text(spec_text, encoding="utf-8")
-    repository_id = "11111111-2222-3333-4444-555555555555"
-    (root / ".ai/repository-id").write_text(repository_id, encoding="utf-8")
+    (task_dir / "spec.md").write_text(
+        "# Controlled negative transaction specification\n", encoding="utf-8"
+    )
+    (root / ".ai/repository-id").write_text(
+        "11111111-2222-3333-4444-555555555555", encoding="utf-8"
+    )
     (root / ".gitignore").write_bytes(b"/.ai/tasks/*/logs/\n")
     (root / "src/local").mkdir(parents=True)
     source_file = root / "src/local/example.ts"
     source_file.write_bytes(b"export const value = 0;\n")
-    config = {
-        "compilerOptions": {
-            "outDir": "dist",
-            "rootDir": "src/local",
-            "sourceMap": True,
-            "declaration": True,
-            "declarationMap": True,
-        }
-    }
-    (root / "tsconfig.json").write_bytes(runtime._canonical(config))
+    (root / "tsconfig.json").write_bytes(
+        runtime._canonical(
+            {
+                "compilerOptions": {
+                    "outDir": "dist",
+                    "rootDir": "src/local",
+                    "sourceMap": True,
+                    "declaration": True,
+                    "declarationMap": True,
+                }
+            }
+        )
+    )
     if native_sources:
         for name, data in _NATIVE_OWNERSHIP_UNIT_BYTES.items():
-            path = root / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(data)
-    _controlled_git(root, "init", "--quiet")
-    _controlled_git(root, "checkout", "-b", "codex/synthetic-transaction")
-    _controlled_git(root, "config", "user.name", "Synthetic Test")
-    _controlled_git(root, "config", "user.email", "synthetic@example.invalid")
-    _controlled_git(root, "config", "core.autocrlf", "false")
-    _controlled_git(root, "add", ".")
-    _controlled_git(root, "commit", "--quiet", "-m", "Synthetic transaction baseline")
-    base = _controlled_git(root, "rev-parse", "HEAD")
+            p = root / name
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(data)
+    _init_git(root)
+    run_git(root, "checkout", "-b", "codex/synthetic-transaction")
+    run_git(root, "add", ".")
+    run_git(root, "commit", "--quiet", "-m", "Synthetic transaction baseline")
+    base = run_git(root, "rev-parse", "HEAD")
     source_file.write_bytes(b"export const value = 1;\n")
-    _controlled_git(root, "add", "src/local/example.ts")
-    _controlled_git(root, "commit", "--quiet", "-m", "Synthetic transaction subject")
-    subject = _controlled_git(root, "rev-parse", "HEAD")
-    source = _transaction_source(root, subject)
-    _NEGATIVE_TRANSACTION_GIT_SEEDS[key] = (root, base, subject, source)
+    run_git(root, "add", "src/local/example.ts")
+    run_git(root, "commit", "--quiet", "-m", "Synthetic transaction subject")
+    subject = run_git(root, "rev-parse", "HEAD")
+    _NEGATIVE_TRANSACTION_GIT_SEEDS[key] = (root, base, subject, _transaction_source(root, subject))
     return _NEGATIVE_TRANSACTION_GIT_SEEDS[key]
 
 
@@ -2006,11 +1707,6 @@ def _get_negative_transaction_git_seed(
 def negative_node_transaction(
     negative_material_originals, node_policy_directory, monkeypatch, request
 ):
-    """Real Git/source/copies/raw files; fake process prefix MUST end in failure.
-
-    The trusted task/material and Windows API seams are controlled unit inputs.
-    These fabricated ownership observations never establish an ordinary-wheel PASS.
-    """
     import aiflow.node_execution as runtime
     import aiflow.storage as storage
     import aiflow.task_service as task_service
@@ -2025,35 +1721,35 @@ def negative_node_transaction(
         revision, native_sources
     )
     shutil.copytree(seed_root, root, dirs_exist_ok=True)
-    task_id = "TASK-0001"
-    task_dir = root / ".ai/tasks" / task_id
-    spec_text = "# Controlled negative transaction specification\n"
-    repository_id = "11111111-2222-3333-4444-555555555555"
+    task_dir = root / ".ai/tasks/TASK-0001"
+    bundle = load_policy_bundle(root)
+    spec_sha256 = specification_digest((task_dir / "spec.md").read_text(encoding="utf-8"))
     if native_sources:
         monkeypatch.setattr(
             runtime,
             "NATIVE_OWNERSHIP_INPUTS",
             {name: runtime._sha(data) for name, data in _NATIVE_OWNERSHIP_UNIT_BYTES.items()},
         )
-    source = deepcopy(seed_source)
-    manifests["source.json"] = source
+    manifests["source.json"] = deepcopy(seed_source)
     manifests["host-tools.json"] = {
         "python": {"path": sys.executable},
-        "git": {"path": shutil.which("git")},
+        "git": {"path": shutil.which("git") or manifests["host-tools.json"]["git"]["path"]},
     }
-    bundle = load_policy_bundle(root, policy_directory=node_policy_directory)
     binding = {
-        "repository_id": repository_id,
-        "task_id": task_id,
+        "task_id": "TASK-0001",
+        "repository_id": "11111111-2222-3333-4444-555555555555",
         "branch": "codex/synthetic-transaction",
         "base_commit": base,
         "subject_commit": subject,
-        "subject_tree": source["subject_tree"],
-        "spec_sha256": specification_digest(spec_text),
+        "subject_tree": seed_source["subject_tree"],
+        "spec_sha256": spec_sha256,
         "policy_sha256": bundle.sha256,
-        "classification_input_sha256": "b" * 64,
+        "classification_input_sha256": "a" * 64,
         "profile": runtime.PROFILE if revision == 1 else runtime.PROFILE_V2,
     }
+    monkeypatch.setattr(runtime, "_source", lambda *_a, **_kw: manifests["source.json"])
+    monkeypatch.setattr(runtime, "_engine", lambda **_kw: manifests["engine.json"])
+    monkeypatch.setattr(runtime, "_host_tools", lambda **_kw: manifests["host-tools.json"])
     unit = json.loads((ROOT / "tests/fixtures/contracts/valid/decision-unit.json").read_text())
     record = SimpleNamespace(
         task={
@@ -2062,46 +1758,52 @@ def negative_node_transaction(
             "goal": "Controlled failure transaction",
             "allowed_scope": ["src/local/example.ts"],
             "forbidden_actions": [],
-            "frozen_spec_sha256": binding["spec_sha256"],
+            "frozen_spec_sha256": spec_sha256,
+            "current_state": "VERIFYING",
         },
         events=[],
     )
     binding["classification_input_sha256"] = classification_input_digest(
-        record.task,
-        parse_decision_units(record.task),
+        record.task, parse_decision_units(record.task)
     )
-    monkeypatch.setattr(task_service, "read_task_record_strict", lambda *_args: record)
-    settings = {"level": "V0", "fault": "last_nonzero", "material_checks": 0, "calls": []}
-    original_read_task_json = storage.read_task_json
-
-    def classification(root_arg, task_arg, name, **kwargs):
-        if name == "classification.json":
-            return {
+    monkeypatch.setattr(task_service, "read_task_record_strict", lambda *_a: record)
+    settings: dict[str, Any] = {
+        "level": "V0",
+        "fault": "last_nonzero",
+        "material_checks": 0,
+        "calls": [],
+    }
+    orig_read_task_json = storage.read_task_json
+    monkeypatch.setattr(
+        storage,
+        "read_task_json",
+        lambda r, t, n, **kw: (
+            {
                 "effective_verification_level": settings["level"],
                 "classifications": [{"verification_level": settings["level"]}],
                 "subject_commit": subject,
                 "policy_sha256": bundle.sha256,
                 "classification_input_sha256": binding["classification_input_sha256"],
             }
-        return original_read_task_json(root_arg, task_arg, name, **kwargs)
+            if n == "classification.json"
+            else orig_read_task_json(r, t, n, **kw)
+        ),
+    )
 
-    monkeypatch.setattr(storage, "read_task_json", classification)
-
-    def material_check(*_args):
+    def material_check(*_a):
         settings["material_checks"] += 1
         if settings["fault"] == "late_materials" and settings["material_checks"] == 2:
             raise runtime._error("Controlled final material drift", "UNIT_MATERIALS_DRIFT")
 
     monkeypatch.setattr(runtime, "_check_materials", material_check)
-    encoded = {name: runtime._canonical(manifests[name]) for name in runtime.MANIFEST_NAMES}
+    encoded = {n: runtime._canonical(manifests[n]) for n in runtime.MANIFEST_NAMES}
     prepared = {
         "schema_version": "1.0",
         "kind": "aiflow-node-prepared-3.1" if revision == 1 else "aiflow-node-prepared-3.2",
         "binding": binding,
         "payload": {"path": str(payload), "identity": runtime._identity(payload.lstat())},
         "manifests": [
-            {"name": name, "size": len(data), "sha256": runtime._sha(data)}
-            for name, data in encoded.items()
+            {"name": n, "size": len(d), "sha256": runtime._sha(d)} for n, d in encoded.items()
         ],
         "versions": runtime.VERSIONS,
         "semantic_contract_sha256": runtime._semantic_digest(binding),
@@ -2110,8 +1812,8 @@ def negative_node_transaction(
     selector = runtime._sha(prepared_data)
     selected = task_dir / "logs/node-prepared" / selector
     selected.mkdir(parents=True)
-    for name, data in {**encoded, "prepared.json": prepared_data}.items():
-        (selected / name).write_bytes(data)
+    for n, d in {**encoded, "prepared.json": prepared_data}.items():
+        (selected / n).write_bytes(d)
 
     def process(argv, *, cwd, environment, timeout, output):
         name = output.name
@@ -2122,31 +1824,32 @@ def negative_node_transaction(
             )
             assert completed.returncode == 0, completed.stderr.decode(errors="replace")
         if name == "EXEC-004":
-            for relative in runtime._dist_paths(cwd, source):
-                path = cwd / relative
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(b"synthetic build bytes for a failing transaction\n")
+            for rel in runtime._dist_paths(cwd, manifests["source.json"]):
+                p = cwd / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"synthetic build bytes for a failing transaction\n")
         receipt = _negative_process_original(
             runtime, output, argv, cwd, environment, b"negative transaction process seam\n"
         )
         receipt["timeout_seconds"] = timeout
-        if settings["fault"] == "clone_unknown" and name == "setup-clone":
+        fault = settings["fault"]
+        if fault == "clone_unknown" and name == "setup-clone":
             receipt.update(returncode=None, cleanup="unknown", execution_error=True)
-        elif settings["fault"] == "checkout_nonzero" and name == "setup-checkout":
+        elif fault == "checkout_nonzero" and name == "setup-checkout":
             receipt["returncode"] = 17
-        elif settings["fault"].startswith("collision_") and name == "setup-checkout":
-            (cwd / settings["fault"].removeprefix("collision_")).mkdir()
-        elif settings["fault"] == "checkout_source" and name == "setup-checkout":
+        elif fault.startswith("collision_") and name == "setup-checkout":
+            (cwd / fault.removeprefix("collision_")).mkdir()
+        elif fault == "checkout_source" and name == "setup-checkout":
             (cwd / "src/local/example.ts").write_bytes(b"changed before source binding\n")
-        elif settings["fault"] == "json_limit_final" and name == "EXEC-008":
+        elif fault == "json_limit_final" and name == "EXEC-008":
             monkeypatch.setattr(runtime, "MAX_JSON_BYTES", 1)
-        if settings["fault"] == "last_nonzero" and name == "EXEC-008":
+        if fault == "last_nonzero" and name == "EXEC-008":
             receipt["returncode"] = 17
-        elif settings["fault"] == "unknown" and name == "EXEC-004":
+        elif (fault == "unknown" and name == "EXEC-004") or (
+            fault == "helper_unknown" and name == "EXEC-010"
+        ):
             receipt.update(returncode=None, cleanup="unknown", execution_error=True)
-        elif settings["fault"] == "helper_unknown" and name == "EXEC-010":
-            receipt.update(returncode=None, cleanup="unknown", execution_error=True)
-        elif settings["fault"] == "source_drift" and name == "EXEC-005":
+        elif fault == "source_drift" and name == "EXEC-005":
             (cwd / "src/local/example.ts").write_bytes(b"changed protected checkout input\n")
         (output / "receipt.json").write_bytes(runtime._canonical(receipt))
         return receipt
@@ -2158,7 +1861,7 @@ def negative_node_transaction(
         run_id = "n" if revision == 2 else "unit-negative-" + fault.replace("_", "-")
         run = task_dir / "logs" / run_id
         facts = EvidenceFacts(
-            task_id,
+            "TASK-0001",
             ("DU-001",),
             binding["repository_id"],
             binding["branch"],
@@ -2177,20 +1880,22 @@ def negative_node_transaction(
                 "-m",
                 "aiflow",
                 "verify",
-                task_id,
+                "TASK-0001",
                 "--actor",
                 "synthetic-agent",
                 "--node-materials",
                 selector,
             ),
         )
-        context = VerificationContext(root, task_id, base, subject, sys.executable, run_id)
         evidence = runtime.execute_node_verification(
-            root, task_id, material_sha256=selector, context=context, bundle=bundle, facts=facts
+            root,
+            "TASK-0001",
+            material_sha256=selector,
+            context=VerificationContext(root, "TASK-0001", base, subject, sys.executable, run_id),
+            bundle=bundle,
+            facts=facts,
         )
-        assert evidence["conclusion"] == "failed", (
-            "A unit process seam must never create FeaturePASS"
-        )
+        assert evidence["conclusion"] == "failed"
         return evidence, run / "node"
 
     return runtime, root, settings, execute
@@ -2215,324 +1920,18 @@ def test_negative_transaction_preserves_prefix_and_never_runs_after_failure(
     validate_node_evidence(evidence)
     with pytest.raises(AiflowError):
         validate_node_evidence(evidence, require_passed=True)
-    expected_ids = [f"EXEC-{index:03d}" for index in range(1, prefix + 1)]
+    expected_ids = [f"EXEC-{i:03d}" for i in range(1, prefix + 1)]
     assert settings["calls"] == ["setup-clone", "setup-checkout", *expected_ids]
     original = runtime._json(node_dir / "run.json")
-    assert [item["execution_id"] for item in original["executions"]] == expected_ids
-    assert all((node_dir / "raw" / name / "receipt.json").is_file() for name in expected_ids)
-    assert evidence["node_binding"]["coverage"] is None
+    assert [r["execution_id"] for r in original["executions"]] == expected_ids
+    assert (
+        all((node_dir / "raw" / name / "receipt.json").is_file() for name in expected_ids)
+        and evidence["node_binding"]["coverage"] is None
+    )
     if level == "V1":
         assert evidence["checks"][-2]["status"] == evidence["checks"][-1]["status"] == "unverified"
     if fault in {"unknown", "helper_unknown"}:
         assert original["executions"][-1]["receipt"]["cleanup"] == "unknown"
-
-
-@pytest.fixture
-def readonly_negative_node_transaction(negative_node_transaction, monkeypatch):
-    """Prepare independent failed originals for consumer tests, never a runtime PASS.
-
-    These synthetic processes do not mutate the original root. Check its actual
-    first and final state while recording every intervening guard invocation.
-    Execution-time root protection remains covered by the unabridged transaction
-    matrix and root tests; consumer rechecks below always use the real guard.
-    """
-    runtime, root, settings, execute = negative_node_transaction
-    check_root = runtime._check_root
-    checkout_files = runtime._checkout_files
-    captured = []
-    checkout_captured = []
-    checkout_baseline = []
-
-    def check_baseline(*args, **kwargs):
-        arguments = deepcopy((args, kwargs))
-        if not captured:
-            check_root(*args, **kwargs)
-        else:
-            assert arguments == captured[0], "Baseline root guard inputs changed"
-        captured.append(arguments)
-
-    def checkout_snapshot(*args, **kwargs):
-        arguments = deepcopy((args, kwargs))
-        if not checkout_captured:
-            checkout_baseline.append(deepcopy(checkout_files(*args, **kwargs)))
-        else:
-            assert arguments == checkout_captured[0], "Baseline checkout inputs changed"
-        checkout_captured.append(arguments)
-        return deepcopy(checkout_baseline[0])
-
-    with monkeypatch.context() as preparation:
-        preparation.setattr(runtime, "_check_root", check_baseline)
-        preparation.setattr(runtime, "_checkout_files", checkout_snapshot)
-        evidence, node_dir = execute("late_materials", "V0")
-        assert settings["level"] == "V0"
-        assert settings["fault"] == "late_materials"
-        assert len(captured) == 9
-        check_root(*captured[0][0], **captured[0][1])
-        assert len(checkout_captured) == 9
-        assert (
-            checkout_files(*checkout_captured[0][0], **checkout_captured[0][1])
-            == checkout_baseline[0]
-        )
-    assert runtime._check_root is check_root
-    assert runtime._checkout_files is checkout_files
-    assert settings["material_checks"] == 2
-    assert settings["calls"] == ["setup-clone", "setup-checkout"] + [
-        f"EXEC-{index:03d}" for index in range(1, 9)
-    ]
-    original = runtime._json(node_dir / "run.json")
-    assert len(original["executions"]) == 8
-    assert all(runtime._successful(item["receipt"]) for item in original["executions"])
-    assert evidence["conclusion"] == "failed"
-    settings["fault"] = "read_only_recheck"
-    return runtime, root, settings, evidence, node_dir
-
-
-@pytest.mark.parametrize("fault", ["derived_results", "raw_stream", "dist_output", "run_hash"])
-def test_failed_transaction_cannot_be_consumed_after_readonly_original_recheck(
-    readonly_negative_node_transaction, monkeypatch, fault
-) -> None:
-    runtime, root, settings, evidence, node_dir = readonly_negative_node_transaction
-    witnessed = []
-    original_checks = runtime._checks
-
-    def checks(*args):
-        witnessed.append(True)
-        return original_checks(*args)
-
-    monkeypatch.setattr(runtime, "_checks", checks)
-    if fault == "raw_stream":
-        (node_dir / "raw/EXEC-008/stdout.raw").write_bytes(b"tampered original stream")
-    elif fault == "dist_output":
-        (node_dir / "checkout/dist/example.js").write_bytes(b"tampered declared build output")
-    elif fault == "run_hash":
-        evidence["node_binding"]["run"]["sha256"] = "0" * 64
-        evidence["node_binding_sha256"] = runtime._sha(runtime._canonical(evidence["node_binding"]))
-    before_calls = tuple(settings["calls"])
-    data = (node_dir / "run.json").read_bytes()
-    result = runtime.recheck_node_evidence(root, "TASK-0001", evidence)
-    assert result.current is False and result.passed is False and result.reason_codes
-    assert tuple(settings["calls"]) == before_calls
-    assert (node_dir / "run.json").read_bytes() == data
-    assert bool(witnessed) is (fault == "derived_results")
-
-
-@pytest.fixture(scope="module")
-def _source_contract_git_seeds(
-    tmp_path_factory: pytest.TempPathFactory,
-) -> tuple[Path, Path, dict[str, Any]]:
-    import aiflow.node_execution as runtime
-
-    empty_repo = tmp_path_factory.mktemp("source-contract-empty-git")
-    _controlled_git(empty_repo, "init", "--quiet")
-    _controlled_git(empty_repo, "config", "user.name", "Synthetic Test")
-    _controlled_git(empty_repo, "config", "user.email", "synthetic@example.invalid")
-    _controlled_git(empty_repo, "config", "core.autocrlf", "false")
-
-    baseline_repo = tmp_path_factory.mktemp("source-contract-baseline-git")
-    shutil.copytree(empty_repo, baseline_repo, dirs_exist_ok=True)
-    package = {
-        "scripts": {
-            name: "controlled unit fixture"
-            for name in ("build", "check", "typecheck", "docs:check", "clean")
-        }
-    }
-    package["scripts"]["test"] = runtime.SEMANTIC_CONTRACT["test_script"]
-    files = {
-        "package.json": runtime._canonical(package),
-        "package-lock.json": runtime._canonical({"lockfileVersion": 3}),
-        "tsconfig.json": b"{}",
-        "tsconfig.tests.json": b"{}",
-        "vitest.config.ts": b"export default {};\n",
-        "agent-commands.json": b"{}",
-    }
-    for name, data in files.items():
-        (baseline_repo / name).write_bytes(data)
-    _controlled_git(baseline_repo, "add", ".")
-    _controlled_git(baseline_repo, "commit", "--quiet", "-m", "Controlled invalid source contract")
-    subject = _controlled_git(baseline_repo, "rev-parse", "HEAD")
-    source = _transaction_source(baseline_repo, subject)
-    return empty_repo, baseline_repo, source
-
-
-@pytest.mark.parametrize(
-    "mutation",
-    [
-        "git_hooks",
-        "git_include",
-        "git_diff",
-        "attributes_filter",
-        "attributes_encoding",
-        "attributes_ident",
-        "missing_config",
-        "nested_npmrc",
-        "missing_script",
-        "non_string_script",
-        "test_script",
-        "script_shell",
-        "config_root_list",
-        "config_root_null",
-        "config_root_bool",
-        "node_options",
-        "lock_bool",
-        "lock_float",
-        "lock_old",
-        "package_root_list",
-        "package_root_null",
-        "package_root_bool",
-        "lock_root_list",
-        "lock_root_null",
-        "lock_root_bool",
-    ],
-)
-def test_source_contract_rejects_real_git_execution_input_drift(
-    tmp_path, monkeypatch, _source_contract_git_seeds, mutation
-) -> None:
-    import aiflow.node_execution as runtime
-
-    monkeypatch.delenv("NODE_OPTIONS", raising=False)
-    empty_repo, baseline_repo, baseline_source = _source_contract_git_seeds
-    if mutation in {"git_hooks", "git_include", "git_diff", "node_options"}:
-        shutil.copytree(baseline_repo, tmp_path, dirs_exist_ok=True)
-        source = deepcopy(baseline_source)
-        if mutation == "node_options":
-            monkeypatch.setenv("NODE_OPTIONS", "--require=unreviewed")
-        else:
-            key = {
-                "git_hooks": "core.hooksPath",
-                "git_include": "include.path",
-                "git_diff": "diff.external",
-            }[mutation]
-            _controlled_git(tmp_path, "config", key, "unit-undeclared")
-    else:
-        shutil.copytree(empty_repo, tmp_path, dirs_exist_ok=True)
-        package = {
-            "scripts": {
-                name: "controlled unit fixture"
-                for name in ("build", "check", "typecheck", "docs:check", "clean")
-            }
-        }
-        package["scripts"]["test"] = runtime.SEMANTIC_CONTRACT["test_script"]
-        lock = {"lockfileVersion": 3}
-        files = {
-            "package.json": b"",
-            "package-lock.json": b"",
-            "tsconfig.json": b"{}",
-            "tsconfig.tests.json": b"{}",
-            "vitest.config.ts": b"export default {};\n",
-            "agent-commands.json": b"{}",
-        }
-        if mutation.startswith("attributes_"):
-            attribute = {
-                "attributes_filter": "filter=unit-undeclared",
-                "attributes_encoding": "working-tree-encoding=UTF-8",
-                "attributes_ident": "ident",
-            }[mutation]
-            files[".gitattributes"] = ("* " + attribute + "\n").encode()
-        elif mutation == "missing_config":
-            del files["agent-commands.json"]
-        elif mutation == "nested_npmrc":
-            files["scripts/.npmrc"] = b"script-shell=unreviewed\n"
-        elif mutation == "missing_script":
-            del package["scripts"]["clean"]
-        elif mutation == "non_string_script":
-            package["scripts"]["build"] = True
-        elif mutation == "test_script":
-            package["scripts"]["test"] = "vitest run --cache"
-        elif mutation == "script_shell":
-            package["config"] = {"script-shell": "unreviewed"}
-        elif mutation.startswith("config_root_"):
-            package["config"] = {
-                "config_root_list": [],
-                "config_root_null": None,
-                "config_root_bool": True,
-            }[mutation]
-        elif mutation.startswith("package_root_"):
-            package = {
-                "package_root_list": [],
-                "package_root_null": None,
-                "package_root_bool": True,
-            }[mutation]
-        elif mutation.startswith("lock_root_"):
-            lock = {"lock_root_list": [], "lock_root_null": None, "lock_root_bool": True}[mutation]
-        elif mutation.startswith("lock_"):
-            lock["lockfileVersion"] = {"lock_bool": True, "lock_float": 3.0, "lock_old": 2}[
-                mutation
-            ]
-        files["package.json"] = runtime._canonical(package)
-        files["package-lock.json"] = runtime._canonical(lock)
-        for name, data in files.items():
-            path = tmp_path / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(data)
-        _controlled_git(tmp_path, "add", ".")
-        _controlled_git(tmp_path, "commit", "--quiet", "-m", "Controlled invalid source contract")
-        subject = _controlled_git(tmp_path, "rev-parse", "HEAD")
-        source = _transaction_source(tmp_path, subject)
-
-    def forbidden_process(*_args, **_kwargs):
-        pytest.fail("Invalid source JSON reached a Node process boundary")
-
-    monkeypatch.setattr(runtime, "_process", forbidden_process)
-    with pytest.raises(AiflowError):
-        runtime._source_contract(tmp_path, source)
-    assert not (tmp_path / ".ai/tasks/TASK-0001/logs").exists()
-
-
-def test_actual_process_wrapper_retains_failed_job_observations_on_all_platforms(
-    tmp_path, monkeypatch
-) -> None:
-    import aiflow.node_execution as runtime
-    from aiflow.process_runner import NodeProcessResult
-
-    def failed_job(*_args, **_kwargs):
-        return NodeProcessResult(
-            None,
-            True,
-            b"token=unit-secret\n",
-            b"failed",
-            False,
-            False,
-            "unknown",
-            True,
-            {"job_empty": False},
-        )
-
-    monkeypatch.setattr(runtime, "run_node_process", failed_job)
-    output = tmp_path / "failed-process"
-    receipt = runtime._process(
-        (sys.executable, "-I", "-c", "never launched"),
-        cwd=tmp_path,
-        environment={},
-        timeout=1,
-        output=output,
-    )
-    assert not runtime._successful(receipt)
-    assert receipt["cleanup"] == "unknown" and receipt["timed_out"] is True
-    assert receipt["receipt"] == {"job_empty": False}
-    assert (output / "stdout.raw").read_bytes() == b"token=unit-secret\n"
-    assert b"unit-secret" not in (output / "stdout.log").read_bytes()
-    assert runtime._json(output / "receipt.json") == receipt
-
-
-@pytest.mark.parametrize(
-    "hook", ["unit-injected.pth", "sitecustomize.py", "sitecustomize/__init__.py"]
-)
-def test_unrecorded_site_startup_hooks_invalidate_bound_engine_materials(
-    synthetic_installed_engine,
-    negative_material_originals,
-    monkeypatch,
-    hook,
-) -> None:
-    runtime, site, _distributions, _modules = synthetic_installed_engine
-    _runtime, payload, prepared, manifests = negative_material_originals
-    # This binds only a temporary metadata inventory; it never claims engine execution.
-    manifests["engine.json"] = _transaction_engine()
-    monkeypatch.setattr(runtime, "_engine", _transaction_engine)
-    path = site / hook
-    path.parent.mkdir(exist_ok=True)
-    path.write_bytes(b"# unrecorded startup input, never executed\n")
-    with pytest.raises(AiflowError):
-        runtime._check_materials(payload.parents[5], prepared, manifests)
 
 
 @pytest.mark.parametrize(
@@ -2553,540 +1952,400 @@ def test_unrecorded_site_startup_hooks_invalidate_bound_engine_materials(
 def test_transaction_setup_and_publication_faults_keep_originals_without_continuation(
     negative_node_transaction, fault, calls
 ) -> None:
-    runtime, root, settings, execute = negative_node_transaction
+    _rt, root, settings, execute = negative_node_transaction
     with pytest.raises(AiflowError):
         execute(fault)
-    assert settings["calls"] == calls
     run = root / ".ai/tasks/TASK-0001/logs" / ("unit-negative-" + fault.replace("_", "-")) / "node"
-    assert not (run / "run.json").exists()
+    assert settings["calls"] == calls and not (run / "run.json").exists()
     assert all((run / "raw" / name / "receipt.json").is_file() for name in calls)
 
 
-@pytest.mark.parametrize(
-    "fault",
-    [
-        "decision_units",
-        "spec_binding",
-        "prepared_size",
-        "prepared_selector",
-        "run_size",
-        "run_extra",
-        "run_version",
-        "run_kind",
-        "run_prepared",
-        "run_binding",
-        "run_noncanonical",
-        "environment",
-        "npm_config",
-        "input_roles",
-        "input_source",
-        "input_runtime",
-        "dependency_role",
-        "dependency_inventory",
-        "dependency_bytes",
-        "material_digest",
-        "semantic_digest",
-        "root_roles",
-        "checkout_binding",
-        "execution_type",
-        "execution_extra",
-        "execution_order",
-        "execution_deadline",
-        "execution_missing",
-        "output_roles",
-        "dist_binding",
-        "build_dist_content",
-    ],
-)
-def test_readonly_recheck_rejects_self_rehashed_private_original_faults(
-    readonly_negative_node_transaction, monkeypatch, fault
-) -> None:
-    runtime, root, settings, evidence, node_dir = readonly_negative_node_transaction
-    binding = evidence["node_binding"]
-    document = runtime._json(node_dir / "run.json")
-    touched_document = True
-    if fault == "decision_units":
-        evidence["decision_unit_ids"] = ["DU-002"]
-        touched_document = False
-    elif fault == "spec_binding":
-        evidence["spec_sha256"] = "0" * 64
-        touched_document = False
-    elif fault == "prepared_size":
-        binding["prepared"]["size"] += 1
-        touched_document = False
-    elif fault == "prepared_selector":
-        binding["prepared"].update(
-            sha256="0" * 64, ref="logs/node-prepared/" + "0" * 64 + "/prepared.json"
-        )
-        evidence["reproduce_command"][-1] = "0" * 64
-        touched_document = False
-    elif fault == "run_size":
-        binding["run"]["size"] += 1
-        touched_document = False
-    elif fault == "run_extra":
-        document["unbound"] = True
-    elif fault == "run_version":
-        document["schema_version"] = "3.0"
-    elif fault == "run_kind":
-        document["kind"] = "unbound"
-    elif fault == "run_prepared":
-        document["prepared_sha256"] = "0" * 64
-    elif fault == "run_binding":
-        document["binding"]["subject_tree"] = "0" * 40
-    elif fault == "environment":
-        document["environment"]["PATH"] = "unbound path"
-        binding["environment_sha256"] = runtime._sha(runtime._canonical(document["environment"]))
-    elif fault == "npm_config":
-        (node_dir / "user.npmrc").write_bytes(b"script-shell=unbound\n")
-    elif fault == "input_roles":
-        document["inputs"]["unbound"] = {}
-    elif fault == "input_source":
-        document["inputs"]["source"]["files"][0]["sha256"] = "0" * 64
-    elif fault == "input_runtime":
-        document["inputs"]["runtime"]["root"] = str(root)
-    elif fault == "dependency_role":
-        document["inputs"]["dependencies"]["root"] = str(root)
-    elif fault == "dependency_inventory":
-        document["inputs"]["dependencies"]["entries"][-1]["sha256"] = "0" * 64
-    elif fault == "dependency_bytes":
-        dependencies = Path(document["inputs"]["dependencies"]["root"])
-        (dependencies / "vitest/unbound.js").write_bytes(b"new bytes outside prepared inventory")
-        document["inputs"]["dependencies"] = runtime._inventory(dependencies)
-    elif fault == "material_digest":
-        binding["materials_sha256"] = "0" * 64
-    elif fault == "semantic_digest":
-        binding["semantic_contract_sha256"] = "0" * 64
-    elif fault == "root_roles":
-        document["roots"]["unbound"] = {}
-    elif fault == "checkout_binding":
-        document["roots"]["checkout"]["files"][0]["sha256"] = "0" * 64
-    elif fault == "execution_type":
-        document["executions"] = {}
-    elif fault == "execution_extra":
-        document["executions"].append(deepcopy(document["executions"][-1]))
-    elif fault == "execution_order":
-        document["executions"][0]["execution_id"] = "EXEC-002"
-    elif fault == "execution_deadline":
-        receipt = document["executions"][0]["receipt"]
-        receipt["timeout_seconds"] = 31
-        (node_dir / "raw/EXEC-001/receipt.json").write_bytes(runtime._canonical(receipt))
-    elif fault == "execution_missing":
-        document["executions"].pop()
-    elif fault == "output_roles":
-        del document["outputs"]["fixtures"]
-    elif fault == "dist_binding":
-        document["outputs"]["dist"]["entries"][0]["sha256"] = "0" * 64
-    elif fault == "build_dist_content":
-        initial = document["outputs"].setdefault(
-            "build_dist", deepcopy(document["outputs"]["dist"])
-        )
-        assert set(document["outputs"]) == {"build_dist", "dist", "fixtures"}
-        row = next(item for item in initial["entries"] if item["kind"] == "file")
-        row["sha256"] = "0" * 64
-    if touched_document:
-        raw = runtime._canonical(document) + (b"\n" if fault == "run_noncanonical" else b"")
-        (node_dir / "run.json").write_bytes(raw)
-        binding["run"].update(size=len(raw), sha256=runtime._sha(raw))
-    evidence["node_binding_sha256"] = runtime._sha(runtime._canonical(binding))
-    witnessed = []
-    validated_receipts = []
-    validate_receipt = runtime._validate_receipt
-
-    def inspect_receipt(directory, *args, **kwargs):
-        validated_receipts.append(directory.name)
-        return validate_receipt(directory, *args, **kwargs)
-
-    monkeypatch.setattr(runtime, "_validate_receipt", inspect_receipt)
-    checks = runtime._checks
-
-    def unexpected_derivation(*args):
-        witnessed.append(True)
-        return checks(*args)
-
-    monkeypatch.setattr(runtime, "_checks", unexpected_derivation)
-    rejected_errors = []
-    original_error = runtime._error
-
-    def observe_error(*args, **kwargs):
-        error = original_error(*args, **kwargs)
-        rejected_errors.append((error.code, error.message))
-        return error
-
-    if fault == "build_dist_content":
-        monkeypatch.setattr(runtime, "_error", observe_error)
-    calls = tuple(settings["calls"])
-    original_bytes = (node_dir / "run.json").read_bytes()
-    result = runtime.recheck_node_evidence(root, "TASK-0001", evidence)
-    assert result.current is False and result.passed is False and result.reason_codes
-    assert (node_dir / "run.json").read_bytes() == original_bytes
-    if fault == "build_dist_content":
-        expected_error = (
-            ("NODE_OUTPUT_INVALID", "Initial and final Node output content differs")
-            if "dist_rebuild" in runtime.SEMANTIC_CONTRACT
-            else ("NODE_MATERIALS_INVALID", "Node run output inventory is incomplete")
-        )
-        assert rejected_errors == [expected_error]
-    assert not witnessed, "Invalid originals must reject before check conclusions are recomputed"
-    expected_receipts = {
-        "execution_type": 2,
-        "execution_extra": 2,
-        "execution_order": 2,
-        "execution_deadline": 3,
-        "execution_missing": 9,
-        "output_roles": 10,
-        "dist_binding": 10,
-        "build_dist_content": 10,
-    }.get(fault, 0)
-    assert len(validated_receipts) == expected_receipts, (
-        "A new guard rejected before the intended fault boundary"
-    )
-    assert tuple(settings["calls"]) == calls
-    assert (node_dir / "run.json").is_file()
-
-
-@pytest.mark.parametrize("current,passed", [(False, False), (True, False), (False, True)])
-def test_approval_reuses_trusted_policy_but_still_rechecks_node_evidence(
-    tmp_path, node_policy_directory, node_public_evidence, monkeypatch, current, passed
-):
-    import aiflow.approval as approval
-    import aiflow.node_execution as runtime
-
-    bundle = load_policy_bundle(tmp_path, policy_directory=node_policy_directory)
-    evidence = node_public_evidence()
-    path = tmp_path / ".ai/tasks/TASK-0001/evidence.json"
-    path.parent.mkdir(parents=True)
-    path.write_text(json.dumps(evidence), encoding="utf8")
-    calls = []
-
-    def recheck(root, task_id, value):
-        calls.append((root, task_id, value))
-        return SimpleNamespace(current=current, passed=passed, evidence_sha256="c" * 64)
-
-    def forbidden(*args, **kwargs):
-        pytest.fail("Evidence consumption reloaded an already trusted Policy")
-
-    monkeypatch.setattr(approval, "load_policy_bundle", forbidden)
-    monkeypatch.setattr(runtime, "recheck_node_evidence", recheck)
-    result = approval._evidence(
-        tmp_path,
-        "TASK-0001",
-        task={},
-        classification={},
-        spec_sha256="d" * 64,
-        policy=bundle,
-        review_ids=set(),
-        events=[],
-        policy_checks=[],
-    )
-    assert result == (False, "c" * 64, evidence)
-    assert calls == [(tmp_path, "TASK-0001", evidence)]
-
-
 @pytest.fixture
-def controlled_setuptools_startup(synthetic_installed_engine):
-    """Metadata protocol plus real files for the one allowed startup hook helper."""
-    runtime, site, distributions, modules = synthetic_installed_engine
-    data = runtime._DISTUTILS_PTH + b"\n"
-    hook = site / "distutils-precedence.pth"
-    hook.write_bytes(data)
-    record = runtime.importlib.metadata.PackagePath(hook.name)
-    record.hash = SimpleNamespace(
-        mode="sha256",
-        value=base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode().rstrip("="),
-    )
-    record.size = len(data)
-    files = [record]
-    for module in ("setuptools", "_distutils_hack"):
-        relative = Path(module) / "__init__.py"
-        path = site / relative
-        path.parent.mkdir()
-        path.write_bytes(b"# controlled startup dependency; never imported\n")
-        files.append(relative)
-        modules[module] = SimpleNamespace(
-            __file__=str(path), __spec__=SimpleNamespace(origin=str(path))
+def readonly_negative_node_transaction(negative_node_transaction, monkeypatch):
+    runtime, root, settings, execute = negative_node_transaction
+    with _baseline_root_and_checkout_guard(runtime, monkeypatch, guard_when_empty=True) as (
+        captured,
+        checkout_captured,
+        _,
+    ):
+        evidence, node_dir = execute("late_materials", "V0")
+        assert (
+            settings["level"] == "V0"
+            and settings["fault"] == "late_materials"
+            and len(captured) == 9
+            and len(checkout_captured) == 9
         )
-    distribution = SimpleNamespace(
-        files=files,
-        metadata={"Name": "setuptools"},
-        version="1.0",
-        locate_file=lambda value: site / value,
-        read_text=lambda _name: None,
+    assert settings["material_checks"] == 2 and settings["calls"] == [
+        "setup-clone",
+        "setup-checkout",
+    ] + [f"EXEC-{i:03d}" for i in range(1, 9)]
+    original = runtime._json(node_dir / "run.json")
+    assert (
+        len(original["executions"]) == 8
+        and all(runtime._successful(r["receipt"]) for r in original["executions"])
+        and evidence["conclusion"] == "failed"
     )
-    distributions["setuptools"] = distribution
-    return runtime, site, distribution, modules, record, hook
+    settings["fault"] = "read_only_recheck"
+    return runtime, root, settings, evidence, node_dir
 
 
-@pytest.mark.parametrize("newline", [b"\n", b"\r\n"])
-def test_allowed_startup_helper_binds_exact_record_and_complete_dependency_inventory(
-    controlled_setuptools_startup, newline
+def test_failed_transaction_cannot_be_consumed_after_readonly_original_recheck(
+    readonly_negative_node_transaction, monkeypatch
 ) -> None:
-    runtime, site, _distribution, _modules, record, hook = controlled_setuptools_startup
-    data = runtime._DISTUTILS_PTH + newline
-    hook.write_bytes(data)
-    record.hash.value = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode().rstrip("=")
-    record.size = len(data)
-    budget = [1000, 1024 * 1024]
-    startup = runtime._engine_startup(site, budget)
-    assert startup["setuptools"] is True and len(startup["files"]) == 1
-    assert startup["files"][0]["sha256"] == hashlib.sha256(data).hexdigest()
-    assert startup["files"][0]["identity"] == runtime._identity(hook.lstat())
-    assert budget == [998, 1024 * 1024 - len(data)]
-    inventory = runtime._engine()
-    assert inventory["startup"]["setuptools"] is True
-    assert inventory["distributions"][-1]["name"] == "setuptools"
-    assert {Path(row["path"]).parent.name for row in inventory["distributions"][-1]["files"]} >= {
-        "setuptools",
-        "_distutils_hack",
-    }
+    runtime, root, settings, base_evidence, node_dir = readonly_negative_node_transaction
+    raw8 = node_dir / "raw/EXEC-008/stdout.raw"
+    dist_js = node_dir / "checkout/dist/example.js"
+    orig_raw8, orig_dist_js = raw8.read_bytes(), dist_js.read_bytes()
+    run_path = node_dir / "run.json"
+    orig_run, orig_npmrc = run_path.read_bytes(), (node_dir / "user.npmrc").read_bytes()
+    orig_rec1 = (node_dir / "raw/EXEC-001/receipt.json").read_bytes()
+
+    for fault in ("derived_results", "run_hash"):
+        ev = deepcopy(base_evidence)
+        if fault == "run_hash":
+            ev["node_binding"]["run"]["sha256"] = "0" * 64
+            ev["node_binding_sha256"] = runtime._sha(runtime._canonical(ev["node_binding"]))
+        witnessed, orig_checks = [], runtime._checks
+        with monkeypatch.context() as mp:
+            mp.setattr(runtime, "_checks", lambda *a: witnessed.append(True) or orig_checks(*a))
+            before_calls, data = tuple(settings["calls"]), run_path.read_bytes()
+            res = runtime.recheck_node_evidence(root, "TASK-0001", ev)
+            assert not res.current and not res.passed and res.reason_codes
+            assert tuple(settings["calls"]) == before_calls and run_path.read_bytes() == data
+            assert bool(witnessed) is (fault == "derived_results")
+
+    def _dep_bytes(doc: dict) -> Path:
+        deps = Path(doc["inputs"]["dependencies"]["root"])
+        extra = deps / "vitest/unbound.js"
+        extra.write_bytes(b"new bytes outside prepared inventory")
+        doc["inputs"]["dependencies"] = runtime._inventory(deps)
+        return extra
+
+    def _build_dist_fault(doc: dict) -> None:
+        init = doc["outputs"].setdefault("build_dist", deepcopy(doc["outputs"]["dist"]))
+        assert set(doc["outputs"]) == {"build_dist", "dist", "fixtures"}
+        next(i for i in init["entries"] if i["kind"] == "file")["sha256"] = "0" * 64
+
+    faults = (
+        ("decision_units", False, 0, ("set", "ev", "decision_unit_ids", ["DU-002"])),
+        ("spec_binding", False, 0, ("set", "ev", "spec_sha256", "0" * 64)),
+        (
+            "prepared_size",
+            False,
+            0,
+            ("set", "b", "prepared", "size", lambda e: e["b"]["prepared"]["size"] + 1),
+        ),
+        (
+            "prepared_selector",
+            False,
+            0,
+            lambda e: (
+                e["b"]["prepared"].update(
+                    sha256="0" * 64, ref=f"logs/node-prepared/{'0' * 64}/prepared.json"
+                )
+                or e["ev"]["reproduce_command"].__setitem__(-1, "0" * 64)
+            ),
+        ),
+        ("run_size", False, 0, ("set", "b", "run", "size", lambda e: e["b"]["run"]["size"] + 1)),
+        ("run_extra", True, 0, ("set", "d", "unbound", True)),
+        ("run_version", True, 0, ("set", "d", "schema_version", "3.0")),
+        ("run_kind", True, 0, ("set", "d", "kind", "unbound")),
+        ("run_prepared", True, 0, ("set", "d", "prepared_sha256", "0" * 64)),
+        ("run_binding", True, 0, ("set", "d", "binding", "subject_tree", "0" * 40)),
+        ("run_noncanonical", True, 0, None),
+        (
+            "environment",
+            True,
+            0,
+            (
+                ("set", "d", "environment", "PATH", "unbound path"),
+                (
+                    "set",
+                    "b",
+                    "environment_sha256",
+                    lambda e: runtime._sha(runtime._canonical(e["d"]["environment"])),
+                ),
+            ),
+        ),
+        ("npm_config", True, 0, ("write", "nd", "user.npmrc", b"script-shell=unbound\n")),
+        ("input_roles", True, 0, ("set", "d", "inputs", "unbound", {})),
+        ("input_source", True, 0, ("set", "d", "inputs", "source", "files", 0, "sha256", "0" * 64)),
+        ("input_runtime", True, 0, ("set", "d", "inputs", "runtime", "root", str(root))),
+        ("dependency_role", True, 0, ("set", "d", "inputs", "dependencies", "root", str(root))),
+        (
+            "dependency_inventory",
+            True,
+            0,
+            ("set", "d", "inputs", "dependencies", "entries", -1, "sha256", "0" * 64),
+        ),
+        ("material_digest", True, 0, ("set", "b", "materials_sha256", "0" * 64)),
+        ("semantic_digest", True, 0, ("set", "b", "semantic_contract_sha256", "0" * 64)),
+        ("root_roles", True, 0, ("set", "d", "roots", "unbound", {})),
+        (
+            "checkout_binding",
+            True,
+            0,
+            ("set", "d", "roots", "checkout", "files", 0, "sha256", "0" * 64),
+        ),
+        ("execution_type", True, 2, ("set", "d", "executions", {})),
+        (
+            "execution_extra",
+            True,
+            2,
+            lambda e: e["d"]["executions"].append(deepcopy(e["d"]["executions"][-1])),
+        ),
+        ("execution_order", True, 2, ("set", "d", "executions", 0, "execution_id", "EXEC-002")),
+        (
+            "execution_deadline",
+            True,
+            3,
+            (
+                ("set", "d", "executions", 0, "receipt", "timeout_seconds", 31),
+                (
+                    "write",
+                    "nd",
+                    "raw/EXEC-001/receipt.json",
+                    lambda e: runtime._canonical(e["d"]["executions"][0]["receipt"]),
+                ),
+            ),
+        ),
+        ("execution_missing", True, 9, lambda e: e["d"]["executions"].pop()),
+        ("output_roles", True, 10, ("pop", "d", "outputs", "fixtures")),
+        (
+            "dist_binding",
+            True,
+            10,
+            ("set", "d", "outputs", "dist", "entries", 0, "sha256", "0" * 64),
+        ),
+        ("build_dist_content", True, 10, lambda e: _build_dist_fault(e["d"])),
+        ("raw_stream", False, 10, lambda _e: raw8.write_bytes(b"tampered original stream")),
+        (
+            "dist_output",
+            False,
+            10,
+            lambda _e: dist_js.write_bytes(b"tampered declared build output"),
+        ),
+        ("dependency_bytes", True, 0, lambda e: _dep_bytes(e["d"])),
+    )
+    for fault, touched_doc, expected_receipts, mutate in faults:
+        ev = deepcopy(base_evidence)
+        binding, document = ev["node_binding"], json.loads(orig_run)
+        res_mut = apply_ops({"ev": ev, "b": binding, "d": document, "nd": node_dir}, mutate)
+        extra_dep_file = res_mut if fault == "dependency_bytes" else None
+        if touched_doc:
+            raw = runtime._canonical(document) + (b"\n" if fault == "run_noncanonical" else b"")
+            run_path.write_bytes(raw)
+            binding["run"].update(size=len(raw), sha256=runtime._sha(raw))
+        ev["node_binding_sha256"] = runtime._sha(runtime._canonical(binding))
+        witnessed, validated_receipts = [], []
+        validate_receipt, orig_checks = runtime._validate_receipt, runtime._checks
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                runtime,
+                "_validate_receipt",
+                lambda d, *a, vr=validated_receipts, fn=validate_receipt, **kw: (
+                    vr.append(d.name) or fn(d, *a, **kw)
+                ),
+            )
+            mp.setattr(
+                runtime, "_checks", lambda *a, w=witnessed, fn=orig_checks: w.append(True) or fn(*a)
+            )
+            rejected_errors = observe_errors(mp, runtime) if fault == "build_dist_content" else []
+            calls, orig_bytes = tuple(settings["calls"]), run_path.read_bytes()
+            res = runtime.recheck_node_evidence(root, "TASK-0001", ev)
+            assert (
+                not res.current
+                and not res.passed
+                and res.reason_codes
+                and run_path.read_bytes() == orig_bytes
+            )
+            if fault == "build_dist_content":
+                expected_err = (
+                    ("NODE_OUTPUT_INVALID", "Initial and final Node output content differs")
+                    if "dist_rebuild" in runtime.SEMANTIC_CONTRACT
+                    else ("NODE_MATERIALS_INVALID", "Node run output inventory is incomplete")
+                )
+                assert rejected_errors == [expected_err]
+            assert not witnessed
+            assert (
+                len(validated_receipts) == expected_receipts
+                and tuple(settings["calls"]) == calls
+                and run_path.is_file()
+            )
+        if fault == "raw_stream":
+            raw8.write_bytes(orig_raw8)
+        elif fault == "dist_output":
+            dist_js.write_bytes(orig_dist_js)
+        elif fault == "npm_config":
+            (node_dir / "user.npmrc").write_bytes(orig_npmrc)
+        elif fault == "execution_deadline":
+            (node_dir / "raw/EXEC-001/receipt.json").write_bytes(orig_rec1)
+        elif extra_dep_file is not None:
+            extra_dep_file.unlink()
+        if touched_doc:
+            run_path.write_bytes(orig_run)
 
 
-@pytest.mark.parametrize(
-    "mutation",
-    [
-        "unknown_payload",
-        "extra_payload",
-        "unknown_name",
-        "missing_record",
-        "missing_hash",
-        "hash_mode",
-        "hash_value",
-        "size_bool",
-        "size_float",
-        "size_mismatch",
-        "installation",
-        "loaded_sitecustomize",
-        "cache_sitecustomize",
-        "setuptools_extra_pyc",
-        "hack_extra_source",
-        "hack_origin",
-        "entry_limit",
-        "byte_limit",
-    ],
-)
-def test_startup_hook_or_dependency_drift_is_rejected_before_engine_use(
-    controlled_setuptools_startup, monkeypatch, mutation
-) -> None:
-    runtime, site, distribution, modules, record, hook = controlled_setuptools_startup
-    budget = None
-    if mutation == "unknown_payload":
-        hook.write_bytes(hook.read_bytes().replace(b"local", b"wrong"))
-    elif mutation == "extra_payload":
-        hook.write_bytes(hook.read_bytes() + b"import unbound_startup_code\n")
-    elif mutation == "unknown_name":
-        hook.rename(hook.with_name("unbound.pth"))
-    elif mutation == "missing_record":
-        distribution.files = distribution.files[1:]
-    elif mutation == "missing_hash":
-        record.hash = None
-    elif mutation == "hash_mode":
-        record.hash.mode = "md5"
-    elif mutation == "hash_value":
-        record.hash.value = "unbound"
-    elif mutation == "size_bool":
-        record.size = True
-    elif mutation == "size_float":
-        record.size = float(record.size)
-    elif mutation == "size_mismatch":
-        record.size += 1
-    elif mutation == "installation":
-        distribution.locate_file = lambda value: site.parent / "other-installation" / value
-    elif mutation == "loaded_sitecustomize":
-        monkeypatch.setitem(sys.modules, "sitecustomize", SimpleNamespace())
-    elif mutation == "cache_sitecustomize":
-        cache = site / "__pycache__"
-        cache.mkdir()
-        (cache / "sitecustomize.cpython-311.pyc").write_bytes(b"unbound bytecode, never executed")
-    elif mutation == "setuptools_extra_pyc":
-        (site / "setuptools/unbound.pyc").write_bytes(b"unrecorded dependency bytecode")
-    elif mutation == "hack_extra_source":
-        (site / "_distutils_hack/unbound.py").write_bytes(b"unrecorded startup dependency source")
-    elif mutation == "hack_origin":
-        modules["_distutils_hack"].__file__ = str(site / "unbound.py")
-    elif mutation == "entry_limit":
-        budget = [0, 1024 * 1024]
-    elif mutation == "byte_limit":
-        budget = [1000, 1]
-    with pytest.raises(AiflowError):
-        runtime._engine(budget=budget)
-
-
-def test_site_facts_collect_current_interpreter_only_as_data() -> None:
-    import site
-
+@pytest.fixture(scope="module")
+def _source_contract_git_seeds(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> tuple[Path, Path, dict[str, Any]]:
     import aiflow.node_execution as runtime
 
-    facts = runtime._engine_site_facts()
-    assert set(facts) == {
-        "prefix",
-        "base_prefix",
-        "site_roots",
-        "active_site_roots",
-        "enable_user_site",
+    empty_repo = tmp_path_factory.mktemp("source-contract-empty-git")
+    _init_git(empty_repo)
+    baseline_repo = tmp_path_factory.mktemp("source-contract-baseline-git")
+    shutil.copytree(empty_repo, baseline_repo, dirs_exist_ok=True)
+    package = {
+        "scripts": {
+            n: "controlled unit fixture"
+            for n in ("build", "check", "typecheck", "docs:check", "clean")
+        }
     }
-    assert facts["prefix"] == str(Path(sys.prefix).absolute())
-    assert facts["base_prefix"] == str(Path(sys.base_prefix).absolute())
-    assert facts["enable_user_site"] is site.ENABLE_USER_SITE
-    assert facts["site_roots"] == [str(Path(value).absolute()) for value in site.getsitepackages()]
+    package["scripts"]["test"] = runtime.SEMANTIC_CONTRACT["test_script"]
+    for name, data in {
+        "package.json": runtime._canonical(package),
+        "package-lock.json": runtime._canonical({"lockfileVersion": 3}),
+        "tsconfig.json": b"{}",
+        "tsconfig.tests.json": b"{}",
+        "vitest.config.ts": b"export default {};\n",
+        "agent-commands.json": b"{}",
+    }.items():
+        (baseline_repo / name).write_bytes(data)
+    run_git(baseline_repo, "add", ".")
+    run_git(baseline_repo, "commit", "--quiet", "-m", "Controlled invalid source contract")
+    return (
+        empty_repo,
+        baseline_repo,
+        _transaction_source(baseline_repo, run_git(baseline_repo, "rev-parse", "HEAD")),
+    )
 
 
-@pytest.mark.parametrize(
-    ("field", "value"),
-    [
-        ("prefix", "relative"),
-        ("prefix", None),
-        ("enable_user_site", True),
-        ("enable_user_site", None),
-        ("enable_user_site", 0),
-        ("site_roots", []),
-        ("site_roots", ()),
-        ("site_roots", ["relative"]),
-        ("site_roots", [1]),
-        ("active_site_roots", "unbound"),
-        ("active_site_roots", ["relative"]),
-    ],
-)
-def test_startup_facts_with_unknown_sites_or_user_enablement_are_rejected(
-    synthetic_installed_engine, monkeypatch, field, value
+def test_source_contract_rejects_real_git_execution_input_drift(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _source_contract_git_seeds: tuple[Path, Path, dict[str, Any]],
 ) -> None:
-    runtime, site, _distributions, _modules = synthetic_installed_engine
-    facts = runtime._engine_site_facts()
-    facts[field] = value
-    monkeypatch.setattr(runtime, "_engine_site_facts", lambda: facts)
-    with pytest.raises(AiflowError):
-        runtime._engine_startup(site, [1000, 1024 * 1024])
-
-
-@pytest.mark.parametrize(
-    "fault",
-    [
-        "foreign_declared",
-        "foreign_active",
-        "duplicate_root",
-        "loaded_usercustomize",
-        "prefix_pth",
-        "prefix_sitecustomize",
-        "prefix_known_hook",
-    ],
-)
-def test_startup_root_and_loaded_customization_are_exact(
-    synthetic_installed_engine, monkeypatch, fault
-) -> None:
-    runtime, site, _distributions, _modules = synthetic_installed_engine
-    facts = runtime._engine_site_facts()
-    prefix = site.parent
-    if fault == "foreign_declared":
-        facts["site_roots"].append(str(prefix / "outside-installation"))
-    elif fault == "foreign_active":
-        facts["active_site_roots"].append(str(prefix / "outside-installation"))
-    elif fault == "duplicate_root":
-        facts["site_roots"].append(str(site))
-    elif fault == "loaded_usercustomize":
-        monkeypatch.setitem(sys.modules, "usercustomize", SimpleNamespace())
-    else:
-        facts["site_roots"].append(str(prefix))
-        path = (
-            prefix
-            / {
-                "prefix_pth": "unbound.pth",
-                "prefix_sitecustomize": "sitecustomize.py",
-                "prefix_known_hook": "distutils-precedence.pth",
-            }[fault]
-        )
-        path.write_bytes(runtime._DISTUTILS_PTH + b"\n")
-    monkeypatch.setattr(runtime, "_engine_site_facts", lambda: facts)
-    with pytest.raises(AiflowError):
-        runtime._engine_startup(site, [1000, 1024 * 1024])
-
-
-@pytest.mark.parametrize(
-    "data",
-    [
-        b"include-system-site-packages=true\n",
-        b"home=controlled\n",
-        b"include-system-site-packages=false\ninclude-system-site-packages=false\n",
-        b"\xff",
-    ],
-)
-def test_pyvenv_configuration_must_explicitly_disable_external_sites(
-    synthetic_installed_engine, data
-) -> None:
-    runtime, site, _distributions, _modules = synthetic_installed_engine
-    (site.parent / "pyvenv.cfg").write_bytes(data)
-    with pytest.raises(AiflowError):
-        runtime._engine_startup(site, [1000, 1024 * 1024])
-
-
-def test_pyvenv_configuration_presence_and_bytes_are_part_of_the_engine_binding(
-    synthetic_installed_engine,
-) -> None:
-    runtime, site, _distributions, _modules = synthetic_installed_engine
-    configuration = site.parent / "pyvenv.cfg"
-    absent = runtime._engine()
-    assert absent["startup"]["pyvenv_configuration"] is None
-    first = b"include-system-site-packages=false\nhome=controlled-a\n"
-    configuration.write_bytes(first)
-    initial = runtime._engine()
-    assert initial["startup"]["pyvenv_configuration"]["sha256"] == hashlib.sha256(first).hexdigest()
-    configuration.write_bytes(b"include-system-site-packages=false\nhome=controlled-b\n")
-    changed = runtime._engine()
-    assert runtime._canonical(changed) != runtime._canonical(initial)
-    assert runtime._canonical(initial) != runtime._canonical(absent)
-    configuration.unlink()
-    removed = runtime._engine()
-    assert removed["startup"]["pyvenv_configuration"] is None
-    assert runtime._canonical(removed) != runtime._canonical(changed)
-
-
-@pytest.mark.parametrize("target", ["cached_position", "function_range", "branch_range"])
-def test_cached_coverage_ranges_honor_the_existing_deadline(monkeypatch, target) -> None:
-    monkeypatch.setattr(node, "monotonic", lambda: 2.0)
-    cache = {1: {0, 1}}
-    source_range = {"start": {"line": 1, "column": 0}, "end": {"line": 1, "column": None}}
-    with pytest.raises(AiflowError) as caught:
-        if target == "cached_position":
-            node._position(source_range["end"], ["x"], cache, 1.0, allow_line_end=True)
-        else:
-            kind, role = ("fnMap", "decl") if target == "function_range" else ("branchMap", "loc")
-            node._auxiliary_source_map({"0": {role: source_range}}, kind, ["x"], cache, 1.0)
-    assert caught.value.code == "NODE_COVERAGE_TIMEOUT"
-
-
-def test_auxiliary_walk_stops_when_deadline_expires_between_entries(monkeypatch) -> None:
-    clock = SimpleNamespace(now=0.0)
-    monkeypatch.setattr(node, "monotonic", lambda: clock.now)
-
-    class TimedEntries(dict):
-        def items(self):
-            yield "0", {}
-            clock.now = 2.0
-            yield "1", {}
-
-    with pytest.raises(AiflowError) as caught:
-        node._auxiliary_source_map(TimedEntries(), "fnMap", ["x"], {1: {0, 1}}, 1.0)
-    assert caught.value.code == "NODE_COVERAGE_TIMEOUT"
-
-
-@pytest.fixture
-def native_ownership_case(tmp_path, monkeypatch):
-    """Synthetic public bytes, not compiled output or installed-engine evidence.
-
-    Only the exact reviewed-source pin mapping is replaced for this unit input.
-    Real production pins are checked separately against the normative contract.
-    Files, links, identities, strict parsing and inventory guards remain real.
-    """
     import aiflow.node_execution as runtime
 
-    root = tmp_path / "checkout"
-    temporary = tmp_path / "tmp"
-    root.mkdir()
+    empty_repo, baseline_repo, baseline_source = _source_contract_git_seeds
+    for idx, mut in enumerate(
+        (
+            lambda mp, sub: run_git(sub, "config", "core.hooksPath", "unit-undeclared"),
+            lambda mp, sub: run_git(sub, "config", "include.path", "unit-undeclared"),
+            lambda mp, sub: run_git(sub, "config", "diff.external", "unit-undeclared"),
+            lambda mp, sub: mp.setenv("NODE_OPTIONS", "--require=unreviewed"),
+        )
+    ):
+        with monkeypatch.context() as mp:
+            mp.delenv("NODE_OPTIONS", raising=False)
+            sub = tmp_path / f"gitcfg-{idx}"
+            shutil.copytree(baseline_repo, sub, dirs_exist_ok=True)
+            mut(mp, sub)
+            forbid_calls(mp, (runtime, "_process"))
+            with pytest.raises(AiflowError):
+                runtime._source_contract(sub, deepcopy(baseline_source))
+            assert not (sub / ".ai/tasks/TASK-0001/logs").exists()
+
+    for idx, mut in enumerate(
+        (
+            lambda f, p, lk: f.__setitem__(".gitattributes", b"* filter=unit-undeclared\n"),
+            lambda f, p, lk: f.__setitem__(".gitattributes", b"* working-tree-encoding=UTF-8\n"),
+            lambda f, p, lk: f.__setitem__(".gitattributes", b"* ident\n"),
+            lambda f, p, lk: f.pop("agent-commands.json"),
+            lambda f, p, lk: f.__setitem__("scripts/.npmrc", b"script-shell=unreviewed\n"),
+            lambda f, p, lk: p["scripts"].pop("clean"),
+            lambda f, p, lk: p["scripts"].__setitem__("build", True),
+            lambda f, p, lk: p["scripts"].__setitem__("test", "vitest run --cache"),
+            lambda f, p, lk: p.__setitem__("config", {"script-shell": "unreviewed"}),
+            lambda f, p, lk: p.__setitem__("config", []),
+            lambda f, p, lk: p.__setitem__("config", None),
+            lambda f, p, lk: p.__setitem__("config", True),
+            lambda f, p, lk: lk.__setitem__("lockfileVersion", True),
+            lambda f, p, lk: lk.__setitem__("lockfileVersion", 3.0),
+            lambda f, p, lk: lk.__setitem__("lockfileVersion", 2),
+            lambda f, p, lk: [],
+            lambda f, p, lk: None,
+            lambda f, p, lk: True,
+        )
+    ):
+        with monkeypatch.context() as mp:
+            mp.delenv("NODE_OPTIONS", raising=False)
+            sub = tmp_path / f"sc-{idx}"
+            shutil.copytree(empty_repo, sub, dirs_exist_ok=True)
+            pkg: Any = {
+                "scripts": {
+                    n: "controlled unit fixture"
+                    for n in ("build", "check", "typecheck", "docs:check", "clean")
+                }
+            }
+            pkg["scripts"]["test"] = runtime.SEMANTIC_CONTRACT["test_script"]
+            lock: Any = {"lockfileVersion": 3}
+            files = {
+                "tsconfig.json": b"{}",
+                "tsconfig.tests.json": b"{}",
+                "vitest.config.ts": b"export default {};\n",
+                "agent-commands.json": b"{}",
+            }
+            ret = mut(files, pkg, lock)
+            if idx >= 15:
+                pkg = ret if idx < 18 else pkg
+            files["package.json"], files["package-lock.json"] = (
+                runtime._canonical(pkg),
+                runtime._canonical(lock),
+            )
+            write_tree(sub, files)
+            run_git(sub, "add", ".")
+            run_git(sub, "commit", "--quiet", "-m", "Controlled invalid source contract")
+            source_d = _transaction_source(sub, run_git(sub, "rev-parse", "HEAD"))
+            forbid_calls(mp, (runtime, "_process"))
+            with pytest.raises(AiflowError):
+                runtime._source_contract(sub, source_d)
+            assert not (sub / ".ai/tasks/TASK-0001/logs").exists()
+    for root_lk in ([], None, True):
+        with monkeypatch.context() as mp:
+            mp.delenv("NODE_OPTIONS", raising=False)
+            sub = tmp_path / f"lk-{type(root_lk).__name__}"
+            shutil.copytree(empty_repo, sub, dirs_exist_ok=True)
+            pkg = {
+                "scripts": {
+                    **{
+                        n: "controlled unit fixture"
+                        for n in ("build", "check", "typecheck", "docs:check", "clean")
+                    },
+                    "test": runtime.SEMANTIC_CONTRACT["test_script"],
+                }
+            }
+            write_tree(
+                sub,
+                {
+                    "package.json": runtime._canonical(pkg),
+                    "package-lock.json": runtime._canonical(root_lk),
+                    "tsconfig.json": b"{}",
+                    "tsconfig.tests.json": b"{}",
+                    "vitest.config.ts": b"export default {};\n",
+                    "agent-commands.json": b"{}",
+                },
+            )
+            run_git(sub, "add", ".")
+            run_git(sub, "commit", "--quiet", "-m", "Controlled invalid lock root")
+            source_d = _transaction_source(sub, run_git(sub, "rev-parse", "HEAD"))
+            forbid_calls(mp, (runtime, "_process"))
+            with pytest.raises(AiflowError):
+                runtime._source_contract(sub, source_d)
+
+
+def _make_native_ownership_case(root_base: Path, mp: pytest.MonkeyPatch):
+    import aiflow.node_execution as runtime
+
+    root, temporary = root_base / "checkout", root_base / "tmp"
+    root.mkdir(parents=True)
     temporary.mkdir()
-    bodies = _NATIVE_OWNERSHIP_UNIT_BYTES
-    rows = []
-    pins = {}
-    for name, data in bodies.items():
-        path = root / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
+    rows, pins = [], {}
+    for name, data in _NATIVE_OWNERSHIP_UNIT_BYTES.items():
+        p = root / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
         pins[name] = hashlib.sha256(data).hexdigest()
         rows.append(
             {
@@ -3098,15 +2357,13 @@ def native_ownership_case(tmp_path, monkeypatch):
                 ).hexdigest(),
             }
         )
-    monkeypatch.setattr(runtime, "NATIVE_OWNERSHIP_INPUTS", pins)
-    attempts = []
-
-    def forbidden(*_args, **_kwargs):
-        attempts.append("process-or-write")
-        raise AssertionError("Native output unit validation must be read only")
-
-    monkeypatch.setattr(runtime, "_process", forbidden)
-    monkeypatch.setattr(runtime, "_write_new", forbidden)
+    mp.setattr(runtime, "NATIVE_OWNERSHIP_INPUTS", pins)
+    attempts = forbid_calls(
+        mp,
+        (runtime, "_process"),
+        (runtime, "_write_new"),
+        message="Native output must be read only",
+    )
     return SimpleNamespace(
         runtime=runtime,
         root=root,
@@ -3134,11 +2391,13 @@ def native_ownership_cache(case, executable=b"synthetic executable bytes; never 
     return directory, binary, sidecar
 
 
-def test_native_ownership_production_roles_and_pins_are_the_reviewed_norm() -> None:
-    import aiflow.node_execution as runtime
+def test_native_ownership_roles_cache_sidecar_and_output_exemptions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import aiflow.node_execution as rt
 
-    assert runtime.NATIVE_OWNERSHIP_DIRECTORY == ".runtime/native-ownership"
-    assert runtime.NATIVE_OWNERSHIP_INPUTS == {
+    assert rt.NATIVE_OWNERSHIP_DIRECTORY == ".runtime/native-ownership"
+    assert rt.NATIVE_OWNERSHIP_INPUTS == {
         "scripts/windows-owned-launcher.cs": (
             "7972a55b7a45bd00e557eae709d228c69f04f460c8057614ea820bf18da4b8f3"
         ),
@@ -3147,243 +2406,281 @@ def test_native_ownership_production_roles_and_pins_are_the_reviewed_norm() -> N
         ),
     }
 
+    with monkeypatch.context() as mp:
+        case = _make_native_ownership_case(tmp_path / "absent", mp)
+        for row in case.source["files"]:
+            (case.root / row["path"]).unlink()
+        case.source["files"] = []
+        assert case.runtime._native_ownership_applicable(case.root, case.source) is False
+        assert case.runtime._native_ownership_inventory(case.root, case.source) is None
+        assert set(case.runtime._fixtures(case.root, case.temporary, case.source, revision=2)) == {
+            "temporary"
+        }
+        native_ownership_cache(case)
+        for fn in (
+            lambda: case.runtime._native_ownership_inventory(case.root, case.source),
+            lambda: case.runtime._fixtures(case.root, case.temporary, case.source, revision=2),
+        ):
+            with pytest.raises(AiflowError):
+                fn()
+        assert not case.attempts
 
-def test_native_ownership_absence_grants_no_cache_or_fixture_role(native_ownership_case) -> None:
-    case = native_ownership_case
-    for row in case.source["files"]:
-        (case.root / row["path"]).unlink()
-    case.source["files"] = []
-    assert case.runtime._native_ownership_applicable(case.root, case.source) is False
-    assert case.runtime._native_ownership_inventory(case.root, case.source) is None
-    fixtures = case.runtime._fixtures(case.root, case.temporary, case.source, revision=2)
-    assert set(fixtures) == {"temporary"}
-    native_ownership_cache(case)
-    with pytest.raises(AiflowError):
-        case.runtime._native_ownership_inventory(case.root, case.source)
-    with pytest.raises(AiflowError):
-        case.runtime._fixtures(case.root, case.temporary, case.source, revision=2)
-    assert not case.attempts
-
-
-@pytest.mark.parametrize(
-    "fault",
-    [
-        "cs_only",
-        "ts_only",
-        "untracked_cs",
-        "untracked_ts",
-        "declared_digest",
-        "actual_digest",
-        "declared_size",
-        "missing_actual",
-        "hard_link",
-        "directory",
-        "case_alias",
-    ],
-)
-def test_native_ownership_source_roles_reject_before_processes_or_material_writes(
-    native_ownership_case, fault
-) -> None:
-    case = native_ownership_case
-    cs, ts = case.source["files"]
-    path = case.root / cs["path"]
-    if fault in {"cs_only", "untracked_cs"}:
-        (case.root / ts["path"]).unlink()
-        case.source["files"] = [cs] if fault == "cs_only" else []
-    elif fault in {"ts_only", "untracked_ts"}:
-        path.unlink()
-        case.source["files"] = [ts] if fault == "ts_only" else []
-    elif fault == "declared_digest":
-        cs["sha256"] = "0" * 64
-    elif fault == "actual_digest":
-        path.write_bytes(b"changed source bytes")
-    elif fault == "declared_size":
-        cs["size"] += 1
-    elif fault == "missing_actual":
-        path.unlink()
-    elif fault == "hard_link":
-        os.link(path, case.root.parent / "source-alias")
-    elif fault == "directory":
-        path.unlink()
-        path.mkdir()
-    else:
-        cs["path"] = cs["path"].upper()
-    with pytest.raises(AiflowError):
-        case.runtime._native_ownership_applicable(case.root, case.source)
-    assert not case.attempts
-    assert not (case.root / ".runtime").exists()
-
-
-def test_native_ownership_exact_sources_require_complete_cache(native_ownership_case) -> None:
-    case = native_ownership_case
-    assert case.runtime._native_ownership_applicable(case.root, case.source) is True
-    with pytest.raises(AiflowError):
-        case.runtime._native_ownership_inventory(case.root, case.source)
-    directory, binary, sidecar = native_ownership_cache(case)
-    inventory = case.runtime._native_ownership_inventory(case.root, case.source)
-    assert inventory == case.runtime._inventory(directory)
-    assert {row["path"] for row in inventory["entries"]} == {binary.name, sidecar.name}
-    assert inventory["total_bytes"] == binary.stat().st_size + sidecar.stat().st_size
-    assert not case.attempts
-
-
-@pytest.mark.parametrize(
-    "fault",
-    [
-        "duplicate_source",
-        "duplicate_executable",
-        "missing_source",
-        "missing_executable",
-        "extra_key",
-        "source_type",
-        "executable_type",
-        "nonfinite",
-        "wrong_source",
-        "wrong_executable",
-        "uppercase_hash",
-        "invalid_utf8",
-        "bom",
-        "crlf",
-        "no_lf",
-        "extra_lf",
-        "reversed_keys",
-        "pretty",
-        "root_list",
-    ],
-)
-def test_native_ownership_sidecar_is_exact_wire_and_cross_consistency_only(
-    native_ownership_case, fault
-) -> None:
-    case = native_ownership_case
-    _directory, _binary, sidecar = native_ownership_cache(case)
-    raw = sidecar.read_bytes()
-    document = json.loads(raw)
-    if fault == "duplicate_source":
-        raw = raw.replace(b"{", b'{"sourceHash":"' + case.cs_sha.encode() + b'",', 1)
-    elif fault == "duplicate_executable":
-        raw = raw.replace(b"{", b'{"executableHash":"' + b"0" * 64 + b'",', 1)
-    elif fault in {"missing_source", "missing_executable"}:
-        del document[
-            {"missing_source": "sourceHash", "missing_executable": "executableHash"}[fault]
-        ]
-    elif fault == "extra_key":
-        document["authority"] = True
-    elif fault in {"source_type", "executable_type"}:
-        document[{"source_type": "sourceHash", "executable_type": "executableHash"}[fault]] = 1
-    elif fault == "nonfinite":
-        raw = raw.replace(b'"' + case.cs_sha.encode() + b'"', b"NaN")
-    elif fault in {"wrong_source", "wrong_executable"}:
-        document[{"wrong_source": "sourceHash", "wrong_executable": "executableHash"}[fault]] = (
-            "0" * 64
+    for idx, mut in enumerate(
+        (
+            (("unlink", "ts_p"), ("set", "c", "source", "files", lambda e: [e["cs"]])),
+            (("unlink", "p"), ("set", "c", "source", "files", lambda e: [e["ts"]])),
+            (("unlink", "ts_p"), ("set", "c", "source", "files", [])),
+            (("unlink", "p"), ("set", "c", "source", "files", [])),
+            ("set", "cs", "sha256", "0" * 64),
+            ("write", "p", b"changed source bytes"),
+            ("set", "cs", "size", lambda e: e["cs"]["size"] + 1),
+            ("unlink", "p"),
+            lambda e: os.link(e["p"], e["c"].root.parent / "source-alias"),
+            lambda e: e["p"].unlink() or e["p"].mkdir(),
+            ("set", "cs", "path", lambda e: e["cs"]["path"].upper()),
         )
-    elif fault == "uppercase_hash":
-        document["sourceHash"] = document["sourceHash"].upper()
-    elif fault == "invalid_utf8":
-        raw = b"\xff" + raw
-    elif fault == "bom":
-        raw = b"\xef\xbb\xbf" + raw
-    elif fault == "crlf":
-        raw = raw.replace(b"\n", b"\r\n")
-    elif fault == "no_lf":
-        raw = raw[:-1]
-    elif fault == "extra_lf":
-        raw += b"\n"
-    elif fault == "reversed_keys":
-        document = dict(reversed(list(document.items())))
-    elif fault == "pretty":
-        raw = json.dumps(document, indent=2).encode() + b"\n"
-    else:
-        document = [document]
-    if fault in {
-        "missing_source",
-        "missing_executable",
-        "extra_key",
-        "source_type",
-        "executable_type",
-        "wrong_source",
-        "wrong_executable",
-        "uppercase_hash",
-        "reversed_keys",
-        "root_list",
-    }:
-        raw = json.dumps(document, separators=(",", ":")).encode() + b"\n"
-    sidecar.write_bytes(raw)
-    with pytest.raises(AiflowError):
-        case.runtime._native_ownership_inventory(case.root, case.source)
-    assert sidecar.read_bytes() == raw and not case.attempts
+    ):
+        with monkeypatch.context() as mp:
+            case = _make_native_ownership_case(tmp_path / f"src-{idx}", mp)
+            cs, ts = case.source["files"]
+            apply_ops(
+                {
+                    "c": case,
+                    "cs": cs,
+                    "ts": ts,
+                    "p": case.root / cs["path"],
+                    "ts_p": case.root / ts["path"],
+                },
+                mut,
+            )
+            with pytest.raises(AiflowError):
+                case.runtime._native_ownership_applicable(case.root, case.source)
+            assert not case.attempts and not (case.root / ".runtime").exists()
 
+    with monkeypatch.context() as mp:
+        case = _make_native_ownership_case(tmp_path / "complete", mp)
+        assert case.runtime._native_ownership_applicable(case.root, case.source) is True
+        with pytest.raises(AiflowError):
+            case.runtime._native_ownership_inventory(case.root, case.source)
+        d, b, s = native_ownership_cache(case)
+        inv = case.runtime._native_ownership_inventory(case.root, case.source)
+        assert inv == case.runtime._inventory(d) and {r["path"] for r in inv["entries"]} == {
+            b.name,
+            s.name,
+        }
+        assert inv["total_bytes"] == b.stat().st_size + s.stat().st_size and not case.attempts
 
-@pytest.mark.parametrize(
-    "fault",
-    [
-        "missing_exe",
-        "missing_json",
-        "extra_file",
-        "extra_directory",
-        "wrong_name",
-        "hard_link",
-        "executable_case",
-        "sidecar_case",
-    ],
-)
-def test_native_ownership_cache_membership_and_ordinary_identity_are_closed(
-    native_ownership_case, fault
-) -> None:
-    case = native_ownership_case
-    directory, binary, sidecar = native_ownership_cache(case)
-    if fault == "missing_exe":
-        binary.unlink()
-    elif fault == "missing_json":
-        sidecar.unlink()
-    elif fault == "extra_file":
-        (directory / "build-temporary.exe").write_bytes(b"temporary")
-    elif fault == "extra_directory":
-        (directory / "neighbor").mkdir()
-    elif fault == "wrong_name":
-        binary.rename(directory / ("own-" + "0" * 64 + ".exe"))
-    elif fault == "hard_link":
-        os.link(binary, case.root.parent / "binary-alias")
-    else:
-        path = binary if fault == "executable_case" else sidecar
-        hop = directory / "case-hop"
-        path.rename(hop)
-        hop.rename(directory / path.name.upper())
-    with pytest.raises(AiflowError):
-        case.runtime._native_ownership_inventory(case.root, case.source)
-    assert not case.attempts
+    for idx, mut in enumerate(
+        (
+            lambda c, raw, doc: raw.replace(
+                b"{", b'{"sourceHash":"' + c.cs_sha.encode() + b'",', 1
+            ),
+            lambda c, raw, doc: raw.replace(b"{", b'{"executableHash":"' + b"0" * 64 + b'",', 1),
+            lambda c, raw, doc: doc.pop("sourceHash") and None,
+            lambda c, raw, doc: doc.pop("executableHash") and None,
+            lambda c, raw, doc: doc.__setitem__("authority", True),
+            lambda c, raw, doc: doc.__setitem__("sourceHash", 1),
+            lambda c, raw, doc: doc.__setitem__("executableHash", 1),
+            lambda c, raw, doc: raw.replace(b'"' + c.cs_sha.encode() + b'"', b"NaN"),
+            lambda c, raw, doc: doc.__setitem__("sourceHash", "0" * 64),
+            lambda c, raw, doc: doc.__setitem__("executableHash", "0" * 64),
+            lambda c, raw, doc: doc.__setitem__("sourceHash", doc["sourceHash"].upper()),
+            lambda c, raw, doc: b"\xff" + raw,
+            lambda c, raw, doc: b"\xef\xbb\xbf" + raw,
+            lambda c, raw, doc: raw.replace(b"\n", b"\r\n"),
+            lambda c, raw, doc: raw[:-1],
+            lambda c, raw, doc: raw + b"\n",
+            lambda c, raw, doc: dict(reversed(list(doc.items()))),
+            lambda c, raw, doc: json.dumps(doc, indent=2).encode() + b"\n",
+            lambda c, raw, doc: [doc],
+        )
+    ):
+        with monkeypatch.context() as mp:
+            case = _make_native_ownership_case(tmp_path / f"sc-{idx}", mp)
+            _d, _b, sidecar = native_ownership_cache(case)
+            raw = sidecar.read_bytes()
+            doc = json.loads(raw)
+            res = mut(case, raw, doc)
+            if isinstance(res, bytes):
+                raw = res
+            else:
+                raw = (
+                    json.dumps(res if res is not None else doc, separators=(",", ":")).encode()
+                    + b"\n"
+                )
+            sidecar.write_bytes(raw)
+            with pytest.raises(AiflowError):
+                case.runtime._native_ownership_inventory(case.root, case.source)
+            assert sidecar.read_bytes() == raw and not case.attempts
 
+    for idx, mut in enumerate(
+        (
+            lambda c, d, b, s: b.unlink(),
+            lambda c, d, b, s: s.unlink(),
+            lambda c, d, b, s: (d / "build-temporary.exe").write_bytes(b"temporary"),
+            lambda c, d, b, s: (d / "neighbor").mkdir(),
+            lambda c, d, b, s: b.rename(d / f"own-{'0' * 64}.exe"),
+            lambda c, d, b, s: os.link(b, c.root.parent / "binary-alias"),
+            lambda c, d, b, s: (
+                b.rename(d / "hop") and None or (d / "hop").rename(d / b.name.upper())
+            ),
+            lambda c, d, b, s: (
+                s.rename(d / "hop") and None or (d / "hop").rename(d / s.name.upper())
+            ),
+        )
+    ):
+        with monkeypatch.context() as mp:
+            case = _make_native_ownership_case(tmp_path / f"cm-{idx}", mp)
+            d, b, s = native_ownership_cache(case)
+            mut(case, d, b, s)
+            with pytest.raises(AiflowError):
+                case.runtime._native_ownership_inventory(case.root, case.source)
+            assert not case.attempts
 
-@pytest.mark.parametrize("role", [".runtime", "native-ownership"])
-def test_native_ownership_actual_directory_metadata_requires_exact_case(
-    native_ownership_case, role
-) -> None:
-    case = native_ownership_case
-    directory, _binary, _sidecar = native_ownership_cache(case)
-    path = directory.parent if role == ".runtime" else directory
-    hop = path.with_name("case-hop")
-    renamed = path.with_name({".runtime": ".Runtime", "native-ownership": "Native-Ownership"}[role])
-    path.rename(hop)
-    hop.rename(renamed)
-    assert renamed.name in {entry.name for entry in renamed.parent.iterdir()}
-    with pytest.raises(AiflowError):
-        case.runtime._native_ownership_inventory(case.root, case.source)
-    assert not case.attempts
+    for role in (".runtime", "native-ownership"):
+        with monkeypatch.context() as mp:
+            case = _make_native_ownership_case(tmp_path / f"dir-{role}", mp)
+            d, _b, _s = native_ownership_cache(case)
+            p = d.parent if role == ".runtime" else d
+            hop, renamed = (
+                p.with_name("case-hop"),
+                p.with_name({".runtime": ".Runtime", "native-ownership": "Native-Ownership"}[role]),
+            )
+            p.rename(hop)
+            hop.rename(renamed)
+            assert renamed.name in {e.name for e in renamed.parent.iterdir()}
+            with pytest.raises(AiflowError):
+                case.runtime._native_ownership_inventory(case.root, case.source)
+            assert not case.attempts
+
+    for fault in ("bytes_and_sidecar", "same_bytes_new_identity", "membership"):
+        with monkeypatch.context() as mp:
+            case = _make_native_ownership_case(tmp_path / f"seal-{fault}", mp)
+            d, b, s = native_ownership_cache(case)
+            sealed = case.runtime._native_ownership_inventory(case.root, case.source)
+            if fault == "bytes_and_sidecar":
+                data = b"different synthetic executable, still never executed\n"
+                b.write_bytes(data)
+                doc = json.loads(s.read_bytes())
+                doc["executableHash"] = hashlib.sha256(data).hexdigest()
+                s.write_bytes(json.dumps(doc, separators=(",", ":")).encode() + b"\n")
+            elif fault == "same_bytes_new_identity":
+                rep = case.root.parent / "replacement"
+                rep.write_bytes(b.read_bytes())
+                os.replace(rep, b)
+            else:
+                (d / "unknown").write_bytes(b"new membership")
+            with pytest.raises(AiflowError):
+                case.runtime._unchanged(sealed)
+            assert not case.attempts
+
+    for rev in (1, 2):
+        for neighbor in (False, True):
+            with monkeypatch.context() as mp:
+                case = _make_native_ownership_case(tmp_path / f"ex-{rev}-{neighbor}", mp)
+                native_ownership_cache(case)
+                fixtures = case.runtime._fixtures(
+                    case.root, case.temporary, case.source, revision=rev
+                )
+                if rev == 2:
+                    assert fixtures["native_ownership"] == case.runtime._native_ownership_inventory(
+                        case.root, case.source
+                    )
+                else:
+                    assert "native_ownership" not in fixtures
+                for d in ("node_modules", "dist"):
+                    (case.root / d).mkdir()
+                if neighbor:
+                    (case.root / ".runtime/unreviewed-neighbor").mkdir()
+                args = (
+                    case.root,
+                    case.source,
+                    case.runtime._inventory(case.root / "dist"),
+                    case.runtime._inventory(case.root / "node_modules"),
+                    fixtures,
+                )
+                if rev == 1 or neighbor:
+                    with pytest.raises(AiflowError):
+                        case.runtime._output_check(*args, revision=rev)
+                else:
+                    case.runtime._output_check(*args, revision=rev)
+                assert not case.attempts
+
+    with monkeypatch.context() as mp:
+        case = _make_native_ownership_case(tmp_path / "forged-inv", mp)
+        d, _b, _s = native_ownership_cache(case)
+        forged = {
+            "native_ownership": case.runtime._inventory(d),
+            "temporary": case.runtime._inventory(case.temporary),
+        }
+        for row in case.source["files"]:
+            (case.root / row["path"]).unlink()
+        case.source["files"] = []
+        for dn in ("node_modules", "dist"):
+            (case.root / dn).mkdir()
+        with pytest.raises(AiflowError):
+            case.runtime._output_check(
+                case.root,
+                case.source,
+                case.runtime._inventory(case.root / "dist"),
+                case.runtime._inventory(case.root / "node_modules"),
+                forged,
+                revision=2,
+            )
+        assert not case.attempts
+
+    for fault in ("half", "unsupported", "unsafe"):
+        with monkeypatch.context() as mp:
+            case = _make_native_ownership_case(tmp_path / f"prep-{fault}", mp)
+            payload = case.root / ".ai/tasks/TASK-0001/logs/node-payload/unit-preparation"
+            (payload / "node").mkdir(parents=True)
+            (payload / "dependencies/node_modules").mkdir(parents=True)
+            if fault == "half":
+                (case.root / case.source["files"][1]["path"]).unlink()
+                case.source["files"].pop()
+            elif fault == "unsupported":
+                case.source["files"][0]["sha256"] = "0" * 64
+            else:
+                os.link(
+                    case.root / case.source["files"][0]["path"],
+                    case.root.parent / "unsafe-source-alias",
+                )
+            mp.setattr(
+                case.runtime,
+                "_binding",
+                lambda *_a: (
+                    {
+                        "subject_commit": "a" * 40,
+                        "profile": {"id": "agent-bridge-node", "revision": 2},
+                    },
+                    None,
+                ),
+            )
+            mp.setattr(case.runtime, "_source", lambda *_a, s=case.source, **_kw: s)
+            mp.setattr(case.runtime, "_git", case.runtime._process)
+            with pytest.raises(AiflowError):
+                case.runtime.prepare_node_materials(case.root, "TASK-0001", payload_root=payload)
+            assert not case.attempts and {e.name for e in payload.parents[1].iterdir()} == {
+                "node-payload"
+            }
 
 
 @pytest.mark.parametrize("target", ["source", "cache", "executable", "sidecar"])
-def test_native_ownership_reparse_roles_are_not_followed(native_ownership_case, target) -> None:
-    case = native_ownership_case
-    directory, binary, sidecar = native_ownership_cache(case)
-    path = {
+def test_native_ownership_reparse_roles_are_not_followed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str
+) -> None:
+    case = _make_native_ownership_case(tmp_path, monkeypatch)
+    d, b, s = native_ownership_cache(case)
+    p = {
         "source": case.root / "scripts/windows-owned-launcher.cs",
-        "cache": directory,
-        "executable": binary,
-        "sidecar": sidecar,
+        "cache": d,
+        "executable": b,
+        "sidecar": s,
     }[target]
     owned = case.root.parent / ("owned-link-" + target)
-    path.rename(owned)
+    p.rename(owned)
     try:
-        path.symlink_to(owned, target_is_directory=target == "cache")
+        p.symlink_to(owned, target_is_directory=target == "cache")
     except OSError as error:
         pytest.skip(f"Host does not allow the owned synthetic symlink: {error.errno}")
     with pytest.raises(AiflowError):
@@ -3391,145 +2688,12 @@ def test_native_ownership_reparse_roles_are_not_followed(native_ownership_case, 
     assert not case.attempts
 
 
-@pytest.mark.parametrize("fault", ["bytes_and_sidecar", "same_bytes_new_identity", "membership"])
-def test_native_ownership_first_seal_rejects_even_self_consistent_replacements(
-    native_ownership_case, fault
-) -> None:
-    case = native_ownership_case
-    directory, binary, sidecar = native_ownership_cache(case)
-    sealed = case.runtime._native_ownership_inventory(case.root, case.source)
-    if fault == "bytes_and_sidecar":
-        data = b"different synthetic executable, still never executed\n"
-        binary.write_bytes(data)
-        document = json.loads(sidecar.read_bytes())
-        document["executableHash"] = hashlib.sha256(data).hexdigest()
-        sidecar.write_bytes(json.dumps(document, separators=(",", ":")).encode() + b"\n")
-    elif fault == "same_bytes_new_identity":
-        replacement = case.root.parent / "replacement"
-        replacement.write_bytes(binary.read_bytes())
-        os.replace(replacement, binary)
-    else:
-        (directory / "unknown").write_bytes(b"new membership")
-    with pytest.raises(AiflowError):
-        case.runtime._unchanged(sealed)
-    assert not case.attempts
-
-
-@pytest.mark.parametrize("revision", [1, 2])
-@pytest.mark.parametrize("neighbor", [False, True])
-def test_native_ownership_output_exemption_is_only_derived_revision2_root(
-    native_ownership_case, revision, neighbor
-) -> None:
-    case = native_ownership_case
-    native_ownership_cache(case)
-    fixtures = case.runtime._fixtures(case.root, case.temporary, case.source, revision=revision)
-    if revision == 2:
-        assert fixtures["native_ownership"] == case.runtime._native_ownership_inventory(
-            case.root, case.source
-        )
-    else:
-        assert "native_ownership" not in fixtures
-    dependencies = case.root / "node_modules"
-    dependencies.mkdir()
-    dist = case.root / "dist"
-    dist.mkdir()
-    if neighbor:
-        (case.root / ".runtime/unreviewed-neighbor").mkdir()
-    arguments = (
-        case.root,
-        case.source,
-        case.runtime._inventory(dist),
-        case.runtime._inventory(dependencies),
-        fixtures,
-    )
-    if revision == 1 or neighbor:
-        with pytest.raises(AiflowError):
-            case.runtime._output_check(*arguments, revision=revision)
-    else:
-        case.runtime._output_check(*arguments, revision=revision)
-    assert not case.attempts
-
-
-def test_native_ownership_caller_inventory_cannot_grant_an_absent_source_role(
-    native_ownership_case,
-) -> None:
-    case = native_ownership_case
-    directory, _binary, _sidecar = native_ownership_cache(case)
-    forged = {
-        "native_ownership": case.runtime._inventory(directory),
-        "temporary": case.runtime._inventory(case.temporary),
-    }
-    for row in case.source["files"]:
-        (case.root / row["path"]).unlink()
-    case.source["files"] = []
-    dependencies = case.root / "node_modules"
-    dependencies.mkdir()
-    dist = case.root / "dist"
-    dist.mkdir()
-    with pytest.raises(AiflowError):
-        case.runtime._output_check(
-            case.root,
-            case.source,
-            case.runtime._inventory(dist),
-            case.runtime._inventory(dependencies),
-            forged,
-            revision=2,
-        )
-    assert not case.attempts
-
-
-@pytest.mark.parametrize("fault", ["half", "unsupported", "unsafe"])
-def test_native_ownership_preparation_rejects_invalid_roles_before_preflight_or_publication(
-    native_ownership_case, monkeypatch, fault
-) -> None:
-    case = native_ownership_case
-    payload = case.root / ".ai/tasks/TASK-0001/logs/node-payload/unit-preparation"
-    (payload / "node").mkdir(parents=True)
-    (payload / "dependencies/node_modules").mkdir(parents=True)
-    if fault == "half":
-        (case.root / case.source["files"][1]["path"]).unlink()
-        case.source["files"].pop()
-    elif fault == "unsupported":
-        case.source["files"][0]["sha256"] = "0" * 64
-    else:
-        source = case.root / case.source["files"][0]["path"]
-        os.link(source, case.root.parent / "unsafe-source-alias")
-    monkeypatch.setattr(
-        case.runtime,
-        "_binding",
-        lambda *_args: (
-            {
-                "subject_commit": "a" * 40,
-                "profile": {
-                    "id": "agent-bridge-node",
-                    "revision": 2,
-                },
-            },
-            None,
-        ),
-    )
-    monkeypatch.setattr(case.runtime, "_source", lambda *_args, **_kwargs: case.source)
-    monkeypatch.setattr(case.runtime, "_git", case.runtime._process)
-    with pytest.raises(AiflowError):
-        case.runtime.prepare_node_materials(case.root, "TASK-0001", payload_root=payload)
-    assert not case.attempts
-    logs = payload.parents[1]
-    assert {entry.name for entry in logs.iterdir()} == {"node-payload"}
-
-
 @pytest.fixture
 def native_ownership_transaction(negative_node_transaction, monkeypatch):
-    """Use existing failed-transaction seams, never compiler/Job or coverage proof.
-
-    Git setup/copy/inventories and native guards remain real. The existing
-    synthetic process receipts stay synthetic; coverage parsing is a known
-    boundary so these tests can observe the complete execution ordering.
-    """
     runtime, root, settings, execute = negative_node_transaction
-    process = runtime._process
-    inventory = runtime._native_ownership_inventory
-    events = []
-    sealed = []
+    process, inventory = runtime._process, runtime._native_ownership_inventory
+    events, sealed = [], []
+    cs_sha = runtime.NATIVE_OWNERSHIP_INPUTS["scripts/windows-owned-launcher.cs"]
 
     def observe_inventory(checkout, source):
         observed = inventory(checkout, source)
@@ -3542,20 +2706,12 @@ def native_ownership_transaction(negative_node_transaction, monkeypatch):
         receipt = process(argv, cwd=cwd, environment=environment, timeout=timeout, output=output)
         fault = settings["native_fault"]
         if fault == "not_reached" and output.name == "EXEC-004":
-            case = SimpleNamespace(
-                root=output.parent.parent / "checkout",
-                cs_sha=runtime.NATIVE_OWNERSHIP_INPUTS["scripts/windows-owned-launcher.cs"],
-            )
-            _directory, _binary, sidecar = native_ownership_cache(case)
-            sidecar.unlink()
-        check = tuple(argv[-2:]) == ("run", "check")
-        if check:
+            native_ownership_cache(
+                SimpleNamespace(root=output.parent.parent / "checkout", cs_sha=cs_sha)
+            )[2].unlink()
+        if tuple(argv[-2:]) == ("run", "check"):
             if fault != "missing_cache":
-                case = SimpleNamespace(
-                    root=cwd,
-                    cs_sha=runtime.NATIVE_OWNERSHIP_INPUTS["scripts/windows-owned-launcher.cs"],
-                )
-                _directory, _binary, sidecar = native_ownership_cache(case)
+                sidecar = native_ownership_cache(SimpleNamespace(root=cwd, cs_sha=cs_sha))[2]
                 if fault == "partial_cache":
                     sidecar.unlink()
             if fault in {"check_failed", "check_unknown", "check_bad_eof"}:
@@ -3566,65 +2722,31 @@ def native_ownership_transaction(negative_node_transaction, monkeypatch):
                     receipt["returncode"] = 0
                     receipt["receipt"]["stdout_eof"] = False
                 (output / "receipt.json").write_bytes(runtime._canonical(receipt))
-        drift = (
-            fault == "later_drift"
-            and output.name == "EXEC-006"
-            or fault == "coverage_drift"
-            and output.name == "EXEC-009"
-            or fault == "last_drift"
-            and output.name == {"V0": "EXEC-008", "V1": "EXEC-010"}[settings["level"]]
-        )
-        if drift:
+        if (
+            (fault == "later_drift" and output.name == "EXEC-006")
+            or (fault == "coverage_drift" and output.name == "EXEC-009")
+            or (
+                fault == "last_drift"
+                and output.name == {"V0": "EXEC-008", "V1": "EXEC-010"}[settings["level"]]
+            )
+        ):
             binary = next(
                 (output.parent.parent / "checkout/.runtime/native-ownership").glob("*.exe")
             )
             sidecar = binary.with_name(binary.name + ".json")
             binary.write_bytes(b"self-consistent replacement after first seal\n")
-            document = json.loads(sidecar.read_bytes())
-            document["executableHash"] = runtime._sha(binary.read_bytes())
-            sidecar.write_bytes(json.dumps(document, separators=(",", ":")).encode() + b"\n")
+            doc = json.loads(sidecar.read_bytes())
+            doc["executableHash"] = runtime._sha(binary.read_bytes())
+            sidecar.write_bytes(json.dumps(doc, separators=(",", ":")).encode() + b"\n")
         return receipt
 
     monkeypatch.setattr(runtime, "_process", controlled_process)
     monkeypatch.setattr(runtime, "_native_ownership_inventory", observe_inventory)
-    monkeypatch.setattr(runtime, "_coverage", lambda *_args, **_kwargs: None)
-    check_root = runtime._check_root
-    checkout_files = runtime._checkout_files
+    monkeypatch.setattr(runtime, "_coverage", lambda *_a, **_kw: None)
 
     def guarded_execute(*args, **kwargs):
-        captured: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
-        checkout_captured: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
-        checkout_baseline: list[dict[str, object]] = []
-
-        def check_baseline(*guard_args, **guard_kwargs):
-            arguments = deepcopy((guard_args, guard_kwargs))
-            if not captured:
-                check_root(*guard_args, **guard_kwargs)
-            else:
-                assert arguments == captured[0], "Baseline root guard inputs changed"
-            captured.append(arguments)
-
-        def checkout_snapshot(*guard_args, **guard_kwargs):
-            arguments = deepcopy((guard_args, guard_kwargs))
-            if not checkout_captured:
-                checkout_baseline.append(deepcopy(checkout_files(*guard_args, **guard_kwargs)))
-            else:
-                assert arguments == checkout_captured[0], "Baseline checkout inputs changed"
-            checkout_captured.append(arguments)
-            return deepcopy(checkout_baseline[0])
-
-        with monkeypatch.context() as execution_guard:
-            execution_guard.setattr(runtime, "_check_root", check_baseline)
-            execution_guard.setattr(runtime, "_checkout_files", checkout_snapshot)
-            result = execute(*args, **kwargs)
-        if captured:
-            check_root(*captured[0][0], **captured[0][1])
-        if checkout_captured:
-            assert (
-                checkout_files(*checkout_captured[0][0], **checkout_captured[0][1])
-                == checkout_baseline[0]
-            )
-        return result
+        with _baseline_root_and_checkout_guard(runtime, monkeypatch):
+            return execute(*args, **kwargs)
 
     return SimpleNamespace(
         runtime=runtime,
@@ -3658,10 +2780,10 @@ def test_native_ownership_transaction_seals_only_successful_check_and_never_rese
     case = native_ownership_transaction
     case.settings["native_fault"] = fault
     evidence, directory = case.execute("late_materials", level)
-    assert evidence["conclusion"] == "failed"
-    document = case.runtime._json(directory / "run.json")
-    calls = case.settings["calls"]
-    assert calls[:7] == ["setup-clone", "setup-checkout"] + [f"EXEC-{i:03d}" for i in range(1, 6)]
+    document, calls = case.runtime._json(directory / "run.json"), case.settings["calls"]
+    assert evidence["conclusion"] == "failed" and calls[:7] == ["setup-clone", "setup-checkout"] + [
+        f"EXEC-{i:03d}" for i in range(1, 6)
+    ]
     if fault in {
         "missing_cache",
         "partial_cache",
@@ -3669,40 +2791,42 @@ def test_native_ownership_transaction_seals_only_successful_check_and_never_rese
         "check_unknown",
         "check_bad_eof",
     }:
-        assert calls[-1] == "EXEC-005" and document["outputs"].get("fixtures") is None
-        assert case.sealed == []
+        assert (
+            calls[-1] == "EXEC-005"
+            and document["outputs"].get("fixtures") is None
+            and case.sealed == []
+        )
         if fault in {"check_failed", "check_unknown"}:
             assert document["executions"][-1]["receipt"]["returncode"] == 19
         elif fault == "check_bad_eof":
-            receipt = document["executions"][-1]["receipt"]
-            assert receipt["returncode"] == 0 and receipt["receipt"]["stdout_eof"] is False
+            r = document["executions"][-1]["receipt"]
+            assert r["returncode"] == 0 and r["receipt"]["stdout_eof"] is False
         cache = directory / "checkout/.runtime/native-ownership"
-        members = len(list(cache.iterdir())) if cache.exists() else 0
-        assert (
-            members
-            == {
-                "missing_cache": 0,
-                "partial_cache": 1,
-                "check_failed": 2,
-                "check_unknown": 2,
-                "check_bad_eof": 2,
-            }[fault]
-        )
+        assert (len(list(cache.iterdir())) if cache.exists() else 0) == {
+            "missing_cache": 0,
+            "partial_cache": 1,
+        }.get(fault, 2)
     else:
         first = case.events.index(("inventory", "EXEC-005"))
-        assert case.events[first - 1] == ("process", "EXEC-005")
-        assert case.events[first + 1] == ("inventory", "EXEC-005")
-        assert case.events[first + 2] == ("process", "EXEC-006")
+        assert case.events[first - 1 : first + 3] == [
+            ("process", "EXEC-005"),
+            ("inventory", "EXEC-005"),
+            ("inventory", "EXEC-005"),
+            ("process", "EXEC-006"),
+        ]
         if fault == "later_drift":
-            assert calls[-1] == "EXEC-006"
-            assert document["outputs"].get("fixtures") is None
+            assert calls[-1] == "EXEC-006" and document["outputs"].get("fixtures") is None
         elif fault == "last_drift":
-            assert calls[-1] == {"V0": "EXEC-008", "V1": "EXEC-010"}[level]
-            assert document["outputs"].get("fixtures") is None
+            assert (
+                calls[-1] == {"V0": "EXEC-008", "V1": "EXEC-010"}[level]
+                and document["outputs"].get("fixtures") is None
+            )
         else:
-            assert document["outputs"]["fixtures"]["native_ownership"] == case.sealed[0]
-            assert all(item == case.sealed[0] for item in case.sealed)
-            assert calls[-1] == {"V0": "EXEC-008", "V1": "EXEC-010"}[level]
+            assert (
+                document["outputs"]["fixtures"]["native_ownership"] == case.sealed[0]
+                and all(i == case.sealed[0] for i in case.sealed)
+                and calls[-1] == {"V0": "EXEC-008", "V1": "EXEC-010"}[level]
+            )
 
 
 @pytest.mark.parametrize("negative_node_transaction", [(2, True)], indirect=True)
@@ -3713,9 +2837,11 @@ def test_native_ownership_seal_survives_second_suite_and_is_checked_before_cover
     case = native_ownership_transaction
     case.settings["native_fault"] = "coverage_drift"
     evidence, directory = case.execute("late_materials", "V1")
-    assert evidence["conclusion"] == "failed"
-    assert case.settings["calls"][-1] == "EXEC-009"
-    assert "EXEC-010" not in case.settings["calls"]
+    assert (
+        evidence["conclusion"] == "failed"
+        and case.settings["calls"][-1] == "EXEC-009"
+        and "EXEC-010" not in case.settings["calls"]
+    )
     assert case.runtime._json(directory / "run.json")["outputs"].get("fixtures") is None
 
 
@@ -3728,16 +2854,18 @@ def test_native_ownership_unreached_check_retains_partial_failure_without_invent
     case = native_ownership_transaction
     case.settings["native_fault"] = "not_reached"
     evidence, directory = case.execute("unknown", level)
-    assert evidence["conclusion"] == "failed"
-    assert case.settings["calls"][-1] == "EXEC-004"
     cache = directory / "checkout/.runtime/native-ownership"
-    assert case.sealed == [] and len(list(cache.iterdir())) == 1
-    document = case.runtime._json(directory / "run.json")
-    assert document["outputs"].get("fixtures") is None
-    assert any(
-        row["path"].startswith("checkout/.runtime/native-ownership/own-")
-        and row["path"].endswith(".exe")
-        for row in document["outputs"]["node_inventory"]
+    doc = case.runtime._json(directory / "run.json")
+    assert (
+        evidence["conclusion"] == "failed"
+        and case.settings["calls"][-1] == "EXEC-004"
+        and case.sealed == []
+        and len(list(cache.iterdir())) == 1
+    )
+    assert doc["outputs"].get("fixtures") is None and any(
+        r["path"].startswith("checkout/.runtime/native-ownership/own-")
+        and r["path"].endswith(".exe")
+        for r in doc["outputs"]["node_inventory"]
     )
 
 
@@ -3751,17 +2879,25 @@ def test_native_ownership_absent_source_loop_seals_none_and_forbids_a_cache(
     case = native_ownership_transaction
     case.settings["native_fault"] = "forbidden_cache" if cache_present else "missing_cache"
     evidence, directory = case.execute("late_materials", level)
+    doc = case.runtime._json(directory / "run.json")
     assert evidence["conclusion"] == "failed"
-    document = case.runtime._json(directory / "run.json")
     if cache_present:
-        assert case.settings["calls"][-1] == "EXEC-005" and case.sealed == []
-        assert document["outputs"].get("fixtures") is None
+        assert (
+            case.settings["calls"][-1] == "EXEC-005"
+            and case.sealed == []
+            and doc["outputs"].get("fixtures") is None
+        )
         assert len(list((directory / "checkout/.runtime/native-ownership").iterdir())) == 2
     else:
-        assert case.settings["calls"][-1] == {"V0": "EXEC-008", "V1": "EXEC-010"}[level]
-        assert len(case.sealed) > 1 and all(item is None for item in case.sealed)
-        assert "native_ownership" not in document["outputs"]["fixtures"]
-        assert not (directory / "checkout/.runtime/native-ownership").exists()
+        assert (
+            case.settings["calls"][-1] == {"V0": "EXEC-008", "V1": "EXEC-010"}[level]
+            and len(case.sealed) > 1
+            and all(i is None for i in case.sealed)
+        )
+        assert (
+            "native_ownership" not in doc["outputs"]["fixtures"]
+            and not (directory / "checkout/.runtime/native-ownership").exists()
+        )
 
 
 @pytest.mark.parametrize("negative_node_transaction", [(2, True)], indirect=True)
@@ -3772,7 +2908,6 @@ def test_native_ownership_absent_source_loop_seals_none_and_forbids_a_cache(
 def test_native_ownership_readonly_recheck_uses_real_files_receipts_and_sealed_roles(
     native_ownership_transaction, monkeypatch, fault
 ) -> None:
-    """Replay real retained unit files, never certify the synthetic Job observations."""
     case = native_ownership_transaction
     case.settings["native_fault"] = "valid"
     evidence, directory = case.execute("late_materials", "V0")
@@ -3794,13 +2929,13 @@ def test_native_ownership_readonly_recheck_uses_real_files_receipts_and_sealed_r
         receipt["returncode"] = 19
         (directory / "raw/EXEC-005/receipt.json").write_bytes(case.runtime._canonical(receipt))
     binding, bundle = case.runtime._binding(case.root, "TASK-0001")
-    _prepared, manifests = case.runtime._load_prepared(
+    _p, manifests = case.runtime._load_prepared(
         case.root, "TASK-0001", document["prepared_sha256"], binding
     )
     context = case.runtime._context(
         case.root, "TASK-0001", directory.parent.name, binding, manifests
     )
-    plan = parse_verification_plan(bundle, context, level="V0", tool_available=lambda _argv: True)
+    plan = parse_verification_plan(bundle, context, level="V0", tool_available=lambda _a: True)
     document["outputs"]["node_inventory"] = case.runtime._node_inventory(directory, "V0", plan)
     raw = case.runtime._canonical(document)
     (directory / "run.json").write_bytes(raw)
@@ -3808,37 +2943,29 @@ def test_native_ownership_readonly_recheck_uses_real_files_receipts_and_sealed_r
     evidence["node_binding_sha256"] = case.runtime._sha(
         case.runtime._canonical(evidence["node_binding"])
     )
-    original_output_check = case.runtime._output_check
-    output_calls = []
-    errors = []
-    error = case.runtime._error
-
-    def inspect_output(*args, **kwargs):
-        output_calls.append(True)
-        return original_output_check(*args, **kwargs)
-
-    def inspect_error(*args, **kwargs):
-        result = error(*args, **kwargs)
-        errors.append((result.code, result.message))
-        return result
-
-    def forbidden(*_args, **_kwargs):
-        raise AssertionError(
-            "Read-only replay must not launch product processes or write originals"
-        )
-
-    monkeypatch.setattr(case.runtime, "_output_check", inspect_output)
-    monkeypatch.setattr(case.runtime, "_error", inspect_error)
-    monkeypatch.setattr(case.runtime, "_process", forbidden)
-    monkeypatch.setattr(case.runtime, "_write_new", forbidden)
+    original_output_check, output_calls = case.runtime._output_check, []
+    monkeypatch.setattr(
+        case.runtime,
+        "_output_check",
+        lambda *a, **kw: output_calls.append(True) or original_output_check(*a, **kw),
+    )
+    errors = observe_errors(monkeypatch, case.runtime)
+    forbid_calls(
+        monkeypatch,
+        (case.runtime, "_process"),
+        (case.runtime, "_write_new"),
+        message="Read-only replay wrote",
+    )
     before = case.runtime._inventory(directory)
-    result = case.runtime.recheck_node_evidence(case.root, "TASK-0001", evidence)
-    assert not result.passed and result.reason_codes
-    assert case.runtime._inventory(directory) == before
+    res = case.runtime.recheck_node_evidence(case.root, "TASK-0001", evidence)
+    assert not res.passed and res.reason_codes and case.runtime._inventory(directory) == before
     if fault == "failed_check":
-        assert not output_calls
-        assert ("NODE_PROCESS_FAILED", "Process did not finish with verified cleanup") in errors
+        assert (
+            not output_calls
+            and ("NODE_PROCESS_FAILED", "Process did not finish with verified cleanup") in errors
+        )
     else:
-        assert output_calls
-        if fault in {"exe_and_sidecar", "caller_inventory"}:
-            assert any("fixture originals differ" in message for _code, message in errors)
+        assert output_calls and (
+            fault not in {"exe_and_sidecar", "caller_inventory"}
+            or any("fixture originals differ" in m for _c, m in errors)
+        )

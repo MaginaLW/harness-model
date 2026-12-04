@@ -341,80 +341,94 @@ def _setup(probe_id: str, case_id: str, stack: ExitStack, context: dict[str, Any
         )
 
 
-def _policy_complete(context: dict[str, Any]) -> None:
-    observed = {
-        "version": context["module"]._validate_cross_file(context["documents"]),
-        "node": {"version": context["module"]._validate_cross_file(context["node_documents"])},
-    }
+def _set_observed(context: dict[str, Any], observed: dict[str, object]) -> dict[str, object]:
     context["observed"] = observed
+    return observed
+
+
+def _policy_complete(context: dict[str, Any]) -> None:
+    observed = _set_observed(
+        context,
+        {
+            "version": context["module"]._validate_cross_file(context["documents"]),
+            "node": {"version": context["module"]._validate_cross_file(context["node_documents"])},
+        },
+    )
     assert observed == _EXPECTED_OBSERVATIONS["policy_complete"]
 
 
 def _policy_missing_targeted_mutation(context: dict[str, Any]) -> None:
-    observed = {
-        "error": _contract_code(
-            lambda: context["module"]._validate_cross_file(context["documents"])
-        ),
-        "node": {
+    observed = _set_observed(
+        context,
+        {
             "error": _contract_code(
-                lambda: context["module"]._validate_cross_file(context["node_documents"])
-            )
+                lambda: context["module"]._validate_cross_file(context["documents"])
+            ),
+            "node": {
+                "error": _contract_code(
+                    lambda: context["module"]._validate_cross_file(context["node_documents"])
+                )
+            },
         },
-    }
-    context["observed"] = observed
+    )
     assert observed == _EXPECTED_OBSERVATIONS["policy_missing_targeted_mutation"]
 
 
 def _verifier_blank(context: dict[str, Any]) -> None:
     validate = context["module"].validate_verifier_actor
-    observed = {
-        "errors": [
-            _contract_code(lambda: validate("", "independent-verifier")),
-            _contract_code(lambda: validate("implementer", "")),
-        ],
-        "node_guard_linked": context["node_guard_linked"],
-    }
-    context["observed"] = observed
+    observed = _set_observed(
+        context,
+        {
+            "errors": [
+                _contract_code(lambda: validate("", "independent-verifier")),
+                _contract_code(lambda: validate("implementer", "")),
+            ],
+            "node_guard_linked": context["node_guard_linked"],
+        },
+    )
     assert observed == _EXPECTED_OBSERVATIONS["verifier_blank"]
 
 
 def _verifier_distinct(context: dict[str, Any]) -> None:
-    observed = {
-        "actors": list(
-            context["module"].validate_verifier_actor("implementer", "independent-verifier")
-        ),
-        "node_guard_linked": context["node_guard_linked"],
-    }
-    context["observed"] = observed
+    observed = _set_observed(
+        context,
+        {
+            "actors": list(
+                context["module"].validate_verifier_actor("implementer", "independent-verifier")
+            ),
+            "node_guard_linked": context["node_guard_linked"],
+        },
+    )
     assert observed == _EXPECTED_OBSERVATIONS["verifier_distinct"]
 
 
 def _verifier_same(context: dict[str, Any]) -> None:
-    observed = {
-        "error": _contract_code(
-            lambda: context["module"].validate_verifier_actor("implementer", "implementer")
-        ),
-        "node_guard_linked": context["node_guard_linked"],
-    }
-    context["observed"] = observed
+    observed = _set_observed(
+        context,
+        {
+            "error": _contract_code(
+                lambda: context["module"].validate_verifier_actor("implementer", "implementer")
+            ),
+            "node_guard_linked": context["node_guard_linked"],
+        },
+    )
     assert observed == _EXPECTED_OBSERVATIONS["verifier_same"]
 
 
 def _approval_call(context: dict[str, Any]) -> dict[str, object]:
+    kwargs = {
+        "events": ({"event_type": "implementation_started", "actor": "implementer"},),
+        "policy_checks": [{"id": "required", "required": True}],
+    }
     current = context["module"]._v2_evidence_current(
-        Path.cwd(),
-        "TASK-0001",
-        context["evidence"],
-        events=({"event_type": "implementation_started", "actor": "implementer"},),
-        policy_checks=[{"id": "required", "required": True}],
+        Path.cwd(), "TASK-0001", context["evidence"], **kwargs
     )
     node_current = context["module"]._v2_evidence_current(
         Path.cwd(),
         "TASK-0001",
         context["node_evidence"],
-        events=({"event_type": "implementation_started", "actor": "implementer"},),
-        policy_checks=[{"id": "required", "required": True}],
         node_facts=context["node_facts"],
+        **kwargs,
     )
     return {
         "current": current,
@@ -424,34 +438,28 @@ def _approval_call(context: dict[str, Any]) -> dict[str, object]:
 
 
 def _approval_passing_checks(context: dict[str, Any]) -> None:
-    observed = _approval_call(context)
-    context["observed"] = observed
+    observed = _set_observed(context, _approval_call(context))
     assert observed == _EXPECTED_OBSERVATIONS["approval_passing_checks"]
 
 
 def _approval_failed_required_check(context: dict[str, Any]) -> None:
-    observed = _approval_call(context)
-    context["observed"] = observed
+    observed = _set_observed(context, _approval_call(context))
     assert observed == _EXPECTED_OBSERVATIONS["approval_failed_required_check"]
 
 
 def _gate_call(context: dict[str, Any]) -> dict[str, object]:
-    facts = context["module"]._v2_gate_facts(
-        Path.cwd(),
-        "TASK-0001",
-        context["evidence"],
-        events=({"event_type": "implementation_started", "actor": "implementer"},),
-        policy_checks=[{"id": "required", "required": True}],
-        decision_unit_ids=[],
-    )
+    kwargs = {
+        "events": ({"event_type": "implementation_started", "actor": "implementer"},),
+        "policy_checks": [{"id": "required", "required": True}],
+        "decision_unit_ids": [],
+    }
+    facts = context["module"]._v2_gate_facts(Path.cwd(), "TASK-0001", context["evidence"], **kwargs)
     node_facts = context["module"]._v2_gate_facts(
         Path.cwd(),
         "TASK-0001",
         context["node_evidence"],
-        events=({"event_type": "implementation_started", "actor": "implementer"},),
-        policy_checks=[{"id": "required", "required": True}],
-        decision_unit_ids=[],
         node_facts=context["node_facts"],
+        **kwargs,
     )
     return {
         "checks_current": facts["v2_checks_current"],
@@ -465,46 +473,37 @@ def _gate_call(context: dict[str, Any]) -> dict[str, object]:
 
 
 def _gate_killed_mutations(context: dict[str, Any]) -> None:
-    observed = _gate_call(context)
-    context["observed"] = observed
+    observed = _set_observed(context, _gate_call(context))
     assert observed == _EXPECTED_OBSERVATIONS["gate_killed_mutations"]
 
 
 def _gate_survived_mutation(context: dict[str, Any]) -> None:
-    observed = _gate_call(context)
-    context["observed"] = observed
+    observed = _set_observed(context, _gate_call(context))
     assert observed == _EXPECTED_OBSERVATIONS["gate_survived_mutation"]
 
 
 def _snapshot_unchanged(context: dict[str, Any]) -> None:
-    module, original = context["module"], context["evidence"]
-    final = deepcopy(original)
-    final["phase"] = "pre_implementation_review"
-    final["review_refs"]["implementation"] = {"review_id": "REV-0002", "context_sha256": "d" * 64}
-    observed = {
-        "errors": [
-            _contract_code(lambda: module.validate_v2_snapshot(original)),
-            _contract_code(lambda: module.validate_v2_snapshot(final)),
-        ],
-        "same_snapshot": module.verification_snapshot_sha256(original)
-        == module.verification_snapshot_sha256(final),
-    }
-    node_original = context["node_evidence"]
-    node_final = deepcopy(node_original)
-    node_final["phase"] = "pre_implementation_review"
-    node_final["review_refs"]["implementation"] = {
-        "review_id": "REV-0002",
-        "context_sha256": "d" * 64,
-    }
-    observed["node"] = {
-        "errors": [
-            _contract_code(lambda: module.validate_v2_snapshot(node_original)),
-            _contract_code(lambda: module.validate_v2_snapshot(node_final)),
-        ],
-        "same_snapshot": module.verification_snapshot_sha256(node_original)
-        == module.verification_snapshot_sha256(node_final),
-    }
-    context["observed"] = observed
+    module = context["module"]
+
+    def check_pair(original: dict[str, Any]) -> dict[str, object]:
+        final = deepcopy(original)
+        final["phase"] = "pre_implementation_review"
+        final["review_refs"]["implementation"] = {
+            "review_id": "REV-0002",
+            "context_sha256": "d" * 64,
+        }
+        return {
+            "errors": [
+                _contract_code(lambda: module.validate_v2_snapshot(original)),
+                _contract_code(lambda: module.validate_v2_snapshot(final)),
+            ],
+            "same_snapshot": module.verification_snapshot_sha256(original)
+            == module.verification_snapshot_sha256(final),
+        }
+
+    observed = _set_observed(
+        context, {**check_pair(context["evidence"]), "node": check_pair(context["node_evidence"])}
+    )
     assert observed == _EXPECTED_OBSERVATIONS["snapshot_unchanged"]
 
 
@@ -513,26 +512,26 @@ def _snapshot_tampered(context: dict[str, Any]) -> None:
     check_changed, mutation_changed = deepcopy(original), deepcopy(original)
     check_changed["checks"][0]["status"] = "failed"
     mutation_changed["targeted_mutation"]["mutation_evidence_sha256"] = "e" * 64
-    observed: dict[str, object] = {
-        "errors": [
-            _contract_code(lambda: module.validate_v2_snapshot(check_changed)),
-            _contract_code(lambda: module.validate_v2_snapshot(mutation_changed)),
-        ]
-    }
-    node_original = context["node_evidence"]
-    node_variants = [deepcopy(node_original) for _ in range(5)]
+    node_variants = [deepcopy(context["node_evidence"]) for _ in range(5)]
     node_variants[0]["checks"][0]["status"] = "failed"
     node_variants[1]["installed_mutation"]["reference"]["sha256"] = "e" * 64
     node_variants[2]["installed_mutation"]["results"][0][1] = "survived"
     node_variants[3]["node_binding"]["coverage"]["total"]["covered"] = 0
     node_variants[4]["node_binding"]["run"]["sha256"] = "e" * 64
-    observed["node"] = {
-        "errors": [
-            _contract_code(lambda: module.validate_v2_snapshot(variant))
-            for variant in node_variants
-        ]
-    }
-    context["observed"] = observed
+    observed = _set_observed(
+        context,
+        {
+            "errors": [
+                _contract_code(lambda: module.validate_v2_snapshot(v))
+                for v in (check_changed, mutation_changed)
+            ],
+            "node": {
+                "errors": [
+                    _contract_code(lambda: module.validate_v2_snapshot(v)) for v in node_variants
+                ]
+            },
+        },
+    )
     assert observed == _EXPECTED_OBSERVATIONS["snapshot_tampered"]
 
 

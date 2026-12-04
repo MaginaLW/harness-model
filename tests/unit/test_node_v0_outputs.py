@@ -1,67 +1,44 @@
-"""Synthetic path and state-delta checks for an owned Node checkout.
-
-The caller supplies exact output paths derived from bound source/configuration.
-No target package extension or real-checkout ignored-directory exemption exists.
-Dynamic owned test roots still need orchestration-level inventory tests.
-"""
+"""Synthetic path, delta, material, receipt, git-audit, coverage, and metadata tests."""
 
 from __future__ import annotations
 
-# ruff: noqa: E402 -- Source-absence guard must precede candidate-only imports.
 import ctypes
-import hashlib
+import json
+import os
 import shutil
 import stat
+import subprocess
+import sys
 from collections.abc import Iterator
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-
-# Baseline-only absence is not a functional pass; malformed or stale imports fail.
-ROOT = next(
-    parent
-    for parent in Path(__file__).resolve().parents
-    if (parent / "pyproject.toml").is_file() and (parent / "src/aiflow/__init__.py").is_file()
+from _support import run_git, seed_tree_sha256
+from node_helpers import (
+    apply_ops,
+    assert_checkout_module,
+    forbid_calls,
+    init_git_repo,
+    write_review_files,
+    write_tree,
 )
-NODE_SOURCE = ROOT / "src/aiflow/node_verification.py"
-try:
-    NODE_SOURCE_INFO = NODE_SOURCE.lstat()
-except FileNotFoundError:
-    pytest.skip(
-        "Node implementation is absent: test-preparation baseline only, not feature PASS",
-        allow_module_level=True,
-    )
-if (
-    not stat.S_ISREG(NODE_SOURCE_INFO.st_mode)
-    or getattr(NODE_SOURCE_INFO, "st_file_attributes", 0)
-    & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
-    or not NODE_SOURCE.resolve().is_relative_to(ROOT.resolve())
-):
-    raise ImportError("Node source is not a regular checkout module")
 
-import aiflow
-import aiflow.node_verification as node_checkout
-
-if (
-    aiflow.__file__ is None
-    or Path(aiflow.__file__).resolve() != (ROOT / "src/aiflow/__init__.py").resolve()
-    or node_checkout.__file__ is None
-    or Path(node_checkout.__file__).resolve() != NODE_SOURCE.resolve()
-):
-    raise ImportError("Node contracts were not imported from this tested checkout")
-
-node = node_checkout
+import aiflow.node_execution as runtime
+import aiflow.node_verification as node
 from aiflow.errors import AiflowError, ContractError
 
-MODULE_SOURCE = NODE_SOURCE
-if node.__file__ is None or Path(node.__file__).resolve() != MODULE_SOURCE.resolve():
-    raise ImportError("Node output validator was not loaded from the tested source tree")
+assert_checkout_module(runtime, "src/aiflow/node_execution.py")
+assert_checkout_module(node, "src/aiflow/node_verification.py")
 
-HASH_A = "a" * 64
-HASH_B = "b" * 64
+HASH_A, HASH_B = "a" * 64, "b" * 64
 PROTECTED = ("node_modules/pkg/index.js", "package.json", "src/app.ts")
+FILETIME_EPOCH = 116444736000000000
+CREATED_NS = 1_700_000_000_000_000_000
+WRITTEN_NS = CREATED_NS + 200
+CHANGE_TIME = FILETIME_EPOCH + CREATED_NS // 100 + 17
+HANDLE = 81
 
 
 def item(path: str, status: str, digest: str = HASH_A) -> dict[str, str]:
@@ -76,61 +53,56 @@ def before_state() -> list[dict[str, str]]:
     ]
 
 
-def test_output_rejects_too_many_output_entries() -> None:
-    outputs = [f"dist/{index:05}.js" for index in range(65_537)]
+def _delta(before, after, outputs, *, protected=PROTECTED, reserved=()) -> None:
+    node.validate_node_v0_output_delta(
+        before, after, outputs, protected_paths=protected, reserved_paths=reserved
+    )
+
+
+def _init_git_repo(root: Path) -> None:
+    init_git_repo(root)
+
+
+def assert_eq(name: str, expected: str, use_last_error: bool) -> None:
+    assert name == expected and use_last_error is True
+
+
+def test_output_delta_bounds_paths_and_mutations() -> None:
     with pytest.raises(AiflowError):
-        node.validate_node_v0_output_delta([], [], outputs, protected_paths=(), reserved_paths=())
+        _delta([], [], [f"dist/{i:05}.js" for i in range(65_537)], protected=())
 
-
-@pytest.mark.parametrize(
-    "field", ["outputs", "before", "after", "protected_paths", "reserved_paths"]
-)
-def test_each_oversized_inventory_is_rejected_before_traversal(field: str) -> None:
     class NoTraversal(list):
         def __iter__(self):
             pytest.fail("oversized inventory was traversed instead of rejected")
 
-    entry = item("dist/out.js", "ignored") if field in {"before", "after"} else "dist/out.js"
-    oversized = NoTraversal([entry] * 65_537)
-    arguments = {
-        "before": [],
-        "after": [],
-        "outputs": (),
-        "protected_paths": (),
-        "reserved_paths": (),
-    }
-    arguments[field] = oversized
-    with pytest.raises(AiflowError):
-        node.validate_node_v0_output_delta(
-            arguments["before"],
-            arguments["after"],
-            arguments["outputs"],
-            protected_paths=arguments["protected_paths"],
-            reserved_paths=arguments["reserved_paths"],
-        )
+    for field in ("outputs", "before", "after", "protected_paths", "reserved_paths"):
+        entry = item("dist/out.js", "ignored") if field in {"before", "after"} else "dist/out.js"
+        args: dict[str, object] = {
+            "before": [],
+            "after": [],
+            "outputs": (),
+            "protected_paths": (),
+            "reserved_paths": (),
+        }
+        args[field] = NoTraversal([entry] * 65_537)
+        with pytest.raises(AiflowError):
+            _delta(
+                args["before"],
+                args["after"],
+                args["outputs"],
+                protected=args["protected_paths"],
+                reserved=args["reserved_paths"],
+            )
 
+    for valid, invalid in (
+        (v := "/".join(["é" * 102] * 5), v + "é"),
+        (s := "/".join(["a"] * 64), s + "/a"),
+    ):
+        _delta([], [item(valid, "ignored")], (valid,), protected=())
+        with pytest.raises(AiflowError):
+            _delta([], [], (invalid,), protected=())
 
-@pytest.mark.parametrize("kind", ["utf8_bytes", "segments"])
-def test_output_path_limits_at_the_boundary(kind: str) -> None:
-    if kind == "utf8_bytes":
-        valid = "/".join(["é" * 102] * 5)
-        invalid = valid + "é"
-        assert len(valid.encode("utf-8")) == 1024
-    else:
-        valid = "/".join(["a"] * 64)
-        invalid = valid + "/a"
-    node.validate_node_v0_output_delta(
-        [], [item(valid, "ignored")], (valid,), protected_paths=(), reserved_paths=()
-    )
-    with pytest.raises(AiflowError):
-        node.validate_node_v0_output_delta(
-            [], [], (invalid,), protected_paths=(), reserved_paths=()
-        )
-
-
-@pytest.mark.parametrize(
-    "value",
-    [
+    bad_collections: list[object] = [
         None,
         "dist/a.js",
         [1],
@@ -138,16 +110,12 @@ def test_output_path_limits_at_the_boundary(kind: str) -> None:
         ["dist/a.js", "dist/a.js"],
         ["dist/A.js", "dist/a.js"],
         ["dist/a", "dist/a/file.js"],
-    ],
-)
-def test_output_rejects_invalid_collection_order_or_aliases(value: object) -> None:
-    with pytest.raises(AiflowError):
-        node.validate_node_v0_output_delta([], [], value, protected_paths=(), reserved_paths=())
+    ]
+    for value in bad_collections:
+        with pytest.raises(AiflowError):
+            _delta([], [], value, protected=())
 
-
-@pytest.mark.parametrize(
-    "value",
-    [
+    bad_paths = (
         "",
         "/dist/a.js",
         "../outside.js",
@@ -165,302 +133,195 @@ def test_output_rejects_invalid_collection_order_or_aliases(value: object) -> No
         "dist/CON/a.js",
         "dist/LPT1.js",
         "dist/file. ",
-    ],
-)
-def test_output_rejects_unsafe_or_nonportable_paths(value: str) -> None:
-    with pytest.raises(AiflowError):
-        node.validate_node_v0_output_delta([], [], (value,), protected_paths=(), reserved_paths=())
-
-
-@pytest.mark.parametrize("existing", [False, True])
-def test_delta_accepts_only_exact_declared_file_creation_or_change(existing: bool) -> None:
-    before = before_state()
-    old_output = item("dist/out.js", "ignored")
-    if existing:
-        before.insert(0, old_output)
-    after = deepcopy(before)
-    if existing:
-        after[0]["sha256"] = HASH_B
-    else:
-        after.insert(0, item("dist/out.js", "ignored", HASH_B))
-    assert (
-        node.validate_node_v0_output_delta(
-            before, after, ("dist/out.js",), protected_paths=PROTECTED, reserved_paths=()
-        )
-        is None
     )
+    for value in bad_paths:
+        with pytest.raises(AiflowError):
+            _delta([], [], (value,), protected=())
 
+    for existing in (False, True):
+        before = ([item("dist/out.js", "ignored")] if existing else []) + before_state()
+        after = deepcopy(before)
+        if existing:
+            after[0]["sha256"] = HASH_B
+        else:
+            after.insert(0, item("dist/out.js", "ignored", HASH_B))
+        assert _delta(before, after, ("dist/out.js",)) is None
 
-@pytest.mark.parametrize(
-    "change",
-    [
-        "undeclared",
-        "descendant",
-        "delete_output",
-        "delete_tracked",
-        "tracked_content",
-        "installed_content",
-        "status",
-        "extra_entry",
-        "duplicate",
-        "unordered",
-        "unknown_status",
-    ],
-)
-def test_delta_rejects_unknown_deletions_or_protected_changes(change: str) -> None:
-    before = [item("dist/out.js", "ignored"), *before_state()]
-    after = deepcopy(before)
-    if change == "undeclared":
-        after.insert(0, item("dist/other.js", "ignored"))
-    elif change == "descendant":
-        after.insert(1, item("dist/out.js/child", "ignored"))
-    elif change == "delete_output":
-        after.pop(0)
-    elif change == "delete_tracked":
-        after.pop(2)
-    elif change == "tracked_content":
-        after[2]["sha256"] = HASH_B
-    elif change == "installed_content":
-        after[1]["sha256"] = HASH_B
-    elif change == "status":
-        after[0]["git_status"] = "untracked"
-    elif change == "extra_entry":
-        after[0]["extra"] = "unexpected"
-    elif change == "duplicate":
-        after.insert(1, deepcopy(after[0]))
-    elif change == "unordered":
-        after.reverse()
-    else:
-        after[0]["git_status"] = "unknown"
-    with pytest.raises(AiflowError):
-        node.validate_node_v0_output_delta(
-            before, after, ("dist/out.js",), protected_paths=PROTECTED, reserved_paths=()
-        )
+    base = [item("dist/out.js", "ignored"), *before_state()]
+    ops = (
+        lambda a: a.insert(0, item("dist/other.js", "ignored")),
+        lambda a: a.insert(1, item("dist/out.js/child", "ignored")),
+        lambda a: a.pop(0),
+        lambda a: a.pop(2),
+        lambda a: a[2].__setitem__("sha256", HASH_B),
+        lambda a: a[1].__setitem__("sha256", HASH_B),
+        lambda a: a[0].__setitem__("git_status", "untracked"),
+        lambda a: a[0].__setitem__("extra", "unexpected"),
+        lambda a: a.insert(1, deepcopy(a[0])),
+        lambda a: a.reverse(),
+        lambda a: a[0].__setitem__("git_status", "unknown"),
+    )
+    for op in ops:
+        after = deepcopy(base)
+        op(after)
+        with pytest.raises(AiflowError):
+            _delta(base, after, ("dist/out.js",))
 
-
-@pytest.mark.parametrize(
-    "output", ["package.json", "src", "src/app.ts/child", "NODE_MODULES/pkg/index.js"]
-)
-def test_delta_rejects_protected_path_or_ancestor_collisions(output: str) -> None:
-    before = before_state()
-    with pytest.raises(AiflowError):
-        node.validate_node_v0_output_delta(
-            before, deepcopy(before), (output,), protected_paths=PROTECTED, reserved_paths=()
-        )
-
-
-def test_delta_allows_excluded_reserved_audit_file_to_be_absent() -> None:
-    before = before_state()
-    after = [item("dist/out.js", "ignored", HASH_B), *deepcopy(before)]
+    bs = before_state()
+    for output in ("package.json", "src", "src/app.ts/child", "NODE_MODULES/pkg/index.js"):
+        with pytest.raises(AiflowError):
+            _delta(bs, deepcopy(bs), (output,))
     assert (
-        node.validate_node_v0_output_delta(
-            before,
-            after,
+        _delta(
+            bs,
+            [item("dist/out.js", "ignored", HASH_B), *deepcopy(bs)],
             ("dist/out.js",),
-            protected_paths=PROTECTED,
-            reserved_paths=("logs/run/stdout",),
+            reserved=("logs/run/stdout",),
         )
         is None
     )
-
-
-@pytest.mark.parametrize("output", ["logs", "logs/run/stdout", "logs/run/stdout/child"])
-def test_delta_rejects_reserved_audit_path_or_ancestor_collisions(output: str) -> None:
-    before = before_state()
+    for output in ("logs", "logs/run/stdout", "logs/run/stdout/child"):
+        with pytest.raises(AiflowError):
+            _delta(bs, deepcopy(bs), (output,), reserved=("logs/run/stdout",))
+    missing = [e for e in bs if e["path"] != "src/app.ts"]
     with pytest.raises(AiflowError):
-        node.validate_node_v0_output_delta(
-            before,
-            deepcopy(before),
-            (output,),
-            protected_paths=PROTECTED,
-            reserved_paths=("logs/run/stdout",),
-        )
-
-
-def test_delta_requires_protected_files_to_exist_on_both_sides() -> None:
-    before = before_state()
-    missing = [entry for entry in before if entry["path"] != "src/app.ts"]
-    with pytest.raises(AiflowError):
-        node.validate_node_v0_output_delta(
-            missing, deepcopy(missing), (), protected_paths=PROTECTED, reserved_paths=()
-        )
-
-
-@pytest.mark.parametrize("output", [".git", ".git/config", ".GIT/config"])
-def test_delta_rejects_git_metadata_even_without_reserved_paths(output: str) -> None:
-    with pytest.raises(AiflowError):
-        node.validate_node_v0_output_delta([], [], (output,), protected_paths=(), reserved_paths=())
-
-
-def test_reserved_paths_are_explicit_and_non_git_outputs_remain_valid() -> None:
-    output = ".github/report.txt"
+        _delta(missing, deepcopy(missing), ())
+    for output in (".git", ".git/config", ".GIT/config"):
+        with pytest.raises(AiflowError):
+            _delta([], [], (output,), protected=())
     with pytest.raises(TypeError):
         node.validate_node_v0_output_delta([], [], (), protected_paths=())
     assert (
-        node.validate_node_v0_output_delta(
-            [], [item(output, "untracked")], (output,), protected_paths=(), reserved_paths=()
-        )
+        _delta([], [item(".github/report.txt", "untracked")], (".github/report.txt",), protected=())
         is None
     )
 
 
-# These tests exercise private original-reading boundaries, never mocked product PASS.
-import json
-import os
-import subprocess
-import sys
+def test_materials_host_roles_pe_json_shims_and_coverage_counters(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ctypes import wintypes
 
-import aiflow.node_execution as runtime
-
-
-def test_material_inventory_detects_independent_copy_and_later_replacement(tmp_path: Path) -> None:
+    # Material inventory & replacement + limits + hardlinks + private reads + budget
     original = tmp_path / "materials"
     (original / "nested/empty").mkdir(parents=True)
-    (original / "nested/tool.js").write_bytes(b"export default 1;\n")
+    file = original / "nested/tool.js"
+    file.write_bytes(b"export default 1;\n")
     inventory = runtime._inventory(original)
     runtime._unchanged(inventory)
-    copied = runtime._copy_tree(original, tmp_path / "copy", inventory)
-    assert runtime._content(copied) == runtime._content(inventory)
-    file = original / "nested/tool.js"
-    replacement = original / "replacement"
-    replacement.write_bytes(file.read_bytes())
-    os.replace(replacement, file)
+    assert runtime._content(
+        runtime._copy_tree(original, tmp_path / "copy", inventory)
+    ) == runtime._content(inventory)
+    rep = original / "replacement"
+    rep.write_bytes(file.read_bytes())
+    os.replace(rep, file)
     with pytest.raises(AiflowError, match="changed"):
         runtime._unchanged(inventory)
 
+    lim_dir = tmp_path / "lim"
+    lim_dir.mkdir()
+    (lim_dir / "one").write_bytes(b"a" * 4)
+    (lim_dir / "two").write_bytes(b"b" * 4)
+    for name, maximum in (("MAX_ENTRIES", 1), ("MAX_FILE_BYTES", 3), ("MAX_TOTAL_BYTES", 7)):
+        with monkeypatch.context() as mp:
+            mp.setattr(runtime, name, maximum)
+            with pytest.raises(AiflowError):
+                runtime._inventory(lim_dir)
 
-@pytest.mark.parametrize("bound", ["entries", "file", "total"])
-def test_material_limits_reject_before_unbounded_reads(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bound: str
-) -> None:
-    directory = tmp_path / "materials"
-    directory.mkdir()
-    (directory / "one").write_bytes(b"a" * 4)
-    (directory / "two").write_bytes(b"b" * 4)
-    name, maximum = {
-        "entries": ("MAX_ENTRIES", 1),
-        "file": ("MAX_FILE_BYTES", 3),
-        "total": ("MAX_TOTAL_BYTES", 7),
-    }[bound]
-    monkeypatch.setattr(runtime, name, maximum)
-    with pytest.raises(AiflowError):
-        runtime._inventory(directory)
+    hl = tmp_path / "hl"
+    hl.mkdir()
+    p1, p2 = hl / "one", hl / "two"
+    p1.write_bytes(b"same bytes")
+    os.link(p1, p2)
+    for fn in (lambda: runtime._read(p1), lambda: runtime._inventory(hl)):
+        with pytest.raises(AiflowError):
+            fn()
 
-
-def test_material_hardlinks_are_rejected_even_with_matching_content(tmp_path: Path) -> None:
-    first, second = tmp_path / "one", tmp_path / "two"
-    first.write_bytes(b"same bytes")
-    os.link(first, second)
-    with pytest.raises(AiflowError):
-        runtime._read(first)
-    with pytest.raises(AiflowError):
-        runtime._inventory(tmp_path)
-
-
-def test_missing_prepared_original_raises_a_compact_domain_error(tmp_path: Path) -> None:
     with pytest.raises(AiflowError) as caught:
         runtime._load_prepared(tmp_path, "TASK-0001", "0" * 64, {})
     assert caught.value.code == "NODE_MATERIALS_INVALID"
 
+    # OS hardlink exception & Windows root lookup
+    with monkeypatch.context() as mp:
+        os_sub = tmp_path / "osrole"
+        os_sub.mkdir()
+        mp.setattr(runtime, "_windows_root", lambda: os_sub)
+        cmd = os_sub / "System32/cmd.exe"
+        cmd.parent.mkdir()
+        cmd.write_bytes(b"controlled host-role fixture; never executed")
+        os.link(cmd, os_sub / "alias.exe")
+        assert runtime._read(cmd, os_role="cmd") == cmd.read_bytes()
+        for bad, role in ((cmd, None), (os_sub / "alias.exe", "cmd"), (cmd, "git")):
+            with pytest.raises(AiflowError):
+                runtime._read(bad, **({"os_role": role} if role else {}))
+        with pytest.raises(AiflowError):
+            runtime._safe_info(os_sub / "System32", directory=True, os_role="cmd")
 
-def test_os_hardlink_exception_is_bound_to_the_exact_fixed_role(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(runtime, "_windows_root", lambda: tmp_path)
-    cmd = tmp_path / "System32/cmd.exe"
-    cmd.parent.mkdir()
-    cmd.write_bytes(b"controlled host-role fixture; never executed")
-    os.link(cmd, tmp_path / "alias.exe")
-    assert runtime._read(cmd, os_role="cmd") == cmd.read_bytes()
-    with pytest.raises(AiflowError):
-        runtime._read(cmd)
-    with pytest.raises(AiflowError):
-        runtime._read(tmp_path / "alias.exe", os_role="cmd")
-    with pytest.raises(AiflowError):
-        runtime._read(cmd, os_role="git")
-    with pytest.raises(AiflowError):
-        runtime._safe_info(tmp_path / "System32", directory=True, os_role="cmd")
+    if os.name == "nt":
+        real_root = runtime._windows_root()
+        with monkeypatch.context() as mp:
+            mp.setenv("SystemRoot", str(real_root / "not-the-system-root"))
+            assert runtime._windows_root() == real_root
+        paths = runtime._os_tool_paths()
+        assert set(paths) == set(runtime._OS_TOOL_PATHS) | {
+            r + "_config" for r in runtime._OS_TOOL_PATHS
+        }
+        for role in runtime._OS_TOOL_PATHS:
+            info = runtime._safe_info(paths[role], os_role=role)
+            assert (
+                type(info.st_nlink) is int
+                and info.st_nlink > 0
+                and runtime._read(paths[role], os_role=role)
+            )
 
+    for result in ("absolute", "zero", "full_buffer", "oversized", "relative"):
+        with monkeypatch.context() as mp:
+            wroot = tmp_path / f"Windows-系统-{result}"
+            wroot.mkdir()
+            mp.setattr(runtime, "os", SimpleNamespace(**(vars(os) | {"name": "nt"})))
+            mp.setenv("SystemRoot", str(tmp_path / "caller-controlled"))
+            directory = "relative/Windows" if result == "relative" else str(wroot)
+            calls: list[int] = []
 
-@pytest.mark.skipif(os.name != "nt", reason="Real API-derived Windows host roles")
-def test_actual_os_role_binding_ignores_caller_systemroot(monkeypatch: pytest.MonkeyPatch) -> None:
-    root = runtime._windows_root()
-    monkeypatch.setenv("SystemRoot", str(root / "not-the-system-root"))
-    assert runtime._windows_root() == root
-    paths = runtime._os_tool_paths()
-    assert set(paths) == set(runtime._OS_TOOL_PATHS) | {
-        role + "_config" for role in runtime._OS_TOOL_PATHS
-    }
-    for role in runtime._OS_TOOL_PATHS:
-        info = runtime._safe_info(paths[role], os_role=role)
-        assert type(info.st_nlink) is int and info.st_nlink > 0
-        assert runtime._read(paths[role], os_role=role)
+            def get_win_dir(buffer, size, d=directory, r=result, c=calls):
+                c.append(size)
+                buffer.value = d
+                return {"zero": 0, "full_buffer": size, "oversized": size + 1}.get(r, len(d))
 
+            mp.setattr(
+                ctypes,
+                "WinDLL",
+                lambda n, *, use_last_error: (
+                    assert_eq(n, "kernel32", use_last_error)
+                    or SimpleNamespace(GetWindowsDirectoryW=get_win_dir)
+                ),
+                raising=False,
+            )
+            if result == "absolute":
+                assert runtime._windows_root() == wroot
+            else:
+                with pytest.raises(AiflowError) as caught:
+                    runtime._windows_root()
+                assert caught.value.code == "NODE_HOST_UNSUPPORTED"
+            assert (
+                calls == [32768]
+                and get_win_dir.argtypes == (wintypes.LPWSTR, wintypes.UINT)
+                and get_win_dir.restype is wintypes.UINT
+            )
 
-@pytest.mark.parametrize("result", ["absolute", "zero", "full_buffer", "oversized", "relative"])
-def test_windows_root_uses_api_result_and_rejects_invalid_roots(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, result: str
-) -> None:
-    # Change only this module's platform binding; pathlib keeps the real host OS.
-    monkeypatch.setattr(runtime, "os", SimpleNamespace(**(vars(os) | {"name": "nt"})))
-    root = tmp_path / "Windows-系统"
-    root.mkdir()
-    monkeypatch.setenv("SystemRoot", str(tmp_path / "caller-controlled"))
-    directory = "relative/Windows" if result == "relative" else str(root)
-    calls = []
+    # Git role paths & host tool catalog
+    for entry in ("cmd/git.exe", "mingw64/bin/git.exe"):
+        assert runtime._git_role_paths(tmp_path / entry) == {
+            "git": tmp_path / entry,
+            "git_backend": tmp_path / "mingw64/bin/git.exe",
+            "git_upload_pack": tmp_path / "mingw64/bin/git-upload-pack.exe",
+            "git_sh": tmp_path / "usr/bin/sh.exe",
+        }
+    for entry in ("tools/git.exe", "cmd/not-git.exe", "git.exe"):
+        with pytest.raises(AiflowError):
+            runtime._git_role_paths(tmp_path / entry)
 
-    def get_windows_directory(buffer, size):
-        calls.append(size)
-        buffer.value = directory
-        return {
-            "zero": 0,
-            "full_buffer": size,
-            "oversized": size + 1,
-        }.get(result, len(directory))
-
-    def load_kernel(name, *, use_last_error):
-        assert name == "kernel32"
-        assert use_last_error is True
-        return SimpleNamespace(GetWindowsDirectoryW=get_windows_directory)
-
-    monkeypatch.setattr(ctypes, "WinDLL", load_kernel, raising=False)
-    if result == "absolute":
-        assert runtime._windows_root() == root
-    else:
-        with pytest.raises(AiflowError) as caught:
-            runtime._windows_root()
-        assert caught.value.code == "NODE_HOST_UNSUPPORTED"
-    from ctypes import wintypes
-
-    assert calls == [32768]
-    assert get_windows_directory.argtypes == (wintypes.LPWSTR, wintypes.UINT)
-    assert get_windows_directory.restype is wintypes.UINT
-
-
-@pytest.mark.parametrize("entry", ["cmd/git.exe", "mingw64/bin/git.exe"])
-def test_fixed_git_catalog_closes_wrapper_backend_transport_and_shell(
-    tmp_path: Path, entry: str
-) -> None:
-    roles = runtime._git_role_paths(tmp_path / entry)
-    assert roles == {
-        "git": tmp_path / entry,
-        "git_backend": tmp_path / "mingw64/bin/git.exe",
-        "git_upload_pack": tmp_path / "mingw64/bin/git-upload-pack.exe",
-        "git_sh": tmp_path / "usr/bin/sh.exe",
-    }
-
-
-@pytest.mark.parametrize("entry", ["tools/git.exe", "cmd/not-git.exe", "git.exe"])
-def test_unknown_git_install_layout_cannot_supply_extra_tool_roles(
-    tmp_path: Path, entry: str
-) -> None:
-    with pytest.raises(AiflowError):
-        runtime._git_role_paths(tmp_path / entry)
-
-
-@pytest.mark.parametrize(
-    "mutation",
-    [
+    for role in (
         "git",
         "git_backend",
         "git_upload_pack",
@@ -468,169 +329,144 @@ def test_unknown_git_install_layout_cannot_supply_extra_tool_roles(
         "config_added",
         "config_removed",
         "git_hardlink",
-    ],
-)
-def test_host_tool_catalog_rebinds_every_git_image_and_os_configuration(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mutation: str
-) -> None:
-    monkeypatch.setattr(runtime, "os", SimpleNamespace(**(vars(os) | {"name": "nt"})))
-    python = tmp_path / "python.exe"
-    python.write_bytes(b"controlled Python fixture; never executed")
-    monkeypatch.setattr(runtime, "sys", SimpleNamespace(executable=str(python)))
-    git = tmp_path / "Git/cmd/git.exe"
-    roles = runtime._git_role_paths(git)
-    for role, path in roles.items():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(("controlled tool " + role).encode())
-    windows = tmp_path / "Windows"
-    monkeypatch.setattr(runtime, "_windows_root", lambda: windows)
-    for relative in runtime._OS_TOOL_PATHS.values():
-        path = windows / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(b"controlled fixed OS-role fixture")
-    config = windows / "System32/WindowsPowerShell/v1.0/powershell.exe.config"
-    if mutation == "config_removed":
-        config.write_bytes(b"controlled configuration")
-    monkeypatch.setattr(runtime.shutil, "which", lambda _name: str(git))
-    before = runtime._host_tools()
-    if mutation == "config_added":
-        config.write_bytes(b"new configuration")
-    elif mutation == "config_removed":
-        config.unlink()
-    elif mutation == "git_hardlink":
-        os.link(roles["git_upload_pack"], tmp_path / "alias.exe")
-        with pytest.raises(AiflowError):
+    ):
+        with monkeypatch.context() as mp:
+            sub = tmp_path / f"ht-{role}"
+            sub.mkdir()
+            mp.setattr(runtime, "os", SimpleNamespace(**(vars(os) | {"name": "nt"})))
+            python, git = sub / "python.exe", sub / "Git/cmd/git.exe"
+            python.write_bytes(b"controlled Python fixture; never executed")
+            mp.setattr(runtime, "sys", SimpleNamespace(executable=str(python)))
+            gr = runtime._git_role_paths(git)
+            windows = sub / "Windows"
+            write_tree(
+                sub,
+                {
+                    **{
+                        str(pt.relative_to(sub).as_posix()): ("controlled tool " + rn).encode()
+                        for rn, pt in gr.items()
+                    },
+                    **{
+                        f"Windows/{rel}": b"controlled fixed OS-role fixture"
+                        for rel in runtime._OS_TOOL_PATHS.values()
+                    },
+                },
+            )
+            mp.setattr(runtime, "_windows_root", lambda w=windows: w)
+            config = windows / "System32/WindowsPowerShell/v1.0/powershell.exe.config"
+            if role == "config_removed":
+                config.write_bytes(b"controlled configuration")
+            mp.setattr(runtime.shutil, "which", lambda _n, g=git: str(g))
+            before = runtime._host_tools()
+            if role == "config_added":
+                config.write_bytes(b"new configuration")
+            elif role == "config_removed":
+                config.unlink()
+            elif role == "git_hardlink":
+                os.link(gr["git_upload_pack"], sub / "alias.exe")
+                with pytest.raises(AiflowError):
+                    runtime._host_tools()
+                continue
+            else:
+                tgt = gr[role]
+                r2 = tgt.with_name("replacement.exe")
+                r2.write_bytes(tgt.read_bytes())
+                os.replace(r2, tgt)
+            assert runtime._canonical(runtime._host_tools()) != runtime._canonical(before)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(runtime, "os", SimpleNamespace(**(vars(os) | {"name": "nt"})))
+        mp.setattr(runtime.shutil, "which", lambda _n: None)
+        with pytest.raises(AiflowError, match="Bound Git is unavailable"):
             runtime._host_tools()
-        return
-    else:
-        path = roles[mutation]
-        replacement = path.with_name("replacement.exe")
-        replacement.write_bytes(path.read_bytes())
-        os.replace(replacement, path)
-    assert runtime._canonical(runtime._host_tools()) != runtime._canonical(before)
 
+    # JSON, PE x64, limits, shims, coverage counters/deadline
+    for data in (b'{"x":1,"x":1}', b'{"x":NaN}', b'{"x":1e9999}', b'"\\ud800"', b'"\xff"', b"["):
+        with pytest.raises(AiflowError):
+            runtime._json_bytes(data)
 
-def test_host_tool_catalog_rejects_missing_git(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(runtime, "os", SimpleNamespace(**(vars(os) | {"name": "nt"})))
-    monkeypatch.setattr(runtime.shutil, "which", lambda _name: None)
-    with pytest.raises(AiflowError, match="Bound Git is unavailable"):
-        runtime._host_tools()
+    for idx, mut in enumerate(
+        (
+            lambda e: e.__setitem__(slice(68, 70), (0xAA64).to_bytes(2, "little")),
+            lambda e: e.__setitem__(slice(68, 70), (0x14C).to_bytes(2, "little")),
+            lambda e: e.__setitem__(slice(64, 68), b"fake"),
+            lambda e: e.__setitem__(slice(60, 64), (999).to_bytes(4, "little")),
+            lambda e: e[:60],
+        )
+    ):
+        exe = bytearray(128)
+        exe[:2], exe[60:64], exe[64:68] = b"MZ", (64).to_bytes(4, "little"), b"PE\0\0"
+        exe[68:70], exe[88:90] = (0x8664).to_bytes(2, "little"), (0x20B).to_bytes(2, "little")
+        pe = tmp_path / f"node-pe-{idx}.exe"
+        pe.write_bytes(exe)
+        runtime._node_x64(pe)
+        res = mut(exe)
+        pe.write_bytes(res if isinstance(res, bytearray) else exe)
+        with pytest.raises(AiflowError):
+            runtime._node_x64(pe)
 
-
-@pytest.mark.parametrize(
-    "data", [b'{"x":1,"x":1}', b'{"x":NaN}', b'{"x":1e9999}', b'"\\ud800"', b'"\xff"', b"["]
-)
-def test_material_json_rejects_ambiguous_or_invalid_bytes(data: bytes) -> None:
+    orig_p = tmp_path / "original"
+    runtime._write_new(orig_p, b"1234")
+    assert runtime._read(orig_p, limit=4) == b"1234"
     with pytest.raises(AiflowError):
-        runtime._json_bytes(data)
-
-
-@pytest.mark.parametrize("variant", ["arm64", "x86", "signature", "offset", "truncated"])
-def test_node_materials_reject_non_x64_or_invalid_pe(tmp_path: Path, variant: str) -> None:
-    executable = bytearray(128)
-    executable[:2] = b"MZ"
-    executable[60:64] = (64).to_bytes(4, "little")
-    executable[64:68] = b"PE\0\0"
-    executable[68:70] = (0x8664).to_bytes(2, "little")
-    executable[88:90] = (0x20B).to_bytes(2, "little")
-    path = tmp_path / "node.exe"
-    path.write_bytes(executable)
-    runtime._node_x64(path)
-    if variant in {"arm64", "x86"}:
-        executable[68:70] = (0xAA64 if variant == "arm64" else 0x14C).to_bytes(2, "little")
-    elif variant == "signature":
-        executable[64:68] = b"fake"
-    elif variant == "offset":
-        executable[60:64] = (999).to_bytes(4, "little")
-    else:
-        executable = executable[:60]
-    path.write_bytes(executable)
-    with pytest.raises(AiflowError):
-        runtime._node_x64(path)
-
-
-def test_private_reads_enforce_limit_and_no_overwrite(tmp_path: Path) -> None:
-    path = tmp_path / "original"
-    runtime._write_new(path, b"1234")
-    assert runtime._read(path, limit=4) == b"1234"
-    with pytest.raises(AiflowError):
-        runtime._read(path, limit=3)
+        runtime._read(orig_p, limit=3)
     with pytest.raises(FileExistsError):
-        runtime._write_new(path, b"overwritten")
-    assert path.read_bytes() == b"1234"
+        runtime._write_new(orig_p, b"overwritten")
+    assert orig_p.read_bytes() == b"1234"
 
+    for suffix in (".cmd", ".exe", ".ps1"):
+        sp = tmp_path / ("ordinary" + suffix)
+        sp.write_bytes(b"ordinary immutable material")
+        assert runtime._read(sp) == b"ordinary immutable material"
 
-@pytest.mark.parametrize("suffix", [".cmd", ".exe", ".ps1"])
-def test_windows_path_execute_bit_inference_does_not_change_file_identity(
-    tmp_path: Path, suffix: str
-) -> None:
-    path = tmp_path / ("ordinary" + suffix)
-    path.write_bytes(b"ordinary immutable material")
-    assert runtime._read(path) == b"ordinary immutable material"
-
-
-def test_combined_material_limit_is_shared_across_independent_roots(tmp_path: Path) -> None:
-    first, second = tmp_path / "first", tmp_path / "second"
-    first.mkdir()
-    second.mkdir()
-    (first / "one").write_bytes(b"abcd")
-    (second / "two").write_bytes(b"efgh")
+    f_dir, s_dir = tmp_path / "first", tmp_path / "second"
+    f_dir.mkdir()
+    s_dir.mkdir()
+    (f_dir / "one").write_bytes(b"abcd")
+    (s_dir / "two").write_bytes(b"efgh")
     budget = [2, 7]
-    runtime._inventory(first, budget=budget)
+    runtime._inventory(f_dir, budget=budget)
     with pytest.raises(AiflowError, match="Combined"):
-        runtime._inventory(second, budget=budget)
+        runtime._inventory(s_dir, budget=budget)
 
+    for kind in ("command", "directory"):
+        sh = tmp_path / f"shim-{kind}"
+        (sh / ".bin").mkdir(parents=True)
+        (sh / ".bin/unowned.cmd").write_bytes(
+            b"@echo off\r\necho unowned\r\n"
+        ) if kind == "command" else (sh / ".bin/unowned").mkdir()
+        with pytest.raises(AiflowError):
+            runtime._dependency_shims(sh, set(), runtime._inventory(sh))
 
-@pytest.mark.parametrize("kind", ["command", "directory"])
-def test_dependency_shim_without_locked_bin_owner_is_rejected(tmp_path: Path, kind: str) -> None:
-    (tmp_path / ".bin").mkdir()
-    if kind == "command":
-        (tmp_path / ".bin/unowned.cmd").write_bytes(b"@echo off\r\necho unowned\r\n")
-    else:
-        (tmp_path / ".bin/unowned").mkdir()
-    with pytest.raises(AiflowError):
-        runtime._dependency_shims(tmp_path, set(), runtime._inventory(tmp_path))
+    with monkeypatch.context() as mp:
+        mp.setattr(node, "monotonic", iter((0.0, 31.0)).__next__)
+        with pytest.raises(AiflowError) as caught:
+            node.validate_node_line_coverage(
+                {"src/local/example.ts": {}},
+                tracked_sources={"src/local/example.ts": b"export const x = 1;\n"},
+                changed_lines={},
+                deleted_sources=(),
+                expected_executable_lines={"src/local/example.ts": [1]},
+            )
+        assert caught.value.code == "NODE_COVERAGE_TIMEOUT"
 
-
-def test_coverage_pure_calculation_cannot_pass_after_fixed_deadline(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(node, "monotonic", iter((0.0, 31.0)).__next__)
-    path = "src/local/example.ts"
-    with pytest.raises(AiflowError) as caught:
-        node.validate_node_line_coverage(
-            {path: {}},
-            tracked_sources={path: b"export const x = 1;\n"},
-            changed_lines={},
-            deleted_sources=(),
-            expected_executable_lines={path: [1]},
-        )
-    assert caught.value.code == "NODE_COVERAGE_TIMEOUT"
-
-
-@pytest.mark.parametrize(
-    "counter,value", [("f", True), ("f", 1.0), ("b", [False]), ("b", [0.0]), ("b", 1)]
-)
-def test_unused_auxiliary_hits_still_require_exact_integer_counts(
-    counter: str, value: object
-) -> None:
-    path = "src/local/example.ts"
-    report = {
-        "path": path,
-        "statementMap": {
-            "0": {"start": {"line": 1, "column": 0}, "end": {"line": 1, "column": 19}}
-        },
-        "s": {"0": 1},
-        counter: {"0": value},
-    }
-    with pytest.raises(AiflowError):
-        node.validate_node_line_coverage(
-            {path: report},
-            tracked_sources={path: b"export const x = 1;\n"},
-            expected_executable_lines={path: [1]},
-            changed_lines={},
-            deleted_sources=(),
-        )
+    for counter, val in (("f", True), ("f", 1.0), ("b", [False]), ("b", [0.0]), ("b", 1)):
+        report = {
+            "path": "src/local/example.ts",
+            "statementMap": {
+                "0": {"start": {"line": 1, "column": 0}, "end": {"line": 1, "column": 19}}
+            },
+            "s": {"0": 1},
+            counter: {"0": val},
+        }
+        with pytest.raises(AiflowError):
+            node.validate_node_line_coverage(
+                {"src/local/example.ts": report},
+                tracked_sources={"src/local/example.ts": b"export const x = 1;\n"},
+                expected_executable_lines={"src/local/example.ts": [1]},
+                changed_lines={},
+                deleted_sources=(),
+            )
 
 
 def _prepared_originals(root: Path, mutation: str = "") -> tuple[str, dict]:
@@ -640,10 +476,7 @@ def _prepared_originals(root: Path, mutation: str = "") -> tuple[str, dict]:
     (payload / "dependencies/node_modules").mkdir(parents=True)
     binding = {"task_id": "TASK-0001", "profile": runtime.PROFILE}
     originals = {name: runtime._canonical({"role": name}) for name in runtime.MANIFEST_NAMES}
-    refs = [
-        {"name": name, "size": len(data), "sha256": runtime._sha(data)}
-        for name, data in originals.items()
-    ]
+    refs = [{"name": n, "size": len(d), "sha256": runtime._sha(d)} for n, d in originals.items()]
     document = {
         "schema_version": "1.0",
         "kind": "aiflow-node-prepared-3.1",
@@ -653,28 +486,21 @@ def _prepared_originals(root: Path, mutation: str = "") -> tuple[str, dict]:
         "versions": deepcopy(runtime.VERSIONS),
         "semantic_contract_sha256": runtime.SEMANTIC_CONTRACT_SHA256,
     }
-    if mutation == "unknown_field":
-        document["unknown"] = True
-    elif mutation == "old_version":
-        document["kind"] = "aiflow-node-prepared-3.0"
-    elif mutation == "version":
-        document["versions"]["node"] = "0.0.0"
-    elif mutation == "semantic":
-        document["semantic_contract_sha256"] = "0" * 64
-    elif mutation == "manifest_count":
-        refs.pop()
-    elif mutation == "manifest_name":
-        refs[0]["name"] = "outside.json"
-    elif mutation == "manifest_bool":
-        refs[0]["size"] = True
-    elif mutation == "manifest_float":
-        refs[0]["size"] = float(refs[0]["size"])
-    elif mutation == "manifest_digest":
-        refs[0]["sha256"] = "0" * 64
-    elif mutation == "payload_parent":
-        document["payload"]["path"] = str(root)
-    elif mutation == "payload_identity":
-        document["payload"]["identity"]["inode"] = False
+    ops = {
+        "unknown_field": lambda: document.__setitem__("unknown", True),
+        "old_version": lambda: document.__setitem__("kind", "aiflow-node-prepared-3.0"),
+        "version": lambda: document["versions"].__setitem__("node", "0.0.0"),
+        "semantic": lambda: document.__setitem__("semantic_contract_sha256", "0" * 64),
+        "manifest_count": refs.pop,
+        "manifest_name": lambda: refs[0].__setitem__("name", "outside.json"),
+        "manifest_bool": lambda: refs[0].__setitem__("size", True),
+        "manifest_float": lambda: refs[0].__setitem__("size", float(refs[0]["size"])),
+        "manifest_digest": lambda: refs[0].__setitem__("sha256", "0" * 64),
+        "payload_parent": lambda: document["payload"].__setitem__("path", str(root)),
+        "payload_identity": lambda: document["payload"]["identity"].__setitem__("inode", False),
+    }
+    if mutation in ops:
+        ops[mutation]()
     data = runtime._canonical(document) + (b"\n" if mutation == "noncanonical" else b"")
     digest = runtime._sha(data)
     directory = task / "node-prepared" / digest
@@ -688,18 +514,15 @@ def _prepared_originals(root: Path, mutation: str = "") -> tuple[str, dict]:
     return digest, binding
 
 
-def test_prepared_loader_binds_exact_canonical_selector_and_all_seven_originals(
-    tmp_path: Path,
+def test_prepared_loader_build_config_receipt_and_git_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    digest, binding = _prepared_originals(tmp_path)
-    prepared, originals = runtime._load_prepared(tmp_path, "TASK-0001", digest, binding)
-    assert prepared["binding"] == binding
-    assert tuple(originals) == runtime.MANIFEST_NAMES
+    sub = tmp_path / "prep-ok"
+    digest, binding = _prepared_originals(sub)
+    prepared, originals = runtime._load_prepared(sub, "TASK-0001", digest, binding)
+    assert prepared["binding"] == binding and tuple(originals) == runtime.MANIFEST_NAMES
 
-
-@pytest.mark.parametrize(
-    "mutation",
-    [
+    for mutation in (
         "unknown_field",
         "old_version",
         "version",
@@ -714,660 +537,522 @@ def test_prepared_loader_binds_exact_canonical_selector_and_all_seven_originals(
         "noncanonical",
         "extra_original",
         "mutated_original",
-    ],
-)
-def test_prepared_loader_rejects_rehashed_but_invalid_selections(
-    tmp_path: Path, mutation: str
-) -> None:
-    digest, binding = _prepared_originals(tmp_path, mutation)
-    with pytest.raises(AiflowError):
-        runtime._load_prepared(tmp_path, "TASK-0001", digest, binding)
+    ):
+        d, b = _prepared_originals(tmp_path / f"pm-{mutation}", mutation)
+        with pytest.raises(AiflowError):
+            runtime._load_prepared(tmp_path / f"pm-{mutation}", "TASK-0001", d, b)
 
+    for selector in ("A" * 64, "0" * 63, "../outside", ""):
+        with pytest.raises(AiflowError):
+            runtime._load_prepared(tmp_path, "TASK-0001", selector, {})
 
-@pytest.mark.parametrize("selector", ["A" * 64, "0" * 63, "../outside", ""])
-def test_prepared_selector_is_a_closed_lowercase_sha256(tmp_path: Path, selector: str) -> None:
-    with pytest.raises(AiflowError):
-        runtime._load_prepared(tmp_path, "TASK-0001", selector, {})
-
-
-@pytest.mark.parametrize("source_root", ["src", "src/local"])
-def test_build_output_derives_four_exact_files_for_each_bound_source(
-    tmp_path: Path, source_root: str
-) -> None:
-    config = {
-        "compilerOptions": {
-            "outDir": "dist",
-            "rootDir": source_root,
-            "sourceMap": True,
-            "declaration": True,
-            "declarationMap": True,
-        }
-    }
-    (tmp_path / "tsconfig.json").write_text(json.dumps(config), encoding="utf-8")
-    source = {"files": [{"path": "src/local/example.ts"}]}
-    outputs = runtime._dist_paths(tmp_path, source)
-    expected_stem = "dist/local/example" if source_root == "src" else "dist/example"
-    assert outputs == tuple(
-        sorted(expected_stem + suffix for suffix in (".js", ".js.map", ".d.ts", ".d.ts.map"))
-    )
-    for output in outputs:
-        path = tmp_path / output
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(b"owned output")
-    runtime._dist(tmp_path, outputs)
-    (tmp_path / "dist/unexpected.js").write_bytes(b"unknown")
-    with pytest.raises(AiflowError):
-        runtime._dist(tmp_path, outputs)
-
-
-@pytest.mark.parametrize(
-    "change",
-    [
-        "extends",
-        "rootDir",
-        "declaration",
-        "declarationMap",
-        "sourceMap",
-        "noEmit",
-        "emitDeclarationOnly",
-    ],
-)
-def test_build_configuration_must_have_a_complete_derivable_output_set(
-    tmp_path: Path, change: str
-) -> None:
-    config = {
-        "compilerOptions": {
-            "outDir": "dist",
-            "rootDir": "src",
-            "sourceMap": True,
-            "declaration": True,
-            "declarationMap": True,
-        }
-    }
-    if change == "extends":
-        config["extends"] = "outside.json"
-    elif change == "rootDir":
-        config["compilerOptions"][change] = "unknown"
-    else:
-        config["compilerOptions"][change] = change in {"noEmit", "emitDeclarationOnly"}
-    (tmp_path / "tsconfig.json").write_text(json.dumps(config), encoding="utf-8")
-    with pytest.raises(AiflowError):
-        runtime._dist_paths(tmp_path, {"files": []})
-
-
-@pytest.mark.skipif(os.name != "nt", reason="Real Windows ownership receipt")
-def test_original_receipt_replays_real_process_and_rejects_stream_tampering(tmp_path: Path) -> None:
-    directory = tmp_path / "process"
-    environment = {"SystemRoot": os.environ["SystemRoot"]}
-    argv = (sys.executable, "-I", "-B", "-c", "print('token=private-value')")
-    receipt = runtime._process(
-        argv, cwd=tmp_path, environment=environment, timeout=30, output=directory
-    )
-    runtime._validate_receipt(directory, receipt, argv=argv, cwd=tmp_path, environment=environment)
-    assert b"private-value" not in (directory / "stdout.log").read_bytes()
-    (directory / "stdout.raw").write_bytes(b"forged output")
-    with pytest.raises(AiflowError):
-        runtime._validate_receipt(directory, receipt)
-
-
-@pytest.mark.parametrize("mutation", ["bool_size", "float_time", "argv", "cwd", "env", "receipt"])
-@pytest.mark.skipif(os.name != "nt", reason="Real Windows ownership receipt")
-def test_receipt_rejects_typed_or_role_rebinding(tmp_path: Path, mutation: str) -> None:
-    directory = tmp_path / "process"
-    argv = (sys.executable, "-I", "-B", "-c", "pass")
-    environment = {"SystemRoot": os.environ["SystemRoot"]}
-    receipt = runtime._process(
-        argv, cwd=tmp_path, environment=environment, timeout=30, output=directory
-    )
-    changed = deepcopy(receipt)
-    if mutation == "bool_size":
-        changed["stdout_size"] = False
-    elif mutation == "float_time":
-        changed["duration_ms"] = float(changed["duration_ms"])
-    elif mutation == "argv":
-        changed["argv"] = ["unbound"]
-    elif mutation == "cwd":
-        changed["cwd"] = str(tmp_path / "other")
-    elif mutation == "env":
-        changed["environment_sha256"] = "0" * 64
-    else:
-        changed["receipt"]["stdout_eof"] = False
-    (directory / "receipt.json").write_bytes(runtime._canonical(changed))
-    with pytest.raises(AiflowError):
-        runtime._validate_receipt(
-            directory, changed, argv=argv, cwd=tmp_path, environment=environment
+    for source_root in ("src", "src/local"):
+        bsub = tmp_path / f"dist-{source_root.replace('/', '_')}"
+        bsub.mkdir()
+        (bsub / "tsconfig.json").write_text(
+            json.dumps(
+                {
+                    "compilerOptions": {
+                        "outDir": "dist",
+                        "rootDir": source_root,
+                        "sourceMap": True,
+                        "declaration": True,
+                        "declarationMap": True,
+                    }
+                }
+            ),
+            encoding="utf-8",
         )
+        outputs = runtime._dist_paths(bsub, {"files": [{"path": "src/local/example.ts"}]})
+        stem = "dist/local/example" if source_root == "src" else "dist/example"
+        assert outputs == tuple(sorted(stem + s for s in (".js", ".js.map", ".d.ts", ".d.ts.map")))
+        for out in outputs:
+            p = bsub / out
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b"owned output")
+        runtime._dist(bsub, outputs)
+        (bsub / "dist/unexpected.js").write_bytes(b"unknown")
+        with pytest.raises(AiflowError):
+            runtime._dist(bsub, outputs)
 
+    for mut in (
+        ("set", "c", "extends", "outside.json"),
+        ("set", "c", "compilerOptions", "rootDir", "unknown"),
+        ("set", "c", "compilerOptions", "declaration", False),
+        ("set", "c", "compilerOptions", "declarationMap", False),
+        ("set", "c", "compilerOptions", "sourceMap", False),
+        ("set", "c", "compilerOptions", "noEmit", True),
+        ("set", "c", "compilerOptions", "emitDeclarationOnly", True),
+    ):
+        cfg = {
+            "compilerOptions": {
+                "outDir": "dist",
+                "rootDir": "src",
+                "sourceMap": True,
+                "declaration": True,
+                "declarationMap": True,
+            }
+        }
+        apply_ops({"c": cfg}, mut)
+        (tmp_path / "tsconfig.json").write_text(json.dumps(cfg), encoding="utf-8")
+        with pytest.raises(AiflowError):
+            runtime._dist_paths(tmp_path, {"files": []})
 
-def test_source_checkout_cannot_claim_ordinary_wheel_installation() -> None:
+    if os.name == "nt":
+        env = {"SystemRoot": os.environ["SystemRoot"]}
+        rdir = tmp_path / "proc-stream"
+        argv = (sys.executable, "-I", "-B", "-c", "print('token=private-value')")
+        receipt = runtime._process(argv, cwd=tmp_path, environment=env, timeout=30, output=rdir)
+        runtime._validate_receipt(rdir, receipt, argv=argv, cwd=tmp_path, environment=env)
+        assert b"private-value" not in (rdir / "stdout.log").read_bytes()
+        (rdir / "stdout.raw").write_bytes(b"forged output")
+        with pytest.raises(AiflowError):
+            runtime._validate_receipt(rdir, receipt)
+
+        rdir2 = tmp_path / "proc-rebind"
+        argv2 = (sys.executable, "-I", "-B", "-c", "pass")
+        base_rec = runtime._process(argv2, cwd=tmp_path, environment=env, timeout=30, output=rdir2)
+        for mut in (
+            ("set", "c", "stdout_size", False),
+            ("set", "c", "duration_ms", lambda e: float(e["c"]["duration_ms"])),
+            ("set", "c", "argv", ["unbound"]),
+            ("set", "c", "cwd", str(tmp_path / "other")),
+            ("set", "c", "environment_sha256", "0" * 64),
+            ("set", "c", "receipt", "stdout_eof", False),
+        ):
+            ch = deepcopy(base_rec)
+            apply_ops({"c": ch}, mut)
+            (rdir2 / "receipt.json").write_bytes(runtime._canonical(ch))
+            with pytest.raises(AiflowError):
+                runtime._validate_receipt(rdir2, ch, argv=argv2, cwd=tmp_path, environment=env)
+
     with pytest.raises(AiflowError) as caught:
         runtime._engine()
     assert caught.value.code == "NODE_ENGINE_NOT_INSTALLED"
 
+    for nl in ("\n", "\r\n"):
+        with monkeypatch.context() as mp:
+            gdir, head, tree = tmp_path / "git", "a" * 40, "b" * 40
+            calls, reads, ancestors = [], [], []
+            mp.setattr(
+                runtime,
+                "_git",
+                lambda r, *a, c=calls: (
+                    c.append((r, a)) or (nl.join((str(gdir), head, tree)) + nl).encode()
+                ),
+            )
+            mp.setattr(runtime, "_read", lambda p, rd=reads: rd.append(p) or b"bound index bytes")
+            mp.setattr(runtime, "_ancestors", ancestors.append)
+            assert runtime._git_state(tmp_path) == {
+                "head": head,
+                "tree": tree,
+                "index_sha256": runtime._sha(b"bound index bytes"),
+                "git_directory": str(gdir),
+            }
+            assert (
+                calls == [(tmp_path, ("rev-parse", "--absolute-git-dir", "HEAD", "HEAD^{tree}"))]
+                and ancestors == [gdir]
+                and reads == [gdir / "index"]
+            )
 
-def _git_fixture(root: Path, *arguments: str) -> str:
-    result = subprocess.run(
-        ("git", *arguments), cwd=root, capture_output=True, text=True, check=True, timeout=30
-    )
-    return result.stdout.strip()
-
-
-@pytest.mark.parametrize("newline", ["\n", "\r\n"])
-def test_git_state_uses_one_strict_query_before_reading_its_index(tmp_path, monkeypatch, newline):
-    directory = tmp_path / "git"
-    head, tree = "a" * 40, "b" * 40
-    calls, reads, ancestors = [], [], []
-
-    def git(root, *arguments):
-        calls.append((root, arguments))
-        return (newline.join((str(directory), head, tree)) + newline).encode()
-
-    def read(path):
-        reads.append(path)
-        return b"bound index bytes"
-
-    monkeypatch.setattr(runtime, "_git", git)
-    monkeypatch.setattr(runtime, "_read", read)
-    monkeypatch.setattr(runtime, "_ancestors", ancestors.append)
-    assert runtime._git_state(tmp_path) == {
-        "head": head,
-        "tree": tree,
-        "index_sha256": runtime._sha(b"bound index bytes"),
-        "git_directory": str(directory),
-    }
-    assert calls == [(tmp_path, ("rev-parse", "--absolute-git-dir", "HEAD", "HEAD^{tree}"))]
-    assert ancestors == [directory]
-    assert reads == [directory / "index"]
-
-
-@pytest.mark.parametrize(
-    "fault", ["missing", "extra", "blank", "relative", "head", "tree", "uppercase", "encoding"]
-)
-def test_git_state_rejects_malformed_query_before_any_private_read(tmp_path, monkeypatch, fault):
-    fields = [str(tmp_path / "git"), "a" * 40, "b" * 40]
-    if fault == "missing":
-        fields.pop()
-    elif fault == "extra":
-        fields.append("unrecognized")
-    elif fault == "blank":
-        fields.append("")
-    elif fault == "relative":
-        fields[0] = "relative/git"
-    elif fault == "head":
-        fields[1] = "a" * 39
-    elif fault == "tree":
-        fields[2] = "not-a-tree"
-    elif fault == "uppercase":
-        fields[1] = "A" * 40
-    raw = ("\n".join(fields) + "\n").encode()
-    if fault == "encoding":
-        raw = b"\xff" + raw
-
-    def forbidden(*args, **kwargs):
-        pytest.fail("Malformed Git facts reached a private path")
-
-    monkeypatch.setattr(runtime, "_git", lambda *_: raw)
-    monkeypatch.setattr(runtime, "_ancestors", forbidden)
-    monkeypatch.setattr(runtime, "_read", forbidden)
-    with pytest.raises(AiflowError) as caught:
-        runtime._git_state(tmp_path)
-    assert caught.value.code == "NODE_GIT_INVALID"
-
-
-def _seed_tree_sha256(root: Path) -> str:
-    """Digest every directory, file byte, and link count inside a shared module seed."""
-    hasher = hashlib.sha256()
-    for path in sorted(root.rglob("*"), key=lambda item: item.relative_to(root).as_posix()):
-        relative = path.relative_to(root).as_posix().encode("utf-8")
-        info = path.lstat()
-        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
-            raise AssertionError(f"shared seed contains link: {path}")
-        if stat.S_ISDIR(info.st_mode):
-            hasher.update(b"D\0" + relative + b"\0")
-        elif stat.S_ISREG(info.st_mode):
-            assert info.st_nlink == 1, f"shared seed file has hardlink: {path}"
-            hasher.update(b"F\0" + relative + b"\0" + path.read_bytes() + b"\0")
-        else:
-            raise AssertionError(f"unexpected seed entry: {path}")
-    return hasher.hexdigest()
+    for fault in ("missing", "extra", "blank", "relative", "head", "tree", "uppercase", "encoding"):
+        with monkeypatch.context() as mp:
+            fields = [str(tmp_path / "git"), "a" * 40, "b" * 40]
+            if fault == "missing":
+                fields.pop()
+            elif fault in {"extra", "blank"}:
+                fields.append("unrecognized" if fault == "extra" else "")
+            elif fault in {"relative", "head", "tree", "uppercase"}:
+                idx, val = {
+                    "relative": (0, "relative/git"),
+                    "head": (1, "a" * 39),
+                    "tree": (2, "not-a-tree"),
+                    "uppercase": (1, "A" * 40),
+                }[fault]
+                fields[idx] = val
+            raw = (b"\xff" if fault == "encoding" else b"") + ("\n".join(fields) + "\n").encode()
+            mp.setattr(runtime, "_git", lambda *_, r=raw: r)
+            forbid_calls(
+                mp, (runtime, "_ancestors"), (runtime, "_read"), message="Malformed Git facts"
+            )
+            with pytest.raises(AiflowError) as caught:
+                runtime._git_state(tmp_path)
+            assert caught.value.code == "NODE_GIT_INVALID"
 
 
 @pytest.fixture(scope="module")
 def _original_root_seed(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
     seed = tmp_path_factory.mktemp("original-root-seed")
-    _git_fixture(seed, "init", "--quiet")
-    _git_fixture(seed, "config", "user.name", "Synthetic Test")
-    _git_fixture(seed, "config", "user.email", "synthetic@example.invalid")
-    _git_fixture(seed, "config", "core.autocrlf", "false")
+    _init_git_repo(seed)
     (seed / "protected.txt").write_bytes(b"protected\n")
     (seed / ".gitignore").write_bytes(b".ai/\n")
-    _git_fixture(seed, "add", ".")
-    _git_fixture(seed, "commit", "--quiet", "-m", "Synthetic baseline")
+    run_git(seed, "add", ".")
+    run_git(seed, "commit", "--quiet", "-m", "Synthetic baseline")
     task = seed / ".ai/tasks/TASK-0001"
     task.mkdir(parents=True)
     (task / "approvals.json").write_bytes(b"[]")
     (seed / "untracked").mkdir()
     (seed / ".ai/private").mkdir()
     (seed / ".ai/private/note").write_bytes(b"first")
-    expected = _seed_tree_sha256(seed)
+    expected = seed_tree_sha256(seed)
     yield seed
-    assert _seed_tree_sha256(seed) == expected
+    assert seed_tree_sha256(seed) == expected
 
 
-@pytest.fixture
-def original_root(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _original_root_seed: Path
-) -> Path:
-    from types import SimpleNamespace
-
-    import aiflow.task_service
-
-    shutil.copytree(
-        _original_root_seed, tmp_path, dirs_exist_ok=True, copy_function=shutil.copyfile
-    )
-    record = SimpleNamespace(task={"task_id": "TASK-0001"}, events=[])
-    monkeypatch.setattr(aiflow.task_service, "read_task_record_strict", lambda *_: record)
-    return tmp_path
-
-
-@pytest.mark.parametrize("mutation", ["nested", "ignored_new", "ignored_same_length"])
-def test_original_root_rejects_unknown_nested_or_ignored_changes(
-    original_root: Path, mutation: str
-) -> None:
-    before = runtime._root_snapshot(original_root, "TASK-0001")
-    if mutation == "nested":
-        (original_root / "untracked/new.txt").write_bytes(b"unknown")
-    elif mutation == "ignored_new":
-        (original_root / ".ai/private/new.txt").write_bytes(b"unknown")
-    else:
-        path = original_root / ".ai/private/note"
-        info = path.stat()
-        path.write_bytes(b"other")
-        os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
-    with pytest.raises(AiflowError) as caught:
-        runtime._check_root(original_root, "TASK-0001", before)
-    assert caught.value.code == "NODE_ROOT_DRIFT"
-
-
-def test_fixed_environment_disables_explicit_node_compile_cache(tmp_path: Path) -> None:
-    git = tmp_path / "git/cmd/git.exe"
-    environment = runtime._environment(tmp_path / "node/node.exe", tmp_path, tmp_path, git)
-    assert environment["NODE_DISABLE_COMPILE_CACHE"] == "1"
-
-
-def test_original_root_metadata_never_reads_unknown_private_contents(
-    original_root: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    original = runtime._read
-    private = original_root / ".ai/private/note"
-
-    def read(path: Path, **options):
-        assert path != private, "unknown original-root bytes must remain private"
-        return original(path, **options)
-
-    monkeypatch.setattr(runtime, "_read", read)
-    before = runtime._root_snapshot(original_root, "TASK-0001")
-    runtime._check_root(original_root, "TASK-0001", before)
-    assert any(row["path"] == str(private) for row in before["metadata"])
-
-
-@pytest.mark.parametrize("refresh", ["git_status", "identical_atomic_index"])
-def test_original_root_accepts_identical_index_refresh_but_rejects_leftover_lock(
-    original_root: Path, refresh: str
-) -> None:
-    from aiflow.git_context import _run_git
-
-    before = runtime._root_snapshot(original_root, "TASK-0001")
-    if refresh == "git_status":
-        _run_git(
-            original_root,
-            ("status", "--porcelain=v1", "--untracked-files=all"),
-            failure_code="GIT_STATUS_FAILED",
-        )
-    else:
-        index = original_root / ".git/index"
-        replacement = original_root / ".git/index.observed-refresh"
-        replacement.write_bytes(index.read_bytes())
-        replacement.replace(index)
-    assert runtime._git_state(original_root) == before["git"]
-    runtime._check_root(original_root, "TASK-0001", before)
-    (original_root / ".git/index.lock").write_bytes(b"unowned active lock")
-    with pytest.raises(AiflowError) as caught:
-        runtime._check_root(original_root, "TASK-0001", before)
-    assert caught.value.code == "NODE_ROOT_DRIFT"
-
-
-def _registered_review(original_root: Path):
-    import aiflow.task_service
-
-    record = aiflow.task_service.read_task_record_strict(original_root, "TASK-0001")
-    task = original_root / ".ai/tasks/TASK-0001"
-    (task / "reviews").mkdir()
-    (task / "review-contexts").mkdir()
-    context = {
-        "schema_version": "1.0",
-        "review_stage": "design",
-        "task_id": "TASK-0001",
-        "decision_unit_ids": ["DU-001"],
-        "repository_id": "00000000-0000-4000-8000-000000000001",
-        "branch": "feature",
-        "base_commit": "a" * 40,
-        "spec_sha256": "b" * 64,
-        "policy_sha256": "c" * 64,
-        "classification_input_sha256": "d" * 64,
-        "content": {},
-    }
-    digest = runtime._sha(runtime._canonical(context))
-    context["context_sha256"] = digest
-    previous = {
-        "schema_version": "1.0",
-        "review_id": "REV-0001",
-        "revision": 1,
-        "task_id": "TASK-0001",
-        "review_stage": "design",
-        "reviewer": "reviewer",
-        "recorded_at": "2026-10-31T00:00:00Z",
-        "context_sha256": digest,
-        "outcome": "APPROVE",
-        "summary": "Synthetic review resolution boundary",
-        "findings": [
-            {
-                "finding_id": "RF-001",
-                "severity": "medium",
-                "title": "Finding",
-                "location": {"path": "protected.txt"},
-                "evidence_refs": [],
-                "status": "open",
-            }
-        ],
-    }
-    (task / "reviews/REV-0001-r0001.json").write_bytes(runtime._canonical(previous))
-    (task / f"review-contexts/{digest}.json").write_bytes(runtime._canonical(context))
-    record.events.append(
-        {
-            "event_type": "review_recorded",
-            "actor": "reviewer",
-            "payload": {
-                "review_id": "REV-0001",
-                "revision": 1,
-                "context_sha256": digest,
-                "review_stage": "design",
-            },
-        }
-    )
-    return record, previous
-
-
-@pytest.mark.parametrize("fault", [None, "severity", "removed", "reviewer", "actor", "float"])
-def test_original_root_tracks_only_the_existing_review_resolution_transaction(
-    original_root: Path, fault: str | None
-) -> None:
-    record, previous = _registered_review(original_root)
-    before = runtime._root_snapshot(original_root, "TASK-0001")
-    resolved = deepcopy(previous)
-    resolved.update(revision=2, recorded_at="2026-10-31T00:00:01Z")
-    resolved["findings"][0].update(
-        status="resolved",
-        resolution={
-            "reason": "Reviewed resolution",
-            "actor": "reviewer",
-            "resolved_at": resolved["recorded_at"],
-        },
-    )
-    event = {
-        "event_type": "review_finding_resolved",
-        "actor": "reviewer",
-        "payload": {"review_id": "REV-0001", "revision": 2, "finding_id": "RF-001"},
-    }
-    if fault == "severity":
-        resolved["findings"][0]["severity"] = "low"
-    elif fault == "removed":
-        resolved["findings"] = []
-    elif fault == "reviewer":
-        resolved["reviewer"] = "other"
-    elif fault == "actor":
-        resolved["findings"][0]["resolution"]["actor"] = "other"
-    elif fault == "float":
-        event["payload"]["revision"] = 2.0
-    path = original_root / ".ai/tasks/TASK-0001/reviews/REV-0001-r0002.json"
-    path.write_bytes(runtime._canonical(resolved))
-    record.events.append(event)
-    if fault is not None:
-        with pytest.raises(AiflowError):
-            runtime._check_root(original_root, "TASK-0001", before)
-        return
-    runtime._check_root(original_root, "TASK-0001", before)
-    after = runtime._governance_snapshot(original_root, "TASK-0001", record.events)
-    assert str(path.relative_to(original_root).as_posix()) in after["paths"]
-    assert all(
-        after["immutable"][p] == digest for p, digest in before["governance"]["immutable"].items()
-    )
-
-
-def test_original_root_allows_only_its_exact_owned_run(original_root: Path) -> None:
-    logs = original_root / ".ai/tasks/TASK-0001/logs"
-    logs.mkdir()
-    run = logs / "controlled-run"
-    before = runtime._root_snapshot(original_root, "TASK-0001", run)
-    (run / "node/raw").mkdir(parents=True)
-    (run / "node/raw/output").write_bytes(b"owned output")
-    runtime._check_root(original_root, "TASK-0001", before, run)
-    (logs / "unowned-output").write_bytes(b"not owned by run")
-    with pytest.raises(AiflowError) as caught:
-        runtime._check_root(original_root, "TASK-0001", before, run)
-    assert caught.value.code == "NODE_ROOT_DRIFT"
-
-
-def test_original_root_rejects_free_run_exemption(original_root: Path) -> None:
-    before = runtime._root_snapshot(original_root, "TASK-0001")
-    with pytest.raises(AiflowError) as caught:
-        runtime._check_root(original_root, "TASK-0001", before, original_root / "untracked")
-    assert caught.value.code == "NODE_ROOT_DRIFT"
+def _clone_original_root(root: Path, seed: Path) -> Path:
+    shutil.copytree(seed, root, dirs_exist_ok=True, copy_function=shutil.copyfile)
+    return root
 
 
 def _audit_commit(root: Path, message: str = "Synthetic governance update") -> None:
-    path = root / ".ai/tasks/TASK-0001/task.yaml"
-    path.write_bytes(b"synthetic: governance-only\n")
-    _git_fixture(root, "add", "--force", ".ai/tasks/TASK-0001/task.yaml")
-    _git_fixture(root, "commit", "--quiet", "-m", message)
+    (root / ".ai/tasks/TASK-0001/task.yaml").write_bytes(b"synthetic: governance-only\n")
+    run_git(root, "add", "--force", ".ai/tasks/TASK-0001/task.yaml")
+    run_git(root, "commit", "--quiet", "-m", message)
 
 
 def _git_object(root: Path, data: bytes, *arguments: str) -> str:
-    result = subprocess.run(
-        ("git", *arguments), cwd=root, input=data, capture_output=True, check=True, timeout=30
+    return (
+        subprocess.run(
+            ("git", *arguments), cwd=root, input=data, capture_output=True, check=True, timeout=30
+        )
+        .stdout.decode()
+        .strip()
     )
-    return result.stdout.decode().strip()
 
 
-@pytest.mark.parametrize("history", ["reverted_change", "merge_ancestor", "unrelated_root"])
-def test_original_root_rejects_non_governance_history_hidden_by_empty_net_diff(
-    original_root: Path, history: str
+def test_original_root_drift_refresh_and_review_resolution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _original_root_seed: Path
 ) -> None:
-    ancestor = _git_fixture(original_root, "rev-parse", "HEAD")
-    if history == "merge_ancestor":
-        (original_root / "protected.txt").write_bytes(b"already reviewed subject\n")
-        _git_fixture(original_root, "add", "protected.txt")
-        _git_fixture(original_root, "commit", "--quiet", "-m", "Synthetic reviewed subject")
-    before = runtime._root_snapshot(original_root, "TASK-0001")
-    old = before["git"]["head"]
-    tree = _git_fixture(original_root, "rev-parse", "HEAD^{tree}")
-    if history == "reverted_change":
-        blob = _git_object(
-            original_root, b"unrelated intermediate content\n", "hash-object", "-w", "--stdin"
-        )
-        listing = _git_fixture(original_root, "ls-tree", tree).splitlines()
-        changed = [
-            f"100644 blob {blob}\tprotected.txt" if row.endswith("\tprotected.txt") else row
-            for row in listing
-        ]
-        bad_tree = _git_object(original_root, ("\n".join(changed) + "\n").encode(), "mktree")
-        middle = _git_fixture(
-            original_root, "commit-tree", bad_tree, "-p", old, "-m", "Unrelated change"
-        )
-        parents = ("-p", middle)
-    elif history == "merge_ancestor":
-        parents = ("-p", old, "-p", ancestor)
-    else:
-        other_root = _git_fixture(original_root, "commit-tree", tree, "-m", "Unrelated root")
-        parents = ("-p", old, "-p", other_root)
-    message = "Synthetic final governance commit"
-    new = _git_fixture(original_root, "commit-tree", tree, *parents, "-m", message)
-    _git_fixture(original_root, "update-ref", "-m", "commit: " + message, "HEAD", new, old)
-    (original_root / ".git/COMMIT_EDITMSG").write_bytes((message + "\n").encode())
-    assert _git_fixture(original_root, "diff", "--name-only", old, new) == ""
-    with pytest.raises(AiflowError) as caught:
-        runtime._check_root(original_root, "TASK-0001", before)
-    assert caught.value.code == "NODE_ROOT_DRIFT"
+    import aiflow.task_service
+    from aiflow.git_context import _run_git
 
+    assert (
+        runtime._environment(
+            tmp_path / "node/node.exe", tmp_path, tmp_path, tmp_path / "git/cmd/git.exe"
+        )["NODE_DISABLE_COMPILE_CACHE"]
+        == "1"
+    )
 
-@pytest.mark.parametrize("packed", [False, True])
-def test_original_root_accepts_exact_governance_commit_and_new_loose_ref(
-    original_root: Path, packed: bool
-) -> None:
-    if packed:
-        _git_fixture(original_root, "pack-refs", "--all")
-    before = runtime._root_snapshot(original_root, "TASK-0001")
-    _audit_commit(original_root)
-    runtime._check_root(original_root, "TASK-0001", before)
+    record = SimpleNamespace(task={"task_id": "TASK-0001"}, events=[])
+    monkeypatch.setattr(aiflow.task_service, "read_task_record_strict", lambda *_: record)
 
-
-@pytest.mark.parametrize("mutation", ["config", "hook", "info", "old_object", "unknown"])
-def test_original_root_protects_git_admin_during_a_valid_governance_commit(
-    original_root: Path, mutation: str
-) -> None:
-    before = runtime._root_snapshot(original_root, "TASK-0001")
-    _audit_commit(original_root)
-    git = original_root / ".git"
-    if mutation == "config":
-        with (git / "config").open("ab") as stream:
-            stream.write(b"\n[synthetic]\nvalue = changed\n")
-    elif mutation == "hook":
-        (git / "hooks/pre-commit.sample").write_bytes(b"unknown\n")
-    elif mutation == "info":
-        (git / "info/exclude").write_bytes(b"unknown\n")
-    elif mutation == "old_object":
-        path = Path(
-            next(
-                row["path"]
-                for row in before["metadata"]
-                if "/objects/" in row["path"].replace("\\", "/")
-                and stat.S_ISREG(row["identity"]["mode"])
-            )
-        )
-        info = path.stat()
-        data = path.read_bytes()
-        path.chmod(0o666)
-        path.write_bytes(data)
-        os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
-    else:
-        (git / "unknown-admin-file").write_bytes(b"not an allowed Git output")
-    with pytest.raises(AiflowError) as caught:
-        runtime._check_root(original_root, "TASK-0001", before)
-    assert caught.value.code == "NODE_ROOT_DRIFT"
-
-
-@pytest.mark.parametrize("mutation", ["prefix", "chain", "message", "unknown_object"])
-def test_original_root_rejects_forged_governance_git_outputs(
-    original_root: Path, mutation: str
-) -> None:
-    before = runtime._root_snapshot(original_root, "TASK-0001")
-    _audit_commit(original_root)
-    git = original_root / ".git"
-    if mutation == "message":
-        (git / "COMMIT_EDITMSG").write_bytes(b"not current commit message\n")
-    elif mutation == "unknown_object":
-        directory = git / "objects/aa"
-        directory.mkdir(exist_ok=True)
-        (directory / ("b" * 38)).write_bytes(b"not a reachable object")
-    else:
-        path = git / "logs/HEAD"
-        data = path.read_bytes()
-        if mutation == "prefix":
-            data = b"1" + data[1:]
+    for mutation in ("nested", "ignored_new", "ignored_same_length"):
+        root = _clone_original_root(tmp_path / f"mut-{mutation}", _original_root_seed)
+        before = runtime._root_snapshot(root, "TASK-0001")
+        if mutation in {"nested", "ignored_new"}:
+            (
+                root / ("untracked/new.txt" if mutation == "nested" else ".ai/private/new.txt")
+            ).write_bytes(b"unknown")
         else:
-            size = before["git_audit"]["logs"][str(path)]["size"]
-            data = data[:size] + b"0" * 40 + data[size + 40 :]
-        path.write_bytes(data)
-    with pytest.raises(AiflowError) as caught:
-        runtime._check_root(original_root, "TASK-0001", before)
-    assert caught.value.code == "NODE_ROOT_DRIFT"
+            p = root / ".ai/private/note"
+            info = p.stat()
+            p.write_bytes(b"other")
+            os.utime(p, ns=(info.st_atime_ns, info.st_mtime_ns))
+        with pytest.raises(AiflowError) as caught:
+            runtime._check_root(root, "TASK-0001", before)
+        assert caught.value.code == "NODE_ROOT_DRIFT"
+
+    # Private contents never read + identical index refresh + leftover lock
+    for refresh in ("git_status", "identical_atomic_index"):
+        root = _clone_original_root(tmp_path / f"ref-{refresh}", _original_root_seed)
+        private = root / ".ai/private/note"
+        orig_read = runtime._read
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                runtime,
+                "_read",
+                lambda p, o=orig_read, pr=private, **kw: (
+                    o(p, **kw) if p != pr else pytest.fail("private read")
+                ),
+            )
+            before = runtime._root_snapshot(root, "TASK-0001")
+            runtime._check_root(root, "TASK-0001", before)
+            assert any(r["path"] == str(private) for r in before["metadata"])
+        if refresh == "git_status":
+            _run_git(
+                root,
+                ("status", "--porcelain=v1", "--untracked-files=all"),
+                failure_code="GIT_STATUS_FAILED",
+            )
+        else:
+            idx = root / ".git/index"
+            rep = root / ".git/index.observed-refresh"
+            rep.write_bytes(idx.read_bytes())
+            rep.replace(idx)
+        assert runtime._git_state(root) == before["git"]
+        runtime._check_root(root, "TASK-0001", before)
+        (root / ".git/index.lock").write_bytes(b"unowned active lock")
+        with pytest.raises(AiflowError) as caught:
+            runtime._check_root(root, "TASK-0001", before)
+        assert caught.value.code == "NODE_ROOT_DRIFT"
+
+    # Owned run & free run exemption
+    run_root = _clone_original_root(tmp_path / "owned-run", _original_root_seed)
+    logs = run_root / ".ai/tasks/TASK-0001/logs"
+    logs.mkdir()
+    run = logs / "controlled-run"
+    before = runtime._root_snapshot(run_root, "TASK-0001", run)
+    (run / "node/raw").mkdir(parents=True)
+    (run / "node/raw/output").write_bytes(b"owned output")
+    runtime._check_root(run_root, "TASK-0001", before, run)
+    (logs / "unowned-output").write_bytes(b"not owned by run")
+    for target in (run, run_root / "untracked"):
+        with pytest.raises(AiflowError) as caught:
+            runtime._check_root(run_root, "TASK-0001", before, target)
+        assert caught.value.code == "NODE_ROOT_DRIFT"
+
+    # Review resolution tracking
+    for fault in (None, "severity", "removed", "reviewer", "actor", "float"):
+        root = _clone_original_root(tmp_path / f"rev-{fault}", _original_root_seed)
+        ev_list: list = []
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                aiflow.task_service,
+                "read_task_record_strict",
+                lambda *_, el=ev_list: SimpleNamespace(task={"task_id": "TASK-0001"}, events=el),
+            )
+            tdir = root / ".ai/tasks/TASK-0001"
+            _ctx, prev, _rp, _cp, ev0 = write_review_files(
+                tdir,
+                repo_id="00000000-0000-4000-8000-000000000001",
+                branch="feature",
+                reviewer="reviewer",
+                summary="Synthetic review resolution boundary",
+                findings=[
+                    {
+                        "finding_id": "RF-001",
+                        "severity": "medium",
+                        "title": "Finding",
+                        "location": {"path": "protected.txt"},
+                        "evidence_refs": [],
+                        "status": "open",
+                    }
+                ],
+            )
+            ev_list.append(ev0)
+            before = runtime._root_snapshot(root, "TASK-0001")
+            resolved = deepcopy(prev)
+            resolved.update(revision=2, recorded_at="2026-10-31T00:00:01Z")
+            resolved["findings"][0].update(
+                status="resolved",
+                resolution={
+                    "reason": "Reviewed resolution",
+                    "actor": "reviewer",
+                    "resolved_at": resolved["recorded_at"],
+                },
+            )
+            event = {
+                "event_type": "review_finding_resolved",
+                "actor": "reviewer",
+                "payload": {"review_id": "REV-0001", "revision": 2, "finding_id": "RF-001"},
+            }
+            if fault == "severity":
+                resolved["findings"][0]["severity"] = "low"
+            elif fault == "removed":
+                resolved["findings"] = []
+            elif fault == "reviewer":
+                resolved["reviewer"] = "other"
+            elif fault == "actor":
+                resolved["findings"][0]["resolution"]["actor"] = "other"
+            elif fault == "float":
+                event["payload"]["revision"] = 2.0
+            rpath = tdir / "reviews/REV-0001-r0002.json"
+            rpath.write_bytes(runtime._canonical(resolved))
+            ev_list.append(event)
+            if fault is not None:
+                with pytest.raises(AiflowError):
+                    runtime._check_root(root, "TASK-0001", before)
+            else:
+                runtime._check_root(root, "TASK-0001", before)
+                after = runtime._governance_snapshot(root, "TASK-0001", ev_list)
+                assert str(rpath.relative_to(root).as_posix()) in after["paths"]
+                assert all(
+                    after["immutable"][p] == d for p, d in before["governance"]["immutable"].items()
+                )
 
 
-def test_original_root_metadata_covers_external_linked_worktree_admin(
-    original_root: Path, tmp_path: Path
+def test_original_root_git_audit_history_admin_worktree_and_roles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _original_root_seed: Path
 ) -> None:
-    linked = tmp_path.parent / (tmp_path.name + "-linked")
-    _git_fixture(original_root, "worktree", "add", "--quiet", "-b", "synthetic-linked", str(linked))
-    task = linked / ".ai/tasks/TASK-0001"
-    task.mkdir(parents=True)
-    (task / "approvals.json").write_bytes(b"[]")
+    import aiflow.task_service
+
+    monkeypatch.setattr(
+        aiflow.task_service,
+        "read_task_record_strict",
+        lambda *_: SimpleNamespace(task={"task_id": "TASK-0001"}, events=[]),
+    )
+
+    for history in ("reverted_change", "merge_ancestor", "unrelated_root"):
+        root = _clone_original_root(tmp_path / f"hist-{history}", _original_root_seed)
+        ancestor = run_git(root, "rev-parse", "HEAD")
+        if history == "merge_ancestor":
+            (root / "protected.txt").write_bytes(b"already reviewed subject\n")
+            run_git(root, "add", "protected.txt")
+            run_git(root, "commit", "--quiet", "-m", "Synthetic reviewed subject")
+        before = runtime._root_snapshot(root, "TASK-0001")
+        old, tree = before["git"]["head"], run_git(root, "rev-parse", "HEAD^{tree}")
+        if history == "reverted_change":
+            blob = _git_object(
+                root, b"unrelated intermediate content\n", "hash-object", "-w", "--stdin"
+            )
+            changed = [
+                f"100644 blob {blob}\tprotected.txt" if r.endswith("\tprotected.txt") else r
+                for r in run_git(root, "ls-tree", tree).splitlines()
+            ]
+            middle = run_git(
+                root,
+                "commit-tree",
+                _git_object(root, ("\n".join(changed) + "\n").encode(), "mktree"),
+                "-p",
+                old,
+                "-m",
+                "Unrelated change",
+            )
+            parents: tuple[str, ...] = ("-p", middle)
+        elif history == "merge_ancestor":
+            parents = ("-p", old, "-p", ancestor)
+        else:
+            parents = ("-p", old, "-p", run_git(root, "commit-tree", tree, "-m", "Unrelated root"))
+        msg = "Synthetic final governance commit"
+        new = run_git(root, "commit-tree", tree, *parents, "-m", msg)
+        run_git(root, "update-ref", "-m", "commit: " + msg, "HEAD", new, old)
+        (root / ".git/COMMIT_EDITMSG").write_bytes((msg + "\n").encode())
+        assert run_git(root, "diff", "--name-only", old, new) == ""
+        with pytest.raises(AiflowError) as caught:
+            runtime._check_root(root, "TASK-0001", before)
+        assert caught.value.code == "NODE_ROOT_DRIFT"
+
+    for packed in (False, True):
+        root = _clone_original_root(tmp_path / f"pack-{packed}", _original_root_seed)
+        if packed:
+            run_git(root, "pack-refs", "--all")
+        before = runtime._root_snapshot(root, "TASK-0001")
+        _audit_commit(root)
+        runtime._check_root(root, "TASK-0001", before)
+
+    for mutation in ("config", "hook", "info", "old_object", "unknown"):
+        root = _clone_original_root(tmp_path / f"adm-{mutation}", _original_root_seed)
+        before = runtime._root_snapshot(root, "TASK-0001")
+        _audit_commit(root)
+        gdir = root / ".git"
+        if mutation == "config":
+            with (gdir / "config").open("ab") as s:
+                s.write(b"\n[synthetic]\nvalue = changed\n")
+        elif mutation in {"hook", "info", "unknown"}:
+            (
+                gdir
+                / {
+                    "hook": "hooks/pre-commit.sample",
+                    "info": "info/exclude",
+                    "unknown": "unknown-admin-file",
+                }[mutation]
+            ).write_bytes(b"unknown\n")
+        else:
+            p = Path(
+                next(
+                    r["path"]
+                    for r in before["metadata"]
+                    if "/objects/" in r["path"].replace("\\", "/")
+                    and stat.S_ISREG(r["identity"]["mode"])
+                )
+            )
+            info, data = p.stat(), p.read_bytes()
+            p.chmod(0o666)
+            p.write_bytes(data)
+            os.utime(p, ns=(info.st_atime_ns, info.st_mtime_ns))
+        with pytest.raises(AiflowError) as caught:
+            runtime._check_root(root, "TASK-0001", before)
+        assert caught.value.code == "NODE_ROOT_DRIFT"
+
+    for mutation in ("prefix", "chain", "message", "unknown_object"):
+        root = _clone_original_root(tmp_path / f"forg-{mutation}", _original_root_seed)
+        before = runtime._root_snapshot(root, "TASK-0001")
+        _audit_commit(root)
+        gdir = root / ".git"
+        if mutation == "message":
+            (gdir / "COMMIT_EDITMSG").write_bytes(b"not current commit message\n")
+        elif mutation == "unknown_object":
+            (gdir / "objects/aa").mkdir(exist_ok=True)
+            (gdir / ("objects/aa/" + "b" * 38)).write_bytes(b"not a reachable object")
+        else:
+            lp = gdir / "logs/HEAD"
+            data, size = lp.read_bytes(), before["git_audit"]["logs"][str(lp)]["size"]
+            lp.write_bytes(
+                (b"1" + data[1:])
+                if mutation == "prefix"
+                else (data[:size] + b"0" * 40 + data[size + 40 :])
+            )
+        with pytest.raises(AiflowError) as caught:
+            runtime._check_root(root, "TASK-0001", before)
+        assert caught.value.code == "NODE_ROOT_DRIFT"
+
+    w_root = _clone_original_root(tmp_path / "wt-orig", _original_root_seed)
+    linked = tmp_path / "wt-linked"
+    run_git(w_root, "worktree", "add", "--quiet", "-b", "synthetic-linked", str(linked))
+    ltask = linked / ".ai/tasks/TASK-0001"
+    ltask.mkdir(parents=True)
+    (ltask / "approvals.json").write_bytes(b"[]")
     before = runtime._root_snapshot(linked, "TASK-0001")
-    common_config = original_root / ".git/config"
-    assert any(row["path"] == str(common_config) for row in before["metadata"])
-    with common_config.open("ab") as stream:
-        stream.write(b"\n[synthetic]\nvalue = changed\n")
+    common_config = w_root / ".git/config"
+    assert any(r["path"] == str(common_config) for r in before["metadata"])
+    with common_config.open("ab") as s:
+        s.write(b"\n[synthetic]\nvalue = changed\n")
     with pytest.raises(AiflowError) as caught:
         runtime._check_root(linked, "TASK-0001", before)
     assert caught.value.code == "NODE_ROOT_DRIFT"
 
-
-@pytest.mark.parametrize(
-    "mutation", ["paths", "bool_size", "sha", "prefix_extra", "logs_type", "extra"]
-)
-def test_original_root_git_audit_rejects_self_reported_roles_before_private_reads(
-    original_root: Path, monkeypatch: pytest.MonkeyPatch, mutation: str
-) -> None:
-    before = runtime._root_snapshot(original_root, "TASK-0001")
-    _audit_commit(original_root)
-    private = original_root / ".ai/private/note"
-    audit = before["git_audit"]
-    prefix = next(iter(audit["logs"].values()))
-    if mutation == "paths":
-        audit["logs"][str(private)] = {"size": 0, "sha256": runtime._sha(b"")}
-    elif mutation == "bool_size":
-        prefix["size"] = True
-    elif mutation == "sha":
-        prefix["sha256"] = "not-a-digest"
-    elif mutation == "prefix_extra":
-        prefix["extra"] = True
-    elif mutation == "logs_type":
-        audit["logs"] = []
-    else:
-        audit["extra"] = True
-    original = runtime._read
-
-    def read(path: Path, **options):
-        assert path != private, "self-reported audit roles must not read unknown private bytes"
-        return original(path, **options)
-
-    monkeypatch.setattr(runtime, "_read", read)
-    with pytest.raises(AiflowError) as caught:
-        runtime._check_root(original_root, "TASK-0001", before)
-    assert caught.value.code == "NODE_ROOT_DRIFT"
+    role_root = _clone_original_root(tmp_path / "role-root", _original_root_seed)
+    base_snap = runtime._root_snapshot(role_root, "TASK-0001")
+    _audit_commit(role_root)
+    private = role_root / ".ai/private/note"
+    orig_read = runtime._read
+    monkeypatch.setattr(
+        runtime,
+        "_read",
+        lambda p, o=orig_read, pr=private, **kw: (
+            o(p, **kw) if p != pr else pytest.fail("private read")
+        ),
+    )
+    for mutation in ("paths", "bool_size", "sha", "prefix_extra", "logs_type", "extra"):
+        snap = deepcopy(base_snap)
+        audit = snap["git_audit"]
+        prefix = next(iter(audit["logs"].values()))
+        if mutation == "paths":
+            audit["logs"][str(private)] = {"size": 0, "sha256": runtime._sha(b"")}
+        elif mutation == "bool_size":
+            prefix["size"] = True
+        elif mutation == "sha":
+            prefix["sha256"] = "not-a-digest"
+        elif mutation == "prefix_extra":
+            prefix["extra"] = True
+        elif mutation == "logs_type":
+            audit["logs"] = []
+        else:
+            audit["extra"] = True
+        with pytest.raises(AiflowError) as caught:
+            runtime._check_root(role_root, "TASK-0001", snap)
+        assert caught.value.code == "NODE_ROOT_DRIFT"
 
 
 @pytest.fixture(scope="module")
 def coverage_originals(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, str, str, dict]:
     root = tmp_path_factory.mktemp("node-coverage-git")
-    _git_fixture(root, "init", "--quiet")
-    _git_fixture(root, "config", "user.name", "Synthetic Test")
-    _git_fixture(root, "config", "user.email", "synthetic@example.invalid")
-    _git_fixture(root, "config", "core.autocrlf", "false")
+    _init_git_repo(root)
     (root / "src/local").mkdir(parents=True)
     (root / "src/local/example.ts").write_bytes(b"export const value = 0;\n")
-    _git_fixture(root, "add", ".")
-    _git_fixture(root, "commit", "--quiet", "-m", "Synthetic baseline")
-    base = _git_fixture(root, "rev-parse", "HEAD")
+    run_git(root, "add", ".")
+    run_git(root, "commit", "--quiet", "-m", "Synthetic baseline")
+    base = run_git(root, "rev-parse", "HEAD")
     (root / "src/local/example.ts").write_bytes(b"export const value = 1;\n")
-    _git_fixture(root, "add", ".")
-    _git_fixture(root, "commit", "--quiet", "-m", "Synthetic subject")
-    subject = _git_fixture(root, "rev-parse", "HEAD")
+    run_git(root, "add", ".")
+    run_git(root, "commit", "--quiet", "-m", "Synthetic subject")
+    subject = run_git(root, "rev-parse", "HEAD")
     return root, base, subject, runtime._source(root, subject)
 
 
 def _coverage_reports(root: Path, directory: Path) -> None:
     reports = directory / "coverage"
-    reports.mkdir()
+    reports.mkdir(parents=True, exist_ok=True)
     path = str(root / "src/local/example.ts")
     entry = {
         "path": path,
@@ -1381,25 +1066,29 @@ def _coverage_reports(root: Path, directory: Path) -> None:
     (reports / "coverage-summary.json").write_text(
         json.dumps({path: counts, "total": counts}), encoding="utf-8"
     )
-    source = (root / "src/local/example.ts").read_bytes()
     mapping = {
         "schema_version": "1.0",
         "method": runtime.COVERAGE_METHOD,
-        "files": {"src/local/example.ts": {"sha256": runtime._sha(source), "lines": [1]}},
+        "files": {
+            "src/local/example.ts": {
+                "sha256": runtime._sha((root / "src/local/example.ts").read_bytes()),
+                "lines": [1],
+            }
+        },
     }
     (directory / "expected-map.json").write_text(json.dumps(mapping), encoding="utf-8")
 
 
-def test_coverage_originals_recompute_exact_source_diff_and_summary(
+def test_coverage_originals_recompute_digest_and_rejections(
     tmp_path: Path, coverage_originals: tuple[Path, str, str, dict]
 ) -> None:
     root, base, subject, source = coverage_originals
-    _coverage_reports(root, tmp_path)
+    ok_dir = tmp_path / "cov-ok"
+    _coverage_reports(root, ok_dir)
     changed, deleted, diff = runtime._changed_lines(root, base, subject)
-    assert changed == {"src/local/example.ts": [1]}
-    assert deleted == ()
-    (tmp_path / "source.diff").write_bytes(diff)
-    result = runtime._coverage(root, tmp_path, source, base, subject, root)
+    assert changed == {"src/local/example.ts": [1]} and deleted == ()
+    (ok_dir / "source.diff").write_bytes(diff)
+    result = runtime._coverage(root, ok_dir, source, base, subject, root)
     assert result["changed"] == {
         "covered": 1,
         "executable": 1,
@@ -1407,119 +1096,116 @@ def test_coverage_originals_recompute_exact_source_diff_and_summary(
         "applicability": "applicable",
     }
 
-
-def test_coverage_original_digest_detects_changed_hits_even_when_counts_are_identical(
-    tmp_path: Path, coverage_originals: tuple[Path, str, str, dict]
-) -> None:
-    root, base, subject, source = coverage_originals
-    _coverage_reports(root, tmp_path)
-    (tmp_path / "source.diff").write_bytes(runtime._changed_lines(root, base, subject)[2])
-    (tmp_path / "source-manifest.json").write_bytes(
+    (ok_dir / "source-manifest.json").write_bytes(
         runtime._canonical(
             {
                 "root": str(root),
-                "files": [
-                    {"path": row["path"], "sha256": row["sha256"]} for row in source["files"]
-                ],
+                "files": [{"path": r["path"], "sha256": r["sha256"]} for r in source["files"]],
             }
         )
     )
-    result = runtime._coverage(root, tmp_path, source, base, subject, root)
-    originals = runtime._coverage_originals(tmp_path, result)
-    path = tmp_path / "coverage/coverage-final.json"
-    changed = json.loads(path.read_text())
-    changed[next(iter(changed))]["s"]["0"] = 2
-    path.write_text(json.dumps(changed), encoding="utf-8")
-    assert runtime._coverage(root, tmp_path, source, base, subject, root) == result
-    assert runtime._coverage_originals(tmp_path, result) != originals
+    originals = runtime._coverage_originals(ok_dir, result)
+    cf = ok_dir / "coverage/coverage-final.json"
+    ch = json.loads(cf.read_text())
+    ch[next(iter(ch))]["s"]["0"] = 2
+    cf.write_text(json.dumps(ch), encoding="utf-8")
+    assert (
+        runtime._coverage(root, ok_dir, source, base, subject, root) == result
+        and runtime._coverage_originals(ok_dir, result) != originals
+    )
+
+    def _patch_json(p: Path, mut) -> None:
+        d = json.loads(p.read_text())
+        res = mut(d)
+        p.write_text(json.dumps(d if res is None else res))
+
+    for fault, target_rel, fn in (
+        ("extra_report", "coverage/unknown.json", lambda p: p.write_bytes(b"{}")),
+        (
+            "missing_map",
+            "expected-map.json",
+            lambda p: _patch_json(p, lambda d: d.__setitem__("files", {})),
+        ),
+        (
+            "map_hash",
+            "expected-map.json",
+            lambda p: p.write_text(
+                p.read_text().replace(
+                    runtime._sha((root / "src/local/example.ts").read_bytes()), "0" * 64
+                )
+            ),
+        ),
+        (
+            "map_lines",
+            "expected-map.json",
+            lambda p: p.write_text(p.read_text().replace("[1]", "[]")),
+        ),
+        (
+            "external_source",
+            "coverage/coverage-final.json",
+            lambda p: _patch_json(
+                p, lambda d: {str(p.parents[1] / "outside.ts"): d.pop(next(iter(d)))}
+            ),
+        ),
+        (
+            "path_identity",
+            "coverage/coverage-final.json",
+            lambda p: _patch_json(
+                p, lambda d: d[next(iter(d))].__setitem__("path", "../outside.ts")
+            ),
+        ),
+        (
+            "missing_summary",
+            "coverage/coverage-summary.json",
+            lambda p: _patch_json(p, lambda d: d.pop(next(k for k in d if k != "total")) and None),
+        ),
+        (
+            "summary_extra",
+            "coverage/coverage-summary.json",
+            lambda p: _patch_json(p, lambda d: d.__setitem__("unknown", d["total"])),
+        ),
+        (
+            "summary_count",
+            "coverage/coverage-summary.json",
+            lambda p: _patch_json(
+                p,
+                lambda d: d[next(k for k in d if k != "total")]["lines"].__setitem__("covered", 0),
+            ),
+        ),
+        (
+            "summary_bool",
+            "coverage/coverage-summary.json",
+            lambda p: _patch_json(
+                p,
+                lambda d: d[next(k for k in d if k != "total")]["lines"].__setitem__("total", True),
+            ),
+        ),
+        ("missing_diff", "source.diff", lambda p: p.unlink()),
+        ("wrong_diff", "source.diff", lambda p: p.write_bytes(b"forged")),
+    ):
+        sub = tmp_path / f"cov-{fault}"
+        _coverage_reports(root, sub)
+        (sub / "source.diff").write_bytes(diff)
+        fn(sub / target_rel)
+        with pytest.raises(AiflowError):
+            runtime._coverage(root, sub, source, base, subject, root)
 
 
-@pytest.mark.parametrize(
-    "mutation",
-    [
-        "extra_report",
-        "missing_map",
-        "map_hash",
-        "map_lines",
-        "external_source",
-        "path_identity",
-        "missing_summary",
-        "summary_count",
-        "summary_bool",
-        "summary_extra",
-        "missing_diff",
-        "wrong_diff",
-    ],
-)
-def test_coverage_originals_reject_incomplete_or_rebound_artifacts(
-    tmp_path: Path, coverage_originals: tuple[Path, str, str, dict], mutation: str
+def test_native_metadata_same_handle_and_uncertainty(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    root, base, subject, source = coverage_originals
-    _coverage_reports(root, tmp_path)
-    (tmp_path / "source.diff").write_bytes(runtime._changed_lines(root, base, subject)[2])
-    final = tmp_path / "coverage/coverage-final.json"
-    summary = tmp_path / "coverage/coverage-summary.json"
-    mapping = tmp_path / "expected-map.json"
-    if mutation == "extra_report":
-        (tmp_path / "coverage/unknown.json").write_bytes(b"{}")
-    elif mutation.startswith("map_") or mutation == "missing_map":
-        document = json.loads(mapping.read_text())
-        if mutation == "missing_map":
-            document["files"] = {}
-        elif mutation == "map_hash":
-            document["files"]["src/local/example.ts"]["sha256"] = "0" * 64
-        else:
-            document["files"]["src/local/example.ts"]["lines"] = []
-        mapping.write_text(json.dumps(document), encoding="utf-8")
-    elif mutation in {"external_source", "path_identity"}:
-        document = json.loads(final.read_text())
-        key = next(iter(document))
-        if mutation == "external_source":
-            document[str(tmp_path / "outside.ts")] = document.pop(key)
-        else:
-            document[key]["path"] = "../outside.ts"
-        final.write_text(json.dumps(document), encoding="utf-8")
-    elif mutation.startswith("summary_") or mutation == "missing_summary":
-        document = json.loads(summary.read_text())
-        key = next(key for key in document if key != "total")
-        if mutation == "missing_summary":
-            del document[key]
-        elif mutation == "summary_count":
-            document[key]["lines"]["covered"] = 0
-        elif mutation == "summary_bool":
-            document[key]["lines"]["total"] = True
-        else:
-            document["unknown"] = document[key]
-        summary.write_text(json.dumps(document), encoding="utf-8")
-    elif mutation == "missing_diff":
-        (tmp_path / "source.diff").unlink()
-    else:
-        (tmp_path / "source.diff").write_bytes(b"forged")
-    with pytest.raises(AiflowError):
-        runtime._coverage(root, tmp_path, source, base, subject, root)
-
-
-FILETIME_EPOCH = 116444736000000000
-CREATED_NS = 1_700_000_000_000_000_000
-WRITTEN_NS = CREATED_NS + 200
-CHANGE_TIME = FILETIME_EPOCH + CREATED_NS // 100 + 17
-HANDLE = 81
-
-
-@pytest.fixture
-def native_metadata(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
-    """Keep pathlib's real OS while replacing only the runtime's OS reference."""
     monkeypatch.setattr(runtime, "os", SimpleNamespace(name="nt"))
 
-    def prepare(kind="file", fault=None):
-        path = tmp_path / kind
-        if kind == "directory":
-            path.mkdir()
-        else:
-            path.write_bytes(b"metadata only")
+    def run_case(kind: str = "file", fault: str | None = None):
+        sub = tmp_path / f"nm-{kind}-{fault}"
+        sub.mkdir()
+        path = sub / kind
+        path.mkdir() if kind == "directory" else path.write_bytes(b"metadata only")
         directory = kind == "directory"
-        attributes = 0x10 if directory else 0x20
-        mode = (stat.S_IFDIR | 0o755) if directory else (stat.S_IFREG | 0o644)
+        attrs, mode = (
+            (0x10 if directory else 0x20),
+            ((stat.S_IFDIR | 0o755) if directory else (stat.S_IFREG | 0o644)),
+        )
         state = SimpleNamespace(opened=[], held=[], basic=[], closed=[], stat_reads=[])
         expected = {
             "device": 71,
@@ -1529,15 +1215,14 @@ def native_metadata(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
             "mtime_ns": WRITTEN_NS,
             "ctime_ns": CREATED_NS,
             "mode": (stat.S_IFDIR if directory else stat.S_IFREG) | 0o644,
-            "attributes": attributes,
+            "attributes": attrs,
         }
 
         def safe_info(selected, *, directory=False):
-            assert selected == path
-            assert directory is (kind == "directory")
+            assert selected == path and directory is (kind == "directory")
             state.stat_reads.append(selected)
             return SimpleNamespace(
-                st_dev=expected["device"],
+                st_dev=71,
                 st_ino=expected["inode"]
                 + int(fault == "path_replaced" and len(state.stat_reads) == 2),
                 st_nlink=1,
@@ -1545,91 +1230,90 @@ def native_metadata(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
                 st_mtime_ns=WRITTEN_NS,
                 st_ctime_ns=CREATED_NS,
                 st_mode=mode,
-                st_file_attributes=attributes,
+                st_file_attributes=attrs,
             )
 
-        def create(*arguments):
-            state.opened.append(arguments)
-            if fault == "open_none":
-                return None
-            if fault == "open_invalid":
-                return ctypes.c_void_p(-1).value
-            return HANDLE
+        def create(*args):
+            state.opened.append(args)
+            return (
+                None
+                if fault == "open_none"
+                else (ctypes.c_void_p(-1).value if fault == "open_invalid" else HANDLE)
+            )
 
         def information(handle, pointer):
             state.held.append(handle)
             if fault == "information_unavailable":
                 return False
             held = pointer._obj
-            held.attributes = attributes ^ (0x10 if fault == "object_type" else 0)
-            held.volume = 71 + int(fault == "volume")
-            held.index_high = 3 + int(fault == "file_id")
-            held.index_low = 19
-            held.links = 2 if fault == "link_count" else 1
-            held.size_high = 5 + int(fault == "size")
-            held.size_low = 23
-            for field, unix_ns in (("creation", CREATED_NS), ("write", WRITTEN_NS)):
-                ticks = FILETIME_EPOCH + unix_ns // 100
-                ticks += int(fault == field + "_time")
-                setattr(held, field + "_low", ticks & 0xFFFFFFFF)
-                setattr(held, field + "_high", ticks >> 32)
+            held.attributes = attrs ^ (0x10 if fault == "object_type" else 0)
+            held.volume, held.index_high, held.index_low = (
+                71 + int(fault == "volume"),
+                3 + int(fault == "file_id"),
+                19,
+            )
+            held.links, held.size_high, held.size_low = (
+                (2 if fault == "link_count" else 1),
+                5 + int(fault == "size"),
+                23,
+            )
+            for fld, unix_ns in (("creation", CREATED_NS), ("write", WRITTEN_NS)):
+                ticks = FILETIME_EPOCH + unix_ns // 100 + int(fault == fld + "_time")
+                setattr(held, fld + "_low", ticks & 0xFFFFFFFF)
+                setattr(held, fld + "_high", ticks >> 32)
             return True
 
-        def basic_information(handle, information_class, pointer, size):
-            state.basic.append((handle, information_class, size))
+        def basic_information(handle, info_cls, pointer, size):
+            state.basic.append((handle, info_cls, size))
             if fault == "basic_unavailable" or (
                 fault == "final_unavailable" and len(state.basic) == 2
             ):
                 return False
             basic = pointer._obj
             assert size == ctypes.sizeof(basic)
-            basic.creation = FILETIME_EPOCH + CREATED_NS // 100
-            basic.access = FILETIME_EPOCH + CREATED_NS // 100 + len(state.basic)
-            basic.write = FILETIME_EPOCH + WRITTEN_NS // 100
-            basic.change = CHANGE_TIME + int(fault == "change_time" and len(state.basic) == 2)
-            basic.attributes = attributes
+            basic.creation, basic.access, basic.write = (
+                FILETIME_EPOCH + CREATED_NS // 100,
+                FILETIME_EPOCH + CREATED_NS // 100 + len(state.basic),
+                FILETIME_EPOCH + WRITTEN_NS // 100,
+            )
+            basic.change, basic.attributes = (
+                CHANGE_TIME + int(fault == "change_time" and len(state.basic) == 2),
+                attrs,
+            )
             return True
-
-        def close(handle):
-            state.closed.append(handle)
-            return fault != "close_failed"
 
         kernel = SimpleNamespace(
             CreateFileW=create,
             GetFileInformationByHandle=information,
             GetFileInformationByHandleEx=basic_information,
-            CloseHandle=close,
+            CloseHandle=lambda h: state.closed.append(h) or fault != "close_failed",
         )
-
-        def load(name, *, use_last_error):
-            assert name == "kernel32" and use_last_error is True
-            return kernel
-
         monkeypatch.setattr(runtime, "_safe_info", safe_info)
-        monkeypatch.setattr(ctypes, "WinDLL", load, raising=False)
+        monkeypatch.setattr(
+            ctypes,
+            "WinDLL",
+            lambda n, *, use_last_error: assert_eq(n, "kernel32", use_last_error) or kernel,
+            raising=False,
+        )
         return path, expected, state
 
-    return prepare
+    for kind in ("file", "directory"):
+        path, expected, state = run_case(kind)
+        actual = runtime._metadata_identity(path)
+        assert (
+            actual == {**expected, "change_time_ns": CHANGE_TIME * 100}
+            and actual["change_time_ns"] != actual["ctime_ns"]
+        )
+        assert state.opened == [(str(path), 0x80, 7, None, 3, 0x02200000, None)] and state.held == [
+            HANDLE
+        ]
+        assert (
+            [c[:2] for c in state.basic] == [(HANDLE, 0), (HANDLE, 0)]
+            and len(state.stat_reads) == 2
+            and state.closed == [HANDLE]
+        )
 
-
-@pytest.mark.parametrize("kind", ["file", "directory"])
-def test_same_handle_change_time_and_attribute_only_open(native_metadata, kind):
-    path, expected, state = native_metadata(kind)
-
-    actual = runtime._metadata_identity(path)
-
-    assert actual == {**expected, "change_time_ns": CHANGE_TIME * 100}
-    assert actual["change_time_ns"] != actual["ctime_ns"]
-    assert state.opened == [(str(path), 0x80, 7, None, 3, 0x02200000, None)]
-    assert state.held == [HANDLE]
-    assert [call[:2] for call in state.basic] == [(HANDLE, 0), (HANDLE, 0)]
-    assert len(state.stat_reads) == 2
-    assert state.closed == [HANDLE]
-
-
-@pytest.mark.parametrize(
-    "fault",
-    [
+    for fault in (
         "open_none",
         "open_invalid",
         "information_unavailable",
@@ -1645,15 +1329,11 @@ def test_same_handle_change_time_and_attribute_only_open(native_metadata, kind):
         "final_unavailable",
         "change_time",
         "close_failed",
-    ],
-)
-def test_native_metadata_uncertainty_never_certifies_identity(native_metadata, fault):
-    path, _expected, state = native_metadata(fault=fault)
-
-    with pytest.raises(ContractError) as failure:
-        runtime._metadata_identity(path)
-
-    assert failure.value.code == "NODE_ROOT_DRIFT"
-    assert state.closed == ([] if fault in {"open_none", "open_invalid"} else [HANDLE])
-    if fault == "information_unavailable":
-        assert state.basic == []
+    ):
+        path, _exp, state = run_case(fault=fault)
+        with pytest.raises(ContractError) as failure:
+            runtime._metadata_identity(path)
+        assert failure.value.code == "NODE_ROOT_DRIFT"
+        assert state.closed == ([] if fault in {"open_none", "open_invalid"} else [HANDLE])
+        if fault == "information_unavailable":
+            assert state.basic == []
