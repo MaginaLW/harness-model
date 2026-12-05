@@ -1,0 +1,16 @@
+[
+  {
+    "actor": "project-owner",
+    "approval_type": "spec",
+    "approved_at": "2026-12-05T05:10:15Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "5757463f43d262d00f9ab19877db012b93d3672f",
+    "decision_unit_id": "DU-001",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权: independent design review REV-0001 APPROVE for TASK-0210 anchor restoration, fail-closed CI restoration routing, and regression guards",
+    "schema_version": "1.0",
+    "spec_sha256": "1e9c4d8491f236e7c55bd78bd5513dc29cbfc545c43c9d65a993ce0221f428eb",
+    "subject_commit": "5757463f43d262d00f9ab19877db012b93d3672f",
+    "task_id": "TASK-0210"
+  }
+]

@@ -1,0 +1,86 @@
+allowed_scope:
+- .ai/tasks/TASK-0001/**
+- .ai/tasks/TASK-0025/**
+- .ai/tasks/TASK-0028/**
+- tools/ci/resolve_task.py
+- docs/implementation/phase-02-acceptance-report.md
+- docs/operations/maintenance-status.md
+- CHANGELOG.md
+- tests/integration/test_list_command.py
+- tests/integration/test_github_workflow.py
+- tests/integration/test_agent_entry_files.py
+base_commit: 5757463f43d262d00f9ab19877db012b93d3672f
+branch: codex/restore-anchor-tasks-and-list-smoke
+created_at: '2026-12-05T05:07:26Z'
+current_state: IMPLEMENTING
+decision_units:
+- business_direction_count: 1
+  change_characteristics:
+    behavior_changed: true
+    code_modified: true
+    error_detectability: low
+    interaction_scope: cross_module
+    mechanical: false
+    regression_risk: true
+  controlled_actions: []
+  decision_unit_id: DU-001
+  external_side_effects: []
+  goal: Restore minimal historical anchor task files, Phase 2 acceptance report, fail-closed
+    CI restoration routing, and real-repo list/link regression guards
+  impact:
+    level: high
+  impact_categories:
+  - ci
+  - documentation
+  impact_scope:
+  - .ai/tasks/TASK-0001/**
+  - .ai/tasks/TASK-0025/**
+  - .ai/tasks/TASK-0028/**
+  - tools/ci/resolve_task.py
+  - docs/implementation/phase-02-acceptance-report.md
+  - docs/operations/maintenance-status.md
+  - CHANGELOG.md
+  - tests/integration/test_list_command.py
+  - tests/integration/test_github_workflow.py
+  - tests/integration/test_agent_entry_files.py
+  inputs: []
+  permission_requirements:
+  - spec_approval
+  - code_approval
+  - action_approval
+  planned_actions:
+  - Implement the bounded task objective
+  protections:
+    dry_run: true
+    verified_backup: true
+  reversibility: conditionally_reversible
+  schema_version: '1.0'
+  scope:
+    clear: true
+  task_id: TASK-0210
+  verification:
+    automatic: true
+    tools_missing: false
+  verification_methods:
+  - Define and run executable verification
+  verification_requirements:
+    acceptance_required: true
+    independent_verifier_required: true
+    integration_required: true
+    targeted_mutation_required: true
+forbidden_actions:
+- deploy
+- delete
+- secret_export
+- paid_external_call
+frozen_spec_sha256: 1e9c4d8491f236e7c55bd78bd5513dc29cbfc545c43c9d65a993ce0221f428eb
+goal: Restore minimal historical anchor task files, Phase 2 acceptance report, fail-closed
+  CI restoration routing, and real-repo list/link regression guards
+repository_id: b85e5a53-4935-4436-bdbc-c26a241bfae8
+schema_version: '1.0'
+spec_frozen_at: '2026-12-05T05:07:49Z'
+subject_commit: 5757463f43d262d00f9ab19877db012b93d3672f
+task_id: TASK-0210
+updated_at: '2026-12-05T05:10:15Z'
+worktree_dirty: false
+worktree_dirty_paths: []

@@ -40,3 +40,16 @@ def test_documented_startup_command_is_available() -> None:
 
     assert result.returncode == 0, result.stderr
     assert "Auditable AI code collaboration CLI" in result.stdout
+
+
+def test_docs_and_changelog_relative_links_exist() -> None:
+    doc_files = [*sorted((ROOT / "docs").rglob("*.md")), ROOT / "CHANGELOG.md"]
+    assert doc_files
+    for doc_file in doc_files:
+        for link in LINK_PATTERN.findall(doc_file.read_text(encoding="utf-8")):
+            if "://" in link or link.startswith("mailto:"):
+                continue
+            target = link.split("#", 1)[0].strip()
+            assert not target or (doc_file.parent / target).exists(), (
+                f"{doc_file.relative_to(ROOT).as_posix()}: broken relative link {link}"
+            )

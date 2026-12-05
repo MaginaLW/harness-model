@@ -440,3 +440,138 @@ def test_git_path_statuses_rejects_malformed_output(
     monkeypatch.setattr("tools.ci.resolve_task.git_bytes", lambda *_args: raw)
     with pytest.raises(ValueError, match="name-status"):
         _git_path_statuses(tmp_path, "base", "head")
+
+
+def _setup_restoration_repo(tmp_path: Path, *, active: bool = True) -> tuple[Path, str]:
+    root, _ = _repo(tmp_path)
+    if active:
+        (root / ".ai/bootstrap-mode.yaml").write_text(_ACTIVE, encoding="utf-8")
+    p = root / ".ai/policy/hard-rules.yaml"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes((ROOT / ".ai/policy/hard-rules.yaml").read_bytes())
+    _add_tasks(root, "TASK-0001", text="task_id: TASK-0001\ncurrent_state: MERGED\n")
+    _add_tasks(root, "TASK-0028", text="task_id: TASK-0028\ncurrent_state: APPROVED_FOR_MERGE\n")
+    _add_tasks(root, "TASK-0050", text="task_id: TASK-0050\ncurrent_state: FAILED\n")
+    _add_tasks(root, "TASK-0099", text="task_id: TASK-0099\ncurrent_state: APPROVED_FOR_MERGE\n")
+    return root, _commit(root, "seed anchor tasks")
+
+
+def test_task_restoration_routing_authorized_mixed_and_retained(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root, base = _setup_restoration_repo(tmp_path / "auth")
+    (root / ".ai/tasks/TASK-0001/events.jsonl").write_text("{}\n", encoding="utf-8")
+    (root / ".ai/tasks/TASK-0028/spec.md").write_text("# spec\n", encoding="utf-8")
+    _add_tasks(
+        root,
+        "TASK-0210",
+        text=(
+            "task_id: TASK-0210\n"
+            "current_state: APPROVED_FOR_MERGE\n"
+            f"base_commit: {base}\n"
+            "allowed_scope:\n"
+            "  - .ai/tasks/TASK-0001/**\n"
+            "  - .ai/tasks/TASK-0028/**\n"
+        ),
+    )
+    head = _commit(root, "authorized anchor restoration")
+    monkeypatch.chdir(root)
+    assert main(["--route", "--base", base, "--head", head]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "bootstrap_active=true",
+        "task_id=TASK-0210",
+        "closeouts=",
+        "retained=",
+    ]
+
+    # Mixed A + M (editing task.yaml alongside adding a file) stays on closeout/candidate route.
+    r_mix, b_mix = _setup_restoration_repo(tmp_path / "mix")
+    (r_mix / ".ai/tasks/TASK-0001/events.jsonl").write_text("{}\n", encoding="utf-8")
+    (r_mix / ".ai/tasks/TASK-0001/task.yaml").write_text(
+        "task_id: TASK-0001\ncurrent_state: MERGED\n# touched\n", encoding="utf-8"
+    )
+    h_mix = _commit(r_mix, "mixed closeout")
+    route_mix = classify_pr(r_mix, b_mix, h_mix)
+    assert route_mix.task_id is None and route_mix.closeouts == ("TASK-0001",)
+
+    # Pure addition to an existing FAILED/BLOCKED task stays on retained route, not restored_tasks.
+    r_ret, b_ret = _setup_restoration_repo(tmp_path / "ret")
+    (r_ret / ".ai/tasks/TASK-0050/events.jsonl").write_text("{}\n", encoding="utf-8")
+    _add_tasks(
+        r_ret,
+        "TASK-0210",
+        text=(
+            "task_id: TASK-0210\n"
+            "current_state: APPROVED_FOR_MERGE\n"
+            f"base_commit: {b_ret}\n"
+            "allowed_scope:\n"
+            "  - .ai/tasks/TASK-0050/**\n"
+        ),
+    )
+    h_ret = _commit(r_ret, "retained pure addition")
+    route_ret = classify_pr(r_ret, b_ret, h_ret)
+    assert route_ret.task_id == "TASK-0210" and route_ret.retained == ("TASK-0050",)
+
+
+def test_task_restoration_routing_fail_closed_cases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # 1. Unauthorized pure addition even when bootstrap_active=True.
+    r_unauth, b_unauth = _setup_restoration_repo(tmp_path / "unauth", active=True)
+    (r_unauth / ".ai/tasks/TASK-0001/events.jsonl").write_text("{}\n", encoding="utf-8")
+    h_unauth = _commit(r_unauth, "unauth restore")
+    with pytest.raises(ValueError, match="implementation task"):
+        classify_pr(r_unauth, b_unauth, h_unauth)
+
+    # 2. Explicit ID pointing to restored anchor task or unrelated APPROVED_FOR_MERGE fails.
+    with pytest.raises(ValueError, match="not an implementation candidate"):
+        classify_pr(r_unauth, b_unauth, h_unauth, "TASK-0001")
+    with pytest.raises(ValueError, match="active implementation candidate"):
+        classify_pr(r_unauth, b_unauth, h_unauth, "TASK-0099")
+
+    # 3. Restoration outside allowed_scope, wildcard '**', empty, or invalid glob fails.
+    for idx, scope_yaml in enumerate(
+        (
+            "allowed_scope:\n  - docs/**\n",
+            "allowed_scope:\n  - '**'\n",
+            "allowed_scope:\n  - ../escape\n",
+            "allowed_scope: []\n",
+        )
+    ):
+        r_sc, b_sc = _setup_restoration_repo(tmp_path / f"sc_{idx}")
+        (r_sc / ".ai/tasks/TASK-0001/events.jsonl").write_text("{}\n", encoding="utf-8")
+        _add_tasks(
+            r_sc,
+            "TASK-0210",
+            text=(
+                "task_id: TASK-0210\n"
+                "current_state: APPROVED_FOR_MERGE\n"
+                f"base_commit: {b_sc}\n"
+                f"{scope_yaml}"
+            ),
+        )
+        h_sc = _commit(r_sc, "bad restore scope")
+        with pytest.raises(ValueError, match="allowed_scope"):
+            classify_pr(r_sc, b_sc, h_sc)
+
+    # 4. Restoration before task_base fails verify_implementation_range.
+    r_pre, b_pre = _setup_restoration_repo(tmp_path / "pre")
+    (r_pre / ".ai/tasks/TASK-0001/events.jsonl").write_text("{}\n", encoding="utf-8")
+    tbase = _commit(r_pre, "restore before task_base")
+    _add_tasks(
+        r_pre,
+        "TASK-0210",
+        text=(
+            "task_id: TASK-0210\n"
+            "current_state: APPROVED_FOR_MERGE\n"
+            f"base_commit: {tbase}\n"
+            "allowed_scope:\n"
+            "  - .ai/tasks/TASK-0001/**\n"
+        ),
+    )
+    h_pre = _commit(r_pre, "candidate after restore")
+    monkeypatch.chdir(r_pre)
+    assert (
+        main(["--route", "--base", b_pre, "--head", h_pre]) == 1
+        and "PR changes precede task base" in capsys.readouterr().err
+    )
