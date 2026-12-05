@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+## 0.5.1 - 2026-12-05
+
+- **版本与发布准备（`TASK-0211`）**：源码包、`__version__`、`CLI_VERSION` 与 `uv.lock` 升至 `0.5.1`（`POLICY_VERSION` 保持 `2.6.0`、`BUNDLE_VERSION` 保持 `1.0`，第三方依赖零变更），完成 `v0.5.0 -> v0.5.1` 隔离 wheel 升级演练与版本契约同步；`v0.5.1` Git tag 与 GitHub Release 待合入 `main` 后独立发布。
 - **锚点任务完整性、文档链接与归档注记修复（`TASK-0210`，PR #276 / PR #277；P1-A PR #278）**：从不可变归档标签 `archive/pre-slim-80-b2eebdbf` 原样恢复 `TASK-0001`（`events.jsonl`、`spec.md`）、`TASK-0025`（`REV-0046` 审核上下文）、`TASK-0028`（`events.jsonl`、`spec.md` 与两份审核上下文）及 [阶段二验收报告](docs/implementation/phase-02-acceptance-report.md)，修复主仓 `aiflow list` / `aiflow validate` 失败及 6 处相对 Markdown 死链，并在 4 份阶段二历史文档补充 `archive/pre-slim-80-b2eebdbf` 归档来源注记（终态基线 `91,325` 行 / `452` 文件，维持 `<= 91,587` 精简红线）；同步在 `tools/ci/resolve_task.py` 对称补充 fail-closed 历史锚点纯增恢复路由（限 `MERGED`/`APPROVED_FOR_MERGE` 且 `task.yaml` 未改动，须活动候选 `allowed_scope` 显式覆盖且禁止 `**`），并在 `tests/integration/test_list_command.py`、`tests/integration/test_github_workflow.py` 与 `tests/integration/test_agent_entry_files.py` 补齐实仓与链接防回归检查。
 - **仓库精简与 V2 治理合入（`TASK-0209`，PR #273 / PR #274）**：保持全部功能、`MUT-V2-001`–`MUT-V2-005` 守卫与 85%/90% 覆盖率门禁不变，全仓由 460,446 行 / 2,994 文件精简至 89,619 行 / 423 文件（-80.54%），完整历史由不可变标签 `archive/pre-slim-80-b2eebdbf` 保全；同步修复 `tests/unit/test_mutation_runner.py` 跨平台替换收据测试（使用 `.replace(...original)` 保留原 inode 占用以防 Linux inode 复用）。
 - **CI 路由历史任务删除支持（`tools/ci/resolve_task.py`）**：`classify_pr` 改用 `--no-renames --name-status -z` 区分纯删除（`all(status == "D")`）的历史 `.ai/tasks/TASK-*` 路径，仅在存在唯一活动实施任务且其 `allowed_scope` 明确覆盖所有被删路径（禁止 `**`）时放行；混合修改、未授权删除与早于 `task_base` 删除保持 fail-closed 拒绝，并补齐 `tests/integration/test_github_workflow.py` 回归测试。
