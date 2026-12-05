@@ -1,0 +1,13 @@
+{
+  "context_sha256": "44d60c800adebd505c652a97af40f1774d1b58ce1d515289bb40eeeef6b21bf5",
+  "findings": [],
+  "outcome": "APPROVE",
+  "recorded_at": "2026-12-05T17:34:32Z",
+  "review_id": "REV-0002",
+  "review_stage": "implementation",
+  "reviewer": "independent-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "Implementation review approved for TASK-0213 (commit 6445ab0e009dbeb7a1681b6014c1339384010e9b): minimal 1-line diff in .ai/templates/ask.md removing retired A01 numbering while preserving all ASK template sections/fields, review-package.md (8 headings, verified/unverified evidence, checklist items, single verdict) compliant, evidence.json hashes match, and all 10 V1 checks passed.",
+  "task_id": "TASK-0213"
+}

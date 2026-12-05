@@ -1,0 +1,62 @@
+allowed_scope:
+- .ai/templates/ask.md
+base_commit: 446157418ea040fea1ab6e28ba3fec18caaa97e3
+branch: codex/remove-ask-a01-governed
+created_at: '2026-12-05T17:07:06Z'
+current_state: APPROVED_FOR_MERGE
+decision_units:
+- business_direction_count: 1
+  change_characteristics:
+    behavior_changed: false
+    code_modified: false
+    error_detectability: high
+    interaction_scope: local
+    mechanical: false
+    regression_risk: false
+  controlled_actions: []
+  decision_unit_id: DU-001
+  external_side_effects: []
+  goal: Remove retired A01 interruption-rating numbering from ASK decision template
+  impact:
+    level: low
+  impact_categories:
+  - documentation
+  impact_scope:
+  - .ai/templates/ask.md
+  inputs: []
+  permission_requirements: []
+  planned_actions:
+  - Implement the bounded task objective
+  protections:
+    dry_run: true
+    verified_backup: true
+  reversibility: reversible
+  schema_version: '1.0'
+  scope:
+    clear: true
+  task_id: TASK-0213
+  verification:
+    automatic: true
+    tools_missing: false
+  verification_methods:
+  - Define and run executable verification
+  verification_requirements:
+    acceptance_required: false
+    independent_verifier_required: false
+    integration_required: false
+    targeted_mutation_required: false
+forbidden_actions:
+- deploy
+- delete
+- secret_export
+- paid_external_call
+frozen_spec_sha256: 96a4aa37775d22ac77c54c4841fd5183c1b41fa555d419a2aac1ce9c76248ec4
+goal: Remove retired A01 interruption-rating numbering from ASK decision template
+repository_id: b85e5a53-4935-4436-bdbc-c26a241bfae8
+schema_version: '1.0'
+spec_frozen_at: '2026-12-05T17:07:40Z'
+subject_commit: 6445ab0e009dbeb7a1681b6014c1339384010e9b
+task_id: TASK-0213
+updated_at: '2026-12-05T17:35:34Z'
+worktree_dirty: false
+worktree_dirty_paths: []

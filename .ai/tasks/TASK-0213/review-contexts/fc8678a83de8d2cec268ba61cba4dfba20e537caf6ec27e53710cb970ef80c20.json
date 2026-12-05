@@ -1,0 +1,35 @@
+{
+  "base_commit": "446157418ea040fea1ab6e28ba3fec18caaa97e3",
+  "branch": "codex/remove-ask-a01-governed",
+  "classification_input_sha256": "b6962ccbdcc69186b14d4eedccb83251587bdd59fde2cf740b60e53a95fdcdb6",
+  "content": {
+    "allowed_scope": [
+      ".ai/templates/ask.md"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Remove retired A01 interruption-rating numbering from ASK decision template",
+        "impact_scope": [
+          ".ai/templates/ask.md"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "goal": "Remove retired A01 interruption-rating numbering from ASK decision template",
+    "route": "REVIEW",
+    "verification_level": "V1"
+  },
+  "context_sha256": "fc8678a83de8d2cec268ba61cba4dfba20e537caf6ec27e53710cb970ef80c20",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "design",
+  "schema_version": "1.0",
+  "spec_sha256": "96a4aa37775d22ac77c54c4841fd5183c1b41fa555d419a2aac1ce9c76248ec4",
+  "task_id": "TASK-0213"
+}
