@@ -77,8 +77,8 @@ goal: Govern and merge 80% repository slimming candidate with fail-closed resolv
 repository_id: b85e5a53-4935-4436-bdbc-c26a241bfae8
 schema_version: '1.0'
 spec_frozen_at: '2026-12-05T02:50:10Z'
-subject_commit: c9b34e4cf720ebb878cbee1647b110fa5a351770
+subject_commit: bd0aaf2e7504c6dcd29e0ae1d0f91d84d6c4d52b
 task_id: TASK-0209
-updated_at: '2026-12-05T03:18:45Z'
+updated_at: '2026-12-05T04:22:50Z'
 worktree_dirty: false
 worktree_dirty_paths: []
