@@ -1,0 +1,39 @@
+{
+  "base_commit": "f7f99b6df5f69130fb85b1715dd86d5d03b9eff9",
+  "branch": "codex/agent-text-prune-governed",
+  "classification_input_sha256": "8d628bce3a2914780f3c1a10d541e587246187138aed9e85aa8be6c8bfecde34",
+  "content": {
+    "allowed_scope": [
+      "AGENTS.md",
+      ".ai/templates/ask.md",
+      ".ai/templates/review-package.md"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Compress AGENTS.md and ask/review-package templates per ablation cond-C winner",
+        "impact_scope": [
+          "AGENTS.md",
+          ".ai/templates/ask.md",
+          ".ai/templates/review-package.md"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "goal": "Compress AGENTS.md and ask/review-package templates per ablation cond-C winner",
+    "route": "REVIEW",
+    "verification_level": "V1"
+  },
+  "context_sha256": "ff86690cc2c5ca0d85cdb884bf7cbba27c3ccf4cc9a0f57bec91f5d306d4038e",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "design",
+  "schema_version": "1.0",
+  "spec_sha256": "2082ee7559f88f1170e3e1f5725a2c7085d5e0a29b7485348b215e775895417f",
+  "task_id": "TASK-0212"
+}
