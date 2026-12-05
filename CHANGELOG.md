@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- **面向代理文本审计、实证盲测消融与治理面精简（`TASK-0212`，PR #284 / PR #285）**：完成 `AGENTS.md`（`12,845 B -> 4,284 B` LF，保留实质常设授权、所有者专属与不绕过边界）及 `.ai/templates/{ask.md,review-package.md}` 精简，经独立跨家族设计/实现审核（`REV-0001` `APPROVE`、`REV-0002` `REQUEST_CHANGES` 留痕并闭环、`REV-0003` `APPROVE`）、V1 10/10 验证与 `ai-quality-gate` 合入并完成 `MERGED` 收尾。
+- **安全文档/技能修剪与可执行卫生门禁（PR #286，task-free）**：依据 18 轮盲测消融实证裁决（`cond-C` 胜出，71/72 份非代码文件在基线从未被打开），删除 `.agents/skills/ai-flow/SKILL.md` 及 18 份未锁定散文文档/示例（保留全部 30 份测试锁定历史/试点/模板文件及 `examples/adoption/external-python-ci.yml`、`examples/scenarios/README.md`），精简 `README.md` 与 `.codex/config.toml`；新增 `tests/integration/test_doc_hygiene.py`（隐私/本地路径、无新增日期文档、`.codex/config.toml`、AST `shell=True`/安全 `yaml.load`、`AGENTS.md <= 4500 B` 字节预算与防未验证技能回流）及 `test_cli_error_output.py` / `test_tool_wrappers.py` 失败模式测试。
+
 ## 0.5.1 - 2026-12-05
 
 - **版本与发布（`TASK-0211`，PR #280 / PR #281）**：源码包、`__version__`、`CLI_VERSION` 与 `uv.lock` 升至 `0.5.1`（`POLICY_VERSION` 保持 `2.6.0`、`BUNDLE_VERSION` 保持 `1.0`，第三方依赖零变更），完成 `v0.5.0 -> v0.5.1` 隔离 wheel 升级演练与版本契约同步；经项目所有者授权于 `087ebb53` 创建并推送 `v0.5.1` annotated tag（`dd2d5dc1`）及 [v0.5.1 Release](https://github.com/MaginaLW/harness-model/releases/tag/v0.5.1)，附带 `aiflow-0.5.1-py3-none-any.whl`、`aiflow-0.5.1.tar.gz` 与 `SHA256SUMS.txt`。

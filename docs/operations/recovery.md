@@ -71,6 +71,8 @@
 
 - 运行 `python -m aiflow review show <TASK-ID> --stage <design|implementation> --format json` 核对 `context_sha256` 与 finding；事实变化后基于新 context 重记 review，修复 finding 用 `review resolve` 追加 revision 并重获对应批准。
 - **`REVIEW_PACKAGE_INVALID` 拒绝 `approve --type code` 或 `gate`**：适用条件为 `review-package.md` 触发合同校验失败；确保 `## 证据` 同时明确包含“已验证”与“未验证”字样（对应 `REVIEW_EVIDENCE_VERIFIED_MISSING` / `REVIEW_EVIDENCE_UNVERIFIED_MISSING`）、`## 审核问题` 含列表项或问号、且 `## 推荐结论` 仅含单个合法结论。`review-package.md` 不进入 `context_sha256` 计算，补齐后无须重跑 `verify` 或重记 `REV-*`（`TASK-0211` 实测直接通过 `approve --type code` 与 `gate`）。
+- **`WAITING_FOR_FINAL_REVIEW` 收到 `REQUEST_CHANGES` 的修复路径**：保留原 `REQUEST_CHANGES` 审核记录于账本，不得在该状态调用 `aiflow begin`；提交新 subject commit 后依次执行 `aiflow sync` → `aiflow verify`（走 `verification_restarted` 状态边）→ 更新 `review-package.md` → 基于新 `context_sha256` 记录独立复审 `APPROVE`（`TASK-0212` `REV-0002 -> REV-0003` 实测通过）。
+- **共享 `.venv` junction 被 `uv run` 改写 editable 指向**：在 Windows 临时克隆中经目录联接复用主仓 `.venv` 并执行 `uv run` 时，editable `.pth` 可能被改指向临时目录，导致主仓 `pytest` 报 `outside this checkout`；在主仓根目录运行 `uv sync --locked --all-extras` 即可无损恢复指向主仓 `src/aiflow`。
 
 ## 阶段二矩阵或证据索引漂移（REC-10）
 
