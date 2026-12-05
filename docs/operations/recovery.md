@@ -61,7 +61,7 @@
 - **`--finalize` 与治理-only `begin`**：`--finalize` 仅消费当前 passed pre evidence 与当前可批准 implementation review（不重跑命令），any missing/stale/non-killed 均 fail closed；`begin` 仅允许 `subject_commit..HEAD` 中包含当前任务 `.ai/tasks/<TASK-ID>/**` 的治理提交。
 - **Windows V2 预检行尾一致**：适用条件为 Windows 本地运行 `aiflow verify` 触发 `MUTATION_EVIDENCE_INPUT_MISMATCH`；核对工作树与 Git blob 行尾是否一致（混合 CRLF/LF 会令 `material_file_matches` 失败），删除混换行副本并 `git checkout -- <path>` 后重验（`TASK-0209` 实测有效）。
 - **V2 远端 CI 回放与大体积上下文**：`.gitignore` 排除 `.ai/tasks/*/logs/`，V2 远端回放须精确 `git add -f` 7 份定向变异产物（`logs/action-launch-*.json`、`logs/MUTRUN-*/targeted-mutation/evidence.json` 与 5 份 `MUT-V2-00*.json`），严禁提交 `logs/run-*/` 或 `action-consumption.lock`；`review-contexts/*.json` / `verifier-contexts/*.json` 与 `evidence.json` 均按解析后规范 JSON 哈希校验（`context_sha256` / `canonical_sha256`），大规模 diff 或行数预算收紧时可无损单行规范序列化而不改语义或摘要（`TASK-0209` / PR #273、`TASK-0210` / PR #276 实测通过）。
-- **本机残余私有文件导致 `aiflow list` 失败**：历史任务主账本精简移除后，若本机 `.git/info/exclude` 仍在 `.ai/tasks/TASK-*/` 保留孤立 `evidence.json`，`aiflow list` 会严格按 `STORAGE_READ_FAILED`（`Unexpected task dir entries`）拒绝；不得削弱 `list` 校验，应先经 SHA-256 核对后将私有原件无损迁移至已忽略的 `.local/evidence/` 目录。
+- **本机残余私有文件导致 `aiflow list` 失败或 `logs_only_tasks` 残留**：历史任务主账本精简移除后，若本机 `.git/info/exclude` 仍在 `.ai/tasks/TASK-*/` 保留孤立 `evidence.json`，`aiflow list` 会严格按 `STORAGE_READ_FAILED`（`Unexpected task dir entries`）拒绝；不得削弱 `list` 校验，应先经 SHA-256 核对后将私有原件无损迁移至已忽略的 `.local/evidence/` 目录。同理，仅存被忽略 `.ai/tasks/TASK-*/logs/` 的 `logs_only_tasks` 目录在清理前若含未归档 `MUTRUN-*` 或 `action-launch-*.json`，须先经 SHA-256 核对迁入 `.local/evidence/` 再移除空账本目录（`v0.5.1` 本机卫生收口实测通过，`logs_only_tasks: []`）。
 
 ## Observation 与 Hook 恢复边界（REC-09）
 
@@ -70,6 +70,7 @@
 ## 结构化审核 stale 或不可批准
 
 - 运行 `python -m aiflow review show <TASK-ID> --stage <design|implementation> --format json` 核对 `context_sha256` 与 finding；事实变化后基于新 context 重记 review，修复 finding 用 `review resolve` 追加 revision 并重获对应批准。
+- **`REVIEW_PACKAGE_INVALID` 拒绝 `approve --type code` 或 `gate`**：适用条件为 `review-package.md` 触发合同校验失败；确保 `## 证据` 同时明确包含“已验证”与“未验证”字样（对应 `REVIEW_EVIDENCE_VERIFIED_MISSING` / `REVIEW_EVIDENCE_UNVERIFIED_MISSING`）、`## 审核问题` 含列表项或问号、且 `## 推荐结论` 仅含单个合法结论。`review-package.md` 不进入 `context_sha256` 计算，补齐后无须重跑 `verify` 或重记 `REV-*`（`TASK-0211` 实测直接通过 `approve --type code` 与 `gate`）。
 
 ## 阶段二矩阵或证据索引漂移（REC-10）
 
