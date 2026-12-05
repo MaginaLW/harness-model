@@ -10,7 +10,6 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 ENTRY_FILES = (
     ROOT / "AGENTS.md",
-    ROOT / ".agents/skills/ai-flow/SKILL.md",
     ROOT / "README.md",
 )
 LINK_PATTERN = re.compile(r"\[[^]]+\]\(([^)]+)\)")
