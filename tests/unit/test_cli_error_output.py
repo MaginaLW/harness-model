@@ -190,6 +190,20 @@ def test_invalid_arguments_json_success_and_unicode_escape(
         cli.main(["status", "TASK-0001", "--format", "json"])
 
 
+def test_json_error_stderr_escapes_non_ascii(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    err = AiflowError(UNICODE_PAYLOAD, code="CLI_UNICODE_FAILURE")
+    monkeypatch.setattr(cli, "resolve_repository_root", lambda _cwd: tmp_path)
+    monkeypatch.setattr(cli, "_dispatch", _throw(err))
+
+    assert cli.main(["status", "TASK-0001", "--format", "json"]) == 1
+    cap = capsys.readouterr()
+    assert cap.out == "" and cap.err.isascii()
+    assert cap.err == json.dumps({"code": "CLI_UNICODE_FAILURE", "message": UNICODE_PAYLOAD}) + "\n"
+    assert json.loads(cap.err) == {"code": "CLI_UNICODE_FAILURE", "message": UNICODE_PAYLOAD}
+
+
 @pytest.fixture(scope="module")
 def unicode_task_repository(tmp_path_factory: pytest.TempPathFactory) -> Path:
     repo = populate_test_repo(tmp_path_factory.mktemp("cli-json-ascii-pipes"))

@@ -1,6 +1,6 @@
 # AI Flow Quickstart
 
-本指南从干净 `git clone` 开始，只在当前克隆内创建虚拟环境和演示任务记录，不执行 commit、push、merge、deploy 或外部动作。要求 Python >= 3.11；推荐使用根 `uv.lock` 建立可复现环境，或回退至标准 `venv` + `pip`。外部已有仓库请先看[接入指南](adoption.md)，勿复制本仓身份、账本或维护标记。
+本指南从干净 `git clone` 开始，只在当前克隆内创建虚拟环境和演示任务记录，不执行 commit、push、merge、deploy 或外部动作。要求 Python >= 3.11；推荐使用根 `uv.lock` 建立可复现环境，或回退至标准 `venv` + `pip`。外部已有仓库请先看接入指南，勿复制本仓身份、账本或维护标记。
 
 <!-- required-path: pyproject.toml -->
 <!-- required-path: .ai/policy/routing.yaml -->
@@ -62,7 +62,7 @@ python3 -m venv .venv
 .venv/bin/python -m aiflow --help
 ```
 
-完成安装后，CLI 可从 Git 工作树根或内部子目录调用；内部任务、Policy、模板与 Schema 来自 `<root>/.ai`，用户输入/输出相对路径仍以调用目录为准。跨仓库边界见[接入指南](adoption.md#完整引擎的跨仓库边界)。
+完成安装后，CLI 可从 Git 工作树根或内部子目录调用；内部任务、Policy、模板与 Schema 来自 `<root>/.ai`，用户输入/输出相对路径仍以调用目录为准。跨仓库边界见接入指南。
 
 ## 环境自检与常见问题
 
@@ -178,4 +178,4 @@ finally {
 }
 ```
 
-检查器从 `$runDir/.coverage` 生成 `coverage-core.xml`，核心域须满足总分支覆盖率不低于 85%、相对 `$baseCommit` 的变更覆盖率不低于 90%。外部 Python 仓库接入便携验证时改用 `python -m aiflow.coverage_check --run-dir <run_dir> --base <base_commit> --source src/<target_pkg>`（见[非覆盖初始化](initialization.md#外部-python-仓库便携验证)）。确认无需保留诊断信息后，仅以精确路径 `Remove-Item -LiteralPath $runDir -Recurse` 删除本次临时目录。重放历史 attestation 须在对应精确提交的隔离 checkout 中运行索引记录的命令与原 artifact，不改写旧 commit/hash，也不将 V2 扩大解释为 V3 或模型路由。
+检查器从 `$runDir/.coverage` 生成 `coverage-core.xml`，核心域须满足总分支覆盖率不低于 85%、相对 `$baseCommit` 的变更覆盖率不低于 90%。外部 Python 仓库接入便携验证时改用 `python -m aiflow.coverage_check --run-dir <run_dir> --base <base_commit> --source src/<target_pkg>`（见非覆盖初始化）。确认无需保留诊断信息后，仅以精确路径 `Remove-Item -LiteralPath $runDir -Recurse` 删除本次临时目录。重放历史 attestation 须在对应精确提交的隔离 checkout 中运行索引记录的命令与原 artifact，不改写旧 commit/hash，也不将 V2 扩大解释为 V3 或模型路由。

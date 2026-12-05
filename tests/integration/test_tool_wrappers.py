@@ -130,6 +130,26 @@ def test_pre_command_fast_rejections_and_observation_contracts(
     assert capsys.readouterr().err == "observation persistence failed\n"
 
 
+def test_pre_command_denies_arbitrary_unknown_action(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _block(
+        monkeypatch,
+        pre_command,
+        "resolve_hook_task_id",
+        "read_task_record_strict",
+        "apply_observation",
+    )
+    assert pre_command.check_pre_command(ROOT, "unknown_op", "opaque target") == (
+        False,
+        ("ACTION_PERMISSION_DENIED",),
+    )
+    monkeypatch.chdir(ROOT)
+    assert pre_command.main(["--action", "unknown_op", "--target", "opaque target"]) == 2
+    cap = capsys.readouterr()
+    assert cap.out == "" and "ACTION_PERMISSION_DENIED" in cap.err
+
+
 def test_hook_resolver_uses_branch_and_worktree_tasks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
