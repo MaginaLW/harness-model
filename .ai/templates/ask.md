@@ -8,12 +8,12 @@
 
 提供 2—4 个实质不同的选项，每项包含：
 
-- `option_id`
+- `option_id`：稳定选项 ID。
 - `description`
 - `benefit`
 - `cost`
 - `risk`
-- `recommended`
+- `recommended`：布尔值，最多一个选项为 true。
 
 ## 选择记录
 
