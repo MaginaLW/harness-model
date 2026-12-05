@@ -2,7 +2,7 @@
 
 状态：completed（历史实施目录；实施与验收结论见[阶段二验收报告](../../implementation/phase-02-acceptance-report.md)）
 设计输入：`docs/superpowers/specs/2026-08-22-phase-02-review-verification-design.md`
-阶段一输入：`docs/implementation/phase-02-entry-inputs.md`
+阶段一输入：`docs/implementation/phase-02-entry-inputs.md`（历史原件已归档于不可变 Git 标签 `archive/pre-slim-80-b2eebdbf`）
 
 本文保留阶段二执行前的任务顺序、进入条件和退出条件，供审计历史范围使用。Chapters 8–13
 现已完成；当前状态、不可变证据与回归基线以验收报告及其链接的验收矩阵、证据索引为准。

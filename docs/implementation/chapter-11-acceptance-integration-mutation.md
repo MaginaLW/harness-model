@@ -2,6 +2,8 @@
 
 状态：completed
 
+> 归档说明：本章引用的历史任务证据原件（如 `TASK-0013` / `TASK-0014` / `TASK-0015`）已随 `TASK-0209` 仓库精简归档于不可变 Git 标签 `archive/pre-slim-80-b2eebdbf`。
+
 Chapter 11 已分阶段补全 live V2 的执行证据。最终结论绑定 TASK-0015 subject `9d48321d825a09a299bd7df0e70b716b2b598430`：14 项 required checks 全部通过、五项权威 mutant 全部 killed、独立实现审核与 code approval 通过，并已记录 external merge。本章不把 Chapter 10 的 V1 基线、早期 acceptance/integration 成功或旧 task-local mutation records 单独表述为 V2 passed；当前结论也不得跨未来 task、subject、spec、Policy 或 classification 复用。
 
 ## 11.1 已完成：离线 acceptance 与 integration 编排

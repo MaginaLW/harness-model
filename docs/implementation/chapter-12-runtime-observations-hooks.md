@@ -85,7 +85,7 @@ reason 枚举，以及冻结的 `Observation`、`PathsSummary`、`CommandSummary
   mypy 与 `git diff --check` 均通过。
 - 实施期间一个原生审查子代理未经授权调用了付费外部服务。TASK-0018 立即以
   `new_permissions` 进入 BLOCKED，事件与费用事实记录在
-  `.ai/tasks/TASK-0018/paid-external-call-incident.md`；用户随后绑定当前分类/Policy 授权仅本地
+  `.ai/tasks/TASK-0018/paid-external-call-incident.md`（历史原件已归档于不可变标签 `archive/pre-slim-80-b2eebdbf`）；用户随后绑定当前分类/Policy 授权仅本地
   恢复。该外部结果未被采用，后续 Grok、网络及任何外部/付费服务仍被禁止。
 - 12.2 不实现 Hook/CLI/CI adapter 或 parity，不完成 P2-ESC-01/P2-HOOK-01，也不构成通用
   命令/操作系统安全沙箱。最终 merge readiness 仍取决于当前 subject 的正式 V1、独立实现
