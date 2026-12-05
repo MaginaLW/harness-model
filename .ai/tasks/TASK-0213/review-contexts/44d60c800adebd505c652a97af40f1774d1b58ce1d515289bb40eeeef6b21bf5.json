@@ -1,0 +1,110 @@
+{
+  "base_commit": "446157418ea040fea1ab6e28ba3fec18caaa97e3",
+  "branch": "codex/remove-ask-a01-governed",
+  "classification_input_sha256": "b6962ccbdcc69186b14d4eedccb83251587bdd59fde2cf740b60e53a95fdcdb6",
+  "content": {
+    "allowed_scope": [
+      ".ai/templates/ask.md"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Remove retired A01 interruption-rating numbering from ASK decision template",
+        "impact_scope": [
+          ".ai/templates/ask.md"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "diff_summary": {
+      "changed_paths": [
+        ".ai/templates/ask.md"
+      ],
+      "files": [
+        {
+          "additions": 1,
+          "binary": false,
+          "deletions": 1,
+          "path": ".ai/templates/ask.md"
+        }
+      ],
+      "totals": {
+        "additions": 1,
+        "deletions": 1,
+        "files": 1
+      }
+    },
+    "goal": "Remove retired A01 interruption-rating numbering from ASK decision template",
+    "route": "REVIEW",
+    "verification_level": "V1",
+    "verification_summary": {
+      "reproduce_command": [
+        "python",
+        "-m",
+        "aiflow",
+        "verify",
+        "TASK-0213",
+        "--actor",
+        "delivery-author"
+      ],
+      "required_checks": [
+        {
+          "check_id": "contract",
+          "status": "passed"
+        },
+        {
+          "check_id": "coverage_xml",
+          "status": "passed"
+        },
+        {
+          "check_id": "diff_coverage",
+          "status": "passed"
+        },
+        {
+          "check_id": "mypy",
+          "status": "passed"
+        },
+        {
+          "check_id": "regression_tests",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_format_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "scope",
+          "status": "passed"
+        },
+        {
+          "check_id": "smoke",
+          "status": "passed"
+        },
+        {
+          "check_id": "unit_tests",
+          "status": "passed"
+        }
+      ],
+      "unverified_scenarios": [],
+      "verification_level": "V1"
+    }
+  },
+  "context_sha256": "44d60c800adebd505c652a97af40f1774d1b58ce1d515289bb40eeeef6b21bf5",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "evidence_sha256": "d05b3603838c77bf25e65b96f2d77330845821b54712483364d1c793d3d16600",
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "implementation",
+  "schema_version": "1.0",
+  "spec_sha256": "96a4aa37775d22ac77c54c4841fd5183c1b41fa555d419a2aac1ce9c76248ec4",
+  "subject_commit": "6445ab0e009dbeb7a1681b6014c1339384010e9b",
+  "task_id": "TASK-0213"
+}

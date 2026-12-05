@@ -1,0 +1,31 @@
+[
+  {
+    "actor": "project-owner",
+    "approval_type": "spec",
+    "approved_at": "2026-12-05T17:08:54Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "446157418ea040fea1ab6e28ba3fec18caaa97e3",
+    "decision_unit_id": "DU-001",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权: independent design review REV-0001 APPROVE with 0 critical/high findings; bounded removal of retired A01 numbering from .ai/templates/ask.md with no owner-only items",
+    "schema_version": "1.0",
+    "spec_sha256": "96a4aa37775d22ac77c54c4841fd5183c1b41fa555d419a2aac1ce9c76248ec4",
+    "subject_commit": "446157418ea040fea1ab6e28ba3fec18caaa97e3",
+    "task_id": "TASK-0213"
+  },
+  {
+    "actor": "project-owner",
+    "approval_type": "code",
+    "approved_at": "2026-12-05T17:35:34Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "446157418ea040fea1ab6e28ba3fec18caaa97e3",
+    "decision_unit_id": "DU-001",
+    "evidence_sha256": "d05b3603838c77bf25e65b96f2d77330845821b54712483364d1c793d3d16600",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权: independent implementation review REV-0002 APPROVE with 0 critical/high findings and passing V1 verification",
+    "schema_version": "1.0",
+    "spec_sha256": "96a4aa37775d22ac77c54c4841fd5183c1b41fa555d419a2aac1ce9c76248ec4",
+    "subject_commit": "6445ab0e009dbeb7a1681b6014c1339384010e9b",
+    "task_id": "TASK-0213"
+  }
+]

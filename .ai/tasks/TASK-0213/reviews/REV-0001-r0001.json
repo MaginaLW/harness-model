@@ -1,0 +1,13 @@
+{
+  "context_sha256": "fc8678a83de8d2cec268ba61cba4dfba20e537caf6ec27e53710cb970ef80c20",
+  "findings": [],
+  "outcome": "APPROVE",
+  "recorded_at": "2026-12-05T17:08:30Z",
+  "review_id": "REV-0001",
+  "review_stage": "design",
+  "reviewer": "independent-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "Design review approved for TASK-0213: all 7 spec headings present, zero placeholders/local paths/usernames/hostnames, bounded scope (.ai/templates/ask.md only), no owner-only items, and exact context_sha256/spec_sha256/REVIEW+V1 alignment verified.",
+  "task_id": "TASK-0213"
+}
