@@ -8,9 +8,9 @@
 
 | 对象 | 固定版本与状态 | 边界与说明 |
 |---|---|---|
-| 主线与发布基线 | `0.5.0`（[v0.5.0 Release](https://github.com/MaginaLW/harness-model/releases/tag/v0.5.0)、[v0.4.0 Release](https://github.com/MaginaLW/harness-model/releases/tag/v0.4.0)），active Policy `2.6.0`。 | 完整历史账本与收口归档保存于 Git 标签 `archive/pre-slim-80-b2eebdbf`。 |
+| 主线与发布基线 | `0.5.0`（[v0.5.0 Release](https://github.com/MaginaLW/harness-model/releases/tag/v0.5.0)、[v0.4.0 Release](https://github.com/MaginaLW/harness-model/releases/tag/v0.4.0)），active Policy `2.6.0`；`TASK-0209`（[PR #273](https://github.com/MaginaLW/harness-model/pull/273) / [PR #274](https://github.com/MaginaLW/harness-model/pull/274)，原 Draft [PR #272](https://github.com/MaginaLW/harness-model/pull/272) 已关闭）已合入 80.5% 仓库精简与 fail-closed 任务删除路由。 | 完整历史账本与收口归档永久保存于不可变 Git 标签 `archive/pre-slim-80-b2eebdbf`。 |
 | 普通安装本地 Node V2 | `agent-bridge-node@2` / Policy `3.2.0` 已合入 `main`（[PR #147](https://github.com/MaginaLW/harness-model/pull/147)、[PR #148](https://github.com/MaginaLW/harness-model/pull/148)）。 | 目标 Node CI、combined Gate 与真实 `agent-bridge` 接入仍待验收；原候选 [PR #150](https://github.com/MaginaLW/harness-model/pull/150) 已按 A01-2 未合并关闭。 |
-| 历史收尾与暂停线 | `agent-bridge` Stage B 探针 5 失败后封账停止；PR #194/#197/#186 等原候选已关闭；23 个历史非终态任务按 A01-3 维持现状。 | 保留远端/本机既有锚点与原件不动；按需用 `aiflow list --state` 过滤。 |
+| 历史收尾与暂停线 | `agent-bridge` Stage B 探针 5 失败后封账停止；PR #194/#197/#186 等原候选已关闭；`TASK-0209` 已在主线清理未引用的历史 `.ai/tasks/TASK-*` 目录并保留锚点任务（`TASK-0001`/`TASK-0025`/`TASK-0028`、`TASK-0209`）。 | 保留远端/本机锚点、`codex/repo-slim-80` 与 `archive/pre-slim-80-b2eebdbf` 不动；按需用 `aiflow list --state` 过滤。 |
 
 ## 剩余缺口与推进条件
 
