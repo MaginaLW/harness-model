@@ -12,7 +12,7 @@ allowed_scope:
 base_commit: 5757463f43d262d00f9ab19877db012b93d3672f
 branch: codex/restore-anchor-tasks-and-list-smoke
 created_at: '2026-12-05T05:07:26Z'
-current_state: APPROVED_FOR_MERGE
+current_state: MERGED
 decision_units:
 - business_direction_count: 1
   change_characteristics:
@@ -81,6 +81,6 @@ schema_version: '1.0'
 spec_frozen_at: '2026-12-05T05:07:49Z'
 subject_commit: d308c7a860c076eedfe4693b6d837bdea976bdfc
 task_id: TASK-0210
-updated_at: '2026-12-05T05:45:43Z'
+updated_at: '2026-12-05T05:53:14Z'
 worktree_dirty: false
 worktree_dirty_paths: []
