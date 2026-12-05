@@ -1,52 +1,27 @@
-# Agent Instructions
+# Repository Governance
 
-本仓库用于构建可审计的 AI 代码协同系统。
+Executable `.ai/policy/` and `python -m aiflow --help` are authoritative; do not duplicate Policy tables here.
 
-## 开发与协作
+## Maintenance Mode & Governed Surface
 
-- 遵循工程克制与最低实现原则：只实现当前明确需求，做外科手术式改动，不为假设需求提前增加抽象、配置项或备用路径；动手前先核查语言标准库与当前代码库已有能力，优先复用既有路径。仅当“表达同一业务规则、未来同向演进、合并后不新增分支标志位”三条件同时满足时才抽取共用函数；校验、默认值与容错只放在不可信输入及外部 I/O 边界，内部可信调用链保持契约简洁；新增测试仅断言可观察行为、失败模式与边界，不写镜像实现或平庸断言的冗余测试，不因局部小改自动扩大全量重跑，交付前完成目标假设、复用核实、最简替代、抽象依据与文件边界五项自检。
-- 减少无谓打断并规范求助、规则归整与收尾核验：已授权工作区与项目范围内的编辑和本地校验应直接推进，命令采用清晰短参数与单层引号以减少不必要确认弹窗；仅在缺业务方向、超常设授权决定或外部/高风险动作三类情形下暂停提问，并附上 `A01` 编号及可选 `0–3` 打断评分提示。收到明确 `0/1` 低分或重复打断反馈时，当轮同步修正执行方式并给出精确规则 diff 建议（连续任务累计超过两次 `0/1` 低分时，仅在用户明确同意后起草宿主削弱弹窗规则）；相邻同类放行先做最小权限规则归整；涉及定时、轮询或观察窗口必须写明“触发源 / 窗口周期 / 终止条件 / 连续失败上限”四元组；收尾从已有事实汇总 `S / Q / U / H` 决策机会（`S`=停下求助、`Q`=自记待定、`U`=多余打断、`H`=高价值护栏），详见[低干预工作方式](docs/operations/low-intervention.md)与[效果观察口径](docs/operations/effect-observations.md)。
-- 较大改动先明确用户可观察的结果、非目标和已有能力，核对受影响的消费者、必要输入与验证路径；发现的问题只在直接阻塞当前交付或属于必需门禁时纳入，其余记录后续。保留明确需求与既有门禁，不为普通任务增加文档或审批；范围判断示例见[低干预工作方式](docs/operations/low-intervention.md#控制交付范围)。
-- 大型任务实施前制定计划，标明强依赖的串行链、可并行的独立批次与初始并行安排，并按文件或模块划分写入归属；根据实际进度、交付收益和资源调整安排，避免冲突。
-- 复杂任务完成必要摸底后，积极将可独立推进的研究、实现、验证或审核委派给 sub-agent，并按独立工作量、交付收益和资源按需扩展；主 Agent 持续推进、整合结果并负责最终验证。并发额度、主 Agent 是否计入及扩展审批继承当前全局工作约定，整棵委派树共享额度，并遵守当前会话或宿主的实际限制；简单任务和强依赖步骤无需为了并行而拆分。
-- 按阶段读取和更新最小必要上下文：入口保留关键规则与导航，按当前任务和步骤读取相关文件及详细流程；阶段切换、关键新证据或结论冲突时，更新相关上下文、假设、限制和待办，复用已核实且未变化的材料，避免复制已有权威内容。
-
-## 当前治理模式
-
-项目所有者已明确决定进入仓库维护模式；`.ai/bootstrap-mode.yaml` 处于 active，task-free 例外已启用。代码、配置、CI 或行为变更不再强制创建 AI Flow task。未经项目所有者新的明确决定，不得移除该标记或单方面恢复强制 task 模式。
-
-维护模式**只**解除任务账本的强制性。以下一律不放松：CI 质量门禁的每一项检查与阈值（完整测试、85% 总覆盖率、90% diff coverage、whitespace、Ruff、format、mypy）；`main` 的分支保护与 required check；高风险动作按下方常设授权处理；既有任务记录、证据与日志仍是追加式的，不得重写或删除。
-
-仍须走 AI Flow 的升级清单：`.github/**`（包括 `.github/workflows/**`）、`.ai/**`（包括 `.ai/policy/**`、`.ai/schemas/**` 与任务账本）、`src/aiflow/**`、`tools/ci/**`、`tools/hooks/**`、`AGENTS.md`、`CLAUDE.md`、`pyproject.toml`、`setup.py`、`MANIFEST.in`、`uv.lock`、`.gitignore` 与 `.gitattributes`，以及有外部副作用或不可逆的动作。下方常设授权覆盖的本仓常规推送、开 PR 与合并，不仅因交付动作的外部性单独创建 task；升级清单内的变更仍须走 AI Flow 并如实记录外部副作用。其余变更由 CI 质量门禁把关。
-
-AI Flow CLI 保持完全可用，下述规则在使用它时仍然完整适用。对清单之外但风险较高、需要留痕或需要人类决策的变更，同样应主动创建 task；恢复强制模式只需删除标记文件。
+- **Maintenance mode**: `.ai/bootstrap-mode.yaml` (`active`) relaxes only mandatory task creation; removing it requires explicit project-owner decision. Never relax: full tests, `85%` total/branch coverage & `90%` diff coverage (`src/aiflow`), `git diff --check`, Ruff, format, `mypy`, `main` branch protection, required checks, or append-only task ledgers.
+- **Governed surface** (AI Flow task required; check with `python tools/ci/resolve_task.py --route`): `.github/**`, `.ai/**`, `src/aiflow/**`, `tools/{ci,hooks}/**`, `AGENTS.md`, `CLAUDE.md`, `pyproject.toml`, `setup.py`, `MANIFEST.in`, `uv.lock`, `.gitignore`, `.gitattributes`, and external/irreversible actions ([hard-rules.yaml](.ai/policy/hard-rules.yaml)). Routine push/PR/merge covered by Standing Authorization need not create a separate task solely for delivery externality; governed-surface changes still require AI Flow and truthful side-effect facts. Keep safe (docs/tests) and governed changes in separate tasks/PRs.
 
 ## 常设授权
 
-项目所有者已授予以下常设授权以减少人工介入；修改或撤销本节须项目所有者明确决定，Agent 不得扩大自身权限。
+Modifying or revoking this section requires explicit project-owner decision; Agents must never expand their own authority.
 
-- **Agent 自主交付**：在项目所有者已授权的目标及风险边界内，可将已核对的单个当前候选推送至本仓 `MaginaLW/harness-model` 的 `refs/heads/codex/*` 分支并开 PR；适用的独立审核、验证和 Gate 满足，当前 PR head 的 required checks 通过且目标仓规则允许后，可用 merge commit 合并至本仓 `main`（可启用 auto-merge），并删除已合并分支。常设授权覆盖的 push/merge 无须逐次人工批准或单独 action 记录；每次仍须核对仓库、ref、当前版本、适用条件和任务禁令。推送不得包含其他 refs 或 tags，不授权直接推送 `main`、跨仓交付、强推或改写已推送历史；任务关闭记录随后续 PR 提交。
-- **授权范围内的自主推进**：项目所有者授权目标及风险边界后，Agent 可自主拆分或续建任务，选择技术方案，完成实现、修复、独立审核、验证和符合现有授权的交付；每个任务仍须遵守适用的分类、范围、批准、证据和质量门。可在可丢弃隔离环境准备必需工具与公开依赖、运行测试构建和受控变异；目标仓规则许可时完成已授权接入。基线变化使批准失效时，按 CLI 重新核对并在满足下列条件后记录新批准，不复用失效记录。不得为避免 ASK 虚报业务方向；CLI 已要求的 ASK 仍须由项目所有者回答。
-- **Agent 代为记录 spec 批准**：升级清单内的任务，在事实、分类与冻结规格有效，独立设计审核结论为 APPROVE 且无未关闭的 critical/high 发现，不触及须所有者决定的事项时，可依常设授权记录 spec 批准；不以实施后的最终 verify 为前置条件。规格批准只授权在既定范围内实施，不授权外部动作或合并。
-- **Agent 代为记录本地 action 批准**：冻结规格内的具体本地动作，经独立审核结论为 APPROVE 且无未关闭的 critical/high 发现，目标和版本绑定有效、无未授权外部副作用、不触及须所有者决定的事项时，可依常设授权记录 action 批准；动作是 verify 前置条件时可先记录。隔离、预检、消费、清理与证据仍按适用 CLI 和 Policy 执行；批准本身不使 Hook 执行动作。
-- **Agent 代为记录 code 批准与交付**：当前版本的独立实现审核为 APPROVE 且无未关闭的 critical/high 发现，适用 verify 通过，且不触及须所有者决定的事项时，可依常设授权记录 code 批准。随后以 Gate 判断合并就绪，在任务和目标仓规则允许时推送并开 PR；当前候选的 required check 通过后，按“Agent 自主交付”一项以 merge commit 合并。
-- **记录与作用范围**：代签使用 CLI 支持的 `project-owner` 记录方式并在理由注明“常设授权”；actor 标签不证明所有者亲自审核。既有任务的显式禁令或来源未知的禁令、用户明确限制、目标仓规则及更高优先级的工具权限继续生效，不因本授权自动撤销或转移。
-- **仍须项目所有者逐次决定**：授权文件（本节、`.ai/policy/hard-rules.yaml`、`.ai/policy/permissions.yaml`、分支保护与仓库设置）；削弱 CI 门禁或降低阈值；ASK 方向选择；部署、删除数据、凭据导出、付费调用、强推或改写已推送历史、删除 `archive/*` 标签或未归档的工作；未经授权的私有材料对外传输，包括材料范围、接收方和访问权限。
-- **例外上报**：对 REQUEST_CHANGES 保留发现并在已授权范围内继续修复和独立复审，不因轮数自动请求决定；不得忽略发现或自行降低严重度。须改变目标、接受未解决风险、降低门禁、超出授权，或经诊断仍无法推进且需要决定时，暂停相关工作并集中上报，其他独立工作继续。CI 未通过不得合并；其余情况完成后只发摘要。
-- **记录方式**：过程只记录在 CLI 账本与 PR 描述中；`docs/` 只写长期有效的用法、设计与当前状态，不新增按日期的过程记录；审核输入不另存副本，`resolve` 直接引用 `reviews/` 中的记录。
+- **Delivery**: Within owner-authorized objective and risk bounds, push a verified **single current candidate** to `MaginaLW/harness-model` `refs/heads/codex/*` (no other refs/tags) and open a PR; once applicable independent review, verification, Gate, current PR head required checks pass and target-repo rules allow, merge via **merge commit** (auto-merge ok) and delete the merged branch. **CI failure blocks merge.** Re-check repo, ref, version, conditions, and task bans every time; submit closeout in a subsequent PR.
+- **Delegated approvals**: Record via `project-owner` citing `"常设授权"` (actor label never proves personal owner review); existing/unknown task bans, user limits, target-repo rules, and higher tool permissions remain binding:
+  - `spec`: valid facts, classification, frozen spec, independent design `APPROVE` (0 open critical/high), no owner-only items; authorizes scoped implementation only (not external actions or merge).
+  - local `action`: specific local action within frozen spec, independent `APPROVE` (0 open critical/high), valid target/bindings, no unauthorized external side effects, no owner-only items; approval never makes Hooks execute commands.
+  - `code`: current-version independent implementation `APPROVE` (0 open critical/high), passing applicable `verify`, no owner-only items; Gate determines merge readiness.
+- **Owner-only (escalate)**: Authorization files (this section, `.ai/policy/hard-rules.yaml`, `.ai/policy/permissions.yaml`, branch protection, repository settings); weakening CI gates or lowering thresholds; `ASK` choices; `deploy`, `delete`, `secret_export`, `paid_external_call`; direct `main`/cross-repo push, tags, force-push, history rewrite; deleting `archive/*` tags or unarchived work; unauthorized external transfer of private material (including scope, recipient, and access permissions).
 
-## AI Flow 规则
+## AI Flow Non-Bypass, Runtime Gap & Git
 
-1. 选择进入 AI Flow 的变更必须走完整流程；CLI 尚未实现的部分，按实施目录执行并记录决定。
-2. 不得绕过任务状态、允许范围、所需批准或验证门。
-3. 不得自行降低分流或验证等级；范围、风险、依赖、权限、规格或 Policy 变化时必须升级或重新分类。
-4. 常设授权之外的删除、部署、凭据、付费调用等高风险动作必须单独获批。**该要求由人类与 Agent 自觉遵守，系统当前不强制**：没有任何代码路径检查 push/merge 的批准，pre-command wrapper 只拒绝、不授权。边界与后果见 [Hooks](docs/operations/hooks.md)。
-5. 批准与证据按类型绑定不同的版本事实（例如 spec 批准并不绑定 `subject_commit`）；以 CLI 的 `Missing:` 与新鲜度输出定位缺项，本文不复制字段表（见规则 6）。**请求人类批准前先跑一次 `status`，只补 `Missing:` 列出的项**；缺项可能是 Agent 应完成的机械步骤，并不都需要人类。合并就绪与批准覆盖以 `gate` 为准，输出冲突时先诊断；系统未判失效的批准不得重复请求。
-6. 可执行 Policy 与 CLI 上线后以其确定性结论为准，不在 Agent 文件中复制规则表。
-7. 模型选择与职责分离：仓库不固定主会话或 sub-agent 的型号与推理档位，沿用用户选择和运行时默认。跨模型委派以当前工具实际暴露的能力及兼容性为准；独立 worker 不得标作原生 sub-agent，不得通过切换主会话或改写模型目录伪造兼容性。涉及模型身份的结论须核对实际线程元数据，历史型号不作为当前默认或权限依据；详见[模型选择与代理职责](docs/operations/model-selection.md)。
-8. 安全改动（文档、测试）与治理面改动（`.github/workflows/**`、`.ai/policy/**`、`.ai/schemas/**`、`src/aiflow/**`）应放进**不同的 task**；适用维护模式例外的安全改动直接 task-free。任务路由取各单元的最严重值，同 task 内拆分不改变任何审批；拆分减少等待耦合，不减少批准总数。Agent 连续完成已授权范围内的检查、修复、验证、账本推进与阶段提交，无须逐步询问“是否继续”；只有缺少真实方向决定或所需授权时才附上 `A01` + 可选 `0–3` 提示请求人类，定时或窗口等待需写明四元组，详见[低干预工作方式](docs/operations/low-intervention.md)。
-9. 合并 PR 只用 merge commit：仓库已禁用 squash 与 rebase 合并，因为证据与批准绑定具体提交 SHA，改写历史会让它们脱离 `main`。不得强推或改写已推送的提交；同步基线时把 `main` 合并进分支，不做 rebase。已因 squash 脱离 `main` 的证据提交由已推送的 `archive/*` 标签保持可达（如 `archive/claude-simplify-architecture`），不得删除这些标签。
+- **Non-bypass & escalation**: Never bypass task state, allowed scope, required approvals, or verification gates, nor self-lower route or verification level. Escalate/reclassify on scope, risk, dependency, permission, spec, or Policy changes. On `REQUEST_CHANGES`, retain findings and continue fixing + independent re-review within authorized scope; never ignore findings or lower severity. Pause and report if changing objective, accepting unresolved risk, weakening gates, exceeding authorization, or blocked on a decision.
+- **Runtime gap**: `tools/hooks/pre_command.py`, `src/aiflow/gate.py`, and `src/aiflow/status_service.py` do **not** enforce `push`/`merge` approvals (`pre_command.py` only logs and rejects; never authorizes); only `targeted_mutation_v2` (`src/aiflow/mutation_evidence.py`) is single-use code-enforced.
+- **Git**: Merge-commit only (no squash/rebase); sync branches by merging `main` (never rebase); preserve `archive/*` tags.
 
-启动：运行 `python -m aiflow --help`。维护模式下 task 不再是每次变更的前置条件；决定使用 AI Flow 时，为该变更创建或恢复 task 并按 CLI 状态推进。
-
-入口：[项目总览](README.md) · [Policy](.ai/policy/) · [模板](.ai/templates/) · [CLI](src/aiflow/cli.py) · [MVP 设计](docs/superpowers/specs/2026-08-01-ai-code-collaboration-mvp-design.md) · [实施目录](docs/superpowers/plans/2026-08-01-ai-code-collaboration-mvp-implementation-directory.md) · [外仓反馈闭环](docs/operations/feedback-loop.md)
+Start: `python -m aiflow --help` · [Policy](.ai/policy/) · [Templates](.ai/templates/) · [CLI](src/aiflow/cli.py)

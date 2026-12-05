@@ -1,0 +1,41 @@
+{
+  "context_sha256": "ff86690cc2c5ca0d85cdb884bf7cbba27c3ccf4cc9a0f57bec91f5d306d4038e",
+  "findings": [
+    {
+      "evidence_refs": [
+        "design-ctx.json:content.allowed_scope",
+        "spec.md:范围",
+        "spec.md:禁止动作"
+      ],
+      "finding_id": "RF-001",
+      "location": {
+        "path": "spec.md"
+      },
+      "severity": "low",
+      "status": "open",
+      "title": "Design context allowed_scope omits the TASK-0212 ledger and review/verification artifacts that the spec scope and forbidden-actions text permit"
+    },
+    {
+      "evidence_refs": [
+        "spec.md:范围 AGENTS.md bullet",
+        "spec.md:非目标"
+      ],
+      "finding_id": "RF-002",
+      "location": {
+        "path": "spec.md"
+      },
+      "severity": "low",
+      "status": "open",
+      "title": "Spec allows removing redundant documentation links from AGENTS.md. The implementation review should confirm that no link carrying a normative governance reference (for example the archive/* retention rule or the owner-only decision list) is dropped."
+    }
+  ],
+  "outcome": "APPROVE",
+  "recorded_at": "2026-12-05T15:21:00Z",
+  "review_id": "REV-0001",
+  "review_stage": "design",
+  "reviewer": "claude-sonnet-5-5-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "The spec is complete and internally consistent. Goal, scope, non-goals, acceptance criteria, forbidden actions, error behavior and rollback are all present. They contain no TBD/TODO, local paths, usernames or hostnames. The scope is limited to AGENTS.md, .ai/templates/ask.md and .ai/templates/review-package.md, and it excludes policy, schemas, source, tools, CI and config. The spec names every owner-only decision item (auth/policy/branch-protection, threshold reduction, ASK, deploy, delete, secret_export, paid_external_call, direct push to main/cross-repo, tags, force-push, history rewrite, archive/* deletion, private material transfer) as preserved and unrelaxed. Route REVIEW / V1 fits a bounded Markdown/template-only compression. The context hash in the design context matches the one given for this review. I could not recompute it, since only its inline value was available. No scope creep, hidden policy relaxation or missing safety boundary was found. The two low-severity notes below are non-blocking.",
+  "task_id": "TASK-0212"
+}

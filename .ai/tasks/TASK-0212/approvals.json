@@ -1,0 +1,31 @@
+[
+  {
+    "actor": "project-owner",
+    "approval_type": "spec",
+    "approved_at": "2026-12-05T15:21:23Z",
+    "authorization_mode": "direct_human",
+    "base_commit": "f7f99b6df5f69130fb85b1715dd86d5d03b9eff9",
+    "decision_unit_id": "DU-001",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "Owner authorized AGENTS.md compression (preserving all substantive standing-auth bounds) and template trimming in A02 option A; independent design APPROVE; 常设授权",
+    "schema_version": "1.0",
+    "spec_sha256": "2082ee7559f88f1170e3e1f5725a2c7085d5e0a29b7485348b215e775895417f",
+    "subject_commit": "f7f99b6df5f69130fb85b1715dd86d5d03b9eff9",
+    "task_id": "TASK-0212"
+  },
+  {
+    "actor": "project-owner",
+    "approval_type": "code",
+    "approved_at": "2026-12-05T16:10:50Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "f7f99b6df5f69130fb85b1715dd86d5d03b9eff9",
+    "decision_unit_id": "DU-001",
+    "evidence_sha256": "cffbd98f5fc8a4fe3cbc566721a66d092f6e18fd3e24132c5e81a6d3fefbbae8",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权: independent implementation review REV-0003 APPROVE with 0 critical/high findings and passing V1 verification",
+    "schema_version": "1.0",
+    "spec_sha256": "2082ee7559f88f1170e3e1f5725a2c7085d5e0a29b7485348b215e775895417f",
+    "subject_commit": "490cdc53ac020737f0d3f5b31bd523368e33b2e8",
+    "task_id": "TASK-0212"
+  }
+]

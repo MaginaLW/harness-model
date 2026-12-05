@@ -1,0 +1,128 @@
+{
+  "base_commit": "f7f99b6df5f69130fb85b1715dd86d5d03b9eff9",
+  "branch": "codex/agent-text-prune-governed",
+  "classification_input_sha256": "8d628bce3a2914780f3c1a10d541e587246187138aed9e85aa8be6c8bfecde34",
+  "content": {
+    "allowed_scope": [
+      "AGENTS.md",
+      ".ai/templates/ask.md",
+      ".ai/templates/review-package.md"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Compress AGENTS.md and ask/review-package templates per ablation cond-C winner",
+        "impact_scope": [
+          "AGENTS.md",
+          ".ai/templates/ask.md",
+          ".ai/templates/review-package.md"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "diff_summary": {
+      "changed_paths": [
+        ".ai/templates/ask.md",
+        ".ai/templates/review-package.md",
+        "AGENTS.md"
+      ],
+      "files": [
+        {
+          "additions": 9,
+          "binary": false,
+          "deletions": 9,
+          "path": ".ai/templates/ask.md"
+        },
+        {
+          "additions": 6,
+          "binary": false,
+          "deletions": 12,
+          "path": ".ai/templates/review-package.md"
+        },
+        {
+          "additions": 13,
+          "binary": false,
+          "deletions": 44,
+          "path": "AGENTS.md"
+        }
+      ],
+      "totals": {
+        "additions": 28,
+        "deletions": 65,
+        "files": 3
+      }
+    },
+    "goal": "Compress AGENTS.md and ask/review-package templates per ablation cond-C winner",
+    "route": "REVIEW",
+    "verification_level": "V1",
+    "verification_summary": {
+      "reproduce_command": [
+        "python",
+        "-m",
+        "aiflow",
+        "verify",
+        "TASK-0212",
+        "--actor",
+        "delivery-author"
+      ],
+      "required_checks": [
+        {
+          "check_id": "contract",
+          "status": "passed"
+        },
+        {
+          "check_id": "coverage_xml",
+          "status": "passed"
+        },
+        {
+          "check_id": "diff_coverage",
+          "status": "passed"
+        },
+        {
+          "check_id": "mypy",
+          "status": "passed"
+        },
+        {
+          "check_id": "regression_tests",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_format_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "scope",
+          "status": "passed"
+        },
+        {
+          "check_id": "smoke",
+          "status": "passed"
+        },
+        {
+          "check_id": "unit_tests",
+          "status": "passed"
+        }
+      ],
+      "unverified_scenarios": [],
+      "verification_level": "V1"
+    }
+  },
+  "context_sha256": "b6a7b78fba1b928df19fb3b84aee1438c6cd1a6c65f75c3e4b34ada12188b399",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "evidence_sha256": "ad481012a2bb943f83b315508405f88cb80d18c52c159dcedbbb6539ceb94c42",
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "implementation",
+  "schema_version": "1.0",
+  "spec_sha256": "2082ee7559f88f1170e3e1f5725a2c7085d5e0a29b7485348b215e775895417f",
+  "subject_commit": "5133f0b91021b4d917d4c6b9d757ee44eb48ea2a",
+  "task_id": "TASK-0212"
+}

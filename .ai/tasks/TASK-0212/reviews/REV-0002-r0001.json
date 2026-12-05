@@ -1,0 +1,100 @@
+{
+  "context_sha256": "b6a7b78fba1b928df19fb3b84aee1438c6cd1a6c65f75c3e4b34ada12188b399",
+  "findings": [
+    {
+      "evidence_refs": [
+        "AGENTS.md:L13",
+        "git diff origin/main..HEAD, AGENTS.md hunk",
+        "review-package.md 语义变更/审核问题"
+      ],
+      "finding_id": "RF-001",
+      "location": {
+        "line": 13,
+        "path": "AGENTS.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "Standing-authorization approval conditions and limiters were dropped, so the approval clauses are weaker"
+    },
+    {
+      "evidence_refs": [
+        "AGENTS.md:L14",
+        "git diff origin/main..HEAD, AGENTS.md hunk"
+      ],
+      "finding_id": "RF-002",
+      "location": {
+        "line": 14,
+        "path": "AGENTS.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "The ban on the Agent expanding its own authority and the requirement that owner decide changes to the authorization section were lost; the owner-only item 'Auth/policy/branch-protection' no longer names the authorization files (this section, hard-rules.yaml, permissions.yaml, repository settings) or 'weakening CI gates'"
+    },
+    {
+      "evidence_refs": [
+        "AGENTS.md:L12",
+        "AGENTS.md:L14"
+      ],
+      "finding_id": "RF-003",
+      "location": {
+        "line": 12,
+        "path": "AGENTS.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "The delivery clause drops several conditions: the single current candidate, no other refs or tags, the current PR head's required checks, the applicable independent review/verification/Gate, target repo rules allowing the merge, and the rule that CI failure blocks merge; the owner-only list also omits 'unarchived work' and the scope/recipient/access limits on private-material transfer"
+    },
+    {
+      "evidence_refs": [
+        "git diff origin/main..HEAD, AGENTS.md removed 'AI Flow 规则' items 1-3, 5",
+        "AGENTS.md:L3"
+      ],
+      "finding_id": "RF-004",
+      "location": {
+        "line": 3,
+        "path": "AGENTS.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "The rules against bypassing task state, allowed scope, required approvals or verification gates, against self-lowering classification or verification level, and requiring escalation when scope/risk/policy changes were removed with no inline pointer. Escalation on exception (changing goal, accepting unresolved risk, exceeding authorization) and 'do not lower the severity of findings' were also removed"
+    },
+    {
+      "evidence_refs": [
+        "AGENTS.md:L7",
+        "AGENTS.md:L8",
+        "AGENTS.md:L18"
+      ],
+      "finding_id": "RF-005",
+      "location": {
+        "line": 7,
+        "path": "AGENTS.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Maintenance and governed-surface text drifted: coverage is now qualified as '85% branch / 90% diff cov on src/aiflow' where the original said '85% total coverage' and listed full tests; the original statement that standing-authorized push/PR/merge need no separate task is gone, so 'external actions' in the governed surface is now ambiguous; and the added `resolve_task.py --route` and the runtime-gap file names (pre_command.py, gate.py, status_service.py, mutation_evidence.py) are new facts not shown in the diff to be accurate"
+    },
+    {
+      "evidence_refs": [
+        ".ai/templates/ask.md hunk",
+        "git diff origin/main..HEAD, .ai/templates/review-package.md 审核问题 hunk"
+      ],
+      "finding_id": "RF-006",
+      "location": {
+        "line": 16,
+        "path": ".ai/templates/ask.md"
+      },
+      "severity": "low",
+      "status": "open",
+      "title": "ask.md no longer states that exactly one option at most may have recommended=true, or that option_id is a stable ID. review-package.md no longer carries the five-item delivery-boundary self-check in the template; the package describes both templates as fully preserved"
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-05T15:44:00Z",
+  "review_id": "REV-0002",
+  "review_stage": "implementation",
+  "reviewer": "claude-sonnet-5-5-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "Scope, privacy, V1 evidence (10/10 passed) and template structure are fine. Only AGENTS.md, ask.md and review-package.md changed. Both templates keep their required sections and option fields. The diff shows no local paths, usernames or hostnames. The owner-only list, maintenance mode (bootstrap-mode.yaml active, do not delete), the governed-surface paths, the runtime gap and the merge-commit/archive/* rules are present. However, the compression of AGENTS.md drops several limiting clauses of the standing authorization and the non-bypass rules. The package's claim that all bounds are fully preserved is therefore overstated. The changes below are needed before approval.",
+  "task_id": "TASK-0212"
+}
