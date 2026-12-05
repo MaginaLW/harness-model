@@ -212,7 +212,7 @@ def test_runner_authorization_and_tampering(
             with runner._RUNNER_AUTHORIZATION_LOCK:
                 runner._RUNNER_AUTHORIZATIONS.remove(a2.token)
         elif case == "replaced":
-            a2.receipt_path.unlink()
+            a2.receipt_path.replace(a2.receipt_path.with_suffix(".original"))
             a2.receipt_path.write_text("# forged\n", encoding="utf-8")
         elif case == "pending":
             (a2.receipt_path.parent / "approval_pending.json").write_text("{}\n", encoding="utf-8")
