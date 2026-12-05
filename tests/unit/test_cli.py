@@ -11,68 +11,32 @@ import pytest
 import aiflow
 
 
-def test_module_help_succeeds(
-    run_aiflow: Callable[[str], subprocess.CompletedProcess[str]],
+def test_help_version_metadata_and_retired_args(
+    run_aiflow: Callable[..., subprocess.CompletedProcess[str]],
 ) -> None:
-    result = run_aiflow("--help")
-
-    assert result.returncode == 0
-    assert "Auditable AI code collaboration CLI" in result.stdout
-    assert result.stderr == ""
-
-
-def test_module_version_is_stable(
-    run_aiflow: Callable[[str], subprocess.CompletedProcess[str]],
-) -> None:
-    result = run_aiflow("--version")
-
-    assert result.returncode == 0
-    assert result.stdout == "aiflow 0.5.0\n"
-    assert result.stderr == ""
-
-
-def test_package_metadata_matches_runtime_version() -> None:
+    root = run_aiflow("--help")
+    ver = run_aiflow("--version")
+    vhelp = run_aiflow("verify", "--help")
+    assert root.returncode == ver.returncode == vhelp.returncode == 0
+    assert "Auditable AI code collaboration CLI" in root.stdout and "observe" in root.stdout
+    assert "external-review" not in root.stdout and "--pytest-temp-root" not in vhelp.stdout
+    assert "--finalize" in vhelp.stdout and ver.stdout == "aiflow 0.5.0\n"
     assert version("aiflow") == aiflow.__version__ == "0.5.0"
-    package_metadata = metadata("aiflow")
-    assert package_metadata["License-Expression"] == "MIT"
-    assert package_metadata.get_all("License-File") == ["LICENSE"]
-
-
-def test_unknown_argument_uses_argparse_error_contract(
-    run_aiflow: Callable[[str], subprocess.CompletedProcess[str]],
-) -> None:
-    result = run_aiflow("--definitely-unknown")
-
-    assert result.returncode == 2
-    assert "usage:" in result.stderr
-    assert "error:" in result.stderr
-    assert "Traceback" not in result.stdout
-    assert "Traceback" not in result.stderr
+    meta = metadata("aiflow")
+    assert meta["License-Expression"] == "MIT" and meta.get_all("License-File") == ["LICENSE"]
 
 
 @pytest.mark.parametrize(
     "arguments",
-    [("external-review",), ("verify", "TASK-0001", "--pytest-temp-root", "unused")],
+    [
+        ("--definitely-unknown",),
+        ("external-review",),
+        ("verify", "TASK-0001", "--pytest-temp-root", "x"),
+    ],
 )
-def test_retired_interfaces_use_argparse_rejection(
+def test_unknown_or_retired_arguments_use_argparse_error_contract(
     run_aiflow: Callable[..., subprocess.CompletedProcess[str]], arguments: tuple[str, ...]
 ) -> None:
-    result = run_aiflow(*arguments)
-
-    assert result.returncode == 2
-    assert "usage:" in result.stderr
-    assert "error:" in result.stderr
-    assert "Traceback" not in result.stdout + result.stderr
-
-
-def test_help_exposes_only_supported_interfaces(
-    run_aiflow: Callable[..., subprocess.CompletedProcess[str]],
-) -> None:
-    root = run_aiflow("--help")
-    verify = run_aiflow("verify", "--help")
-
-    assert root.returncode == verify.returncode == 0
-    assert "external-review" not in root.stdout
-    assert "--pytest-temp-root" not in verify.stdout
-    assert "observe" in root.stdout
-    assert "--finalize" in verify.stdout
+    res = run_aiflow(*arguments)
+    assert res.returncode == 2 and "usage:" in res.stderr and "error:" in res.stderr
+    assert "Traceback" not in res.stdout + res.stderr

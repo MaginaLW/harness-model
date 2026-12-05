@@ -13,43 +13,27 @@ import re
 import stat
 import tempfile
 import tomllib
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from importlib.resources import files
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 from uuid import UUID, uuid4
 
 import yaml
 
 from aiflow import initialization_git as git
+from aiflow import policy as _pol
+from aiflow import resource_bundle as _rb
+from aiflow import verification as _vf
 from aiflow.contracts import schema_directory_context
 from aiflow.coverage_check import validate_source_domain
 from aiflow.errors import AiflowError
+from aiflow.initialization_git import is_reparse_stat
 from aiflow.initialization_posix import PosixFilesystem
 from aiflow.initialization_windows import WindowsFilesystem
-from aiflow.policy import (
-    NODE_POLICY_VERSION,
-    NODE_V2_POLICY_VERSION,
-    POLICY_FILES,
-    PolicyBundle,
-    UniqueKeyLoader,
-    is_node_policy,
-    load_policy_bundle,
-)
-from aiflow.resource_bundle import (
-    BUNDLE_VERSION,
-    CLI_VERSION,
-    MAX_BUNDLE_BYTES,
-    MAX_RESOURCE_BYTES,
-    RESOURCE_KINDS,
-    read_bundle,
-)
-from aiflow.verification import (
-    PYTEST_CHECK_IDS,
-    VerificationContext,
-    parse_verification_plan,
-    validate_coverage_target,
-)
+from aiflow.verification import parse_verification_plan
+
+MAX_RESOURCE_BYTES = _rb.MAX_RESOURCE_BYTES
 
 PROFILE = "native-python-v1"
 NODE_PROFILE = "agent-bridge-node@1"
@@ -64,10 +48,27 @@ IDENTITY = ".ai/repository-id"
 DIRECTORIES = (".ai", ".ai/policy", ".ai/schemas", ".ai/templates")
 RUNTIME_DIRECTORIES = frozenset({"tasks", "mutations"})
 MANAGED_AI_FILES = frozenset(
-    {".ai/" + name for name in RESOURCE_KINDS} | {STATE, REVIEW, COMPLETE, PENDING, IDENTITY}
+    {".ai/" + n for n in _rb.RESOURCE_KINDS} | {STATE, REVIEW, COMPLETE, PENDING, IDENTITY}
+)
+STATE_KEYS = frozenset(
+    "schema_version kind repository_id profile preview_sha256 bundle policy objects "
+    "policy_review_sha256".split()
+)
+COMPLETE_KEYS = frozenset(
+    "schema_version kind repository_id preview_sha256 state_sha256 policy_review_sha256 "
+    "resources_sha256".split()
+)
+_REVIEW_KEYS = frozenset(
+    "schema_version kind preview_sha256 repository_id profile "
+    "policy_version policies reviewer outcome".split()
 )
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
 _DEFAULT_WINDOWS_FILESYSTEM = WindowsFilesystem
+_EXPECTED_AI_NAMES: dict[str, dict[str, str]] = {d: {} for d in DIRECTORIES}
+for _sub in ("policy", "schemas", "templates", *RUNTIME_DIRECTORIES):
+    _EXPECTED_AI_NAMES[".ai"][_sub.casefold()] = _sub
+for _rel in MANAGED_AI_FILES:
+    _EXPECTED_AI_NAMES[Path(_rel).parent.as_posix()][Path(_rel).name.casefold()] = Path(_rel).name
 
 
 def _platform_name() -> str:
@@ -79,35 +80,49 @@ def _open_filesystem() -> WindowsFilesystem | PosixFilesystem:
         return WindowsFilesystem()
     if _platform_name() == "posix":
         return PosixFilesystem()
-    raise _error("UNSUPPORTED")
+    raise init_error("UNSUPPORTED")
 
 
-def _error(
-    reason: str,
-    detail: str | None = None,
-    *,
-    details: Mapping[str, Any] | None = None,
+def init_error(
+    reason: str, detail: str | None = None, *, details: Mapping[str, Any] | None = None
 ) -> AiflowError:
-    message = "Initialization rejected: " + reason
-    if detail:
-        message = f"{message}: {detail}"
-    return AiflowError(message, code="INITIALIZATION_" + reason, details=details)
+    """Build a structured initialization AiflowError."""
+    msg = f"Initialization rejected: {reason}"
+    return AiflowError(
+        f"{msg}: {detail}" if detail else msg, code="INITIALIZATION_" + reason, details=details
+    )
 
 
-def _json(value: object) -> bytes:
+_error = init_error
+
+
+def _fail(reason: str, detail: str | None = None, /, **details: Any) -> NoReturn:
+    raise init_error(reason, detail, details=details or None)
+
+
+def _doc(kind: str, **kw: Any) -> dict[str, Any]:
+    return {"schema_version": "1.0", "kind": kind, **kw}
+
+
+def canonical_json_bytes(value: object, *, max_bytes: int | None = MAX_JSON_BYTES) -> bytes:
+    """Serialize ``value`` as canonical UTF-8 JSON, optionally enforcing a byte limit."""
     try:
-        result = json.dumps(
+        raw = json.dumps(
             value, sort_keys=True, separators=(",", ":"), allow_nan=False, ensure_ascii=False
         ).encode("utf-8")
-    except (ValueError, TypeError, UnicodeError, RecursionError) as error:
-        raise _error("JSON_INVALID") from error
-    if len(result) > MAX_JSON_BYTES:
+    except (ValueError, TypeError, UnicodeError, RecursionError) as err:
+        raise _error("JSON_INVALID") from err
+    if max_bytes is not None and len(raw) > max_bytes:
         raise _error("JSON_TOO_LARGE")
-    return result
+    return raw
 
 
-def _sha(data: bytes) -> str:
+def sha256_hex(data: bytes) -> str:
+    """Return the lowercase SHA-256 hex digest of ``data``."""
     return hashlib.sha256(data).hexdigest()
+
+
+_json, _sha = canonical_json_bytes, sha256_hex
 
 
 def _digest(value: object) -> str:
@@ -115,301 +130,347 @@ def _digest(value: object) -> str:
 
 
 def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in result:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
             raise _error("JSON_DUPLICATE_KEY")
-        result[key] = value
-    return result
+        out[k] = v
+    return out
 
 
 def read_initialization_json(path: Path) -> dict[str, Any]:
     """Read one bounded strict CLI input without accepting duplicate JSON keys."""
     try:
-        value = json.loads(_read(path, MAX_JSON_BYTES).decode("utf-8"), object_pairs_hook=_unique)
-    except (ValueError, UnicodeError, RecursionError) as error:
-        raise _error("JSON_INVALID") from error
-    if not isinstance(value, dict):
+        val = json.loads(_read(path, MAX_JSON_BYTES).decode("utf-8"), object_pairs_hook=_unique)
+    except (ValueError, UnicodeError, RecursionError) as err:
+        raise _error("JSON_INVALID") from err
+    if not isinstance(val, dict):
         raise _error("JSON_INVALID")
-    _json(value)
-    return value
+    _json(val)
+    return val
 
 
-def _plain(path: Path, *, directory: bool | None = None) -> os.stat_result:
+def validate_plain_path(path: Path, *, directory: bool | None = None) -> os.stat_result:
+    """Validate that path and all ancestors are plain directories or single-link regular files."""
     try:
-        for component in (*reversed(path.absolute().parents), path.absolute()):
-            info = component.lstat()
-            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
-                raise _error(
+        ap = path.absolute()
+        for comp in (*reversed(ap.parents), ap):
+            info = comp.lstat()
+            if is_reparse_stat(info):
+                nm = comp.name or "."
+                _fail(
                     "PATH_LINK",
-                    f"path '{component.name or '.'}' is a symlink or reparse point",
-                    details={"name": component.name or ".", "reason": "symlink_or_reparse"},
+                    f"path '{nm}' is a symlink or reparse point",
+                    name=nm,
+                    reason="symlink_or_reparse",
                 )
-            if component != path.absolute() and not stat.S_ISDIR(info.st_mode):
+            if comp != ap and not stat.S_ISDIR(info.st_mode):
                 raise _error("PATH_TYPE")
         if directory is True and not stat.S_ISDIR(info.st_mode):
             raise _error("PATH_TYPE")
         if directory is False and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
             raise _error("PATH_TYPE")
+        if (
+            directory is None
+            and not stat.S_ISDIR(info.st_mode)
+            and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1)
+        ):
+            nm = path.name or "."
+            _fail(
+                "PATH_TYPE",
+                f"path '{nm}' is not an ordinary single-link file",
+                name=nm,
+                reason="unsafe_file_type",
+            )
         return info
-    except OSError as error:
-        raise _error("PATH_UNAVAILABLE") from error
+    except OSError as err:
+        raise _error("PATH_UNAVAILABLE") from err
 
 
-def validate_plain_path(path: Path, *, directory: bool | None = None) -> os.stat_result:
-    """Validate that path and all ancestors are plain directories or single-link regular files."""
-    info = _plain(path, directory=directory)
-    if (
-        directory is None
-        and not stat.S_ISDIR(info.st_mode)
-        and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1)
-    ):
-        raise _error(
-            "PATH_TYPE",
-            f"path '{path.name or '.'}' is not an ordinary single-link file",
-            details={"name": path.name or ".", "reason": "unsafe_file_type"},
-        )
-    return info
-
-
-def _read(path: Path, limit: int) -> bytes:
-    before = _plain(path, directory=False)
-    try:
-        with path.open("rb") as stream:
-            data = stream.read(limit + 1)
-            opened = os.fstat(stream.fileno())
-        after = _plain(path, directory=False)
-    except OSError as error:
-        raise _error("READ_FAILED") from error
-    if len(data) > limit:
-        raise _error("READ_TOO_LARGE")
-
-    def facts(item: os.stat_result) -> tuple[int, int, int, int]:
-        return item.st_dev, item.st_ino, item.st_size, item.st_mtime_ns
-
-    if facts(before) != facts(opened) or facts(before) != facts(after):
-        raise _error("READ_CHANGED")
-    return data
+_plain = validate_plain_path
 
 
 def read_bounded_file(path: Path, limit: int) -> bytes:
     """Read a plain single-link regular file with a strict byte limit and race recheck."""
-    return _read(path, limit)
+    before = _plain(path, directory=False)
+    try:
+        with path.open("rb") as s:
+            data, opened = s.read(limit + 1), os.fstat(s.fileno())
+        after = _plain(path, directory=False)
+    except OSError as err:
+        raise _error("READ_FAILED") from err
+    if len(data) > limit:
+        raise _error("READ_TOO_LARGE")
+
+    def f(i: os.stat_result) -> tuple[int, int, int, int]:
+        return i.st_dev, i.st_ino, i.st_size, i.st_mtime_ns
+
+    if f(before) != f(opened) or f(before) != f(after):
+        raise _error("READ_CHANGED")
+    return data
 
 
-def _profile(profile: object) -> None:
-    if not isinstance(profile, str) or profile not in (PROFILE, *NODE_PROFILES):
-        supported = ", ".join((PROFILE, *NODE_PROFILES))
+_read = read_bounded_file
+
+
+def validate_supported_profile(profile: object) -> None:
+    """Validate that ``profile`` is one of the supported initialization profiles."""
+    supp = (PROFILE, *NODE_PROFILES)
+    if not isinstance(profile, str) or profile not in supp:
         raise _error(
             "PROFILE_UNSUPPORTED",
-            f"unsupported profile {profile!r}; expected one of: {supported}",
-            details={"supported_profiles": [PROFILE, *NODE_PROFILES]},
+            f"unsupported profile {profile!r}; expected one of: {', '.join(supp)}",
+            details={"supported_profiles": list(supp)},
         )
 
 
-def _entries(directory: Path, limit: int) -> list[Path]:
-    result: list[Path] = []
+_profile = validate_supported_profile
+
+
+def scandir_entries(directory: Path, limit: int, *, with_detail: bool = False) -> list[Path]:
+    """List directory entries up to ``limit``, failing closed on excess or OS errors."""
+    out: list[Path] = []
     try:
         with os.scandir(directory) as entries:
-            for entry in entries:
-                if len(result) >= limit:
-                    raise _error("INVENTORY_TOO_LARGE")
-                result.append(Path(entry.path))
-    except OSError as error:
-        raise _error("INVENTORY_UNAVAILABLE") from error
-    return result
+            for e in entries:
+                if len(out) >= limit:
+                    raise _error(
+                        "INVENTORY_TOO_LARGE",
+                        f"directory scan exceeded {limit} entries" if with_detail else None,
+                        details={"limit": limit} if with_detail else None,
+                    )
+                out.append(Path(e.path))
+    except OSError as err:
+        raise _error(
+            "INVENTORY_UNAVAILABLE", "unable to list directory entries" if with_detail else None
+        ) from err
+    return out
+
+
+_entries = scandir_entries
+
+
+def normalize_cov_target(cov_target: str, *, with_detail: bool = False) -> str:
+    """Validate and return a normalized coverage target."""
+    try:
+        return _vf.validate_coverage_target(cov_target)
+    except ValueError as err:
+        raise _error(
+            "PYTHON_COV_TARGET_INVALID",
+            f"invalid --cov-target '{cov_target}'" if with_detail else None,
+            details={"cov_target": cov_target} if with_detail else None,
+        ) from err
+
+
+def normalize_source_domains(sources: Sequence[str], *, with_detail: bool = False) -> list[str]:
+    """Validate and deduplicate relative Python source domain directories."""
+    if isinstance(sources, (str, bytes)) or not sources:
+        raise _error("PYTHON_SOURCE_INVALID")
+    out: list[str] = []
+    for s in sources:
+        try:
+            v = validate_source_domain(s)
+        except ValueError as err:
+            raise _error(
+                "PYTHON_SOURCE_INVALID",
+                f"invalid --source '{s}': {err}" if with_detail else None,
+                details={"source": s} if with_detail else None,
+            ) from err
+        if v not in out:
+            out.append(v)
+    return out
+
+
+def _unsupported_target(profile: str, reason: str, message: str) -> AiflowError:
+    return _error(
+        "TARGET_PROFILE_UNSUPPORTED", message, details={"profile": profile, "reason": reason}
+    )
 
 
 def _project(root: Path, profile: str = PROFILE) -> None:
     if profile in NODE_PROFILES:
         try:
-            project = read_initialization_json(root / "package.json")
-            name, scripts = project.get("name"), project.get("scripts")
+            proj = read_initialization_json(root / "package.json")
+            nm, sc = proj.get("name"), proj.get("scripts")
             if (
-                not isinstance(name, str)
-                or not name.strip()
-                or not isinstance(scripts, dict)
-                or any(
-                    not isinstance(scripts.get(key), str) or not scripts[key].strip()
-                    for key in ("check", "build", "test")
-                )
+                not _nonempty_str(nm)
+                or not isinstance(sc, dict)
+                or any(not _nonempty_str(sc.get(k)) for k in ("check", "build", "test"))
             ):
-                raise _error(
-                    "TARGET_PROFILE_UNSUPPORTED",
-                    "Node profile requires root package.json with non-empty name "
-                    "and check/build/test scripts",
-                    details={"profile": profile, "reason": "node_package_json_invalid"},
+                raise _unsupported_target(
+                    profile, "node_package_json_invalid", "invalid package.json for Node profile"
                 )
-        except AiflowError as error:
-            if error.code == "INITIALIZATION_TARGET_PROFILE_UNSUPPORTED":
+        except AiflowError as err:
+            if err.code == "INITIALIZATION_TARGET_PROFILE_UNSUPPORTED":
                 raise
-            raise _error(
-                "TARGET_PROFILE_UNSUPPORTED",
-                "Node profile requires a readable root package.json",
-                details={"profile": profile, "reason": "node_package_json_missing"},
-            ) from error
+            raise _unsupported_target(
+                profile, "node_package_json_missing", "missing readable package.json"
+            ) from err
         return
-    if any(entry.name.casefold() == "package.json" for entry in _entries(root, 10_000)):
-        raise _error(
-            "TARGET_PROFILE_UNSUPPORTED",
-            "native-python-v1 rejects repositories with a root package.json; "
-            "use a Node profile if appropriate",
-            details={"profile": profile, "reason": "root_package_json_present"},
+    if any(e.name.casefold() == "package.json" for e in _entries(root, 10_000)):
+        raise _unsupported_target(
+            profile, "root_package_json_present", "root package.json present; use a Node profile"
         )
     try:
-        project = tomllib.loads(_read(root / "pyproject.toml", MAX_JSON_BYTES).decode("utf-8"))
-        name = project.get("project", {}).get("name")
-    except AiflowError as error:
-        if error.code != "INITIALIZATION_PATH_UNAVAILABLE":
+        nm = (
+            tomllib.loads(_read(root / "pyproject.toml", MAX_JSON_BYTES).decode("utf-8"))
+            .get("project", {})
+            .get("name")
+        )
+    except AiflowError as err:
+        if err.code != "INITIALIZATION_PATH_UNAVAILABLE":
             raise
-        raise _error(
-            "TARGET_PROFILE_UNSUPPORTED",
-            "native-python-v1 requires a root pyproject.toml with [project].name",
-            details={"profile": profile, "reason": "pyproject_missing"},
-        ) from error
-    except (ValueError, TypeError, AttributeError, UnicodeError) as error:
-        raise _error(
-            "TARGET_PROFILE_UNSUPPORTED",
-            "native-python-v1 requires a valid root pyproject.toml with [project].name",
-            details={"profile": profile, "reason": "pyproject_invalid"},
-        ) from error
-    if not isinstance(name, str) or not name.strip():
-        raise _error(
-            "TARGET_PROFILE_UNSUPPORTED",
-            "native-python-v1 requires a non-empty [project].name in pyproject.toml",
-            details={"profile": profile, "reason": "project_name_missing"},
+        raise _unsupported_target(
+            profile, "pyproject_missing", "missing root pyproject.toml"
+        ) from err
+    except (ValueError, TypeError, AttributeError, UnicodeError) as err:
+        raise _unsupported_target(
+            profile, "pyproject_invalid", "invalid root pyproject.toml"
+        ) from err
+    if not _nonempty_str(nm):
+        raise _unsupported_target(
+            profile, "project_name_missing", "missing [project].name in pyproject.toml"
         )
 
 
 def _source_fact(path: Path, *, directory: bool = False) -> dict[str, Any]:
     info = _plain(path, directory=directory)
-    result = {"path": str(path.absolute()), "device": info.st_dev, "inode": info.st_ino}
+    out: dict[str, Any] = {
+        "path": str(path.absolute()),
+        "device": info.st_dev,
+        "inode": info.st_ino,
+    }
     if not directory:
-        result.update(size=info.st_size, mtime_ns=info.st_mtime_ns)
-    return result
+        out.update(size=info.st_size, mtime_ns=info.st_mtime_ns)
+    return out
 
 
 def _bundle_directory(bundle_root: Path | None) -> Path:
-    candidate = (
-        files("aiflow").joinpath("_bundled_resources") if bundle_root is None else bundle_root
-    )
-    if not isinstance(candidate, Path):
+    cand = files("aiflow").joinpath("_bundled_resources") if bundle_root is None else bundle_root
+    if not isinstance(cand, Path):
         raise _error("BUNDLE_FILESYSTEM_REQUIRED")
-    return candidate.absolute()
+    return cand.absolute()
 
 
-def _validate_python_policy(root: Path, policy_directory: Path) -> PolicyBundle:
-    policy = load_policy_bundle(root, policy_directory=policy_directory)
-    if policy.policy_version.split(".", 1)[0] not in {"1", "2"}:
-        raise _error(
-            "TARGET_PROFILE_UNSUPPORTED",
-            f"native-python-v1 requires Policy major version 1 or 2, got '{policy.policy_version}'",
-            details={
-                "profile": PROFILE,
-                "policy_version": policy.policy_version,
-                "reason": "policy_version_incompatible",
-            },
+def _resolve_bundle_path(bundle_root: Path | None) -> Path:
+    bnd = _bundle_directory(bundle_root)
+    if bundle_root is None and not os.path.lexists(bnd):
+        _fail(
+            "PATH_UNAVAILABLE",
+            "bundled resources missing; pass --bundle-root or install a built wheel",
+            reason="bundled_resources_missing",
         )
-    context = VerificationContext(root, "TASK-0001", "0" * 40, "0" * 40, "python", "init")
-    # Pure structural validation; never probes tools/import hooks.
-    for level in ("V0", "V1", "V2"):
-        parse_verification_plan(policy, context, level=level, tool_available=lambda _: True)
-    return policy
+    return bnd
+
+
+def _validate_python_policy(root: Path, pdir: Path) -> _pol.PolicyBundle:
+    pol = _pol.load_policy_bundle(root, policy_directory=pdir)
+    if pol.policy_version.split(".", 1)[0] not in {"1", "2"}:
+        _fail(
+            "TARGET_PROFILE_UNSUPPORTED",
+            f"native-python-v1 requires Policy v1/v2, got '{pol.policy_version}'",
+            profile=PROFILE,
+            policy_version=pol.policy_version,
+            reason="policy_version_incompatible",
+        )
+    ctx = _vf.VerificationContext(root, "TASK-0001", "0" * 40, "0" * 40, "python", "init")
+    for lvl in ("V0", "V1", "V2"):
+        parse_verification_plan(pol, ctx, level=lvl, tool_available=lambda _: True)
+    return pol
+
+
+def _load_validated_policy(root: Path, sel: Path, schemas: Path, profile: str) -> _pol.PolicyBundle:
+    with schema_directory_context(schemas):
+        if profile not in NODE_PROFILES:
+            return _validate_python_policy(root, sel)
+        pol = _pol.load_policy_bundle(root, policy_directory=sel)
+        exp = (
+            _pol.NODE_V2_POLICY_VERSION if profile == NODE_V2_PROFILE else _pol.NODE_POLICY_VERSION
+        )
+        if not _pol.is_node_policy(pol) or pol.policy_version != exp:
+            _fail(
+                "TARGET_PROFILE_UNSUPPORTED",
+                f"profile '{profile}' requires Node Policy '{exp}'",
+                profile=profile,
+                expected_policy_version=exp,
+                policy_version=pol.policy_version,
+                reason="policy_version_incompatible",
+            )
+        return pol
+
+
+def _policy_file_rows(meta: Mapping[str, tuple[int, str]]) -> list[dict[str, Any]]:
+    return [
+        {"path": "policy/" + n, "size": meta[n][0], "sha256": meta[n][1]}
+        for n in sorted(_pol.POLICY_FILES)
+    ]
 
 
 def _materials(
-    root: Path, bundle_root: Path | None, policy_directory: Path | None, profile: str = PROFILE
+    root: Path, b_root: Path | None, p_dir: Path | None, profile: str = PROFILE
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, bytes], list[dict[str, Any]]]:
-    if profile in NODE_PROFILES and policy_directory is None:
-        raise _error(
+    if profile in NODE_PROFILES and p_dir is None:
+        _fail(
             "NODE_POLICY_REQUIRED",
-            "Node profiles require explicit --policy-candidate-root with all 4 "
-            "matching Policy files",
-            details={"profile": profile, "reason": "node_policy_required"},
+            "Node profiles require explicit --policy-candidate-root",
+            profile=profile,
+            reason="node_policy_required",
         )
-    bundle = _bundle_directory(bundle_root)
-    if bundle_root is None and not os.path.lexists(bundle):
-        raise _error(
-            "PATH_UNAVAILABLE",
-            "bundled resources are missing (editable installs omit _bundled_resources); "
-            "install a built wheel or pass --bundle-root",
-            details={"reason": "bundled_resources_missing"},
-        )
-    selected = bundle / "policy" if policy_directory is None else policy_directory.absolute()
-    sources = [bundle, selected]
-    source_files = [bundle / "manifest.json", *(bundle / name for name in RESOURCE_KINDS)]
-    source_files.extend(selected / name for name in POLICY_FILES)
+    bnd = _resolve_bundle_path(b_root)
+    sel = bnd / "policy" if p_dir is None else p_dir.absolute()
+    srcs = [
+        bnd / "manifest.json",
+        *(bnd / n for n in _rb.RESOURCE_KINDS),
+        *(sel / n for n in _pol.POLICY_FILES),
+    ]
 
-    def source_facts() -> list[dict[str, Any]]:
+    def facts() -> list[dict[str, Any]]:
         return [
-            *(_source_fact(path, directory=True) for path in sources),
-            *(_source_fact(path) for path in source_files),
+            *(_source_fact(p, directory=True) for p in (bnd, sel)),
+            *(_source_fact(p) for p in srcs),
         ]
 
-    before = source_facts()
+    before = facts()
     try:
-        manifest, resources = read_bundle(bundle)
-        if {entry.name for entry in _entries(selected, 4)} != set(POLICY_FILES):
+        man, res = _rb.read_bundle(bnd)
+        if {e.name for e in _entries(sel, 4)} != set(_pol.POLICY_FILES):
             raise _error("POLICY_FILES_INVALID")
-        for name in POLICY_FILES:
-            data = _read(selected / name, MAX_RESOURCE_BYTES).replace(b"\r\n", b"\n")
-            if b"\r" in data:
+        for n in _pol.POLICY_FILES:
+            d = _read(sel / n, MAX_RESOURCE_BYTES).replace(b"\r\n", b"\n")
+            if b"\r" in d:
                 raise _error("POLICY_ENCODING_INVALID")
-            yaml.load(data.decode("utf-8"), Loader=UniqueKeyLoader)
-            resources["policy/" + name] = data
-        if sum(len(data) for data in resources.values()) > MAX_BUNDLE_BYTES:
+            yaml.load(d.decode("utf-8"), Loader=_pol.UniqueKeyLoader)
+            res["policy/" + n] = d
+        if sum(len(d) for d in res.values()) > _rb.MAX_BUNDLE_BYTES:
             raise _error("BUNDLE_TOO_LARGE")
-        with schema_directory_context(bundle / "schemas"):
-            if profile in NODE_PROFILES:
-                policy = load_policy_bundle(root, policy_directory=selected)
-                # The loader validates the entire closed contract without runtime materials.
-                expected_version = (
-                    NODE_V2_POLICY_VERSION if profile == NODE_V2_PROFILE else NODE_POLICY_VERSION
-                )
-                if not is_node_policy(policy) or policy.policy_version != expected_version:
-                    raise _error(
-                        "TARGET_PROFILE_UNSUPPORTED",
-                        f"profile '{profile}' requires Node Policy version '{expected_version}', "
-                        f"got '{policy.policy_version}'",
-                        details={
-                            "profile": profile,
-                            "expected_policy_version": expected_version,
-                            "policy_version": policy.policy_version,
-                            "reason": "policy_version_incompatible",
-                        },
-                    )
-            else:
-                policy = _validate_python_policy(root, selected)
-        for name in POLICY_FILES:
-            current = _read(selected / name, MAX_RESOURCE_BYTES).replace(b"\r\n", b"\n")
-            if current != resources["policy/" + name]:
+        pol = _load_validated_policy(root, sel, bnd / "schemas", profile)
+        for n in _pol.POLICY_FILES:
+            if _read(sel / n, MAX_RESOURCE_BYTES).replace(b"\r\n", b"\n") != res["policy/" + n]:
                 raise _error("SOURCE_CHANGED")
-    except (ValueError, OSError, UnicodeError, yaml.YAMLError, RecursionError) as error:
+    except (ValueError, OSError, UnicodeError, yaml.YAMLError, RecursionError) as err:
         raise _error(
             "BUNDLE_OR_POLICY_INVALID",
-            "resource bundle or candidate Policy files failed schema/integrity validation",
+            "bundle or Policy failed validation",
             details={"reason": "bundle_or_policy_invalid"},
-        ) from error
-    if source_facts() != before:
+        ) from err
+    if facts() != before:
         raise _error("SOURCE_CHANGED")
-    bundle_projection = {
-        "cli_version": CLI_VERSION,
-        "bundle_version": manifest["bundle_version"],
-        "manifest_sha256": _digest(manifest),
+    b_proj = {
+        "cli_version": _rb.CLI_VERSION,
+        "bundle_version": man["bundle_version"],
+        "manifest_sha256": _digest(man),
     }
-    policy_projection = {
-        "policy_version": policy.policy_version,
-        "semantic_sha256": policy.sha256,
-        "files": [
-            {
-                "path": "policy/" + name,
-                "size": len(resources["policy/" + name]),
-                "sha256": _sha(resources["policy/" + name]),
-            }
-            for name in sorted(POLICY_FILES)
-        ],
-    }
-    return bundle_projection, policy_projection, resources, before
+    p_meta = {n: (len(res["policy/" + n]), _sha(res["policy/" + n])) for n in _pol.POLICY_FILES}
+    return (
+        b_proj,
+        {
+            "policy_version": pol.policy_version,
+            "semantic_sha256": pol.sha256,
+            "files": _policy_file_rows(p_meta),
+        },
+        res,
+        before,
+    )
 
 
 def load_initialization_materials(
@@ -422,46 +483,26 @@ def load_initialization_materials(
     """Validate target project structure and load verified bundle and Policy bytes."""
     _profile(profile)
     _project(root, profile)
-    bundle, policy, resources, _ = _materials(root, bundle_root, policy_directory, profile)
-    return bundle, policy, resources
+    b, p, res, _ = _materials(root, bundle_root, policy_directory, profile)
+    return b, p, res
 
 
 def _objects(resources: Mapping[str, bytes], repository_id: str) -> list[dict[str, Any]]:
-    result: list[dict[str, Any]] = [{"path": path, "type": "directory"} for path in DIRECTORIES]
-    result.extend(
-        {"path": ".ai/" + path, "type": "file", "size": len(data), "sha256": _sha(data)}
-        for path, data in resources.items()
+    out: list[dict[str, Any]] = [{"path": p, "type": "directory"} for p in DIRECTORIES]
+    out.extend(
+        {"path": ".ai/" + p, "type": "file", "size": len(d), "sha256": _sha(d)}
+        for p, d in resources.items()
     )
-    result.extend(
-        {"path": path, "type": "file", "derivation": derivation}
-        for path, derivation in (
-            (STATE, "state-v1"),
-            (REVIEW, "policy-review-v1"),
-            (COMPLETE, "complete-v1"),
-        )
+    out.extend(
+        {"path": p, "type": "file", "derivation": d}
+        for p, d in ((STATE, "state-v1"), (REVIEW, "policy-review-v1"), (COMPLETE, "complete-v1"))
     )
-    identifier = (repository_id + "\n").encode()
-    result.extend(
-        {
-            "path": path,
-            "type": "file",
-            "size": len(identifier),
-            "sha256": _sha(identifier),
-            "phase": phase,
-        }
-        for path, phase in ((PENDING, "pending"), (IDENTITY, "complete"))
+    ident = (repository_id + "\n").encode()
+    out.extend(
+        {"path": p, "type": "file", "size": len(ident), "sha256": _sha(ident), "phase": ph}
+        for p, ph in ((PENDING, "pending"), (IDENTITY, "complete"))
     )
-    return sorted(result, key=lambda item: item["path"])
-
-
-def _no_ai(root: Path) -> None:
-    if any(entry.name.casefold() == ".ai" for entry in _entries(root, 10_000)):
-        raise _error(
-            "EXISTING_AI",
-            "target repository already has .ai/; run 'aiflow init inspect --target <target>' "
-            "or 'aiflow init uninstall' first",
-            details={"path": ".ai", "reason": "existing_ai"},
-        )
+    return sorted(out, key=lambda i: i["path"])
 
 
 def preview_initialization(
@@ -473,120 +514,142 @@ def preview_initialization(
 ) -> dict[str, Any]:
     """Return a local, zero-write proposal; the caller saves/reviews it outside target."""
     _profile(profile)
-    observed = git.observe_initialization_target(Path(target))
-    if profile == PROFILE and observed["python_source_count"] < 1:
-        raise _error(
-            "TARGET_PROFILE_UNSUPPORTED",
-            "native-python-v1 requires at least one .py source file in the target repository",
-            details={"profile": profile, "reason": "no_python_sources"},
+    obs = git.observe_initialization_target(Path(target))
+    if profile == PROFILE and obs["python_source_count"] < 1:
+        raise _unsupported_target(
+            profile, "no_python_sources", "requires at least one .py source file"
         )
-    root = Path(observed["root"])
-    _no_ai(root)
+    root = Path(obs["root"])
+    if any(e.name.casefold() == ".ai" for e in _entries(root, 10_000)):
+        _fail(
+            "EXISTING_AI",
+            "target already has .ai/; run 'aiflow init inspect' or 'aiflow init uninstall' first",
+            path=".ai",
+            reason="existing_ai",
+        )
     _project(root, profile)
-    bundle, policy, resources, sources = _materials(root, bundle_root, policy_directory, profile)
-    observed = {**observed, "resource_sources": sources}
-    identifier = str(uuid4())
-    preview = {
-        "schema_version": "1.0",
-        "kind": "aiflow-init-preview",
-        "repository_id": identifier,
-        "profile": profile,
-        "target": observed,
-        "bundle": bundle,
-        "policy": policy,
-        "objects": _objects(resources, identifier),
-    }
-    return {**preview, "preview_sha256": _digest(preview)}
+    bnd, pol, res, srcs = _materials(root, bundle_root, policy_directory, profile)
+    rid = str(uuid4())
+    prev = _doc(
+        "aiflow-init-preview",
+        repository_id=rid,
+        profile=profile,
+        target={**obs, "resource_sources": srcs},
+        bundle=bnd,
+        policy=pol,
+        objects=_objects(res, rid),
+    )
+    return {**prev, "preview_sha256": _digest(prev)}
 
 
-def _mapping(value: object, keys: set[str]) -> dict[str, Any]:
+def _mapping(value: object, keys: set[str] | frozenset[str]) -> dict[str, Any]:
     if not isinstance(value, Mapping) or set(value) != keys:
         raise _error("INPUT_FIELDS_INVALID")
-    result = dict(value)
-    _json(result)
-    return result
+    out = dict(value)
+    _json(out)
+    return out
 
 
-def _identifier(value: object) -> str:
+def validate_uuid4(
+    value: object,
+    *,
+    reason: str = "IDENTITY_INVALID",
+    detail: str | None = None,
+    details: Mapping[str, Any] | None = None,
+) -> str:
+    """Validate and return a canonical UUIDv4 string."""
     try:
-        parsed = UUID(str(value))
-    except (ValueError, TypeError, AttributeError) as error:
-        raise _error("IDENTITY_INVALID") from error
-    if parsed.version != 4 or str(parsed) != value:
-        raise _error("IDENTITY_INVALID")
-    return str(parsed)
+        p = UUID(str(value))
+    except (ValueError, TypeError, AttributeError) as err:
+        raise _error(reason, detail, details=details) from err
+    if p.version != 4 or str(p) != value:
+        raise _error(reason, detail, details=details)
+    return str(p)
 
 
-def _review(preview: Mapping[str, Any], value: object) -> dict[str, Any]:
-    decision = _mapping(
-        value,
-        {
-            "schema_version",
-            "kind",
-            "preview_sha256",
-            "repository_id",
-            "profile",
-            "policy_version",
-            "policies",
-            "reviewer",
-            "outcome",
-        },
-    )
-    expected = {
-        "schema_version": "1.0",
-        "kind": "aiflow-policy-review",
-        "preview_sha256": preview["preview_sha256"],
-        "repository_id": preview["repository_id"],
-        "profile": preview["profile"],
-        "policy_version": preview["policy"]["policy_version"],
-        "policies": [
-            {"path": entry["path"], "sha256": entry["sha256"]}
-            for entry in preview["policy"]["files"]
-        ],
-        "outcome": "APPROVE",
-    }
-    reviewer = decision["reviewer"]
+_identifier = validate_uuid4
+
+
+def validate_reviewer_label(reviewer: object, *, detail: str | None = None) -> str:
+    """Validate a policy-review reviewer label."""
     if (
         not isinstance(reviewer, str)
         or not reviewer.strip()
-        or len(reviewer.encode()) > 128
-        or any(ord(character) < 32 for character in reviewer)
-        or any(character in reviewer for character in "\\:")
+        or len(reviewer.encode("utf-8")) > 128
+        or any(ord(c) < 32 or c in "\\:" for c in reviewer)
     ):
-        raise _error("POLICY_REVIEW_INVALID")
-    if {key: item for key, item in decision.items() if key != "reviewer"} != expected:
+        raise _error(
+            "POLICY_REVIEW_INVALID",
+            detail,
+            details={"reason": "invalid_reviewer"} if detail else None,
+        )
+    return reviewer
+
+
+def build_policy_review(preview: Mapping[str, Any], reviewer: str) -> dict[str, Any]:
+    """Build a canonical APPROVE policy-review document for ``preview``."""
+    return _doc(
+        "aiflow-policy-review",
+        preview_sha256=preview["preview_sha256"],
+        repository_id=preview["repository_id"],
+        profile=preview["profile"],
+        policy_version=preview["policy"]["policy_version"],
+        policies=[{"path": e["path"], "sha256": e["sha256"]} for e in preview["policy"]["files"]],
+        reviewer=reviewer,
+        outcome="APPROVE",
+    )
+
+
+def _review(preview: Mapping[str, Any], value: object) -> dict[str, Any]:
+    dec = _mapping(value, _REVIEW_KEYS)
+    validate_reviewer_label(dec["reviewer"])
+    if dec != build_policy_review(preview, str(dec["reviewer"])):
         raise _error("POLICY_REVIEW_MISMATCH")
-    return decision
+    return dec
+
+
+def build_complete_bytes(
+    repository_id: str,
+    preview_sha256: str,
+    state_sha256: str,
+    review_sha256: str,
+    resource_hashes: Mapping[str, str],
+) -> bytes:
+    """Build canonical ``.ai/init-complete.json`` bytes."""
+    return _json(
+        _doc(
+            "aiflow-init-complete",
+            repository_id=repository_id,
+            preview_sha256=preview_sha256,
+            state_sha256=state_sha256,
+            policy_review_sha256=review_sha256,
+            resources_sha256=_digest(dict(resource_hashes)),
+        )
+    )
 
 
 def _payloads(
-    preview: Mapping[str, Any], decision: Mapping[str, Any], resources: Mapping[str, bytes]
+    prev: Mapping[str, Any], dec: Mapping[str, Any], res: Mapping[str, bytes]
 ) -> dict[str, bytes]:
-    state = {
-        "schema_version": "1.0",
-        "kind": "aiflow-init-state",
+    st = _doc(
+        "aiflow-init-state",
         **{
-            key: preview[key]
-            for key in ("repository_id", "profile", "preview_sha256", "bundle", "policy", "objects")
+            k: prev[k]
+            for k in ("repository_id", "profile", "preview_sha256", "bundle", "policy", "objects")
         },
-        "policy_review_sha256": _digest(decision),
-    }
-    payloads = {".ai/" + path: data for path, data in resources.items()}
-    payloads[STATE] = _json(state)
-    payloads[REVIEW] = _json(decision)
-    payloads[COMPLETE] = _json(
-        {
-            "schema_version": "1.0",
-            "kind": "aiflow-init-complete",
-            "repository_id": preview["repository_id"],
-            "preview_sha256": preview["preview_sha256"],
-            "state_sha256": _sha(payloads[STATE]),
-            "policy_review_sha256": _sha(payloads[REVIEW]),
-            "resources_sha256": _digest({path: _sha(data) for path, data in resources.items()}),
-        }
+        policy_review_sha256=_digest(dec),
     )
-    payloads[PENDING] = payloads[IDENTITY] = (preview["repository_id"] + "\n").encode()
-    return payloads
+    out = {".ai/" + p: d for p, d in res.items()}
+    out[STATE], out[REVIEW] = _json(st), _json(dec)
+    out[COMPLETE] = build_complete_bytes(
+        str(prev["repository_id"]),
+        str(prev["preview_sha256"]),
+        _sha(out[STATE]),
+        _sha(out[REVIEW]),
+        {p: _sha(d) for p, d in res.items()},
+    )
+    out[PENDING] = out[IDENTITY] = (prev["repository_id"] + "\n").encode()
+    return out
 
 
 def build_initialization_payloads(
@@ -600,112 +663,125 @@ def build_initialization_payloads(
 ) -> tuple[dict[str, Any], dict[str, bytes]]:
     """Build canonical state, review, complete, and resource bytes for an existing identity."""
     _profile(profile)
-    identifier = _identifier(repository_id)
-    objects = _objects(resources, identifier)
-    bundle_copy = dict(bundle)
-    policy_copy = dict(policy)
-    proposal_sha256 = _digest(
-        {
-            "schema_version": "1.0",
-            "kind": "aiflow-init-upgrade-proposal",
-            "repository_id": identifier,
-            "profile": profile,
-            "bundle": bundle_copy,
-            "policy": policy_copy,
-            "objects": objects,
-        }
-    )
-    proposal_view: dict[str, Any] = {
-        "repository_id": identifier,
+    rid = _identifier(repository_id)
+    base: dict[str, Any] = {
+        "repository_id": rid,
         "profile": profile,
-        "preview_sha256": proposal_sha256,
-        "bundle": bundle_copy,
-        "policy": policy_copy,
-        "objects": objects,
+        "bundle": dict(bundle),
+        "policy": dict(policy),
+        "objects": _objects(resources, rid),
     }
-    decision = _review(
-        proposal_view,
-        {
-            "schema_version": "1.0",
-            "kind": "aiflow-policy-review",
-            "preview_sha256": proposal_sha256,
-            "repository_id": identifier,
-            "profile": profile,
-            "policy_version": policy_copy["policy_version"],
-            "policies": [
-                {"path": entry["path"], "sha256": entry["sha256"]} for entry in policy_copy["files"]
-            ],
-            "reviewer": reviewer,
-            "outcome": "APPROVE",
-        },
-    )
-    return proposal_view, _payloads(proposal_view, decision, resources)
+    view = {**base, "preview_sha256": _digest(_doc("aiflow-init-upgrade-proposal", **base))}
+    return view, _payloads(view, _review(view, build_policy_review(view, reviewer)), resources)
 
 
-def _inventory(root: Path, *, allow_history: bool = False) -> dict[str, Path]:
+def _check_dir_case(dir_rel: str, entries: Sequence[Path]) -> None:
+    expected = _EXPECTED_AI_NAMES.get(dir_rel, {})
+    seen: dict[str, str] = {}
+    for e in entries:
+        folded = e.name.casefold()
+        if folded in seen:
+            _fail(
+                "INSTALLATION_CASE_CONFLICT",
+                f"case-conflicting entries inside '{dir_rel}'",
+                directory=dir_rel,
+                found=sorted([seen[folded], e.name]),
+            )
+        seen[folded] = e.name
+        if folded in expected and e.name != expected[folded]:
+            _fail(
+                "INSTALLATION_CASE_CONFLICT",
+                f"case-conflicting entry '{e.name}' for '{expected[folded]}'",
+                expected=expected[folded],
+                found=[e.name],
+            )
+
+
+def scan_ai_tree(
+    root: Path,
+    *,
+    allow_history: bool = False,
+    enforce_case: bool = False,
+    include_runtime_dirs: bool = False,
+    max_entries: int = 64,
+    max_dir_entries: int = 64,
+    plain_validator: Callable[..., os.stat_result] = validate_plain_path,
+) -> dict[str, Path]:
+    """Walk ``root/.ai`` checking plain paths and optionally case integrity and scan limits."""
     ai = root / ".ai"
-    _plain(ai, directory=True)
+    plain_validator(ai, directory=True)
     found: dict[str, Path] = {".ai": ai}
-    pending = [ai]
+    pending: list[tuple[str, Path]] = [(".ai", ai)]
+    total = 0
     while pending:
-        directory = pending.pop()
-        entries = _entries(directory, 64)
-        if len(found) + len(entries) > 64:
+        d_rel, d = pending.pop()
+        entries = _entries(d, max_dir_entries, with_detail=enforce_case)
+        if enforce_case:
+            _check_dir_case(d_rel, entries)
+        elif len(found) + len(entries) > max_entries:
             raise _error("INVENTORY_TOO_LARGE")
-        for path in entries:
-            relative = path.relative_to(root).as_posix()
-            info = _plain(path)
+        for p in sorted(entries, key=lambda x: x.name):
+            total += 1
+            if total > max_entries:
+                raise _error("INVENTORY_TOO_LARGE", f".ai/ scan exceeded {max_entries} entries")
+            rel, info = p.relative_to(root).as_posix(), plain_validator(p)
             if stat.S_ISDIR(info.st_mode):
-                if allow_history and directory == ai and path.name in RUNTIME_DIRECTORIES:
+                if enforce_case and rel in MANAGED_AI_FILES:
+                    _fail("PATH_TYPE", f"managed file '{rel}' is a directory", path=rel)
+                if allow_history and d == ai and p.name in RUNTIME_DIRECTORIES:
+                    if include_runtime_dirs or enforce_case:
+                        found[rel] = p
                     continue
-                pending.append(path)
-            elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                raise _error("INVENTORY_TYPE")
-            found[relative] = path
+                if not enforce_case or rel in DIRECTORIES:
+                    pending.append((rel, p))
+            else:
+                if enforce_case and rel in DIRECTORIES:
+                    _fail("PATH_TYPE", f"managed dir '{rel}' is not a directory", path=rel)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise _error("INVENTORY_TYPE")
+            found[rel] = p
     return found
 
 
 def _existing(
     root: Path, payloads: Mapping[str, bytes], *, allow_partial: bool, allow_history: bool = False
 ) -> tuple[dict[str, Path], bool]:
-    found = _inventory(root, allow_history=allow_history)
+    found = scan_ai_tree(root, allow_history=allow_history)
     if set(found) - (set(payloads) | set(DIRECTORIES)):
         raise _error("UNKNOWN_INSTALLATION_OBJECT")
-    if STATE not in found or PENDING in found and IDENTITY in found:
+    if STATE not in found or (PENDING in found and IDENTITY in found):
         raise _error("INSTALLATION_STATE_INVALID")
-    for path, actual in found.items():
-        if path in DIRECTORIES:
-            _plain(actual, directory=True)
-        elif _read(actual, len(payloads[path])) != payloads[path]:
+    for p, act in found.items():
+        if p in DIRECTORIES:
+            _plain(act, directory=True)
+        elif _read(act, len(payloads[p])) != payloads[p]:
             raise _error("INSTALLATION_BYTES_CHANGED")
-    required = set(payloads) - {PENDING}
-    completed = required.issubset(found)
-    if IDENTITY in found and not completed:
+    req = set(payloads) - {PENDING}
+    done = req.issubset(found)
+    if (
+        (IDENTITY in found and not done)
+        or (COMPLETE in found and not (req - {IDENTITY}).issubset(found))
+        or (COMPLETE in found and PENDING not in found and IDENTITY not in found)
+        or (not done and not allow_partial)
+    ):
         raise _error("INSTALLATION_INCOMPLETE")
-    if COMPLETE in found and not (required - {IDENTITY}).issubset(found):
-        raise _error("INSTALLATION_INCOMPLETE")
-    if COMPLETE in found and PENDING not in found and IDENTITY not in found:
-        raise _error("INSTALLATION_INCOMPLETE")
-    if not completed and not allow_partial:
-        raise _error("INSTALLATION_INCOMPLETE")
-    return found, completed
+    return found, done
 
 
 def _same_target(
     root: Path, original: Mapping[str, Any], sources: list[dict[str, Any]], profile: str = PROFILE
 ) -> None:
-    current = {
+    cur = {
         **git.observe_initialization_target(root, exclude_initialization=True),
         "resource_sources": sources,
     }
-    if profile == PROFILE and current["python_source_count"] < 1:
+    if profile == PROFILE and cur["python_source_count"] < 1:
         raise _error("TARGET_PROFILE_UNSUPPORTED")
-    if _json(current) != _json(original):
-        raise _error(
+    if _json(cur) != _json(original):
+        _fail(
             "PREVIEW_STALE",
-            "target repository Git state, worktree files, or resource sources changed "
-            "since preview; regenerate preview",
-            details={"reason": "preview_stale"},
+            "target changed since preview; regenerate preview",
+            reason="preview_stale",
         )
 
 
@@ -718,352 +794,336 @@ def apply_initialization(
     policy_directory: Path | None = None,
 ) -> dict[str, Any]:
     """Create only planned objects, or resume/replay that exact verified proposal."""
-    proposal = _mapping(
+    prop = _mapping(
         preview,
-        {
-            "schema_version",
-            "kind",
-            "repository_id",
-            "profile",
-            "target",
-            "bundle",
-            "policy",
-            "objects",
-            "preview_sha256",
-        },
+        set(
+            "schema_version kind repository_id profile target bundle "
+            "policy objects preview_sha256".split()
+        ),
     )
-    _profile(proposal["profile"])
-    if proposal["schema_version"] != "1.0" or proposal["kind"] != "aiflow-init-preview":
+    _profile(prop["profile"])
+    if prop["schema_version"] != "1.0" or prop["kind"] != "aiflow-init-preview":
         raise _error("PREVIEW_INVALID")
-    identifier = _identifier(proposal["repository_id"])
-    if proposal["preview_sha256"] != _digest(
-        {k: v for k, v in proposal.items() if k != "preview_sha256"}
-    ):
+    rid = _identifier(prop["repository_id"])
+    if prop["preview_sha256"] != _digest({k: v for k, v in prop.items() if k != "preview_sha256"}):
         raise _error("PREVIEW_DIGEST_INVALID")
-    root = git.resolve_initialization_root(Path(target))
-    profile = str(proposal["profile"])
+    root, profile = git.resolve_initialization_root(Path(target)), str(prop["profile"])
     _project(root, profile)
-    bundle, policy, resources, sources = _materials(root, bundle_root, policy_directory, profile)
-    if _json(proposal["bundle"]) != _json(bundle) or _json(proposal["policy"]) != _json(policy):
+    bnd, pol, res, srcs = _materials(root, bundle_root, policy_directory, profile)
+    if _json(prop["bundle"]) != _json(bnd) or _json(prop["policy"]) != _json(pol):
         raise _error("PREVIEW_MATERIAL_CHANGED")
-    if _json(proposal["objects"]) != _json(_objects(resources, identifier)):
+    if _json(prop["objects"]) != _json(_objects(res, rid)):
         raise _error("PREVIEW_OBJECTS_INVALID")
-    _same_target(root, proposal["target"], sources, profile)
-    decision = _review(proposal, policy_review)
-    payloads = _payloads(proposal, decision, resources)
-    aliases = [path for path in _entries(root, 10_000) if path.name.casefold() == ".ai"]
+    _same_target(root, prop["target"], srcs, profile)
+    payloads = _payloads(prop, _review(prop, policy_review), res)
+    aliases = [p for p in _entries(root, 10_000) if p.name.casefold() == ".ai"]
     if aliases and (len(aliases) != 1 or aliases[0].name != ".ai"):
         raise _error("INSTALLATION_CASE_CONFLICT")
-    found, completed = _existing(root, payloads, allow_partial=True) if aliases else ({}, False)
-    if completed:
-        return {
-            "schema_version": "1.0",
-            "repository_id": identifier,
-            "profile": profile,
-            "phase": "already_complete",
-        }
-    fs = _open_filesystem()
-    handles: list[int] = []
-    held: dict[str, int] = {}
+    found, done = _existing(root, payloads, allow_partial=True) if aliases else ({}, False)
+    out = {"schema_version": "1.0", "repository_id": rid, "profile": profile}
+    if done:
+        return {**out, "phase": "already_complete"}
+    fs, handles, held = _open_filesystem(), [], {}
     phase = "resumed" if found else "installed"
+
+    def hold(k: str, h: int) -> int:
+        handles.append(h)
+        held[k] = h
+        return h
+
     try:
-        # Retain every ancestor object, not just the final path string.
-        for path in (*reversed(root.parents), root):
-            handle = (
-                fs.open_directory(path, share_write=True)
-                if path == root
-                else fs._pin_ancestor(path)
-            )
-            handles.append(handle)
-            info = _plain(path, directory=True)
-            actual = fs.identity(handle)
-            if (actual["volume"], actual["file_id"]) != (info.st_dev, info.st_ino):
+        for p in (*reversed(root.parents), root):
+            h = fs.open_directory(p, share_write=True) if p == root else fs._pin_ancestor(p)
+            handles.append(h)
+            info, act = _plain(p, directory=True), fs.identity(h)
+            if (act["volume"], act["file_id"]) != (info.st_dev, info.st_ino):
                 raise _error("DIRECTORY_IDENTITY_CHANGED")
-            if path == root:
-                held[""] = handle
-        expected_fs = "POSIX" if isinstance(fs, PosixFilesystem) else "NTFS"
-        if fs.volume(held[""])["filesystem"] != expected_fs:
+            if p == root:
+                held[""] = h
+        exp_fs = "POSIX" if isinstance(fs, PosixFilesystem) else "NTFS"
+        if fs.volume(held[""])["filesystem"] != exp_fs:
             raise _error("FILESYSTEM_UNSUPPORTED")
-        _same_target(root, proposal["target"], sources, profile)
-        for relative in DIRECTORIES:
-            path = root / relative
-            if relative in found:
-                handle = fs.open_directory(path, share_write=relative == ".ai")
-            else:
-                parent = Path(relative).parent.as_posix()
-                handle = fs.create_directory(
-                    held["" if parent == "." else parent], path.name, share_write=relative == ".ai"
-                )
-            handles.append(handle)
-            held[relative] = handle
-        order = [STATE, PENDING, *sorted(".ai/" + name for name in resources), REVIEW, COMPLETE]
-        for relative in order:
-            path = root / relative
-            if relative in found:
-                handle = fs.open_file(path, allow_rename=relative == PENDING)
-            else:
-                handle = fs.create_file(
-                    held[path.relative_to(root).parent.as_posix()],
-                    path.name,
-                    allow_rename=relative == PENDING,
-                )
-                handles.append(handle)
-                held[relative] = handle
-                fs.write(handle, payloads[relative])
-                fs.flush(handle)
-            if relative not in held:
-                handles.append(handle)
-                held[relative] = handle
-            actual = fs.identity(handle)
-            if actual["attributes"] & (0x400 | 0x10) or actual["links"] != 1:
+        _same_target(root, prop["target"], srcs, profile)
+        for rel in DIRECTORIES:
+            p, par, sw = root / rel, Path(rel).parent.as_posix(), rel == ".ai"
+            ph = held["" if par == "." else par]
+            hold(
+                rel,
+                fs.open_directory(p, share_write=sw)
+                if rel in found
+                else fs.create_directory(ph, p.name, share_write=sw),
+            )
+        order = [STATE, PENDING, *sorted(".ai/" + n for n in res), REVIEW, COMPLETE]
+        for rel in order:
+            p, ar = root / rel, rel == PENDING
+            ph = held[p.relative_to(root).parent.as_posix()]
+            h = hold(
+                rel,
+                fs.open_file(p, allow_rename=ar)
+                if rel in found
+                else fs.create_file(ph, p.name, allow_rename=ar),
+            )
+            if rel not in found:
+                fs.write(h, payloads[rel])
+                fs.flush(h)
+            act = fs.identity(h)
+            if act["attributes"] & (0x400 | 0x10) or act["links"] != 1:
                 raise _error("INSTALLATION_TYPE_CHANGED")
-            if fs.read(handle, len(payloads[relative])) != payloads[relative]:
+            if fs.read(h, len(payloads[rel])) != payloads[rel]:
                 raise _error("INSTALLATION_BYTES_CHANGED")
-        # Recheck observed Git/worktree facts just before publishing identity. This
-        # is a checked boundary, not an atomic lock of the entire application tree.
-        final_bundle, final_policy, final_resources, final_sources = _materials(
-            root, bundle_root, policy_directory, profile
-        )
-        if (
-            final_bundle != proposal["bundle"]
-            or final_policy != proposal["policy"]
-            or final_resources != resources
-        ):
+        fb, fp, fr, fs_srcs = _materials(root, bundle_root, policy_directory, profile)
+        if fb != prop["bundle"] or fp != prop["policy"] or fr != res:
             raise _error("PREVIEW_MATERIAL_CHANGED")
-        _same_target(root, proposal["target"], final_sources, profile)
-        # The pending identity's DELETE-capable handle deliberately prevents
-        # ordinary path opens. Inspect names/types here and read the held objects.
-        if set(_inventory(root)) != set(DIRECTORIES) | (set(payloads) - {IDENTITY}):
+        _same_target(root, prop["target"], fs_srcs, profile)
+        base_set = set(DIRECTORIES) | set(payloads)
+        if set(scan_ai_tree(root)) != base_set - {IDENTITY}:
             raise _error("INSTALLATION_OBJECTS_CHANGED")
-        original_id = fs.identity(held[PENDING])
+        orig_id = fs.identity(held[PENDING])
         fs.rename_no_replace(held[PENDING], root / IDENTITY)
         if (
-            fs.identity(held[PENDING]) != original_id
+            fs.identity(held[PENDING]) != orig_id
             or fs.read(held[PENDING], 64) != payloads[IDENTITY]
+            or set(scan_ai_tree(root)) != base_set - {PENDING}
         ):
             raise _error("IDENTITY_PUBLICATION_CHANGED")
-        if set(_inventory(root)) != set(DIRECTORIES) | (set(payloads) - {PENDING}):
-            raise _error("IDENTITY_PUBLICATION_CHANGED")
-        for relative in order:
-            if fs.read(held[relative], len(payloads[relative])) != payloads[relative]:
+        for rel in order:
+            if fs.read(held[rel], len(payloads[rel])) != payloads[rel]:
                 raise _error("INSTALLATION_BYTES_CHANGED")
     finally:
-        failures: list[Exception] = []
-        for handle in reversed(handles):
+        errs: list[Exception] = []
+        for h in reversed(handles):
             try:
-                fs.close(handle)
-            except Exception as error:
-                failures.append(error)
-        if failures:
-            raise _error("CLOSE_UNCONFIRMED") from failures[0]
-    return {
-        "schema_version": "1.0",
-        "repository_id": identifier,
-        "profile": profile,
-        "phase": phase,
+                fs.close(h)
+            except Exception as err:
+                errs.append(err)
+        if errs:
+            raise _error("CLOSE_UNCONFIRMED") from errs[0]
+    return {**out, "phase": phase}
+
+
+def _is_hex64(value: object) -> bool:
+    return isinstance(value, str) and _HEX.fullmatch(value) is not None
+
+
+def _nonempty_str(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def parse_state_document(
+    state: Mapping[str, Any], *, require_current_versions: bool = True
+) -> tuple[str, dict[str, dict[str, Any]], set[str]]:
+    """Validate an init-state.json mapping and return (repository_id, resource_rows, seen_paths)."""
+
+    def req(ok: bool, code: str = "INSTALLATION_STATE_INVALID") -> None:
+        if not ok:
+            raise _error(code)
+
+    req(set(state) == STATE_KEYS)
+    _profile(state["profile"])
+    rid = _identifier(state["repository_id"])
+    req(
+        state["schema_version"] == "1.0"
+        and state["kind"] == "aiflow-init-state"
+        and _is_hex64(state["preview_sha256"])
+        and _is_hex64(state["policy_review_sha256"])
+    )
+    bnd = _mapping(state["bundle"], {"cli_version", "bundle_version", "manifest_sha256"})
+    req(
+        _nonempty_str(bnd["cli_version"])
+        and _nonempty_str(bnd["bundle_version"])
+        and _is_hex64(bnd["manifest_sha256"])
+    )
+    if require_current_versions:
+        req(
+            bnd["cli_version"] == _rb.CLI_VERSION and bnd["bundle_version"] == _rb.BUNDLE_VERSION,
+            "INSTALLATION_VERSION_UNSUPPORTED",
+        )
+    pol = _mapping(state["policy"], {"policy_version", "semantic_sha256", "files"})
+    ver = pol["policy_version"]
+    req(_nonempty_str(ver) and _is_hex64(pol["semantic_sha256"]) and isinstance(pol["files"], list))
+    if require_current_versions:
+        exp_n = (
+            _pol.NODE_V2_POLICY_VERSION
+            if state["profile"] == NODE_V2_PROFILE
+            else _pol.NODE_POLICY_VERSION
+        )
+        req(
+            ver == exp_n
+            if state["profile"] in NODE_PROFILES
+            else re.fullmatch(r"[12]\.[0-9]+\.[0-9]+", str(ver)) is not None
+        )
+    rows = state["objects"]
+    if not isinstance(rows, list):
+        raise _error("INSTALLATION_STATE_INVALID")
+    resources: dict[str, dict[str, Any]] = {}
+    seen: set[str] = set()
+    allowed = MANAGED_AI_FILES | set(DIRECTORIES)
+    for row in rows:
+        req(isinstance(row, Mapping))
+        rel, otype = row.get("path"), row.get("type")
+        if not isinstance(rel, str) or rel not in allowed or rel in seen:
+            raise _error("INSTALLATION_STATE_INVALID")
+        seen.add(rel)
+        key = rel.removeprefix(".ai/")
+        if rel in DIRECTORIES:
+            req(otype == "directory")
+        elif key in _rb.RESOURCE_KINDS:
+            sz, sha = row.get("size"), row.get("sha256")
+            req(
+                set(row) == {"path", "type", "size", "sha256"}
+                and otype == "file"
+                and type(sz) is int
+                and 0 <= sz <= MAX_RESOURCE_BYTES
+                and _is_hex64(sha)
+            )
+            resources[key] = dict(row)
+        else:
+            req(otype == "file")
+
+    if require_current_versions:
+        exp = _objects({n: b"" for n in _rb.RESOURCE_KINDS}, rid)
+        req(len(rows) == len(exp))
+        for act, pl in zip(rows, exp, strict=True):
+            key = pl["path"].removeprefix(".ai/")
+            if key in _rb.RESOURCE_KINDS:
+                pl = {**pl, "size": resources[key]["size"], "sha256": resources[key]["sha256"]}
+            req(_json(act) == _json(pl))
+    else:
+        req(
+            (set(DIRECTORIES) | {STATE, REVIEW, COMPLETE, IDENTITY}).issubset(seen)
+            and {f"policy/{n}" for n in _pol.POLICY_FILES}.issubset(resources)
+        )
+    p_meta = {
+        n: (int(resources["policy/" + n]["size"]), str(resources["policy/" + n]["sha256"]))
+        for n in _pol.POLICY_FILES
     }
+    req(_json(pol["files"]) == _json(_policy_file_rows(p_meta)))
+    req(sum(r["size"] for r in resources.values()) <= _rb.MAX_BUNDLE_BYTES, "BUNDLE_TOO_LARGE")
+    return rid, resources, seen
 
 
 def _state_manifest(root: Path) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
-    state = read_initialization_json(root / STATE)
-    _mapping(
-        state,
-        {
-            "schema_version",
-            "kind",
-            "repository_id",
-            "profile",
-            "preview_sha256",
-            "bundle",
-            "policy",
-            "objects",
-            "policy_review_sha256",
-        },
-    )
-    _profile(state["profile"])
-    identifier = _identifier(state["repository_id"])
-    if (
-        state["schema_version"] != "1.0"
-        or state["kind"] != "aiflow-init-state"
-        or not isinstance(state["preview_sha256"], str)
-        or not _HEX.fullmatch(state["preview_sha256"])
-    ):
-        raise _error("INSTALLATION_STATE_INVALID")
-    bundle = _mapping(state["bundle"], {"cli_version", "bundle_version", "manifest_sha256"})
-    if bundle["cli_version"] != CLI_VERSION or bundle["bundle_version"] != BUNDLE_VERSION:
-        raise _error("INSTALLATION_VERSION_UNSUPPORTED")
-    policy = _mapping(state["policy"], {"policy_version", "semantic_sha256", "files"})
-    for digest in (
-        bundle["manifest_sha256"],
-        policy["semantic_sha256"],
-        state["policy_review_sha256"],
-    ):
-        if not isinstance(digest, str) or not _HEX.fullmatch(digest):
-            raise _error("INSTALLATION_STATE_INVALID")
-    version = policy["policy_version"]
-    if not isinstance(version, str) or (
-        version
-        != (NODE_V2_POLICY_VERSION if state["profile"] == NODE_V2_PROFILE else NODE_POLICY_VERSION)
-        if state["profile"] in NODE_PROFILES
-        else not re.fullmatch(r"[12]\.[0-9]+\.[0-9]+", version)
-    ):
-        raise _error("INSTALLATION_STATE_INVALID")
-    rows = state["objects"]
-    expected = _objects({name: b"" for name in RESOURCE_KINDS}, identifier)
-    if not isinstance(rows, list) or len(rows) != len(expected):
-        raise _error("INSTALLATION_STATE_INVALID")
-    resources: dict[str, dict[str, Any]] = {}
-    for actual, planned in zip(rows, expected, strict=True):
-        if planned["path"].removeprefix(".ai/") in RESOURCE_KINDS:
-            row = _mapping(actual, {"path", "type", "size", "sha256"})
-            if (
-                type(row["size"]) is not int
-                or not 0 <= row["size"] <= MAX_RESOURCE_BYTES
-                or not isinstance(row["sha256"], str)
-                or not _HEX.fullmatch(row["sha256"])
-            ):
-                raise _error("INSTALLATION_STATE_INVALID")
-            planned = {**planned, "size": row["size"], "sha256": row["sha256"]}
-            resources[planned["path"].removeprefix(".ai/")] = row
-        if _json(actual) != _json(planned):
-            raise _error("INSTALLATION_STATE_INVALID")
-    if _json(policy["files"]) != _json(
-        [
-            {
-                "path": "policy/" + name,
-                "size": resources["policy/" + name]["size"],
-                "sha256": resources["policy/" + name]["sha256"],
-            }
-            for name in sorted(POLICY_FILES)
-        ]
-    ):
-        raise _error("INSTALLATION_STATE_INVALID")
-    if sum(row["size"] for row in resources.values()) > MAX_BUNDLE_BYTES:
-        raise _error("BUNDLE_TOO_LARGE")
-    return state, resources
+    st = read_initialization_json(root / STATE)
+    _, res, _ = parse_state_document(st, require_current_versions=True)
+    return st, res
 
 
 def _installed(root: Path) -> tuple[dict[str, Any], dict[str, bytes]]:
-    state, planned = _state_manifest(root)
-    identifier = state["repository_id"]
-    resources = {name: _read(root / ".ai" / name, planned[name]["size"]) for name in RESOURCE_KINDS}
-    if _json(state["objects"]) != _json(_objects(resources, identifier)):
+    st, planned = _state_manifest(root)
+    res = {n: _read(root / ".ai" / n, planned[n]["size"]) for n in _rb.RESOURCE_KINDS}
+    if _json(st["objects"]) != _json(_objects(res, st["repository_id"])):
         raise _error("INSTALLATION_BYTES_CHANGED")
     with schema_directory_context(root / ".ai/schemas"):
-        policy = load_policy_bundle(root, policy_directory=root / ".ai/policy")
+        pol = _pol.load_policy_bundle(root, policy_directory=root / ".ai/policy")
+    sp = st["policy"]
     if (
-        policy.policy_version != state["policy"]["policy_version"]
-        or policy.sha256 != state["policy"]["semantic_sha256"]
-        or (state["profile"] in NODE_PROFILES) != is_node_policy(policy)
+        pol.policy_version != sp["policy_version"]
+        or pol.sha256 != sp["semantic_sha256"]
+        or (st["profile"] in NODE_PROFILES) != _pol.is_node_policy(pol)
     ):
         raise _error("POLICY_REVIEW_MISMATCH")
-    decision = _review(state, read_initialization_json(root / REVIEW))
-    if state["policy_review_sha256"] != _digest(decision):
+    dec = _review(st, read_initialization_json(root / REVIEW))
+    if st["policy_review_sha256"] != _digest(dec):
         raise _error("POLICY_REVIEW_MISMATCH")
-    payloads = _payloads(state, decision, resources)
+    payloads = _payloads(st, dec, res)
     if payloads[STATE] != _read(root / STATE, MAX_JSON_BYTES):
         raise _error("INSTALLATION_STATE_INVALID")
-    return state, payloads
+    return st, payloads
 
 
 def _inspection_issues(root: Path) -> tuple[list[dict[str, str]], str]:
-    state, resources = _state_manifest(root)
-    found = _inventory(root, allow_history=True)
-    expected = {row["path"] for row in state["objects"]}
-    issues = [{"path": path, "code": "unknown"} for path in sorted(set(found) - expected)]
-    if _read(root / STATE, MAX_JSON_BYTES) != _json(state):
-        issues.append({"path": STATE, "code": "modified"})
-    required = expected - {PENDING}
-    for path in sorted(required - set(found)):
-        issues.append({"path": path, "code": "missing"})
-    actual_resources: dict[str, bytes] = {}
-    for name, row in resources.items():
-        path = ".ai/" + name
-        if path in found:
-            if _plain(found[path], directory=False).st_size != row["size"]:
-                issues.append({"path": path, "code": "modified"})
+    st, res = _state_manifest(root)
+    found = scan_ai_tree(root, allow_history=True)
+    exp = {r["path"] for r in st["objects"]}
+    issues = [{"path": p, "code": "unknown"} for p in sorted(set(found) - exp)]
+    issues.extend({"path": p, "code": "missing"} for p in sorted((exp - {PENDING}) - set(found)))
+
+    def mod(p: str) -> None:
+        issues.append({"path": p, "code": "modified"})
+
+    if _read(root / STATE, MAX_JSON_BYTES) != _json(st):
+        mod(STATE)
+    act_res: dict[str, bytes] = {}
+    for n, row in res.items():
+        p = ".ai/" + n
+        if p in found:
+            if _plain(found[p], directory=False).st_size != row["size"]:
+                mod(p)
                 continue
-            data = _read(found[path], row["size"])
-            actual_resources[name] = data
-            if len(data) != row["size"] or _sha(data) != row["sha256"]:
-                issues.append({"path": path, "code": "modified"})
+            d = _read(found[p], row["size"])
+            act_res[n] = d
+            if len(d) != row["size"] or _sha(d) != row["sha256"]:
+                mod(p)
     if REVIEW in found:
-        decision = _review(state, read_initialization_json(found[REVIEW]))
-        if _digest(decision) != state["policy_review_sha256"] or _read(
+        dec = _review(st, read_initialization_json(found[REVIEW]))
+        if _digest(dec) != st["policy_review_sha256"] or _read(
             found[REVIEW], MAX_JSON_BYTES
-        ) != _json(decision):
-            issues.append({"path": REVIEW, "code": "modified"})
-        if COMPLETE in found and len(actual_resources) == len(RESOURCE_KINDS):
-            expected_complete = _payloads(state, decision, actual_resources)[COMPLETE]
-            if _read(found[COMPLETE], MAX_JSON_BYTES) != expected_complete:
-                issues.append({"path": COMPLETE, "code": "modified"})
-    if IDENTITY in found and _read(found[IDENTITY], 64) != (state["repository_id"] + "\n").encode():
-        issues.append({"path": IDENTITY, "code": "modified"})
-    if PENDING in found:
-        if _read(found[PENDING], 64) != (state["repository_id"] + "\n").encode():
-            issues.append({"path": PENDING, "code": "modified"})
-        if IDENTITY in found:
-            issues.append({"path": IDENTITY, "code": "duplicate_identity"})
-    if IDENTITY in found or COMPLETE in found:
-        # These files can only be published after every prerequisite is complete.
-        if any(issue["code"] == "missing" and issue["path"] != IDENTITY for issue in issues):
-            issues.append({"path": COMPLETE, "code": "invalid_phase"})
-    return issues, state["repository_id"]
+        ) != _json(dec):
+            mod(REVIEW)
+        if (
+            COMPLETE in found
+            and len(act_res) == len(_rb.RESOURCE_KINDS)
+            and _read(found[COMPLETE], MAX_JSON_BYTES) != _payloads(st, dec, act_res)[COMPLETE]
+        ):
+            mod(COMPLETE)
+    exp_id = (st["repository_id"] + "\n").encode()
+    for p in (IDENTITY, PENDING):
+        if p in found and _read(found[p], 64) != exp_id:
+            mod(p)
+    if PENDING in found and IDENTITY in found:
+        issues.append({"path": IDENTITY, "code": "duplicate_identity"})
+    if (IDENTITY in found or COMPLETE in found) and any(
+        i["code"] == "missing" and i["path"] != IDENTITY for i in issues
+    ):
+        issues.append({"path": COMPLETE, "code": "invalid_phase"})
+    return issues, st["repository_id"]
 
 
 def require_initialization_ready(repository_root: Path) -> None:
     """Guard managed installations; leave existing unmarked repositories unchanged."""
-    root = Path(repository_root)
-    ai = root / ".ai"
+    ai = Path(repository_root) / ".ai"
     if not ai.is_dir() and not ai.is_symlink():
         return
-    names = {path.name for path in _entries(ai, 64)}
-    markers = {Path(path).name for path in (STATE, REVIEW, COMPLETE, PENDING)}
-    if not any(name.casefold() in {marker.casefold() for marker in markers} for name in names):
+    names = {p.name.casefold() for p in _entries(ai, 64)}
+    if not (names & {Path(p).name.casefold() for p in (STATE, REVIEW, COMPLETE, PENDING)}):
         return
-    _, payloads = _installed(root)
-    _existing(root, payloads, allow_partial=False, allow_history=True)
+    _, payloads = _installed(Path(repository_root))
+    _existing(Path(repository_root), payloads, allow_partial=False, allow_history=True)
 
 
 def inspect_initialization(target: Path) -> dict[str, Any]:
     """Describe installation integrity without recovery or history writes."""
     root = git.resolve_initialization_root(Path(target))
-    result: dict[str, Any] = {
-        "schema_version": "1.0",
-        "kind": "aiflow-init-inspection",
-        "has_history": (root / ".ai/tasks").exists(),
-    }
-    if not any(path.name.casefold() == ".ai" for path in _entries(root, 10_000)):
-        return {**result, "status": "absent", "issues": []}
+    res = _doc("aiflow-init-inspection", has_history=(root / ".ai/tasks").exists())
+    if not any(p.name.casefold() == ".ai" for p in _entries(root, 10_000)):
+        return {**res, "status": "absent", "issues": []}
     try:
-        state, payloads = _installed(root)
+        st, payloads = _installed(root)
         _existing(root, payloads, allow_partial=False, allow_history=True)
-        require_initialization_ready(root)
         return {
-            **result,
+            **res,
             "status": "complete",
             "issues": [],
-            "repository_id": state["repository_id"],
-            "profile": state["profile"],
+            "repository_id": st["repository_id"],
+            "profile": st["profile"],
         }
-    except AiflowError as error:
-        identifier: str | None = None
+    except AiflowError as err:
+        rid: str | None = None
         try:
-            issues, identifier = _inspection_issues(root)
+            issues, rid = _inspection_issues(root)
         except AiflowError:
-            issues = [{"path": ".ai", "code": error.code}]
-        incomplete = bool(issues) and all(issue["code"] == "missing" for issue in issues)
-        status = "incomplete" if incomplete else "conflict"
-        if error.code in {
+            issues = [{"path": ".ai", "code": err.code}]
+        inc = bool(issues) and all(i["code"] == "missing" for i in issues)
+        unsup = {
             "INITIALIZATION_PROFILE_UNSUPPORTED",
             "INITIALIZATION_INSTALLATION_VERSION_UNSUPPORTED",
-        }:
-            status = "unsupported"
+        }
+        st_name = "unsupported" if err.code in unsup else ("incomplete" if inc else "conflict")
         return {
-            **result,
-            "status": status,
+            **res,
+            "status": st_name,
             "issues": issues,
-            **({"repository_id": identifier} if identifier is not None else {}),
+            **({"repository_id": rid} if rid is not None else {}),
         }
 
 
@@ -1077,172 +1137,122 @@ def plan_initialization_migration(
     """Compare files only; this plan never rewrites resources or historical facts."""
     _profile(profile)
     root = git.resolve_initialization_root(Path(target))
-    inspected = inspect_initialization(root)
-    bundle, policy, resources, _ = _materials(root, bundle_root, policy_directory, profile)
-    comparison: list[dict[str, Any]] = []
-    for name, data in sorted(resources.items()):
-        path = root / ".ai" / name
+    insp = inspect_initialization(root)
+    bnd, pol, res, _ = _materials(root, bundle_root, policy_directory, profile)
+    comp: list[dict[str, Any]] = []
+    for n, d in sorted(res.items()):
+        p = root / ".ai" / n
         try:
-            current = _read(path, MAX_RESOURCE_BYTES)
-            status = "unchanged" if current == data else "modified"
+            st = "unchanged" if _read(p, MAX_RESOURCE_BYTES) == d else "modified"
         except AiflowError:
-            status = "unknown" if os.path.lexists(path) else "missing"
-        comparison.append({"path": ".ai/" + name, "status": status, "proposed_sha256": _sha(data)})
+            st = "unknown" if os.path.lexists(p) else "missing"
+        comp.append({"path": ".ai/" + n, "status": st, "proposed_sha256": _sha(d)})
+    unk = [
+        {"path": i["path"], "status": "unknown"} for i in insp["issues"] if i["code"] == "unknown"
+    ]
     return {
-        **inspected,
+        **insp,
         "kind": "aiflow-init-migration-plan",
         "read_only": True,
-        "proposed_bundle": bundle,
-        "proposed_policy": policy,
-        "files": comparison
-        + [
-            {"path": issue["path"], "status": "unknown"}
-            for issue in inspected["issues"]
-            if issue["code"] == "unknown"
-        ],
+        "proposed_bundle": bnd,
+        "proposed_policy": pol,
+        "files": comp + unk,
     }
 
 
 def _render_verification_policy(
     raw_bytes: bytes, *, cov_target: str, sources: Sequence[str]
 ) -> bytes:
-    document = yaml.load(raw_bytes.decode("utf-8"), Loader=UniqueKeyLoader)
-    if not isinstance(document, dict) or not isinstance(document.get("levels"), list):
+    doc = yaml.load(raw_bytes.decode("utf-8"), Loader=_pol.UniqueKeyLoader)
+    if not isinstance(doc, dict) or not isinstance(doc.get("levels"), list):
         raise _error("BUNDLE_OR_POLICY_INVALID")
-    diff_command = [
-        "{python}",
-        "-m",
-        "aiflow.coverage_check",
-        "--run-dir",
-        "{run_dir}",
-        "--base",
-        "{base_commit}",
-        *(pair for src in sources for pair in ("--source", src)),
+    diff_cmd = [
+        *"{python} -m aiflow.coverage_check --run-dir {run_dir} --base {base_commit}".split(),
+        *(x for s in sources for x in ("--source", s)),
     ]
-    for level in document["levels"]:
-        if not isinstance(level, dict) or not isinstance(level.get("checks"), list):
+    for lv in doc["levels"]:
+        if not isinstance(lv, dict) or not isinstance(lv.get("checks"), list):
             raise _error("BUNDLE_OR_POLICY_INVALID")
-        for check in level["checks"]:
-            if not isinstance(check, dict):
+        for chk in lv["checks"]:
+            if not isinstance(chk, dict):
                 raise _error("BUNDLE_OR_POLICY_INVALID")
-            check_id = check.get("id")
-            if check_id in PYTEST_CHECK_IDS:
-                command = check.get("command")
-                if not isinstance(command, list) or "--cov=aiflow" not in command:
+            cid = chk.get("id")
+            if cid in _vf.PYTEST_CHECK_IDS:
+                cmd = chk.get("command")
+                if not isinstance(cmd, list) or "--cov=aiflow" not in cmd:
                     raise _error("BUNDLE_OR_POLICY_INVALID")
-                check["command"] = [
-                    f"--cov={cov_target}" if item == "--cov=aiflow" else item for item in command
-                ]
-            elif check_id == "diff_coverage":
-                check["command"] = list(diff_command)
-    rendered = yaml.safe_dump(document, sort_keys=False, allow_unicode=True).replace("\r\n", "\n")
-    return rendered.encode("utf-8")
+                chk["command"] = [f"--cov={cov_target}" if x == "--cov=aiflow" else x for x in cmd]
+            elif cid == "diff_coverage":
+                chk["command"] = list(diff_cmd)
+    return (
+        yaml.safe_dump(doc, sort_keys=False, allow_unicode=True)
+        .replace("\r\n", "\n")
+        .encode("utf-8")
+    )
 
 
 def render_python_policy(
-    output_dir: Path,
-    *,
-    cov_target: str,
-    sources: Sequence[str],
-    bundle_root: Path | None = None,
+    output_dir: Path, *, cov_target: str, sources: Sequence[str], bundle_root: Path | None = None
 ) -> dict[str, Any]:
     """Render validated non-overwriting candidate Policy files for an external Python repo."""
-    try:
-        validated_cov_target = validate_coverage_target(cov_target)
-    except ValueError as error:
-        raise _error("PYTHON_COV_TARGET_INVALID") from error
-    if isinstance(sources, (str, bytes)) or not sources:
-        raise _error("PYTHON_SOURCE_INVALID")
-    unique_sources: list[str] = []
-    seen_sources: set[str] = set()
-    for source in sources:
-        try:
-            validated_source = validate_source_domain(source)
-        except ValueError as error:
-            raise _error("PYTHON_SOURCE_INVALID") from error
-        if validated_source not in seen_sources:
-            seen_sources.add(validated_source)
-            unique_sources.append(validated_source)
-
-    output_path = Path(output_dir)
-    if ".." in output_path.parts:
+    val_cov, uniq_srcs = normalize_cov_target(cov_target), normalize_source_domains(sources)
+    out_p = Path(output_dir)
+    if ".." in out_p.parts:
         raise _error("OUTPUT_PATH_INVALID")
-    output_abs = output_path.absolute()
-    if os.path.lexists(output_abs):
+    out_abs = out_p.absolute()
+    if os.path.lexists(out_abs):
         raise _error("OUTPUT_EXISTS")
-    _plain(output_abs.parent, directory=True)
-
-    bundle = _bundle_directory(bundle_root)
-    if bundle_root is None and not os.path.lexists(bundle):
-        raise _error(
-            "PATH_UNAVAILABLE",
-            "bundled resources are missing (editable installs omit _bundled_resources); "
-            "install a built wheel or pass --bundle-root",
-            details={"reason": "bundled_resources_missing"},
-        )
-    _plain(bundle, directory=True)
-    _plain(bundle / "manifest.json", directory=False)
-    for relative in RESOURCE_KINDS:
-        _plain(bundle / relative, directory=False)
+    _plain(out_abs.parent, directory=True)
+    bnd = _resolve_bundle_path(bundle_root)
+    _plain(bnd, directory=True)
+    for r in ("manifest.json", *_rb.RESOURCE_KINDS):
+        _plain(bnd / r, directory=False)
     try:
-        _, resources = read_bundle(bundle)
-    except (ValueError, OSError, UnicodeError, yaml.YAMLError, RecursionError) as error:
+        _, res = _rb.read_bundle(bnd)
+    except (ValueError, OSError, UnicodeError, yaml.YAMLError, RecursionError) as err:
         raise _error(
             "BUNDLE_OR_POLICY_INVALID",
-            "resource bundle failed integrity or compatibility validation",
+            "resource bundle invalid",
             details={"reason": "bundle_invalid"},
-        ) from error
+        ) from err
 
-    rendered_verification = _render_verification_policy(
-        resources["policy/verification-levels.yaml"],
-        cov_target=validated_cov_target,
-        sources=unique_sources,
+    verif = _render_verification_policy(
+        res["policy/verification-levels.yaml"], cov_target=val_cov, sources=uniq_srcs
     )
-    rendered_policies = {
-        filename: (
-            rendered_verification
-            if filename == "verification-levels.yaml"
-            else resources["policy/" + filename]
-        )
-        for filename in POLICY_FILES
+    pols = {
+        fn: verif if fn == "verification-levels.yaml" else res["policy/" + fn]
+        for fn in _pol.POLICY_FILES
     }
+    with tempfile.TemporaryDirectory() as sdir:
+        spol = Path(sdir) / "policy"
+        spol.mkdir()
+        for fn, data in pols.items():
+            (spol / fn).write_bytes(data)
+        with schema_directory_context(bnd / "schemas"):
+            pol = _validate_python_policy(Path(sdir), spol)
 
-    with tempfile.TemporaryDirectory() as staging_dir:
-        staging_root = Path(staging_dir)
-        staging_policy = staging_root / "policy"
-        staging_policy.mkdir()
-        for filename, data in rendered_policies.items():
-            (staging_policy / filename).write_bytes(data)
-        with schema_directory_context(bundle / "schemas"):
-            policy = _validate_python_policy(staging_root, staging_policy)
-
-    _plain(output_abs.parent, directory=True)
+    _plain(out_abs.parent, directory=True)
     try:
-        os.mkdir(output_abs)
-    except FileExistsError as error:
-        raise _error("OUTPUT_EXISTS") from error
-    except OSError as error:
-        raise _error("WRITE_FAILED") from error
+        os.mkdir(out_abs)
+    except FileExistsError as err:
+        raise _error("OUTPUT_EXISTS") from err
+    except OSError as err:
+        raise _error("WRITE_FAILED") from err
     try:
-        for filename in sorted(POLICY_FILES):
-            with open(output_abs / filename, "xb") as stream:
-                stream.write(rendered_policies[filename])
-    except OSError as error:
-        raise _error("WRITE_FAILED") from error
+        for fn in sorted(_pol.POLICY_FILES):
+            with open(out_abs / fn, "xb") as s:
+                s.write(pols[fn])
+    except OSError as err:
+        raise _error("WRITE_FAILED") from err
 
-    return {
-        "schema_version": "1.0",
-        "kind": "aiflow-rendered-python-policy",
-        "policy_version": policy.policy_version,
-        "semantic_sha256": policy.sha256,
-        "cov_target": validated_cov_target,
-        "sources": unique_sources,
-        "files": [
-            {
-                "path": filename,
-                "size": len(rendered_policies[filename]),
-                "sha256": _sha(rendered_policies[filename]),
-            }
-            for filename in sorted(POLICY_FILES)
+    return _doc(
+        "aiflow-rendered-python-policy",
+        policy_version=pol.policy_version,
+        semantic_sha256=pol.sha256,
+        cov_target=val_cov,
+        sources=uniq_srcs,
+        files=[
+            {"path": fn, "size": len(pols[fn]), "sha256": _sha(pols[fn])}
+            for fn in sorted(_pol.POLICY_FILES)
         ],
-    }
+    )

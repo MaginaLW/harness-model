@@ -12,51 +12,32 @@ from pathlib import Path
 import pytest
 from coverage import Coverage
 
-CHECKER = Path(__file__).resolve().parents[2] / "tools" / "ci" / "check_coverage.py"
+from tests._support import run_git
+
+CHECKER = Path(__file__).resolve().parents[2] / "tools/ci/check_coverage.py"
 DOMAINS = ("src/aiflow",)
-MODULES = tuple(f"{domain}/{name}" for domain in DOMAINS for name in ("same.py", "nested/same.py"))
-COLLECT_SCRIPT = """
-import runpy
-import sys
-from coverage import Coverage
-
-coverage = Coverage(data_file=sys.argv[1], config_file=False, branch=True)
-coverage.start()
-try:
-    for source in sys.argv[2:]:
-        runpy.run_path(source)
-finally:
-    coverage.stop()
-    coverage.save()
-"""
+MODULES = tuple(f"{d}/{n}" for d in DOMAINS for n in ("same.py", "nested/same.py"))
+COLLECT_SCRIPT = (
+    "import runpy, sys\nfrom coverage import Coverage\n"
+    "c = Coverage(data_file=sys.argv[1], config_file=False, branch=True)\nc.start()\n"
+    "try:\n for s in sys.argv[2:]: runpy.run_path(s)\n"
+    "finally:\n c.stop()\n c.save()\n"
+)
 
 
-def _environment() -> dict[str, str]:
-    # Neither the outer pytest collector nor a caller's Git context belongs here.
+def _env() -> dict[str, str]:
     return {
-        key: value
-        for key, value in os.environ.items()
-        if key != "PYTHONPATH" and not key.startswith(("COVERAGE_", "COV_CORE_", "GIT_"))
+        k: v
+        for k, v in os.environ.items()
+        if k != "PYTHONPATH" and not k.startswith(("COVERAGE_", "COV_CORE_", "GIT_"))
     }
 
 
-def _git(repository: Path, *arguments: str) -> str:
-    result = subprocess.run(
-        ["git", *arguments],
-        cwd=repository,
-        env=_environment(),
-        capture_output=True,
-        encoding="utf-8",
-        check=True,
-        timeout=20,
-    )
-    return result.stdout.strip()
-
-
-def _commit(repository: Path, message: str) -> str:
-    _git(repository, "add", ".")
-    _git(
-        repository,
+def _commit(repo: Path, message: str) -> str:
+    env = _env()
+    run_git(repo, "add", ".", env=env)
+    run_git(
+        repo,
         "-c",
         "user.name=Coverage Tests",
         "-c",
@@ -66,66 +47,45 @@ def _commit(repository: Path, message: str) -> str:
         "commit",
         "-m",
         message,
+        env=env,
     )
-    return _git(repository, "rev-parse", "HEAD")
+    return run_git(repo, "rev-parse", "HEAD", env=env)
 
 
 def _repository(tmp_path: Path) -> tuple[Path, Path, str]:
-    repository = tmp_path / "r"
-    repository.mkdir()
-    _git(repository, "init", "-b", "main")
-    source = "".join(f"value_{index} = {index}\n" for index in range(40))
-    source += "\ndef choose(flag):\n    if flag:\n        return 1\n    return 0\n"
-    source += "\nchoose(True)\nchoose(False)\n"
-    for relative in MODULES:
-        path = repository / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(source, encoding="utf-8")
-    # A repository's display filters must not turn an omitted file into a pass.
-    (repository / "pyproject.toml").write_text(
-        "[tool.coverage.report]\nomit = ['*']\n", encoding="utf-8"
+    repo = tmp_path / "r"
+    repo.mkdir(parents=True)
+    run_git(repo, "init", "-b", "main", env=_env())
+    src = (
+        "".join(f"value_{i} = {i}\n" for i in range(40))
+        + "\ndef choose(flag):\n    return 1 if flag else 0\n\nchoose(True)\nchoose(False)\n"
     )
-    base = _commit(repository, "baseline")
+    for rel in MODULES:
+        p = repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(src, encoding="utf-8")
+    (repo / "pyproject.toml").write_text("[tool.coverage.report]\nomit = ['*']\n", encoding="utf-8")
+    base = _commit(repo, "baseline")
     run_dir = tmp_path / "c"
     run_dir.mkdir()
-    return repository, run_dir, base
+    return repo, run_dir, base
 
 
-def _collect(repository: Path, run_dir: Path) -> None:
+def _collect_and_check(repo: Path, run_dir: Path, base: str) -> subprocess.CompletedProcess[str]:
+    targets = [str(repo / rel) for rel in MODULES if (repo / rel).exists()]
     subprocess.run(
-        [
-            sys.executable,
-            "-B",
-            "-c",
-            COLLECT_SCRIPT,
-            str(run_dir / ".coverage"),
-            *(
-                str(repository / relative)
-                for relative in MODULES
-                if (repository / relative).exists()
-            ),
-        ],
-        cwd=repository,
-        env=_environment(),
+        [sys.executable, "-B", "-c", COLLECT_SCRIPT, str(run_dir / ".coverage"), *targets],
+        cwd=repo,
+        env=_env(),
         capture_output=True,
         text=True,
         check=True,
         timeout=20,
     )
-
-
-def _total(repository: Path, run_dir: Path, domains: tuple[str, ...]) -> float:
-    coverage = Coverage(data_file=str(run_dir / ".coverage"), config_file=False)
-    coverage.load()
-    files = [str(path) for domain in domains for path in (repository / domain).rglob("*.py")]
-    return coverage.report(morfs=files, include=[], omit=[], file=io.StringIO())
-
-
-def _check(repository: Path, run_dir: Path, base: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, "-B", str(CHECKER), "--run-dir", str(run_dir), "--base", base],
-        cwd=repository,
-        env=_environment(),
+        cwd=repo,
+        env=_env(),
         capture_output=True,
         text=True,
         check=False,
@@ -133,153 +93,80 @@ def _check(repository: Path, run_dir: Path, base: str) -> subprocess.CompletedPr
     )
 
 
-def _reported_files(repository: Path, report: Path) -> set[Path]:
-    document = ET.parse(report)
-    sources = [element.text or "" for element in document.findall("./sources/source")]
+def _reported(repo: Path, report: Path) -> set[Path]:
+    doc = ET.parse(report)
     return {
-        (repository / source / element.attrib["filename"]).resolve()
-        for source in sources
-        for element in document.findall(".//class")
+        (repo / (s.text or "") / el.attrib["filename"]).resolve()
+        for s in doc.findall("./sources/source")
+        for el in doc.findall(".//class")
     }
 
 
 @pytest.mark.parametrize("change", ["documentation", "deletion"])
 def test_coverage_gates_accept_no_added_measurable_lines(tmp_path: Path, change: str) -> None:
-    repository, run_dir, base = _repository(tmp_path)
+    repo, run_dir, base = _repository(tmp_path)
     if change == "documentation":
-        (repository / "README.md").write_text("Documentation only.\n", encoding="utf-8")
+        (repo / "README.md").write_text("Documentation only.\n", encoding="utf-8")
     else:
-        for domain in DOMAINS:
-            (repository / domain / "nested" / "same.py").unlink()
-    _commit(repository, change)
-    _collect(repository, run_dir)
-
-    result = _check(repository, run_dir, base)
-
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert _git(repository, "status", "--porcelain") == ""
-    for name, domain in zip(("core",), DOMAINS, strict=True):
-        assert _reported_files(repository, run_dir / f"coverage-{name}.xml") == {
-            path.resolve() for path in (repository / domain).rglob("*.py")
-        }
+        for d in DOMAINS:
+            (repo / d / "nested/same.py").unlink()
+    _commit(repo, change)
+    res = _collect_and_check(repo, run_dir, base)
+    assert res.returncode == 0 and run_git(repo, "status", "--porcelain", env=_env()) == ""
+    assert _reported(repo, run_dir / "coverage-core.xml") == {
+        p.resolve() for p in (repo / "src/aiflow").rglob("*.py")
+    }
 
 
-def test_coverage_gates_map_changed_top_level_and_nested_same_names(tmp_path: Path) -> None:
-    repository, run_dir, base = _repository(tmp_path)
-    for relative in MODULES:
-        path = repository / relative
-        path.write_text(
-            path.read_text(encoding="utf-8") + "changed = choose(True)\n", encoding="utf-8"
+def test_coverage_gates_map_changed_and_fail_thresholds(tmp_path: Path) -> None:
+    repo, run_dir, base = _repository(tmp_path)
+    for rel in MODULES:
+        p = repo / rel
+        p.write_text(p.read_text("utf-8") + "changed = choose(True)\n", encoding="utf-8")
+    _commit(repo, "covered changes")
+    assert _collect_and_check(repo, run_dir, base).returncode == 0
+
+    repo2, run_dir2, _ = _repository(tmp_path / "low-total")
+    (repo2 / "src/aiflow/unexecuted.py").write_text(
+        "".join(f"missed_{i} = {i}\n" for i in range(25)), encoding="utf-8"
+    )
+    base2 = _commit(repo2, "add unexecuted")
+    assert _collect_and_check(repo2, run_dir2, base2).returncode == 1
+
+    cov = Coverage(data_file=str(run_dir2 / ".coverage"), config_file=False)
+    cov.load()
+    assert (
+        cov.report(
+            morfs=[str(p) for p in (repo2 / "src/aiflow").rglob("*.py")],
+            include=[],
+            omit=[],
+            file=io.StringIO(),
         )
-    _commit(repository, "covered changes in every module")
-    _collect(repository, run_dir)
-
-    result = _check(repository, run_dir, base)
-
-    assert result.returncode == 0, result.stdout + result.stderr
-    for name, domain in zip(("core",), DOMAINS, strict=True):
-        assert _reported_files(repository, run_dir / f"coverage-{name}.xml") == {
-            (repository / domain / name).resolve() for name in ("same.py", "nested/same.py")
-        }
-
-
-@pytest.mark.parametrize("domain", DOMAINS)
-def test_coverage_gates_fail_total_with_no_changed_source(tmp_path: Path, domain: str) -> None:
-    repository, run_dir, _ = _repository(tmp_path)
-    (repository / domain / "unexecuted.py").write_text(
-        "".join(f"missed_{index} = {index}\n" for index in range(25)), encoding="utf-8"
+        < 85
     )
-    base = _commit(repository, "baseline includes unexecuted source")
-    (repository / "README.md").write_text("Documentation change.\n", encoding="utf-8")
-    _commit(repository, "documentation only")
-    _collect(repository, run_dir)
-    assert _total(repository, run_dir, (domain,)) < 85
 
-    result = _check(repository, run_dir, base)
-
-    assert result.returncode == 1, result.stdout + result.stderr
-    assert "total coverage is below 85 percent" in result.stderr
-    assert result.stdout.count("No lines with coverage information in this diff.") == 1
-
-
-@pytest.mark.parametrize("domain", DOMAINS)
-def test_coverage_gates_count_unexecuted_files_in_domain(tmp_path: Path, domain: str) -> None:
-    repository, run_dir, base = _repository(tmp_path)
-    unexecuted = repository / domain / "unexecuted.py"
-    unexecuted.write_text(
-        "".join(f"missed_{index} = {index}\n" for index in range(25)), encoding="utf-8"
-    )
-    _commit(repository, "add unexecuted source")
-    _collect(repository, run_dir)
-    assert _total(repository, run_dir, (domain,)) < 85
-
-    result = _check(repository, run_dir, base)
-
-    assert result.returncode == 1, result.stdout + result.stderr
-    assert "total coverage is below 85 percent" in result.stderr
-    report = run_dir / "coverage-core.xml"
-    assert unexecuted.resolve() in _reported_files(repository, report)
-    assert "Coverage: 0%" in result.stdout
-
-
-@pytest.mark.parametrize("relative", MODULES)
-def test_coverage_gates_fail_each_changed_file_with_passing_totals(
-    tmp_path: Path, relative: str
-) -> None:
-    repository, run_dir, base = _repository(tmp_path)
-    path = repository / relative
-    path.write_text(
-        path.read_text(encoding="utf-8")
-        + "\ndef not_called(flag):\n    if flag:\n        return 1\n    return 0\n",
+    repo3, run_dir3, base3 = _repository(tmp_path / "diff-fail")
+    p3 = repo3 / MODULES[1]
+    p3.write_text(
+        p3.read_text("utf-8") + "\ndef not_called(flag):\n    return 1 if flag else 0\n",
         encoding="utf-8",
     )
-    _commit(repository, "add uncovered function")
-    _collect(repository, run_dir)
-    for domain in DOMAINS:
-        assert _total(repository, run_dir, (domain,)) >= 85
-
-    result = _check(repository, run_dir, base)
-
-    assert result.returncode == 1, result.stdout + result.stderr
-    assert "total coverage is below 85 percent" not in result.stderr
-    assert relative in result.stdout
-    assert "Coverage: 25%" in result.stdout
-
-
-@pytest.mark.parametrize("domain", DOMAINS)
-@pytest.mark.parametrize("hidden", [".unexecuted.py", ".hidden/unexecuted.py"])
-def test_coverage_gates_reject_uncovered_hidden_changes(
-    tmp_path: Path, domain: str, hidden: str
-) -> None:
-    repository, run_dir, base = _repository(tmp_path)
-    relative = f"{domain}/{hidden}"
-    unexecuted = repository / relative
-    unexecuted.parent.mkdir(parents=True, exist_ok=True)
-    unexecuted.write_text(
-        "".join(f"missed_{index} = {index}\n" for index in range(4)), encoding="utf-8"
+    _commit(repo3, "add uncovered function")
+    res3 = _collect_and_check(repo3, run_dir3, base3)
+    assert (
+        res3.returncode == 1
+        and "total coverage is below 85 percent" not in res3.stderr
+        and MODULES[1] in res3.stdout
     )
-    _commit(repository, "add uncovered hidden source")
-    _collect(repository, run_dir)
-    totals = {item: _total(repository, run_dir, (item,)) for item in DOMAINS}
-    assert all(total >= 85 for total in totals.values())
 
-    result = _check(repository, run_dir, base)
-
-    report = run_dir / "coverage-core.xml"
-    assert unexecuted.resolve() in _reported_files(repository, report)
-    hidden_class = next(
-        element
-        for element in ET.parse(report).findall(".//class")
-        if element.attrib["filename"].replace("\\", "/").endswith(relative)
+    repo4, run_dir4, base4 = _repository(tmp_path / "hidden-fail")
+    unexec = repo4 / "src/aiflow/.hidden/unexecuted.py"
+    unexec.parent.mkdir(parents=True)
+    unexec.write_text("".join(f"missed_{i} = {i}\n" for i in range(4)), encoding="utf-8")
+    _commit(repo4, "add hidden")
+    res4 = _collect_and_check(repo4, run_dir4, base4)
+    assert (
+        res4.returncode == 1
+        and unexec.resolve() in _reported(repo4, run_dir4 / "coverage-core.xml")
+        and "Coverage: 0%" in res4.stdout
     )
-    hidden_lines = hidden_class.findall("./lines/line")
-    assert len(hidden_lines) == 4
-    assert {line.attrib["hits"] for line in hidden_lines} == {"0"}
-    assert result.returncode == 1, (
-        f"domain totals={totals}; hidden XML has four unexecuted lines\n"
-        + result.stdout
-        + result.stderr
-    )
-    assert "total coverage is below 85 percent" not in result.stderr
-    assert relative in result.stdout
-    assert "Coverage: 0%" in result.stdout

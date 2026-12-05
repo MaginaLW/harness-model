@@ -14,48 +14,34 @@ _DEFAULT_PATTERNS = (
 
 
 def redact_text(
-    text: str,
-    *,
-    sensitive_values: Sequence[str] = (),
-    extra_patterns: Sequence[str] = (),
+    text: str, *, sensitive_values: Sequence[str] = (), extra_patterns: Sequence[str] = ()
 ) -> str:
     """Redact known secret forms before text reaches any persistent log."""
-    result = text
-    for value in sorted({value for value in sensitive_values if value}, key=len, reverse=True):
-        result = result.replace(value, REDACTED)
-    for pattern in _DEFAULT_PATTERNS:
-        if pattern.pattern.startswith("(?i)\\b(password"):
-            result = pattern.sub(
-                lambda match: f"{match.group(1)}{match.group(2)}{REDACTED}", result
-            )
+    res = text
+    for val in sorted({v for v in sensitive_values if v}, key=len, reverse=True):
+        res = res.replace(val, REDACTED)
+    for pat in _DEFAULT_PATTERNS:
+        if pat.pattern.startswith("(?i)\\b(password"):
+            res = pat.sub(lambda m: f"{m.group(1)}{m.group(2)}{REDACTED}", res)
         else:
-            result = pattern.sub(REDACTED, result)
-    for raw_pattern in extra_patterns:
+            res = pat.sub(REDACTED, res)
+    for raw in extra_patterns:
         try:
-            result = re.sub(raw_pattern, REDACTED, result)
+            res = re.sub(raw, REDACTED, res)
         except re.error:
             continue
-    return result
+    return res
 
 
 def redact_command_summary(
-    argv: Sequence[str],
-    *,
-    sensitive_values: Sequence[str] = (),
-    extra_patterns: Sequence[str] = (),
+    argv: Sequence[str], *, sensitive_values: Sequence[str] = (), extra_patterns: Sequence[str] = ()
 ) -> str:
     """Keep a command's program and benign argv while removing obvious sensitive values."""
-    safe: list[str] = []
-    for argument in argv:
-        lower = argument.casefold()
-        if any(value and value in argument for value in sensitive_values) or any(
-            marker in lower for marker in ("token", "secret", "password", "api_key", "apikey")
-        ):
-            safe.append(REDACTED)
-        else:
-            safe.append(
-                redact_text(
-                    argument, sensitive_values=sensitive_values, extra_patterns=extra_patterns
-                )
-            )
-    return " ".join(safe)
+    markers = ("token", "secret", "password", "api_key", "apikey")
+    return " ".join(
+        REDACTED
+        if any(v and v in arg for v in sensitive_values)
+        or any(m in arg.casefold() for m in markers)
+        else redact_text(arg, sensitive_values=sensitive_values, extra_patterns=extra_patterns)
+        for arg in argv
+    )

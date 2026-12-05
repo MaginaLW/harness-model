@@ -1,0 +1,16 @@
+[
+  {
+    "actor": "project-owner",
+    "approval_type": "spec",
+    "approved_at": "2026-12-05T02:51:04Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "b2eebdbfe09837961a5c7c60ac99fad73883d5a6",
+    "decision_unit_id": "DU-001",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权: independent design review REV-0001 APPROVE for governed 80% slimming and fail-closed resolve_task deletion support",
+    "schema_version": "1.0",
+    "spec_sha256": "47e324732dbb3c7728b1bb1de80e8384201d5b3f3be0f823925e67356b1ae433",
+    "subject_commit": "b2eebdbfe09837961a5c7c60ac99fad73883d5a6",
+    "task_id": "TASK-0209"
+  }
+]

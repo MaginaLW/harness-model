@@ -7,59 +7,72 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from aiflow.contracts import require_valid_contract
-from aiflow.decision_units import classification_input_digest, parse_decision_units
-from aiflow.errors import AiflowError, ContractError, StateTransitionError
-from aiflow.git_context import collect_git_context, commits_are_ancestral
-from aiflow.policy import load_policy_bundle
-from aiflow.routing import ROUTE_ORDER, entry_requires_ask, route_task
-from aiflow.scope import matches_scope, normalize_repository_path
-from aiflow.state import utc_timestamp
-from aiflow.storage import atomic_write_json, read_task_json, resolve_task_path
+from aiflow import (
+    contracts,
+    decision_units,
+    errors,
+    git_context,
+    policy,
+    routing,
+    scope,
+    state,
+    storage,
+)
 from aiflow.task_service import TaskRecord, read_task_record_strict, transition_task_record
 from aiflow.verification_level import verification_for_task
 
 VERIFICATION_LEVEL_ORDER = ("V0", "V1", "V2")
+atomic_write_json = storage.atomic_write_json
 
 
-def _stable_input(task: Mapping[str, object], units: tuple[dict[str, Any], ...]) -> str:
-    """Compatibility wrapper for the shared stable classification digest."""
-    return classification_input_digest(task, units)
+def _need(
+    cond: bool, msg: str, code: str, cls: type[errors.AiflowError] = errors.ContractError
+) -> None:
+    if not cond:
+        raise cls(msg, code=code)
+
+
+def _doc_identity(doc: Mapping[str, object]) -> tuple[object, object, object, object]:
+    return (
+        doc.get("classification_input_sha256"),
+        doc.get("policy_sha256"),
+        doc.get("base_commit"),
+        doc.get("subject_commit"),
+    )
 
 
 def _scope_allowed(impact: object, allowed: object) -> bool:
-    if not isinstance(impact, list) or not isinstance(allowed, list):
-        return False
-    if not all(isinstance(item, str) for item in impact + allowed):
+    if (
+        not isinstance(impact, list)
+        or not isinstance(allowed, list)
+        or not all(isinstance(i, str) for i in impact + allowed)
+    ):
         return False
     try:
-        paths = [normalize_repository_path(item) for item in impact]
-        patterns = [normalize_repository_path(item) for item in allowed]
-        return all(any(matches_scope(path, pattern) for pattern in patterns) for path in paths)
-    except ContractError:
+        pats = [scope.normalize_repository_path(i) for i in allowed]
+        return all(
+            any(scope.matches_scope(scope.normalize_repository_path(p), pat) for pat in pats)
+            for p in impact
+        )
+    except errors.ContractError:
         return False
 
 
 def _require_baseline(root: Path, task: Mapping[str, object], *, recovery: bool = False) -> None:
-    context = collect_git_context(root)
-    common_mismatch = (
-        context.repository_id != task.get("repository_id")
-        or context.branch != task.get("branch")
-        or context.head != task.get("subject_commit")
-    )
-    base = task.get("base_commit")
-    subject = task.get("subject_commit")
-    ancestry_invalid = not (
-        isinstance(base, str)
-        and isinstance(subject, str)
-        and commits_are_ancestral(
-            root, base_commit=base, subject_commit=subject, head_commit=context.head
+    ctx = git_context.collect_git_context(root)
+    base, subj = task.get("base_commit"), task.get("subject_commit")
+    ok = (
+        ctx.repository_id == task.get("repository_id")
+        and ctx.branch == task.get("branch")
+        and ctx.head == subj
+        and isinstance(base, str)
+        and isinstance(subj, str)
+        and git_context.commits_are_ancestral(
+            root, base_commit=base, subject_commit=subj, head_commit=ctx.head
         )
+        and (recovery or ctx.head == base)
     )
-    if common_mismatch or ancestry_invalid or (not recovery and context.head != base):
-        raise ContractError(
-            "Classification Git baseline does not match", code="CLASSIFICATION_GIT_MISMATCH"
-        )
+    _need(ok, "Classification Git baseline does not match", "CLASSIFICATION_GIT_MISMATCH")
 
 
 def _target(
@@ -67,168 +80,156 @@ def _target(
 ) -> tuple[str, str, set[str]]:
     if blocked or route == "BLOCK":
         return "BLOCKED", "classification_blocked", {"blocking_condition_recorded"}
-    if any(entry_requires_ask(entry) for entry in entries):
+    if any(routing.entry_requires_ask(e) for e in entries):
         return "WAITING_FOR_ASK", "ask_required", {"classification_route_selected"}
     if route == "REVIEW":
         return "WAITING_FOR_SPEC_REVIEW", "spec_review_required", {"classification_route_selected"}
     return "READY_TO_IMPLEMENT", "implementation_ready", {"classification_route_selected"}
 
 
-def _previous_identity(root: Path, task_id: str) -> Mapping[str, object] | None:
-    path = resolve_task_path(root, task_id, "classification.json")
-    if not path.is_file():
-        return None
-    value = read_task_json(root, task_id, "classification.json", contract_name="classification")
-    return value if isinstance(value, Mapping) else None
-
-
 def _require_explicit_risk_facts(units: Sequence[Mapping[str, object]]) -> None:
-    """Require the two risk inputs before creating new classification evidence.
-
-    The decision-unit schema keeps both fields optional so historical records
-    remain readable. New routing, however, must never infer that an omitted
-    field means no risk.
-    """
-    missing: list[tuple[str, tuple[str, ...]]] = []
-    for unit in units:
-        fields = tuple(
-            field for field in ("impact_categories", "controlled_actions") if field not in unit
-        )
-        if fields:
-            identifier = unit.get("decision_unit_id")
-            missing.append((identifier if isinstance(identifier, str) else "<unknown>", fields))
+    """Require the two risk inputs before creating new classification evidence."""
+    missing = [
+        (u["decision_unit_id"] if isinstance(u.get("decision_unit_id"), str) else "<unknown>", flds)
+        for u in units
+        if (flds := tuple(f for f in ("impact_categories", "controlled_actions") if f not in u))
+    ]
     if missing:
-        summary = "; ".join(f"{identifier}: {', '.join(fields)}" for identifier, fields in missing)
-        raise ContractError(
+        summary = "; ".join(f"{uid}: {', '.join(flds)}" for uid, flds in missing)
+        raise errors.ContractError(
             f"Classification requires explicit risk inputs ({summary})",
             code="CLASSIFICATION_RISK_INPUTS_REQUIRED",
-            details={
-                "missing": [
-                    {"decision_unit_id": identifier, "fields": list(fields)}
-                    for identifier, fields in missing
-                ]
-            },
         )
+
+
+def _resolution_evidence_current(root: Path, tid: str, payload: Mapping[str, object]) -> bool:
+    """Validate structured resolution evidence when present; retain legacy refs compatibility."""
+    ev = payload.get("evidence")
+    if ev is None:
+        return True
+    if not isinstance(ev, list) or not ev:
+        return False
+    for item in ev:
+        if not isinstance(item, Mapping):
+            return False
+        ref, digest = item.get("ref"), item.get("sha256")
+        if not isinstance(ref, str) or not isinstance(digest, str):
+            return False
+        try:
+            raw = storage.resolve_task_path(root, tid, ref).read_bytes()
+        except (OSError, errors.AiflowError):
+            return False
+        if hashlib.sha256(raw).hexdigest() != digest:
+            return False
+    return True
 
 
 def _resume_classification(
-    repository_root: Path,
-    task_id: str,
-    marker: Mapping[str, object],
+    repository_root: Path, task_id: str, marker: Mapping[str, object]
 ) -> dict[str, Any]:
     """Resume a version-checked BLOCK/ESCALATED classification transaction."""
-    classification = marker.get("classification")
-    if not isinstance(classification, dict):
-        raise StateTransitionError(
-            "Classification recovery marker is invalid", code="CLASSIFICATION_RECOVERY_INVALID"
-        )
-    require_valid_contract("classification", classification)
-    record = read_task_record_strict(repository_root, task_id)
+    root, tid, st_err = repository_root, task_id, errors.StateTransitionError
+    cls = marker.get("classification")
+    _need(
+        isinstance(cls, dict),
+        "Invalid cls recovery marker",
+        "CLASSIFICATION_RECOVERY_INVALID",
+        st_err,
+    )
+    assert isinstance(cls, dict)
+    contracts.require_valid_contract("classification", cls)
+    rec = read_task_record_strict(root, tid)
     _require_baseline(
-        repository_root,
-        record.task,
-        recovery=marker.get("source_state") in {"BLOCKED", "ESCALATED"},
+        root, rec.task, recovery=marker.get("source_state") in {"BLOCKED", "ESCALATED"}
     )
-    resolution_sequence = marker.get("resolution_event_sequence")
-    resolution_payload = marker.get("resolution_payload")
-    if (
-        not isinstance(resolution_sequence, int)
-        or resolution_sequence < 1
-        or resolution_sequence > len(record.events)
-        or record.events[resolution_sequence - 1].get("event_type") != "resolution_recorded"
-        or record.events[resolution_sequence - 1].get("payload") != resolution_payload
-        or not isinstance(resolution_payload, Mapping)
-        or resolution_payload.get("previous_classification_input_sha256")
-        != marker.get("previous_classification_input_sha256")
-        or resolution_payload.get("previous_policy_sha256") != marker.get("previous_policy_sha256")
-        or not _resolution_evidence_current(repository_root, task_id, resolution_payload)
-    ):
-        raise StateTransitionError(
-            "Classification recovery resolution is stale",
-            code="CLASSIFICATION_RESOLUTION_REQUIRED",
-        )
-    units = parse_decision_units(record.task)
+    r_seq, r_pl = marker.get("resolution_event_sequence"), marker.get("resolution_payload")
+    res_ok = (
+        isinstance(r_seq, int)
+        and 1 <= r_seq <= len(rec.events)
+        and rec.events[r_seq - 1].get("event_type") == "resolution_recorded"
+        and rec.events[r_seq - 1].get("payload") == r_pl
+        and isinstance(r_pl, Mapping)
+        and r_pl.get("previous_classification_input_sha256")
+        == marker.get("previous_classification_input_sha256")
+        and r_pl.get("previous_policy_sha256") == marker.get("previous_policy_sha256")
+        and _resolution_evidence_current(root, tid, r_pl)
+    )
+    _need(res_ok, "Recovery resolution is stale", "CLASSIFICATION_RESOLUTION_REQUIRED", st_err)
+    units = decision_units.parse_decision_units(rec.task)
     _require_explicit_risk_facts(units)
-    bundle = load_policy_bundle(repository_root)
-    identity = (
-        _stable_input(record.task, units),
+    bundle = policy.load_policy_bundle(root)
+    ident = (
+        decision_units.classification_input_digest(rec.task, units),
         bundle.sha256,
-        record.task.get("base_commit"),
-        record.task.get("subject_commit"),
+        rec.task.get("base_commit"),
+        rec.task.get("subject_commit"),
     )
-    if identity != (
-        classification.get("classification_input_sha256"),
-        classification.get("policy_sha256"),
-        classification.get("base_commit"),
-        classification.get("subject_commit"),
-    ):
-        raise StateTransitionError(
-            "Classification recovery identity changed",
-            code="CLASSIFICATION_RECOVERY_IDENTITY_MISMATCH",
-        )
-    target_state = marker.get("target_state")
+    _need(
+        ident == _doc_identity(cls),
+        "Classification recovery identity changed",
+        "CLASSIFICATION_RECOVERY_IDENTITY_MISMATCH",
+        st_err,
+    )
+    target = marker.get("target_state")
     if (
-        record.task.get("current_state") == target_state
-        and record.events
-        and record.events[-1].get("event_type") == marker.get("target_event_type")
+        rec.task.get("current_state") == target
+        and rec.events
+        and rec.events[-1].get("event_type") == marker.get("target_event_type")
     ):
-        resolve_task_path(repository_root, task_id, "classification_pending.json").unlink(
-            missing_ok=True
-        )
-        return dict(classification)
-    atomic_write_json(
-        resolve_task_path(repository_root, task_id, "classification.json"), classification
+        storage.resolve_task_path(root, tid, "classification_pending.json").unlink(missing_ok=True)
+        return dict(cls)
+    atomic_write_json(storage.resolve_task_path(root, tid, "classification.json"), cls)
+    actor, ev = marker.get("actor"), marker.get("evidence")
+    _need(
+        isinstance(actor, str) and isinstance(ev, Mapping),
+        "Invalid cls recovery marker",
+        "CLASSIFICATION_RECOVERY_INVALID",
+        st_err,
     )
-    source_state = marker.get("source_state")
-    actor = marker.get("actor")
-    evidence = marker.get("evidence")
-    if not isinstance(actor, str) or not isinstance(evidence, Mapping):
-        raise StateTransitionError(
-            "Classification recovery marker is invalid", code="CLASSIFICATION_RECOVERY_INVALID"
-        )
-    if record.task.get("current_state") == source_state:
+    assert isinstance(actor, str) and isinstance(ev, Mapping)
+    if rec.task.get("current_state") == marker.get("source_state"):
         transition_task_record(
-            repository_root,
-            task_id,
+            root,
+            tid,
             target_state="CLASSIFIED",
             event_type=str(marker.get("resolution_event_type")),
             actor=actor,
-            payload={
-                **evidence,
-                "resolution_event_sequence": marker.get("resolution_event_sequence"),
-            },
+            payload={**ev, "resolution_event_sequence": r_seq},
             satisfied_preconditions={"resolution_recorded"},
         )
-        record = read_task_record_strict(repository_root, task_id)
-    if record.task.get("current_state") == "CLASSIFIED":
-        preconditions = marker.get("target_preconditions")
-        payload = marker.get("target_payload")
-        if not isinstance(preconditions, list) or not isinstance(payload, Mapping):
-            raise StateTransitionError(
-                "Classification recovery marker is invalid",
-                code="CLASSIFICATION_RECOVERY_INVALID",
-            )
+        rec = read_task_record_strict(root, tid)
+    if rec.task.get("current_state") == "CLASSIFIED":
+        pre, pl = marker.get("target_preconditions"), marker.get("target_payload")
+        _need(
+            isinstance(pre, list) and isinstance(pl, Mapping),
+            "Invalid cls recovery marker",
+            "CLASSIFICATION_RECOVERY_INVALID",
+            st_err,
+        )
+        assert isinstance(pre, list) and isinstance(pl, Mapping)
         transition_task_record(
-            repository_root,
-            task_id,
-            target_state=str(target_state),
+            root,
+            tid,
+            target_state=str(target),
             event_type=str(marker.get("target_event_type")),
             actor=actor,
-            payload=payload,
-            satisfied_preconditions=set(preconditions),
+            payload=pl,
+            satisfied_preconditions=set(pre),
         )
-        record = read_task_record_strict(repository_root, task_id)
-    if record.task.get("current_state") != target_state:
-        raise StateTransitionError(
-            "Classification recovery state is invalid", code="CLASSIFICATION_RECOVERY_INVALID"
-        )
+        rec = read_task_record_strict(root, tid)
+    _need(
+        rec.task.get("current_state") == target,
+        "Recovery state mismatch",
+        "CLASSIFICATION_RECOVERY_INVALID",
+        st_err,
+    )
     try:
-        resolve_task_path(repository_root, task_id, "classification_pending.json").unlink()
+        storage.resolve_task_path(root, tid, "classification_pending.json").unlink()
     except OSError as error:
-        raise StateTransitionError(
+        raise st_err(
             "Classification recovery marker remains", code="CLASSIFICATION_RECOVERY_INVALID"
         ) from error
-    return dict(classification)
+    return dict(cls)
 
 
 def _resolution_allowed(
@@ -246,88 +247,119 @@ def _resolution_allowed(
         return True
     if not record.events or record.events[-1].get("event_type") != "resolution_recorded":
         return False
-    payload = record.events[-1].get("payload")
-    if not isinstance(payload, Mapping):
-        return False
-    if not isinstance(payload.get("reason"), str) or not payload["reason"].strip():
-        return False
-    refs = payload.get("evidence_refs")
+    pl = record.events[-1].get("payload")
     if (
-        not isinstance(refs, list)
-        or not refs
-        or not all(isinstance(item, str) and item for item in refs)
+        not isinstance(pl, Mapping)
+        or not isinstance(pl.get("reason"), str)
+        or not pl["reason"].strip()
     ):
         return False
-    if previous is None or (
-        payload.get("previous_classification_input_sha256")
+    refs = pl.get("evidence_refs")
+    if not isinstance(refs, list) or not refs or not all(isinstance(i, str) and i for i in refs):
+        return False
+    if (
+        previous is None
+        or pl.get("previous_classification_input_sha256")
         != previous.get("classification_input_sha256")
-        or payload.get("previous_policy_sha256") != previous.get("policy_sha256")
+        or pl.get("previous_policy_sha256") != previous.get("policy_sha256")
     ):
         return False
-    resolution_events = []
-    escalation_event: Mapping[str, object] | None = None
-    for event in reversed(record.events):
-        if event.get("event_type") == "resolution_recorded":
-            resolution_events.append(event)
-            continue
-        escalation_event = event
-        break
-    escalation_payload = escalation_event.get("payload") if escalation_event else None
-    if isinstance(escalation_payload, Mapping):
-        requested_route = escalation_payload.get("new_route")
+    res_events, esc_event = [], None
+    for ev in reversed(record.events):
+        if ev.get("event_type") == "resolution_recorded":
+            res_events.append(ev)
+        else:
+            esc_event = ev
+            break
+    esc_pl = esc_event.get("payload") if esc_event else None
+    if isinstance(esc_pl, Mapping):
+        req_route = esc_pl.get("new_route")
         if (
-            isinstance(requested_route, str)
-            and requested_route in ROUTE_ORDER
-            and ROUTE_ORDER.index(effective_route) < ROUTE_ORDER.index(requested_route)
+            isinstance(req_route, str)
+            and req_route in routing.ROUTE_ORDER
+            and routing.ROUTE_ORDER.index(effective_route) < routing.ROUTE_ORDER.index(req_route)
         ):
             authorization_required = True
-        required = escalation_payload.get("required_conditions")
+        required = esc_pl.get("required_conditions")
         if isinstance(required, list) and required:
             resolved = {
-                item_payload.get("condition")
-                for event in resolution_events
-                if isinstance((item_payload := event.get("payload")), Mapping)
-                and item_payload.get("previous_classification_input_sha256")
+                ip.get("condition")
+                for ev in res_events
+                if isinstance((ip := ev.get("payload")), Mapping)
+                and ip.get("previous_classification_input_sha256")
                 == previous.get("classification_input_sha256")
-                and item_payload.get("previous_policy_sha256") == previous.get("policy_sha256")
+                and ip.get("previous_policy_sha256") == previous.get("policy_sha256")
             }
             if not set(required).issubset(resolved):
                 return False
-    if not _resolution_evidence_current(repository_root, task_id, payload):
+    if not _resolution_evidence_current(repository_root, task_id, pl):
         return False
-    if authorization_required and (
-        payload.get("manual_authorization") is not True
-        or not isinstance(payload.get("authorized_by"), str)
-        or not payload["authorized_by"].strip()
-        or payload.get("authorized_classification_input_sha256") != input_sha256
-        or payload.get("authorized_policy_sha256") != policy_sha256
-    ):
-        return False
-    return True
+    return not (
+        authorization_required
+        and (
+            pl.get("manual_authorization") is not True
+            or not isinstance(pl.get("authorized_by"), str)
+            or not pl["authorized_by"].strip()
+            or pl.get("authorized_classification_input_sha256") != input_sha256
+            or pl.get("authorized_policy_sha256") != policy_sha256
+        )
+    )
 
 
-def _resolution_evidence_current(
-    repository_root: Path, task_id: str, payload: Mapping[str, object]
-) -> bool:
-    """Validate structured resolution evidence when present; retain legacy refs compatibility."""
-    evidence = payload.get("evidence")
-    if evidence is None:
-        return True
-    if not isinstance(evidence, list) or not evidence:
-        return False
-    for item in evidence:
-        if not isinstance(item, Mapping):
-            return False
-        reference, digest = item.get("ref"), item.get("sha256")
-        if not isinstance(reference, str) or not isinstance(digest, str):
-            return False
-        try:
-            current = resolve_task_path(repository_root, task_id, reference).read_bytes()
-        except (OSError, AiflowError):
-            return False
-        if hashlib.sha256(current).hexdigest() != digest:
-            return False
-    return True
+def _rank_cmp(new: object, old: object, order: tuple[str, ...]) -> int:
+    if isinstance(new, str) and isinstance(old, str) and new in order and old in order:
+        return (order.index(new) > order.index(old)) - (order.index(new) < order.index(old))
+    return 0
+
+
+def _classify_transition(
+    previous: Mapping[str, object] | None,
+    entries: list[dict[str, object]],
+    *,
+    route: str,
+    level: str,
+) -> tuple[bool, str]:
+    if previous is None:
+        return False, "unchanged"
+    old_entries = previous.get("classifications")
+    if not isinstance(old_entries, list):
+        return True, "downgraded"
+    old_by_id = {i.get("decision_unit_id"): i for i in old_entries if isinstance(i, Mapping)}
+    if any(uid not in {e["decision_unit_id"] for e in entries} for uid in old_by_id):
+        return True, "downgraded"
+    old_route, old_level = (
+        previous.get("effective_route"),
+        previous.get("effective_verification_level"),
+    )
+    old_raw = {i.get("route") for i in old_entries if isinstance(i, Mapping)}
+    top_cmp, lvl_cmp = (
+        _rank_cmp(route, old_route, routing.ROUTE_ORDER),
+        _rank_cmp(level, old_level, VERIFICATION_LEVEL_ORDER),
+    )
+    # A verification-only BLOCK preserves the raw route as the comparison subject.
+    if (top_cmp < 0 and not (old_route == "BLOCK" and "BLOCK" not in old_raw)) or lvl_cmp < 0:
+        return True, "downgraded"
+    upgraded = top_cmp > 0 or lvl_cmp > 0
+    for e in entries:
+        old = old_by_id.get(e["decision_unit_id"])
+        if not isinstance(old, Mapping):
+            continue
+        rc = _rank_cmp(e["route"], old.get("route"), routing.ROUTE_ORDER)
+        lc = _rank_cmp(
+            e["verification_level"], old.get("verification_level"), VERIFICATION_LEVEL_ORDER
+        )
+        if (
+            (routing.entry_requires_ask(old) and not routing.entry_requires_ask(e) and rc <= 0)
+            or rc < 0
+            or lc < 0
+        ):
+            return True, "downgraded"
+        upgraded = upgraded or rc > 0 or lc > 0
+    return False, "upgraded" if upgraded else "unchanged"
+
+
+def _stable_input(task: Mapping[str, object], units: tuple[dict[str, Any], ...]) -> str:
+    return decision_units.classification_input_digest(task, units)
 
 
 def _is_downgrade(
@@ -337,55 +369,7 @@ def _is_downgrade(
     effective_route: str,
     effective_level: str,
 ) -> bool:
-    if previous is None:
-        return False
-    old_entries = previous.get("classifications")
-    if not isinstance(old_entries, list):
-        return True
-    old_by_id = {
-        item.get("decision_unit_id"): item for item in old_entries if isinstance(item, Mapping)
-    }
-    new_ids = {entry["decision_unit_id"] for entry in entries}
-    if any(identifier not in new_ids for identifier in old_by_id):
-        return True
-    old_route = previous.get("effective_route")
-    old_level = previous.get("effective_verification_level")
-    old_raw_routes = {item.get("route") for item in old_entries if isinstance(item, Mapping)}
-    top_route_downgrade = (
-        isinstance(old_route, str)
-        and ROUTE_ORDER.index(effective_route) < ROUTE_ORDER.index(old_route)
-        # A verification-only BLOCK preserves the raw route as the comparison subject.
-        and not (old_route == "BLOCK" and "BLOCK" not in old_raw_routes)
-    )
-    level_downgrade = (
-        isinstance(old_level, str)
-        and old_level in VERIFICATION_LEVEL_ORDER
-        and effective_level in VERIFICATION_LEVEL_ORDER
-        and VERIFICATION_LEVEL_ORDER.index(effective_level)
-        < VERIFICATION_LEVEL_ORDER.index(old_level)
-    )
-    if top_route_downgrade or level_downgrade:
-        return True
-    for entry in entries:
-        old = old_by_id.get(entry["decision_unit_id"])
-        if not isinstance(old, Mapping):
-            continue
-        route_index = ROUTE_ORDER.index(str(entry["route"]))
-        old_route_index = ROUTE_ORDER.index(str(old.get("route")))
-        # Losing ASK under an unchanged REVIEW route is otherwise invisible here.
-        # A higher route retains the existing upgrade behavior, including BLOCK.
-        ask_dropped = entry_requires_ask(old) and not entry_requires_ask(entry)
-        if ask_dropped and route_index <= old_route_index:
-            return True
-        if (
-            route_index < old_route_index
-            or entry["verification_level"] in VERIFICATION_LEVEL_ORDER
-            and old.get("verification_level") in VERIFICATION_LEVEL_ORDER
-            and VERIFICATION_LEVEL_ORDER.index(str(entry["verification_level"]))
-            < VERIFICATION_LEVEL_ORDER.index(str(old.get("verification_level")))
-        ):
-            return True
-    return False
+    return _classify_transition(previous, entries, route=effective_route, level=effective_level)[0]
 
 
 def _change_reason(
@@ -395,257 +379,181 @@ def _change_reason(
     route: str,
     level: str,
 ) -> str:
-    if previous is None:
-        return "unchanged"
-    if _is_downgrade(previous, entries, effective_route=route, effective_level=level):
-        return "downgraded"
-    old_classifications = previous.get("classifications")
-    if not isinstance(old_classifications, list):
-        return "unchanged"
-    old_routes = {
-        item.get("decision_unit_id"): item.get("route")
-        for item in old_classifications
-        if isinstance(item, Mapping)
-    }
-    old_entries = {
-        item.get("decision_unit_id"): item
-        for item in old_classifications
-        if isinstance(item, Mapping)
-    }
-    old_effective_route = previous.get("effective_route")
-    if (
-        isinstance(old_effective_route, str)
-        and ROUTE_ORDER.index(route) > ROUTE_ORDER.index(old_effective_route)
-    ) or (
-        level in VERIFICATION_LEVEL_ORDER
-        and previous.get("effective_verification_level") in VERIFICATION_LEVEL_ORDER
-        and VERIFICATION_LEVEL_ORDER.index(level)
-        > VERIFICATION_LEVEL_ORDER.index(str(previous.get("effective_verification_level")))
-    ):
-        return "upgraded"
-    if any(
-        old_routes.get(entry["decision_unit_id"]) in ROUTE_ORDER
-        and ROUTE_ORDER.index(str(entry["route"]))
-        > ROUTE_ORDER.index(str(old_routes[entry["decision_unit_id"]]))
-        for entry in entries
-    ):
-        return "upgraded"
-    if any(
-        entry["verification_level"] in VERIFICATION_LEVEL_ORDER
-        and isinstance(old_entries.get(entry["decision_unit_id"]), Mapping)
-        and old_entries[entry["decision_unit_id"]].get("verification_level")
-        in VERIFICATION_LEVEL_ORDER
-        and VERIFICATION_LEVEL_ORDER.index(str(entry["verification_level"]))
-        > VERIFICATION_LEVEL_ORDER.index(
-            str(old_entries[entry["decision_unit_id"]].get("verification_level"))
-        )
-        for entry in entries
-    ):
-        return "upgraded"
-    return "unchanged"
-
-
-def _entries(
-    task_routes: object, task_verification: object, *, version: str, digest: str, at: str
-) -> list[dict[str, object]]:
-    routes = getattr(task_routes, "unit_decisions")
-    verifications = {
-        item.decision_unit_id: item for item in getattr(task_verification, "unit_decisions")
-    }
-    result: list[dict[str, object]] = []
-    for route in routes:
-        verification = verifications[route.decision_unit_id]
-        rules = [hit.to_dict() for hit in route.matched_rules]
-        result.append(
-            {
-                "decision_unit_id": route.decision_unit_id,
-                "route": route.effective_route,
-                "verification_level": verification.level,
-                "rule_id": route.matched_rule_ids[0],
-                "explanation": route.explanations[0],
-                "matched_rules": rules,
-                "explanations": list(route.explanations),
-                "verification_rule_ids": list(verification.rule_ids),
-                "verification_explanations": list(verification.explanations),
-                "verification_blocking_reasons": list(verification.blocking_reasons),
-                "policy_version": version,
-                "policy_sha256": digest,
-                "classified_at": at,
-            }
-        )
-    return result
+    return _classify_transition(previous, entries, route=route, level=level)[1]
 
 
 def classify_task(repository_root: Path, task_id: str, *, actor: str) -> dict[str, Any]:
     """Strictly classify a task, writing evidence before any state transition."""
-    if not actor.strip():
-        raise ContractError("Classification actor is required", code="CLASSIFICATION_ACTOR_INVALID")
-    pending_path = resolve_task_path(repository_root, task_id, "classification_pending.json")
-    if pending_path.is_file():
-        pending = read_task_json(repository_root, task_id, "classification_pending.json")
-        if not isinstance(pending, Mapping):
-            raise StateTransitionError(
-                "Classification recovery marker is invalid",
-                code="CLASSIFICATION_RECOVERY_INVALID",
-            )
-        return _resume_classification(repository_root, task_id, pending)
-    record = read_task_record_strict(repository_root, task_id)
-    state = record.task.get("current_state")
-    _require_baseline(repository_root, record.task, recovery=state in {"BLOCKED", "ESCALATED"})
-    units = parse_decision_units(record.task)
-    if not _scope_allowed(
-        [path for unit in units for path in unit["impact_scope"]], record.task.get("allowed_scope")
-    ):
-        raise ContractError(
-            "Decision-unit impact exceeds allowed scope", code="CLASSIFICATION_SCOPE_EXCEEDED"
+    root, tid, st_err = repository_root, task_id, errors.StateTransitionError
+    _need(bool(actor.strip()), "Classification actor is required", "CLASSIFICATION_ACTOR_INVALID")
+    pend_path = storage.resolve_task_path(root, tid, "classification_pending.json")
+    if pend_path.is_file():
+        pend = storage.read_task_json(root, tid, "classification_pending.json")
+        _need(
+            isinstance(pend, Mapping),
+            "Invalid cls recovery marker",
+            "CLASSIFICATION_RECOVERY_INVALID",
+            st_err,
         )
-    bundle = load_policy_bundle(repository_root)
-    stable_hash = _stable_input(record.task, units)
-    previous = _previous_identity(repository_root, task_id)
-    identity = (
+        assert isinstance(pend, Mapping)
+        return _resume_classification(root, tid, pend)
+    rec = read_task_record_strict(root, tid)
+    st = rec.task.get("current_state")
+    _require_baseline(root, rec.task, recovery=st in {"BLOCKED", "ESCALATED"})
+    units = decision_units.parse_decision_units(rec.task)
+    scope_ok = _scope_allowed(
+        [p for u in units for p in u["impact_scope"]], rec.task.get("allowed_scope")
+    )
+    _need(scope_ok, "Unit impact exceeds allowed scope", "CLASSIFICATION_SCOPE_EXCEEDED")
+    bundle = policy.load_policy_bundle(root)
+    stable_hash = decision_units.classification_input_digest(rec.task, units)
+    cls_path = storage.resolve_task_path(root, tid, "classification.json")
+    prev_raw = (
+        storage.read_task_json(root, tid, "classification.json", contract_name="classification")
+        if cls_path.is_file()
+        else None
+    )
+    previous = prev_raw if isinstance(prev_raw, Mapping) else None
+    ident = (
         stable_hash,
         bundle.sha256,
-        record.task.get("base_commit"),
-        record.task.get("subject_commit"),
+        rec.task.get("base_commit"),
+        rec.task.get("subject_commit"),
     )
-    if (
+    replay_ok = (
         previous is not None
-        and identity
-        == (
-            previous.get("classification_input_sha256"),
-            previous.get("policy_sha256"),
-            previous.get("base_commit"),
-            previous.get("subject_commit"),
-        )
-        and state in {"BLOCKED", "WAITING_FOR_ASK", "WAITING_FOR_SPEC_REVIEW", "READY_TO_IMPLEMENT"}
+        and ident == _doc_identity(previous)
+        and st in {"BLOCKED", "WAITING_FOR_ASK", "WAITING_FOR_SPEC_REVIEW", "READY_TO_IMPLEMENT"}
         and not (
-            state == "BLOCKED"
-            and (
-                not record.events or record.events[-1].get("event_type") != "classification_blocked"
-            )
+            st == "BLOCKED"
+            and (not rec.events or rec.events[-1].get("event_type") != "classification_blocked")
         )
-    ):
+    )
+    if replay_ok:
+        assert previous is not None
         return dict(previous)
     _require_explicit_risk_facts(units)
-    if state == "CLASSIFIED" and (
-        previous is None
-        or identity
-        != (
-            previous.get("classification_input_sha256"),
-            previous.get("policy_sha256"),
-            previous.get("base_commit"),
-            previous.get("subject_commit"),
-        )
-    ):
-        raise StateTransitionError(
-            "CLASSIFIED recovery requires the recorded classification identity",
-            code="CLASSIFICATION_RECOVERY_IDENTITY_MISMATCH",
-        )
-    if state not in {"NEW", "BLOCKED", "ESCALATED", "CLASSIFIED"}:
-        raise StateTransitionError(
-            "Task cannot be classified in its current state", code="CLASSIFICATION_STATE_INVALID"
-        )
-    routes = route_task({**record.task, "decision_units": list(units)}, bundle)
-    verification = verification_for_task({**record.task, "decision_units": list(units)}, bundle)
-    blocked = bool(verification.blocking_reasons)
-    route = "BLOCK" if blocked else routes.effective_route
-    at = utc_timestamp()
-    entries = _entries(
-        routes, verification, version=bundle.policy_version, digest=bundle.sha256, at=at
+    _need(
+        st != "CLASSIFIED" or (previous is not None and ident == _doc_identity(previous)),
+        "Identity mismatch",
+        "CLASSIFICATION_RECOVERY_IDENTITY_MISMATCH",
+        st_err,
     )
-    downgrade = _is_downgrade(
-        previous, entries, effective_route=route, effective_level=verification.level
+    _need(
+        st in {"NEW", "BLOCKED", "ESCALATED", "CLASSIFIED"},
+        "Invalid state",
+        "CLASSIFICATION_STATE_INVALID",
+        st_err,
     )
-    if state in {"BLOCKED", "ESCALATED"} and not _resolution_allowed(
-        record,
-        repository_root=repository_root,
-        task_id=task_id,
+    t_units = {**rec.task, "decision_units": list(units)}
+    routes, ver = routing.route_task(t_units, bundle), verification_for_task(t_units, bundle)
+    blocked = bool(ver.blocking_reasons)
+    route, at = "BLOCK" if blocked else routes.effective_route, state.utc_timestamp()
+    v_map = {i.decision_unit_id: i for i in ver.unit_decisions}
+    entries: list[dict[str, object]] = [
+        {
+            "decision_unit_id": r.decision_unit_id,
+            "route": r.effective_route,
+            "verification_level": v.level,
+            "rule_id": r.matched_rule_ids[0],
+            "explanation": r.explanations[0],
+            "matched_rules": [h.to_dict() for h in r.matched_rules],
+            "explanations": list(r.explanations),
+            "verification_rule_ids": list(v.rule_ids),
+            "verification_explanations": list(v.explanations),
+            "verification_blocking_reasons": list(v.blocking_reasons),
+            "policy_version": bundle.policy_version,
+            "policy_sha256": bundle.sha256,
+            "classified_at": at,
+        }
+        for r in routes.unit_decisions
+        for v in (v_map[r.decision_unit_id],)
+    ]
+    downgrade, reason = _classify_transition(previous, entries, route=route, level=ver.level)
+    res_ok = _resolution_allowed(
+        rec,
+        repository_root=root,
+        task_id=tid,
         authorization_required=downgrade,
         previous=previous,
         input_sha256=stable_hash,
         policy_sha256=bundle.sha256,
         effective_route=route,
-    ):
-        raise StateTransitionError(
-            "Blocked task requires a complete authorized resolution record",
-            code="CLASSIFICATION_RESOLUTION_REQUIRED",
-        )
-    classification: dict[str, Any] = {
-        "schema_version": "2.0" if verification.level == "V2" else "1.0",
-        "task_id": task_id,
+    )
+    _need(
+        res_ok,
+        "Reclassification requires a complete authorized resolution record",
+        "CLASSIFICATION_RESOLUTION_REQUIRED",
+        st_err,
+    )
+    cls_doc: dict[str, Any] = {
+        "schema_version": "2.0" if ver.level == "V2" else "1.0",
+        "task_id": tid,
         "classification_input_sha256": stable_hash,
         "policy_version": bundle.policy_version,
         "policy_sha256": bundle.sha256,
-        "base_commit": record.task["base_commit"],
-        "subject_commit": record.task["subject_commit"],
+        "base_commit": rec.task["base_commit"],
+        "subject_commit": rec.task["subject_commit"],
         "classified_at": at,
         "effective_route": route,
-        "effective_verification_level": verification.level,
-        "change_reason": _change_reason(previous, entries, route=route, level=verification.level),
+        "effective_verification_level": ver.level,
+        "change_reason": reason,
         "classifications": entries,
     }
-    require_valid_contract("classification", classification)
-    evidence = {
+    contracts.require_valid_contract("classification", cls_doc)
+    ev_pl = {
         "classification_input_sha256": stable_hash,
         "policy_sha256": bundle.sha256,
         "effective_route": route,
-        "effective_verification_level": verification.level,
-        "change_reason": _change_reason(previous, entries, route=route, level=verification.level),
+        "effective_verification_level": ver.level,
+        "change_reason": reason,
     }
-    target_state, event_type, preconditions = _target(route, blocked, entries)
-    target_payload = {
-        **evidence,
-        "blocking_reasons": list(verification.blocking_reasons),
-        "previous_classification_input_sha256": previous.get("classification_input_sha256")
-        if previous
-        else None,
+    tgt_state, ev_type, preconds = _target(route, blocked, entries)
+    prev_in = previous.get("classification_input_sha256") if previous else None
+    tgt_pl = {
+        **ev_pl,
+        "blocking_reasons": list(ver.blocking_reasons),
+        "previous_classification_input_sha256": prev_in,
         "downgrade": downgrade,
     }
-    if state in {"BLOCKED", "ESCALATED"}:
+    if st in {"BLOCKED", "ESCALATED"}:
         marker = {
             "schema_version": "1.0",
-            "task_id": task_id,
-            "source_state": state,
+            "task_id": tid,
+            "source_state": st,
             "actor": actor.strip(),
-            "classification": classification,
-            "evidence": evidence,
-            "resolution_event_type": "block_resolved"
-            if state == "BLOCKED"
-            else "escalation_resolved",
-            "resolution_event_sequence": record.events[-1]["sequence"],
-            "resolution_payload": record.events[-1].get("payload"),
-            "previous_classification_input_sha256": previous.get("classification_input_sha256")
-            if previous
-            else None,
+            "classification": cls_doc,
+            "evidence": ev_pl,
+            "resolution_event_type": "block_resolved" if st == "BLOCKED" else "escalation_resolved",
+            "resolution_event_sequence": rec.events[-1]["sequence"],
+            "resolution_payload": rec.events[-1].get("payload"),
+            "previous_classification_input_sha256": prev_in,
             "previous_policy_sha256": previous.get("policy_sha256") if previous else None,
-            "target_state": target_state,
-            "target_event_type": event_type,
-            "target_preconditions": sorted(preconditions),
-            "target_payload": target_payload,
+            "target_state": tgt_state,
+            "target_event_type": ev_type,
+            "target_preconditions": sorted(preconds),
+            "target_payload": tgt_pl,
         }
-        atomic_write_json(pending_path, marker)
-        return _resume_classification(repository_root, task_id, marker)
-    # Initial classification is durable before its state events; CLASSIFIED retry recovers it.
-    atomic_write_json(
-        resolve_task_path(repository_root, task_id, "classification.json"), classification
-    )
-    if state == "NEW":
+        atomic_write_json(pend_path, marker)
+        return _resume_classification(root, tid, marker)
+    atomic_write_json(cls_path, cls_doc)
+    if st == "NEW":
         transition_task_record(
-            repository_root,
-            task_id,
+            root,
+            tid,
             target_state="CLASSIFIED",
             event_type="classification_recorded",
             actor=actor,
-            payload=evidence,
+            payload=ev_pl,
             satisfied_preconditions={"classification_available"},
         )
     transition_task_record(
-        repository_root,
-        task_id,
-        target_state=target_state,
-        event_type=event_type,
+        root,
+        tid,
+        target_state=tgt_state,
+        event_type=ev_type,
         actor=actor,
-        payload=target_payload,
-        satisfied_preconditions=preconditions,
+        payload=tgt_pl,
+        satisfied_preconditions=preconds,
     )
-    return classification
+    return cls_doc

@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,8 +28,13 @@ from aiflow.observation_decision import (
     serialize_observation_decision,
 )
 from aiflow.policy import load_policy_bundle
-from aiflow.storage import read_task_json
-from aiflow.task_service import TransitionResult, load_task_record, record_task_event
+from aiflow.storage import canonical_sha256, read_task_dict
+from aiflow.task_service import load_task_record, record_task_event
+
+_OBS_STATES = frozenset(
+    "WAITING_FOR_ASK WAITING_FOR_SPEC_REVIEW READY_TO_IMPLEMENT IMPLEMENTING VERIFYING "
+    "VERIFIED FAILED WAITING_FOR_FINAL_REVIEW APPROVED_FOR_MERGE ESCALATED BLOCKED".split()
+)
 
 
 @dataclass(frozen=True)
@@ -43,102 +46,84 @@ class ObservationApplication:
     escalation_event: Mapping[str, object] | None
 
 
-def _invalid(code: str) -> ContractError:
-    return ContractError("Observation application is invalid", code=code)
+def _need(cond: bool, code: str) -> None:
+    if not cond:
+        raise ContractError("Observation application is invalid", code=code)
 
 
 def _decision_digest(decision: ObservationDecision) -> str:
-    canonical = json.dumps(
-        serialize_observation_decision(decision),
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    return hashlib.sha256(canonical).hexdigest()
+    return canonical_sha256(serialize_observation_decision(decision))
 
 
 def _classification(repository_root: Path, task_id: str) -> Mapping[str, object]:
-    value = read_task_json(
-        repository_root, task_id, "classification.json", contract_name="classification"
+    return read_task_dict(
+        repository_root,
+        task_id,
+        "classification.json",
+        contract_name="classification",
+        code="OBSERVATION_CLASSIFICATION_INVALID",
+        message="Observation application is invalid",
     )
-    if not isinstance(value, Mapping):
-        raise _invalid("OBSERVATION_CLASSIFICATION_INVALID")
-    return value
 
 
 def _current_facts(
     repository_root: Path, task_id: str, observation: Observation
 ) -> tuple[dict[str, object], Mapping[str, object], DecisionRoute, VerificationLevel]:
-    if not isinstance(observation, Observation):
-        raise _invalid("OBSERVATION_INVALID")
+    _need(isinstance(observation, Observation), "OBSERVATION_INVALID")
     record = load_task_record(repository_root, task_id)
     task = record.task
-    if task.get("current_state") not in {
-        "WAITING_FOR_ASK",
-        "WAITING_FOR_SPEC_REVIEW",
-        "READY_TO_IMPLEMENT",
-        "IMPLEMENTING",
-        "VERIFYING",
-        "VERIFIED",
-        "FAILED",
-        "WAITING_FOR_FINAL_REVIEW",
-        "APPROVED_FOR_MERGE",
-        "ESCALATED",
-        "BLOCKED",
-    }:
-        raise _invalid("OBSERVATION_STATE_INVALID")
-    base = task["base_commit"]
-    subject = task["subject_commit"] or base
-    if (
-        task.get("task_id") != task_id
-        or observation.task_id != task_id
-        or observation.base_commit != base
-        or observation.subject_commit != subject
-    ):
-        raise _invalid("OBSERVATION_BINDING_STALE")
-    context = collect_git_context(repository_root)
-    if (
-        context.repository_id != task.get("repository_id")
-        or context.branch != task.get("branch")
-        or context.head != subject
-        or not isinstance(base, str)
-        or not isinstance(subject, str)
-        or not commits_are_ancestral(
-            repository_root, base_commit=base, subject_commit=subject, head_commit=context.head
-        )
-    ):
-        raise _invalid("OBSERVATION_GIT_BINDING_STALE")
-    bundle = load_policy_bundle(repository_root)
-    if observation.policy_sha256 != bundle.sha256:
-        raise _invalid("OBSERVATION_POLICY_STALE")
-    classification = _classification(repository_root, task_id)
-    units = parse_decision_units(task)
-    current_input, subject_synchronized = current_classification_input_digest(
-        task, units, classification, record.events
+    _need(task.get("current_state") in _OBS_STATES, "OBSERVATION_STATE_INVALID")
+    base, subj = task["base_commit"], task["subject_commit"] or task["base_commit"]
+    bind_ok = (
+        task.get("task_id") == task_id
+        and observation.task_id == task_id
+        and observation.base_commit == base
+        and observation.subject_commit == subj
     )
-    if (
-        classification.get("task_id") != task_id
-        or classification.get("base_commit") != base
-        or (classification.get("subject_commit") != subject and not subject_synchronized)
-        or classification.get("policy_sha256") != bundle.sha256
-        or classification.get("classification_input_sha256") != current_input
-    ):
-        raise _invalid("OBSERVATION_CLASSIFICATION_STALE")
+    _need(bind_ok, "OBSERVATION_BINDING_STALE")
+    ctx = collect_git_context(repository_root)
+    git_ok = (
+        ctx.repository_id == task.get("repository_id")
+        and ctx.branch == task.get("branch")
+        and ctx.head == subj
+        and isinstance(base, str)
+        and isinstance(subj, str)
+        and commits_are_ancestral(
+            repository_root, base_commit=base, subject_commit=subj, head_commit=ctx.head
+        )
+    )
+    _need(git_ok, "OBSERVATION_GIT_BINDING_STALE")
+    bundle = load_policy_bundle(repository_root)
+    _need(observation.policy_sha256 == bundle.sha256, "OBSERVATION_POLICY_STALE")
+    cls = _classification(repository_root, task_id)
+    cur_in, synced = current_classification_input_digest(
+        task, parse_decision_units(task), cls, record.events
+    )
+    cls_ok = (
+        cls.get("task_id") == task_id
+        and cls.get("base_commit") == base
+        and (cls.get("subject_commit") == subj or synced)
+        and cls.get("policy_sha256") == bundle.sha256
+        and cls.get("classification_input_sha256") == cur_in
+    )
+    _need(cls_ok, "OBSERVATION_CLASSIFICATION_STALE")
     try:
-        route = DecisionRoute(str(classification["effective_route"]))
-        level = VerificationLevel(str(classification["effective_verification_level"]))
+        route, level = (
+            DecisionRoute(str(cls["effective_route"])),
+            VerificationLevel(str(cls["effective_verification_level"])),
+        )
     except (KeyError, ValueError) as error:
-        raise _invalid("OBSERVATION_CLASSIFICATION_INVALID") from error
-    return task, classification, route, level
+        raise ContractError(
+            "Observation application is invalid", code="OBSERVATION_CLASSIFICATION_INVALID"
+        ) from error
+    return task, cls, route, level
 
 
 def evaluate_observation(
     repository_root: Path, task_id: str, observation: Observation
 ) -> ObservationDecision:
     """Validate current bindings and decide without writing task-local state."""
-    _task, _classification_value, route, level = _current_facts(
-        repository_root, task_id, observation
-    )
+    _, _, route, level = _current_facts(repository_root, task_id, observation)
     return decide_observation(observation, route, level)
 
 
@@ -152,46 +137,52 @@ def _audit_payload(observation: Observation, decision: ObservationDecision) -> d
 
 
 def _existing_audit(
-    record_events: tuple[Mapping[str, object], ...],
+    events: tuple[Mapping[str, object], ...],
     *,
-    expected_event_type: str,
-    expected_payload: Mapping[str, object],
+    expected_type: str,
+    expected_pl: Mapping[str, object],
 ) -> Mapping[str, object] | None:
-    expected_observation_sha = expected_payload["observation_sha256"]
-    expected_observation = expected_payload["observation"]
-    for event in record_events:
-        event_type = event.get("event_type")
-        payload = event.get("payload")
-        if event_type not in {"observation_recorded", "observation_refused"}:
-            if isinstance(payload, Mapping) and (
-                payload.get("observation_sha256") == expected_observation_sha
-                or payload.get("observation") == expected_observation
-            ):
-                raise _invalid("OBSERVATION_AUDIT_CONFLICT")
+    exp_sha, exp_obs = expected_pl["observation_sha256"], expected_pl["observation"]
+    for ev in events:
+        et, pl = ev.get("event_type"), ev.get("payload")
+        if et not in {"observation_recorded", "observation_refused"}:
+            _need(
+                not (
+                    isinstance(pl, Mapping)
+                    and (
+                        pl.get("observation_sha256") == exp_sha or pl.get("observation") == exp_obs
+                    )
+                ),
+                "OBSERVATION_AUDIT_CONFLICT",
+            )
             continue
-        if not isinstance(payload, Mapping):
-            raise _invalid("OBSERVATION_AUDIT_CONFLICT")
+        _need(isinstance(pl, Mapping), "OBSERVATION_AUDIT_CONFLICT")
+        assert isinstance(pl, Mapping)
         try:
-            persisted_observation = parse_observation(payload.get("observation"))
-            persisted_decision = parse_observation_decision(payload.get("decision"))
+            p_obs, p_dec = (
+                parse_observation(pl.get("observation")),
+                parse_observation_decision(pl.get("decision")),
+            )
         except ContractError as error:
-            raise _invalid("OBSERVATION_AUDIT_CONFLICT") from error
-        persisted_observation_sha = observation_digest(persisted_observation)
-        if (
-            payload.get("observation_sha256") != persisted_observation_sha
-            or persisted_decision.observation_sha256 != persisted_observation_sha
-            or payload.get("decision_sha256") != _decision_digest(persisted_decision)
-        ):
-            raise _invalid("OBSERVATION_AUDIT_CONFLICT")
-        if persisted_observation_sha != expected_observation_sha:
+            raise ContractError(
+                "Observation application is invalid", code="OBSERVATION_AUDIT_CONFLICT"
+            ) from error
+        p_sha = observation_digest(p_obs)
+        _need(
+            pl.get("observation_sha256") == p_sha
+            and p_dec.observation_sha256 == p_sha
+            and pl.get("decision_sha256") == _decision_digest(p_dec),
+            "OBSERVATION_AUDIT_CONFLICT",
+        )
+        if p_sha != exp_sha:
             continue
-        if (
-            event_type != expected_event_type
-            or payload != expected_payload
-            or payload.get("decision_sha256") != expected_payload["decision_sha256"]
-        ):
-            raise _invalid("OBSERVATION_AUDIT_CONFLICT")
-        return event
+        _need(
+            et == expected_type
+            and pl == expected_pl
+            and pl.get("decision_sha256") == expected_pl["decision_sha256"],
+            "OBSERVATION_AUDIT_CONFLICT",
+        )
+        return ev
     return None
 
 
@@ -199,77 +190,53 @@ def apply_observation(
     repository_root: Path, task_id: str, observation: Observation, *, actor: str
 ) -> ObservationApplication:
     """Validate, decide, audit, and if necessary delegate a monotonic escalation."""
-    if not isinstance(observation, Observation):
-        raise _invalid("OBSERVATION_INVALID")
-    if observation.source is ObservationSource.CI:
-        raise _invalid("OBSERVATION_CI_PERSISTENCE_FORBIDDEN")
-    if not actor.strip():
-        raise _invalid("OBSERVATION_ACTOR_INVALID")
+    _need(isinstance(observation, Observation), "OBSERVATION_INVALID")
+    _need(observation.source is not ObservationSource.CI, "OBSERVATION_CI_PERSISTENCE_FORBIDDEN")
+    _need(bool(actor.strip()), "OBSERVATION_ACTOR_INVALID")
     decision = evaluate_observation(repository_root, task_id, observation)
     payload = _audit_payload(observation, decision)
     record = load_task_record(repository_root, task_id)
-
-    if decision.disposition is DecisionDisposition.REFUSE:
-        existing = _existing_audit(
-            record.events,
-            expected_event_type="observation_refused",
-            expected_payload=payload,
+    if decision.disposition in {DecisionDisposition.REFUSE, DecisionDisposition.RECORD}:
+        ev_type = (
+            "observation_refused"
+            if decision.disposition is DecisionDisposition.REFUSE
+            else "observation_recorded"
         )
-        if existing is not None:
-            return ObservationApplication(decision, existing, None)
-        result = record_task_event(
-            repository_root,
-            task_id,
-            event_type="observation_refused",
-            actor=actor,
-            payload=payload,
+        event = (
+            _existing_audit(record.events, expected_type=ev_type, expected_pl=payload)
+            or record_task_event(
+                repository_root, task_id, event_type=ev_type, actor=actor, payload=payload
+            ).event
         )
-        return ObservationApplication(decision, result.event, None)
-    if decision.disposition is DecisionDisposition.RECORD:
-        existing = _existing_audit(
-            record.events,
-            expected_event_type="observation_recorded",
-            expected_payload=payload,
-        )
-        if existing is not None:
-            return ObservationApplication(decision, existing, None)
-        result = record_task_event(
-            repository_root,
-            task_id,
-            event_type="observation_recorded",
-            actor=actor,
-            payload=payload,
-        )
-        return ObservationApplication(decision, result.event, None)
-    if decision.disposition is not DecisionDisposition.ESCALATE or decision.target_route is None:
-        raise _invalid("OBSERVATION_DECISION_INVALID")
-
-    existing = _existing_audit(
-        record.events,
-        expected_event_type="observation_recorded",
-        expected_payload=payload,
+        return ObservationApplication(decision, event, None)
+    _need(
+        decision.disposition is DecisionDisposition.ESCALATE and decision.target_route is not None,
+        "OBSERVATION_DECISION_INVALID",
     )
-    audit_event: Mapping[str, object] | None = existing
-    if audit_event is None:
-        audit_event = record_task_event(
+    assert decision.target_route is not None
+    audit_ev = (
+        _existing_audit(record.events, expected_type="observation_recorded", expected_pl=payload)
+        or record_task_event(
             repository_root,
             task_id,
             event_type="observation_recorded",
             actor=actor,
             payload=payload,
         ).event
-    refreshed = load_task_record(repository_root, task_id)
-    if refreshed.task.get("current_state") in {"ESCALATED", "BLOCKED"}:
-        return ObservationApplication(decision, audit_event, None)
-    escalation: TransitionResult = escalate_task(
+    )
+    if load_task_record(repository_root, task_id).task.get("current_state") in {
+        "ESCALATED",
+        "BLOCKED",
+    }:
+        return ObservationApplication(decision, audit_ev, None)
+    esc = escalate_task(
         repository_root,
         task_id,
         target_route=decision.target_route.value,
         reason_code=decision.reason_code.value,
         impact="observation:" + observation_digest(observation),
-        next_step="recover:"
-        + ",".join(condition.value for condition in decision.required_conditions),
+        next_step="recover:" + ",".join(c.value for c in decision.required_conditions),
         actor=actor,
         existing_work_disposition="preserve_and_reassess",
     )
-    return ObservationApplication(decision, audit_event, escalation.event)
+    return ObservationApplication(decision, audit_ev, esc.event)

@@ -13,73 +13,160 @@ from aiflow.scope import assess_scope
 from aiflow.status_service import StatusSummary, summarize_task
 from aiflow.task_service import load_task_record
 
-ADVISORY_SCHEMA_VERSION = "1.0"
-ADVISORY_DESIGN_VERSION = "advisory-status-explanation-v0"
-ADVISORY_MODE = "offline_advisory"
-ADVISORY_PURPOSE = "offline_status_explanation"
+ADVISORY_SCHEMA_VERSION, ADVISORY_DESIGN_VERSION = "1.0", "advisory-status-explanation-v0"
+ADVISORY_MODE, ADVISORY_PURPOSE = "offline_advisory", "offline_status_explanation"
 ADVISORY_PROBABILITY_STATUS = "unestimated"
-
 ADVICE_CATEGORIES = frozenset(
-    {
-        "continue_mechanical",
-        "complete_machine_evidence",
-        "repair_in_scope",
-        "residual_human_decision",
-        "retain_unknown",
-        "stop_out_of_scope",
-    }
+    "continue_mechanical complete_machine_evidence repair_in_scope "
+    "residual_human_decision retain_unknown stop_out_of_scope".split()
 )
-
-_APPROVABLE_OUTCOMES = frozenset({"APPROVE", "APPROVE_WITH_CONDITIONS"})
-_BLOCKING_SEVERITIES = frozenset({"critical", "high"})
-_BLOCK_ESCALATION_EVENTS = frozenset(
-    {
-        "task_blocked",
-        "verification_blocked",
-        "classification_blocked",
-        "task_escalated",
-        "verification_escalated",
-    }
+_APPROVABLE = frozenset({"APPROVE", "APPROVE_WITH_CONDITIONS"})
+_BLOCKING_SEV = frozenset({"critical", "high"})
+_BLOCK_EVENTS = frozenset(
+    "task_blocked verification_blocked classification_blocked "
+    "task_escalated verification_escalated".split()
 )
-_HUMAN_ESCALATION_REASONS = frozenset(
-    {
-        "directional_discovery",
-        "new_permissions",
-        "credentials_required",
-        "task_description_changed",
-        "policy_changed",
-        "spec_changed",
-    }
+_HUMAN_REASONS = frozenset(
+    "directional_discovery new_permissions credentials_required "
+    "task_description_changed policy_changed spec_changed".split()
 )
+_CMAP = {
+    "CM": "continue_mechanical",
+    "ME": "complete_machine_evidence",
+    "RS": "repair_in_scope",
+    "HD": "residual_human_decision",
+    "RU": "retain_unknown",
+    "OS": "stop_out_of_scope",
+}
+_SPEC_TABLE = """
+worktree_dirty_out_of_scope|OS|Dirty paths outside allowed_scope: {preview}{suffix}.|\
+Revert out-of-scope edits or escalate for scope.|status:worktree_dirty,task:allowed_scope|0
+worktree_dirty_paths_unknown|RU|Worktree is dirty without dirty_paths for scope check.|\
+Inspect git status against allowed_scope.|status:worktree_dirty|0
+GATE_SCOPE_OUT_OF_BOUNDS|OS|Gate reported out-of-bounds scope changes.|\
+Verify changes against allowed_scope.|gate:GATE_SCOPE_OUT_OF_BOUNDS,task:allowed_scope|0
+GATE_SCOPE_CHANGED|OS|Gate rejected scope (GATE_SCOPE_CHANGED).|\
+Inspect paths against allowed_scope and clean.|gate:GATE_SCOPE_CHANGED,task:allowed_scope|0
+GATE_REPOSITORY_CHANGED|OS|Git context diverges from recorded task binding.|\
+Switch to recorded branch and check ancestry.|gate:GATE_REPOSITORY_CHANGED,status:observed_head|0
+gate_evaluation_unavailable|ME|Status {current_state} ({merge_readiness}); Gate error {err_code}.|\
+Restore missing Gate artifacts without overriding.|status:{current_state},gate:{err_code}|0
+status_gate_mismatch|ME|\
+Status ({current_state}/{merge_readiness}) differs from Gate ({gate_passed}).|\
+Inspect and regenerate discrepant bindings/evidence.|status:summary,gate:decision|0
+classification_stale|ME|Classification is stale relative to task or Policy.|\
+Run `aiflow classify {task_id} --actor <ACTOR>`.|status:classification,task:classification.json|0
+GATE_SPEC_STALE|ME|Spec digest differs from frozen_spec_sha256.|\
+Run `aiflow freeze {task_id} --actor <ACTOR>`.|gate:GATE_SPEC_STALE,task:spec.md|0
+review_changes|RS|{stage} review requested changes or has open findings.|\
+Fix in scope, resolve findings, and re-review.||0
+review_missing|CM|No approvable {stage} review record is present yet.|\
+Run `aiflow review context/record {task_id} --stage {stage}`.||0
+failed_with_evidence|RS|Task is FAILED with evidence (evidence={evidence}).|\
+Repair in scope and retry `aiflow begin {task_id}`.||0
+failed_no_evidence|RU|Task is FAILED without evidence or failure details.|\
+Collect verification evidence before retrying.||0
+resolved_after_block|CM|Resolution follows the latest block/escalation event.|\
+Run `aiflow classify {task_id} --actor <ACTOR>`.||0
+block_missing_cause|RU|Task is {current_state} without reason_code or blocking_reasons.|\
+Inspect history for block cause before resolving.||0
+escalation_human|HD|Task is ESCALATED for '{cause}'; human decision required.|\
+Run `aiflow resolve {task_id} --condition {cause} ...`.||1
+block_remediate|RS|Task is {current_state} due to '{cause}'{guidance}.|\
+Remediate, run `aiflow resolve {task_id} --condition {cause_or_ph} ...`, classify.||0
+reverify_classification|ME|Classification is stale relative to task or Policy.|\
+Run `aiflow classify {task_id} --actor <ACTOR>` first.|\
+status:classification,task:classification.json|0
+reverify_subject_sync|CM|HEAD ({observed_head}) differs from subject ({subject_commit}).|\
+Run `aiflow sync {task_id} --actor <ACTOR>`.|status:subject_commit,status:observed_head|0
+reverify_evidence|CM|Evidence requires refresh (evidence={evidence}).|\
+Run `aiflow verify {task_id} --actor <ACTOR>`.|status:evidence,task:evidence.json|0
+reverify_approval|HD|Approvals are stale ({approvals}); fresh approval needed.|\
+After verify, run `aiflow approve {task_id}` (or standing_delegation).|\
+status:approvals,task:approvals.json|1
+reverify_fallback|ME|Merge readiness is {merge_readiness}; reverification needed.|\
+Inspect stale bindings and run `aiflow verify {task_id}`.|status:merge_readiness|0
+merged|CM|Task is already in terminal state MERGED.|\
+No ledger steps remain (execution_allowed=false).|status:MERGED|0
+ask_answer|HD|Task is WAITING_FOR_ASK; explicit selection required.|\
+Run `aiflow answer {task_id} --options-file <F> --select <O> ...`.|\
+status:ask_answer,status:WAITING_FOR_ASK|1
+verification_result|CM|Task is VERIFYING and awaits verification completion.|\
+Run `aiflow verify {task_id} --finalize --actor <ACTOR>`.|\
+status:VERIFYING,status:verification_result|0
+finalization|CM|Implementation review recorded; V2 finalization remains.|\
+Run `aiflow verify {task_id} --finalize --actor <ACTOR>`.|status:finalization,task:evidence.json|0
+classify_required|CM|State {current_state} requires native classification.|\
+Record facts if needed and run `aiflow classify {task_id}`.|status:{condition}|0
+spec_frozen|CM|Specification is not yet frozen.|{freeze_step}|status:spec_frozen,task:spec.md|0
+spec_approval|HD|Route {route} requires spec approval (approvals={approvals}).|\
+After APPROVE review, `aiflow approve {task_id} --type spec` (or standing_delegation).|\
+status:spec_approval,task:approvals.json|1
+begin_classification|ME|READY_TO_IMPLEMENT has classification {classification}.|\
+Run `aiflow classify {task_id} --actor <ACTOR>` first.|status:classification|0
+begin_spec_approval|HD|READY_TO_IMPLEMENT under REVIEW has approvals {approvals}.|\
+Run `aiflow approve {task_id} --type spec` first.|status:approvals,task:approvals.json|1
+begin|CM|Prerequisites for READY_TO_IMPLEMENT are satisfied.|\
+Run `aiflow begin {task_id} --actor <ACTOR>`.|status:READY_TO_IMPLEMENT,status:begin|0
+impl_subject_sync|CM|Committed HEAD differs from subject_commit.|\
+Run `aiflow sync {task_id} --actor <ACTOR>` when ready.|status:subject_commit,status:observed_head|0
+implementation_result|CM|Task is IMPLEMENTING within scope; awaits verification.|\
+Commit in-scope changes, sync, and run `aiflow verify {task_id}`.|\
+status:IMPLEMENTING,status:implementation_result|0
+final_route|CM|Task is VERIFIED and awaits final routing.|\
+Run `aiflow verify {task_id} --finalize --actor <ACTOR>`.|status:VERIFIED,status:final_route|0
+v2_finalization|CM|V2 evidence awaits review or finalization.|\
+Run `aiflow verify {task_id} --finalize --actor <ACTOR>`.|status:evidence,task:evidence.json|0
+verification_evidence|ME|Evidence is {evidence}; passed evidence required.|\
+Run `aiflow verify {task_id} --actor <ACTOR>`.|status:evidence,task:evidence.json|0
+code_approval|HD|WAITING_FOR_FINAL_REVIEW ({route}) needs code approval ({approvals}).|\
+After APPROVE review, `aiflow approve {task_id} --type code` (or standing_delegation).|\
+status:code_approval,task:approvals.json|1
+external_merge_pass|CM|Gate passed (advisory execution_allowed=false).|\
+Merge externally, then `aiflow close {task_id} --result merged`.|\
+status:APPROVED_FOR_MERGE,gate:PASS|0
+external_merge_reject|ME|External merge pending, but Gate has not passed.|\
+Resolve Gate reason codes before merging.|status:external_merge,gate:REJECT|0
+unknown_condition|RU|Unclassified missing condition '{condition}'.|\
+Inspect `aiflow status {task_id}` and `aiflow gate {task_id}`.|status:{condition}|0
+""".strip()
+_SPECS = {
+    k: (_CMAP[c], r, s, tuple(refs.split(",")) if refs else (), hum == "1")
+    for row in _SPEC_TABLE.splitlines()
+    for k, c, r, s, refs, hum in (row.split("|"),)
+}
+_BASE_KEYS = (
+    "task_id current_state route approvals evidence classification "
+    "merge_readiness observed_head subject_commit"
+).split()
 
 
 class _AdviceBuilder:
     """Collect ordered, deterministic advice items with sequential identifiers."""
 
-    def __init__(self) -> None:
+    def __init__(self, s: StatusSummary | None = None) -> None:
         self._items: list[dict[str, Any]] = []
         self._seen: set[tuple[str, str]] = set()
+        self._base: dict[str, Any] = {k: getattr(s, k) for k in _BASE_KEYS} if s is not None else {}
 
     def add(
         self,
-        *,
         category: str,
         condition: str,
         reason: str,
         suggested_next_step: str,
         evidence_refs: Sequence[str],
+        *,
         requires_human: bool = False,
     ) -> None:
         if category not in ADVICE_CATEGORIES:
             raise ValueError(f"Unsupported advice category: {category}")
-        dedupe_key = (category, condition)
-        if dedupe_key in self._seen:
+        if (category, condition) in self._seen:
             return
-        self._seen.add(dedupe_key)
-        item_id = f"ADV-{len(self._items) + 1:03d}"
+        self._seen.add((category, condition))
         self._items.append(
             {
-                "item_id": item_id,
+                "item_id": f"ADV-{len(self._items) + 1:03d}",
                 "category": category,
                 "condition": condition,
                 "reason": reason,
@@ -89,887 +176,290 @@ class _AdviceBuilder:
             }
         )
 
+    def emit(
+        self, key: str, cond: str | None = None, refs: Sequence[str] | None = None, **ctx: Any
+    ) -> None:
+        cat, rt, st, def_refs, hum = _SPECS[key]
+        c = cond or key
+        fmt = {**self._base, "condition": c, **ctx}
+        r_list = list(refs) if refs is not None else [r.format(**fmt) for r in def_refs]
+        self.add(cat, c, rt.format(**fmt), st.format(**fmt), r_list, requires_human=hum)
+
     @property
     def items(self) -> list[dict[str, Any]]:
         return list(self._items)
 
 
-def _latest_policy_sha256(events: Sequence[Mapping[str, Any]]) -> str | None:
-    for event in reversed(events):
-        payload = event.get("payload")
-        if isinstance(payload, Mapping):
-            digest = payload.get("policy_sha256")
-            if isinstance(digest, str) and digest:
-                return digest
-    return None
-
-
-def _latest_event(
-    events: Sequence[Mapping[str, Any]], event_types: frozenset[str]
-) -> Mapping[str, Any] | None:
-    for event in reversed(events):
-        if event.get("event_type") in event_types:
-            return event
-    return None
-
-
-def _has_event_after(
-    events: Sequence[Mapping[str, Any]], event_type: str, after_sequence: int
-) -> bool:
-    for event in events:
-        sequence = event.get("sequence")
-        if (
-            event.get("event_type") == event_type
-            and isinstance(sequence, int)
-            and sequence > after_sequence
-        ):
-            return True
-    return False
-
-
-def _dirty_out_of_scope_paths(summary: StatusSummary, task: Mapping[str, Any]) -> tuple[str, ...]:
+def _dirty_oos(summary: StatusSummary, task: Mapping[str, Any]) -> tuple[str, ...]:
     if not summary.worktree_dirty or not summary.dirty_paths:
         return ()
-    allowed_scope = task.get("allowed_scope")
-    if (
-        not isinstance(allowed_scope, list)
-        or not allowed_scope
-        or not all(isinstance(item, str) and item.strip() for item in allowed_scope)
-    ):
-        return tuple(summary.dirty_paths)
-    try:
-        assessment = assess_scope(summary.dirty_paths, allowed_scope, task_id=summary.task_id)
-    except AiflowError:
-        return tuple(summary.dirty_paths)
-    return assessment.out_of_scope
+    alw = task.get("allowed_scope")
+    if isinstance(alw, list) and alw and all(isinstance(i, str) and i.strip() for i in alw):
+        try:
+            return assess_scope(summary.dirty_paths, alw, task_id=summary.task_id).out_of_scope
+        except AiflowError:
+            pass
+    return tuple(summary.dirty_paths)
 
 
-def _stage_review_posture(
-    reviews: Sequence[Mapping[str, Any]], stage: str
-) -> tuple[str, list[str]]:
-    stage_reviews = [item for item in reviews if item.get("review_stage") == stage]
-    if not stage_reviews:
-        return "missing", []
-    refs = [
-        f"reviews:{item.get('review_id')}-r{int(item.get('revision', 0)):04d}"
-        for item in stage_reviews
-    ]
-    for item in stage_reviews:
-        findings = item.get("findings")
-        has_blocking_finding = isinstance(findings, list) and any(
-            isinstance(finding, Mapping)
-            and finding.get("status") == "open"
-            and finding.get("severity") in _BLOCKING_SEVERITIES
-            for finding in findings
+def _add_review_advice(b: _AdviceBuilder, reviews: Sequence[Mapping[str, Any]], stage: str) -> None:
+    staged = [r for r in reviews if r.get("review_stage") == stage]
+    refs = [f"reviews:{r.get('review_id')}-r{int(r.get('revision', 0)):04d}" for r in staged]
+    for r in staged:
+        fs = r.get("findings")
+        blk = isinstance(fs, list) and any(
+            isinstance(f, Mapping)
+            and f.get("status") == "open"
+            and f.get("severity") in _BLOCKING_SEV
+            for f in fs
         )
-        if item.get("outcome") == "REQUEST_CHANGES" or has_blocking_finding:
-            return "changes_requested", refs
-    for item in stage_reviews:
-        if item.get("outcome") in _APPROVABLE_OUTCOMES:
-            return "approvable", refs
-    return "not_approvable", refs
-
-
-def _add_scope_and_boundary_advice(
-    builder: _AdviceBuilder,
-    summary: StatusSummary,
-    dirty_oos: tuple[str, ...],
-    gate_reason_codes: Sequence[str],
-) -> None:
-    if dirty_oos:
-        preview = ", ".join(dirty_oos[:5])
-        suffix = f" (+{len(dirty_oos) - 5} more)" if len(dirty_oos) > 5 else ""
-        builder.add(
-            category="stop_out_of_scope",
-            condition="worktree_dirty_out_of_scope",
-            reason=f"Dirty worktree paths lie outside allowed_scope: {preview}{suffix}.",
-            suggested_next_step=(
-                "Revert or relocate out-of-scope worktree changes, or escalate for an explicit "
-                "scope change before proceeding."
-            ),
-            evidence_refs=["status:worktree_dirty", "task:allowed_scope"],
-        )
-    elif summary.worktree_dirty and not summary.dirty_paths:
-        builder.add(
-            category="retain_unknown",
-            condition="worktree_dirty_paths_unknown",
-            reason="Worktree is marked dirty but no dirty_paths list was provided to check scope.",
-            suggested_next_step="Inspect git status to verify dirty files against allowed_scope.",
-            evidence_refs=["status:worktree_dirty"],
-        )
-
-    if "GATE_SCOPE_OUT_OF_BOUNDS" in gate_reason_codes:
-        builder.add(
-            category="stop_out_of_scope",
-            condition="GATE_SCOPE_OUT_OF_BOUNDS",
-            reason="Native Gate reported out-of-bounds scope changes.",
-            suggested_next_step=(
-                "Stop progression on out-of-bounds paths and verify changes against allowed_scope."
-            ),
-            evidence_refs=["gate:GATE_SCOPE_OUT_OF_BOUNDS", "task:allowed_scope"],
-        )
-    elif "GATE_SCOPE_CHANGED" in gate_reason_codes and (
-        not dirty_oos
-        and (not summary.worktree_dirty or summary.current_state not in {"IMPLEMENTING", "FAILED"})
-    ):
-        builder.add(
-            category="stop_out_of_scope",
-            condition="GATE_SCOPE_CHANGED",
-            reason=(
-                "Native Gate rejected scope (GATE_SCOPE_CHANGED) against committed or "
-                "governance-only boundaries."
-            ),
-            suggested_next_step=(
-                "Inspect committed and worktree paths against allowed_scope and clean or "
-                "re-scope before continuing."
-            ),
-            evidence_refs=["gate:GATE_SCOPE_CHANGED", "task:allowed_scope"],
-        )
-
-    if "GATE_REPOSITORY_CHANGED" in gate_reason_codes:
-        builder.add(
-            category="stop_out_of_scope",
-            condition="GATE_REPOSITORY_CHANGED",
-            reason=(
-                "Current repository, branch, or HEAD ancestry diverges from the task's "
-                "recorded Git binding."
-            ),
-            suggested_next_step=(
-                "Switch back to the task's recorded branch and verify commit ancestry before "
-                "taking any task action."
-            ),
-            evidence_refs=["gate:GATE_REPOSITORY_CHANGED", "status:observed_head"],
-        )
-
-
-def _add_status_gate_consistency_advice(
-    builder: _AdviceBuilder,
-    summary: StatusSummary,
-    gate_decision: GateDecision | None,
-    gate_error: AiflowError | None,
-    *,
-    frozen_spec_sha256: str | None,
-) -> None:
-    if gate_error is not None:
-        if summary.current_state != "NEW":
-            builder.add(
-                category="complete_machine_evidence",
-                condition="gate_evaluation_unavailable",
-                reason=(
-                    f"Status is {summary.current_state} ({summary.merge_readiness}), while native "
-                    f"Gate could not evaluate ({gate_error.code}: {gate_error.message})."
-                ),
-                suggested_next_step=(
-                    "Restore or regenerate missing/unreadable task artifacts required by Gate "
-                    "without overriding native validation."
-                ),
-                evidence_refs=[f"status:{summary.current_state}", f"gate:{gate_error.code}"],
-            )
-        return
-
-    assert gate_decision is not None
-    codes = gate_decision.reason_codes
-    readiness_mismatch = summary.current_state == "APPROVED_FOR_MERGE" and (
-        (summary.merge_readiness == "gate_required" and not gate_decision.passed)
-        or (
-            summary.merge_readiness in {"not_ready", "reverification_required"}
-            and gate_decision.passed
-        )
-    )
-    non_merge_pass = summary.current_state != "APPROVED_FOR_MERGE" and gate_decision.passed
-    route_mismatch = summary.route not in {"not_available", "stale"} and (
-        summary.route != gate_decision.route
-        or summary.verification_level != gate_decision.verification_level
-    )
-    code_approval_applicable = summary.current_state in {
-        "WAITING_FOR_FINAL_REVIEW",
-        "APPROVED_FOR_MERGE",
-        "MERGED",
-    }
-    freshness_mismatch = (
-        (summary.classification == "fresh" and "GATE_CLASSIFICATION_STALE" in codes)
-        or (
-            summary.evidence == "passed"
-            and ("GATE_EVIDENCE_STALE" in codes or "GATE_EVIDENCE_NOT_PASSED" in codes)
-        )
-        or (
-            summary.approvals == "current"
-            and (
-                "GATE_SPEC_APPROVAL_STALE" in codes
-                or (code_approval_applicable and "GATE_CODE_APPROVAL_STALE" in codes)
-            )
-        )
-    )
-    unexpected_approved_reject = (
-        summary.current_state == "APPROVED_FOR_MERGE"
-        and not gate_decision.passed
-        and any(
-            code.startswith("GATE_V2_")
-            or code in {"GATE_SPEC_STALE", "GATE_ASK_UNANSWERED", "GATE_ROUTE_INVALID"}
-            for code in codes
-        )
-    )
-    if (
-        readiness_mismatch
-        or non_merge_pass
-        or route_mismatch
-        or freshness_mismatch
-        or unexpected_approved_reject
-    ):
-        reason_list = ", ".join(codes) or "none"
-        builder.add(
-            category="complete_machine_evidence",
-            condition="status_gate_mismatch",
-            reason=(
-                f"Native status ({summary.current_state}, "
-                f"merge_readiness={summary.merge_readiness}, "
-                f"route={summary.route}/{summary.verification_level}, "
-                f"freshness={summary.classification}/{summary.approvals}/{summary.evidence}) "
-                f"differs from Gate (passed={gate_decision.passed}, "
-                f"route={gate_decision.route}/{gate_decision.verification_level}, "
-                f"reasons={reason_list})."
-            ),
-            suggested_next_step=(
-                "Preserve both native outputs without overriding Gate; inspect and regenerate "
-                "the discrepant machine bindings or evidence before proceeding."
-            ),
-            evidence_refs=["status:summary", "gate:decision"],
-        )
-
-    if (
-        summary.classification == "stale"
-        and summary.current_state not in {"NEW", "MERGED"}
-        and "reverification" not in summary.missing_conditions
-    ):
-        builder.add(
-            category="complete_machine_evidence",
-            condition="classification_stale",
-            reason="Persisted classification is stale relative to current task or Policy bindings.",
-            suggested_next_step=(
-                f"Re-evaluate classification with `aiflow classify {summary.task_id} "
-                "--actor <ACTOR>`."
-            ),
-            evidence_refs=["status:classification", "task:classification.json"],
-        )
-
-    if (
-        "GATE_SPEC_STALE" in codes
-        and frozen_spec_sha256 is not None
-        and "reverification" not in summary.missing_conditions
-    ):
-        builder.add(
-            category="complete_machine_evidence",
-            condition="GATE_SPEC_STALE",
-            reason="Specification digest does not match task frozen_spec_sha256.",
-            suggested_next_step=(
-                f"Review spec changes and re-freeze with `aiflow freeze {summary.task_id} "
-                "--actor <ACTOR>`."
-            ),
-            evidence_refs=["gate:GATE_SPEC_STALE", "task:spec.md"],
-        )
-
-
-def _add_review_advice(
-    builder: _AdviceBuilder,
-    task_id: str,
-    reviews: Sequence[Mapping[str, Any]],
-    stage: str,
-) -> None:
-    posture, refs = _stage_review_posture(reviews, stage)
-    condition = f"{stage}_review"
-    if posture == "changes_requested":
-        builder.add(
-            category="repair_in_scope",
-            condition=condition,
-            reason=f"Latest {stage} review requested changes or has open critical/high findings.",
-            suggested_next_step=(
-                f"Address open {stage} review findings in scope, resolve findings with "
-                f"`aiflow review resolve {task_id} ...`, and record an updated {stage} review."
-            ),
-            evidence_refs=refs,
-        )
-    elif posture in {"missing", "not_approvable"}:
-        builder.add(
-            category="continue_mechanical",
-            condition=condition,
-            reason=f"No approvable {stage} review record is present yet.",
-            suggested_next_step=(
-                f"Build context via `aiflow review context {task_id} --stage {stage}` and "
-                f"record an independent {stage} review via `aiflow review record {task_id} "
-                "--input <FILE> --actor <ACTOR>`."
-            ),
-            evidence_refs=refs or [f"reviews:{stage}"],
-        )
-
-
-def _add_failed_advice(
-    builder: _AdviceBuilder,
-    summary: StatusSummary,
-    record_events: Sequence[Mapping[str, Any]],
-    reviews: Sequence[Mapping[str, Any]],
-    dirty_oos: tuple[str, ...],
-) -> None:
-    task_id = summary.task_id
-    failed_event = _latest_event(record_events, frozenset({"verification_failed"}))
-    payload = failed_event.get("payload") if failed_event is not None else None
-    has_event_detail = isinstance(payload, Mapping) and any(
-        bool(payload.get(key))
-        for key in ("reason", "failure_reason", "error", "failed_checks", "abandoned")
-    )
-    has_review_changes = any(item.get("outcome") == "REQUEST_CHANGES" for item in reviews)
-    has_evidence = summary.evidence != "not_available" or has_event_detail or has_review_changes
-    refs = ["status:FAILED", f"evidence:{summary.evidence}"]
-    if failed_event is not None:
-        refs.append(f"events:seq-{failed_event.get('sequence')}")
-
-    if dirty_oos:
-        return
-    if has_evidence:
-        builder.add(
-            category="repair_in_scope",
-            condition="retry_reason_or_escalation",
-            reason=(
-                "Task is FAILED with preserved verification/failure evidence "
-                f"(evidence={summary.evidence})."
-            ),
-            suggested_next_step=(
-                "Repair the verified failure within allowed_scope without erasing failure "
-                f"records, then retry via `aiflow begin {task_id} --actor <ACTOR> --reason "
-                "<REASON>` and re-verify, or escalate if scope/direction changed."
-            ),
-            evidence_refs=refs,
-        )
-    else:
-        builder.add(
-            category="retain_unknown",
-            condition="retry_reason_or_escalation",
-            reason=(
-                "Task is FAILED but evidence.json and event failure details are absent, so the "
-                "root cause remains unknown."
-            ),
-            suggested_next_step=(
-                "Inspect or collect diagnostic verification evidence before retrying via "
-                f"`aiflow begin {task_id} --actor <ACTOR> --reason <REASON>` or escalating."
-            ),
-            evidence_refs=refs,
-        )
-
-
-def _add_blocked_or_escalated_advice(
-    builder: _AdviceBuilder,
-    summary: StatusSummary,
-    record_events: Sequence[Mapping[str, Any]],
-    condition: str,
-) -> None:
-    task_id = summary.task_id
-    block_event = _latest_event(record_events, _BLOCK_ESCALATION_EVENTS)
-    if block_event is not None:
-        sequence = block_event.get("sequence")
-        if isinstance(sequence, int) and _has_event_after(
-            record_events, "resolution_recorded", sequence
-        ):
-            builder.add(
-                category="continue_mechanical",
-                condition=condition,
-                reason="A resolution_recorded event follows the latest block/escalation event.",
-                suggested_next_step=(
-                    f"Complete reclassification via `aiflow classify {task_id} --actor <ACTOR>`."
-                ),
-                evidence_refs=[f"events:seq-{sequence}", "events:resolution_recorded"],
-            )
+        if r.get("outcome") == "REQUEST_CHANGES" or blk:
+            b.emit("review_changes", f"{stage}_review", refs, stage=stage)
             return
-
-    payload = block_event.get("payload") if block_event is not None else None
-    reason_code = payload.get("reason_code") if isinstance(payload, Mapping) else None
-    blocking_reasons = payload.get("blocking_reasons") if isinstance(payload, Mapping) else None
-    next_step = payload.get("next_step") if isinstance(payload, Mapping) else None
-    has_cause = (
-        (isinstance(reason_code, str) and bool(reason_code.strip()))
-        or (isinstance(blocking_reasons, list) and bool(blocking_reasons))
-        or (isinstance(next_step, str) and bool(next_step.strip()))
-    )
-    refs = [f"status:{summary.current_state}"]
-    if block_event is not None:
-        refs.append(f"events:seq-{block_event.get('sequence')}")
-
-    if not has_cause:
-        builder.add(
-            category="retain_unknown",
-            condition=condition,
-            reason=(
-                f"Task is {summary.current_state} without a recorded reason_code or "
-                "blocking_reasons in event history."
-            ),
-            suggested_next_step=(
-                "Inspect task history to identify the missing block/escalation cause before "
-                "recording a resolution."
-            ),
-            evidence_refs=refs,
-        )
-        return
-
-    cause_label = (
-        str(reason_code)
-        if isinstance(reason_code, str) and reason_code.strip()
-        else ", ".join(str(item) for item in blocking_reasons or [])
-    )
-    if (
-        condition == "escalation_resolution"
-        and isinstance(reason_code, str)
-        and reason_code in _HUMAN_ESCALATION_REASONS
-    ):
-        builder.add(
-            category="residual_human_decision",
-            condition=condition,
-            reason=(
-                f"Task is ESCALATED for '{cause_label}', requiring an explicit human decision "
-                "or authorization before resolution."
-            ),
-            suggested_next_step=(
-                "Obtain the required decision and record it with "
-                f"`aiflow resolve {task_id} --condition {cause_label} "
-                "--evidence-ref <REF> --reason <REASON> --actor <ACTOR>`."
-            ),
-            evidence_refs=refs,
-            requires_human=True,
-        )
-        return
-
-    guidance = f" ({next_step})" if isinstance(next_step, str) and next_step.strip() else ""
-    builder.add(
-        category="repair_in_scope",
-        condition=condition,
-        reason=(
-            f"Task is {summary.current_state} due to '{cause_label}'{guidance}; "
-            "original block/escalation record remains preserved."
-        ),
-        suggested_next_step=(
-            "Perform in-scope remediation and record evidence via "
-            f"`aiflow resolve {task_id} --condition {cause_label or '<CONDITION>'} "
-            "--evidence-ref <REF> --reason <REASON> --actor <ACTOR>`, then reclassify."
-        ),
-        evidence_refs=refs,
-    )
+    if not any(r.get("outcome") in _APPROVABLE for r in staged):
+        b.emit("review_missing", f"{stage}_review", refs or [f"reviews:{stage}"], stage=stage)
 
 
-def _add_reverification_advice(
-    builder: _AdviceBuilder,
-    summary: StatusSummary,
-    gate_reason_codes: Sequence[str],
-    dirty_oos: tuple[str, ...],
+def _add_blocked_advice(
+    b: _AdviceBuilder, s: StatusSummary, events: Sequence[Mapping[str, Any]], cond: str
 ) -> None:
-    task_id = summary.task_id
-    added = False
-    if summary.classification == "stale" or "GATE_CLASSIFICATION_STALE" in gate_reason_codes:
-        builder.add(
-            category="complete_machine_evidence",
-            condition="classification_stale",
-            reason="Classification is stale relative to current task or Policy bindings.",
-            suggested_next_step=(
-                f"Re-classify via `aiflow classify {task_id} --actor <ACTOR>` before reverifying."
-            ),
-            evidence_refs=["status:classification", "task:classification.json"],
-        )
-        added = True
-    if (
-        summary.subject_commit is not None
-        and summary.observed_head != summary.subject_commit
+    ev = next((e for e in reversed(events) if e.get("event_type") in _BLOCK_EVENTS), None)
+    seq = ev.get("sequence") if ev is not None else None
+    resolved = isinstance(seq, int) and any(
+        e.get("event_type") == "resolution_recorded"
+        and isinstance(e.get("sequence"), int)
+        and e["sequence"] > seq
+        for e in events
+    )
+    if resolved:
+        b.emit("resolved_after_block", cond, [f"events:seq-{seq}", "events:resolution_recorded"])
+        return
+    pl = ev.get("payload") if ev is not None else None
+    rc, br, ns = (
+        pl.get(k) if isinstance(pl, Mapping) else None
+        for k in ("reason_code", "blocking_reasons", "next_step")
+    )
+    refs = [f"status:{s.current_state}"] + ([f"events:seq-{seq}"] if ev else [])
+    has_rc, has_ns = (
+        isinstance(rc, str) and bool(rc.strip()),
+        isinstance(ns, str) and bool(ns.strip()),
+    )
+    if not (has_rc or (isinstance(br, list) and br) or has_ns):
+        b.emit("block_missing_cause", cond, refs)
+        return
+    cause = str(rc) if has_rc else ", ".join(str(i) for i in br or [])
+    if cond == "escalation_resolution" and isinstance(rc, str) and rc in _HUMAN_REASONS:
+        b.emit("escalation_human", cond, refs, cause=cause)
+        return
+    g = f" ({ns})" if has_ns else ""
+    b.emit(
+        "block_remediate", cond, refs, cause=cause, guidance=g, cause_or_ph=cause or "<CONDITION>"
+    )
+
+
+def _add_reverification(
+    b: _AdviceBuilder, s: StatusSummary, codes: Sequence[str], dirty_oos: tuple[str, ...]
+) -> None:
+    sync_hit = (
+        s.subject_commit is not None
+        and s.observed_head != s.subject_commit
         and not dirty_oos
-        and "GATE_REPOSITORY_CHANGED" not in gate_reason_codes
-    ):
-        builder.add(
-            category="continue_mechanical",
-            condition="subject_sync",
-            reason=(
-                f"Observed HEAD ({summary.observed_head}) differs from recorded subject_commit "
-                f"({summary.subject_commit})."
-            ),
-            suggested_next_step=(
-                f"Synchronize the task subject via `aiflow sync {task_id} --actor <ACTOR>`."
-            ),
-            evidence_refs=["status:subject_commit", "status:observed_head"],
-        )
-        added = True
-    if (
-        summary.evidence != "passed"
-        or "GATE_EVIDENCE_STALE" in gate_reason_codes
-        or "GATE_EVIDENCE_NOT_PASSED" in gate_reason_codes
-    ):
-        builder.add(
-            category="continue_mechanical",
-            condition="reverification",
-            reason=(
-                f"Verification evidence requires refresh (evidence={summary.evidence}) for "
-                "current bindings."
-            ),
-            suggested_next_step=(
-                f"Run bounded verification via `aiflow verify {task_id} --actor <ACTOR>`."
-            ),
-            evidence_refs=["status:evidence", "task:evidence.json"],
-        )
-        added = True
-    if (
-        summary.approvals == "stale"
-        or "GATE_SPEC_APPROVAL_STALE" in gate_reason_codes
-        or "GATE_CODE_APPROVAL_STALE" in gate_reason_codes
-    ):
-        builder.add(
-            category="residual_human_decision",
-            condition="approval_revalidation",
-            reason=(
-                f"Approval coverage is stale ({summary.approvals}) and requires fresh "
-                "version-bound approval once evidence is current."
-            ),
-            suggested_next_step=(
-                f"After verification passes, record updated approval via `aiflow approve {task_id} "
-                "--type <spec|code> --actor <ACTOR> --reason <REASON>` (standing_delegation "
-                "applies only if eligible under Policy; advisory mode grants no authority)."
-            ),
-            evidence_refs=["status:approvals", "task:approvals.json"],
-            requires_human=True,
-        )
-        added = True
+        and "GATE_REPOSITORY_CHANGED" not in codes
+    )
+    ev_hit = (
+        s.evidence != "passed"
+        or "GATE_EVIDENCE_STALE" in codes
+        or "GATE_EVIDENCE_NOT_PASSED" in codes
+    )
+    app_hit = (
+        s.approvals == "stale"
+        or "GATE_SPEC_APPROVAL_STALE" in codes
+        or "GATE_CODE_APPROVAL_STALE" in codes
+    )
+    rules = (
+        (
+            s.classification == "stale" or "GATE_CLASSIFICATION_STALE" in codes,
+            "reverify_classification",
+            "classification_stale",
+        ),
+        (sync_hit, "reverify_subject_sync", "subject_sync"),
+        (ev_hit, "reverify_evidence", "reverification"),
+        (app_hit, "reverify_approval", "approval_revalidation"),
+    )
+    added = False
+    for hit, key, cond in rules:
+        if hit:
+            b.emit(key, cond)
+            added = True
     if not added:
-        builder.add(
-            category="complete_machine_evidence",
-            condition="reverification",
-            reason=(
-                f"Merge readiness is {summary.merge_readiness}; native bindings require "
-                "reverification before Gate evaluation."
-            ),
-            suggested_next_step=(
-                f"Inspect stale bindings and run `aiflow verify {task_id} --actor <ACTOR>`."
-            ),
-            evidence_refs=["status:merge_readiness"],
-        )
+        b.emit("reverify_fallback", "reverification")
 
 
 def _add_condition_advice(
-    builder: _AdviceBuilder,
-    summary: StatusSummary,
-    record_events: Sequence[Mapping[str, Any]],
+    b: _AdviceBuilder,
+    s: StatusSummary,
+    events: Sequence[Mapping[str, Any]],
     reviews: Sequence[Mapping[str, Any]],
-    gate_decision: GateDecision | None,
-    gate_reason_codes: Sequence[str],
+    gate: GateDecision | None,
+    codes: Sequence[str],
     dirty_oos: tuple[str, ...],
 ) -> None:
-    task_id = summary.task_id
-    if summary.current_state == "MERGED" and not summary.missing_conditions:
-        builder.add(
-            category="continue_mechanical",
-            condition="merged",
-            reason="Task is already in terminal state MERGED; no ledger transitions remain.",
-            suggested_next_step="No further task ledger steps required (execution_allowed=false).",
-            evidence_refs=["status:MERGED"],
-        )
+    if s.current_state == "MERGED" and not s.missing_conditions:
+        b.emit("merged")
         return
-
-    for condition in summary.missing_conditions:
-        if condition in {"classification", "route_resolution"}:
-            builder.add(
-                category="continue_mechanical",
-                condition=condition,
-                reason=f"Task state {summary.current_state} requires native classification.",
-                suggested_next_step=(
-                    f"Record risk facts if needed (`aiflow facts {task_id} ...`) and run "
-                    f"`aiflow classify {task_id} --actor <ACTOR>`."
-                ),
-                evidence_refs=[f"status:{condition}"],
+    for cond in s.missing_conditions:
+        if cond in {"ask_answer", "verification_result", "finalization"}:
+            b.emit(cond)
+        elif cond in {"classification", "route_resolution"}:
+            b.emit("classify_required", cond)
+        elif cond == "spec_frozen":
+            has_ask = any(e.get("event_type") == "ask_answered" for e in events)
+            prefix = "" if has_ask else f"`aiflow answer {s.task_id}` or "
+            b.emit(
+                "spec_frozen",
+                freeze_step=f"Run {prefix}`aiflow freeze {s.task_id} --actor <ACTOR>`.",
             )
-        elif condition == "ask_answer":
-            builder.add(
-                category="residual_human_decision",
-                condition="ask_answer",
-                reason="Task is WAITING_FOR_ASK and requires an explicit ASK option selection.",
-                suggested_next_step=(
-                    f"Provide the decision via `aiflow answer {task_id} --options-file <FILE> "
-                    "--select <OPTION> --actor <ACTOR> --reason <REASON>`."
-                ),
-                evidence_refs=["status:ask_answer", "status:WAITING_FOR_ASK"],
-                requires_human=True,
-            )
-        elif condition == "spec_frozen":
-            has_ask = any(event.get("event_type") == "ask_answered" for event in record_events)
-            builder.add(
-                category="continue_mechanical",
-                condition="spec_frozen",
-                reason="Specification is not yet frozen with frozen_spec_sha256.",
-                suggested_next_step=(
-                    f"Run `aiflow freeze {task_id} --actor <ACTOR>`."
-                    if has_ask
-                    else f"Spec freezes automatically when `aiflow answer {task_id}` completes, "
-                    f"or via `aiflow freeze {task_id} --actor <ACTOR>`."
-                ),
-                evidence_refs=["status:spec_frozen", "task:spec.md"],
-            )
-        elif condition == "spec_approval":
-            _add_review_advice(builder, task_id, reviews, "design")
-            builder.add(
-                category="residual_human_decision",
-                condition="spec_approval",
-                reason=(
-                    f"Route {summary.route} requires a valid version-bound spec approval "
-                    f"(approvals={summary.approvals})."
-                ),
-                suggested_next_step=(
-                    f"After design review APPROVE, record approval via `aiflow approve {task_id} "
-                    "--type spec --actor <ACTOR> --reason <REASON>` (read-only note: "
-                    "standing_delegation may be used only where Policy permits; advisory output "
-                    "grants no permission)."
-                ),
-                evidence_refs=["status:spec_approval", "task:approvals.json"],
-                requires_human=True,
-            )
-        elif condition == "begin":
-            if summary.classification != "fresh":
-                builder.add(
-                    category="complete_machine_evidence",
-                    condition="classification_freshness",
-                    reason=(
-                        f"Task is READY_TO_IMPLEMENT but classification is "
-                        f"{summary.classification}."
-                    ),
-                    suggested_next_step=(
-                        f"Refresh classification via `aiflow classify {task_id} --actor <ACTOR>` "
-                        "before beginning."
-                    ),
-                    evidence_refs=["status:classification"],
-                )
-            elif summary.route == "REVIEW" and summary.approvals != "current":
-                builder.add(
-                    category="residual_human_decision",
-                    condition="spec_approval",
-                    reason=(
-                        f"Task is READY_TO_IMPLEMENT under REVIEW route, but approval status is "
-                        f"{summary.approvals}."
-                    ),
-                    suggested_next_step=(
-                        f"Record fresh spec approval via `aiflow approve {task_id} --type spec "
-                        "--actor <ACTOR> --reason <REASON>` before beginning."
-                    ),
-                    evidence_refs=["status:approvals", "task:approvals.json"],
-                    requires_human=True,
-                )
+        elif cond == "spec_approval":
+            _add_review_advice(b, reviews, "design")
+            b.emit("spec_approval")
+        elif cond == "begin":
+            if s.classification != "fresh":
+                b.emit("begin_classification", "classification_freshness")
+            elif s.route == "REVIEW" and s.approvals != "current":
+                b.emit("begin_spec_approval", "spec_approval")
             elif not dirty_oos:
-                builder.add(
-                    category="continue_mechanical",
-                    condition="begin",
-                    reason=(
-                        "Prerequisites for READY_TO_IMPLEMENT are satisfied; only mechanical "
-                        "begin transition remains."
-                    ),
-                    suggested_next_step=(
-                        f"Start implementation via `aiflow begin {task_id} --actor <ACTOR>`."
-                    ),
-                    evidence_refs=["status:READY_TO_IMPLEMENT", "status:begin"],
-                )
-        elif condition == "implementation_result":
-            if dirty_oos:
-                continue
-            if summary.subject_commit is None or (
-                summary.observed_head != summary.subject_commit and not summary.worktree_dirty
+                b.emit("begin")
+        elif cond == "implementation_result" and not dirty_oos:
+            if s.subject_commit is None or (
+                s.observed_head != s.subject_commit and not s.worktree_dirty
             ):
-                builder.add(
-                    category="continue_mechanical",
-                    condition="subject_sync",
-                    reason=(
-                        "Committed HEAD differs from recorded subject_commit and should be "
-                        "synchronized before final verification."
-                    ),
-                    suggested_next_step=(
-                        f"Run `aiflow sync {task_id} --actor <ACTOR>` once in-scope commits "
-                        "are ready."
-                    ),
-                    evidence_refs=["status:subject_commit", "status:observed_head"],
-                )
-            builder.add(
-                category="continue_mechanical",
-                condition="implementation_result",
-                reason="Task is IMPLEMENTING within allowed_scope and awaits verification.",
-                suggested_next_step=(
-                    f"Complete in-scope edits, commit, synchronize if needed, and run "
-                    f"`aiflow verify {task_id} --actor <ACTOR>`."
-                ),
-                evidence_refs=["status:IMPLEMENTING", "status:implementation_result"],
+                b.emit("impl_subject_sync", "subject_sync")
+            b.emit("implementation_result")
+        elif cond == "final_route":
+            if s.route == "REVIEW":
+                _add_review_advice(b, reviews, "implementation")
+            b.emit("final_route")
+        elif cond == "implementation_review":
+            _add_review_advice(b, reviews, "implementation")
+        elif cond == "code_approval":
+            if s.evidence == "awaiting_implementation_review_or_finalization":
+                b.emit("v2_finalization", "verification_finalization")
+            elif s.evidence != "passed":
+                b.emit("verification_evidence")
+            _add_review_advice(b, reviews, "implementation")
+            b.emit("code_approval")
+        elif cond == "external_merge":
+            k = (
+                "external_merge_pass"
+                if gate is not None and gate.passed
+                else "external_merge_reject"
             )
-        elif condition == "verification_result":
-            builder.add(
-                category="continue_mechanical",
-                condition="verification_result",
-                reason="Task is VERIFYING and awaits verification completion or finalization.",
-                suggested_next_step=(
-                    f"Complete or finalize verification via `aiflow verify {task_id} --finalize "
-                    "--actor <ACTOR>` (or inspect interrupted run)."
-                ),
-                evidence_refs=["status:VERIFYING", "status:verification_result"],
+            b.emit(k, "external_merge")
+        elif cond == "reverification":
+            _add_reverification(b, s, codes, dirty_oos)
+        elif cond == "retry_reason_or_escalation" and not dirty_oos:
+            fev = next(
+                (e for e in reversed(events) if e.get("event_type") == "verification_failed"), None
             )
-        elif condition == "final_route":
-            if summary.route == "REVIEW":
-                _add_review_advice(builder, task_id, reviews, "implementation")
-            builder.add(
-                category="continue_mechanical",
-                condition="final_route",
-                reason="Task is VERIFIED and awaits final routing transition.",
-                suggested_next_step=(
-                    f"Complete final verification routing via `aiflow verify {task_id} "
-                    "--finalize --actor <ACTOR>`."
-                ),
-                evidence_refs=["status:VERIFIED", "status:final_route"],
+            pl = fev.get("payload") if fev is not None else None
+            fail_k = ("reason", "failure_reason", "error", "failed_checks", "abandoned")
+            det = isinstance(pl, Mapping) and any(bool(pl.get(k)) for k in fail_k)
+            has_ev = (
+                s.evidence != "not_available"
+                or det
+                or any(r.get("outcome") == "REQUEST_CHANGES" for r in reviews)
             )
-        elif condition == "implementation_review":
-            _add_review_advice(builder, task_id, reviews, "implementation")
-        elif condition == "finalization":
-            builder.add(
-                category="continue_mechanical",
-                condition="finalization",
-                reason="Implementation review is recorded; V2 verification finalization remains.",
-                suggested_next_step=(
-                    f"Finalize verification via `aiflow verify {task_id} --finalize "
-                    "--actor <ACTOR>`."
-                ),
-                evidence_refs=["status:finalization", "task:evidence.json"],
+            refs = ["status:FAILED", f"evidence:{s.evidence}"] + (
+                [f"events:seq-{fev.get('sequence')}"] if fev else []
             )
-        elif condition == "code_approval":
-            if summary.evidence == "awaiting_implementation_review_or_finalization":
-                builder.add(
-                    category="continue_mechanical",
-                    condition="verification_finalization",
-                    reason="V2 evidence is awaiting implementation review or finalization.",
-                    suggested_next_step=(
-                        f"Finalize V2 verification via `aiflow verify {task_id} --finalize "
-                        "--actor <ACTOR>` before code approval."
-                    ),
-                    evidence_refs=["status:evidence", "task:evidence.json"],
-                )
-            elif summary.evidence != "passed":
-                builder.add(
-                    category="complete_machine_evidence",
-                    condition="verification_evidence",
-                    reason=(
-                        f"Verification evidence is {summary.evidence}; passed evidence is "
-                        "required before code approval."
-                    ),
-                    suggested_next_step=(
-                        f"Run `aiflow verify {task_id} --actor <ACTOR>` to produce fresh "
-                        "passed evidence."
-                    ),
-                    evidence_refs=["status:evidence", "task:evidence.json"],
-                )
-            _add_review_advice(builder, task_id, reviews, "implementation")
-            builder.add(
-                category="residual_human_decision",
-                condition="code_approval",
-                reason=(
-                    f"Task is WAITING_FOR_FINAL_REVIEW under {summary.route} route and requires "
-                    f"version-bound code approval (approvals={summary.approvals})."
-                ),
-                suggested_next_step=(
-                    f"After verification and implementation review APPROVE, record approval via "
-                    f"`aiflow approve {task_id} --type code --actor <ACTOR> --reason <REASON>` "
-                    "(read-only note: standing_delegation applies only if Policy permits; "
-                    "advisory output grants no permission)."
-                ),
-                evidence_refs=["status:code_approval", "task:approvals.json"],
-                requires_human=True,
-            )
-        elif condition == "external_merge":
-            if gate_decision is not None and gate_decision.passed:
-                builder.add(
-                    category="continue_mechanical",
-                    condition="external_merge",
-                    reason=(
-                        "Merge readiness is satisfied under native Gate (gate_passed=true); "
-                        "advisory mode keeps execution_allowed=false."
-                    ),
-                    suggested_next_step=(
-                        "Complete the governed external merge (for example, PR merge commit) and "
-                        f"then record closure via `aiflow close {task_id} --result merged "
-                        "--merge-commit <SHA> --actor <ACTOR>`."
-                    ),
-                    evidence_refs=["status:APPROVED_FOR_MERGE", "gate:PASS"],
-                )
-            else:
-                builder.add(
-                    category="complete_machine_evidence",
-                    condition="external_merge",
-                    reason=("Status shows external_merge pending, but native Gate has not passed."),
-                    suggested_next_step=(
-                        "Resolve native Gate reason codes before performing any external merge."
-                    ),
-                    evidence_refs=["status:external_merge", "gate:REJECT"],
-                )
-        elif condition == "reverification":
-            _add_reverification_advice(builder, summary, gate_reason_codes, dirty_oos)
-        elif condition == "retry_reason_or_escalation":
-            _add_failed_advice(builder, summary, record_events, reviews, dirty_oos)
-        elif condition in {"block_resolution", "escalation_resolution"}:
-            _add_blocked_or_escalated_advice(builder, summary, record_events, condition)
-        else:
-            builder.add(
-                category="retain_unknown",
-                condition=condition,
-                reason=f"Unclassified native missing condition '{condition}'.",
-                suggested_next_step=(
-                    f"Inspect `aiflow status {task_id}` and `aiflow gate {task_id}` before taking "
-                    "further action."
-                ),
-                evidence_refs=[f"status:{condition}"],
-            )
+            b.emit("failed_with_evidence" if has_ev else "failed_no_evidence", cond, refs)
+        elif cond in {"block_resolution", "escalation_resolution"}:
+            _add_blocked_advice(b, s, events, cond)
+        elif cond not in {"implementation_result", "retry_reason_or_escalation"}:
+            b.emit("unknown_condition", cond)
+
+
+def _is_mismatch(s: StatusSummary, gate: GateDecision) -> bool:
+    gc = gate.reason_codes
+    code_app = s.current_state in {"WAITING_FOR_FINAL_REVIEW", "APPROVED_FOR_MERGE", "MERGED"}
+    v2_codes = {"GATE_SPEC_STALE", "GATE_ASK_UNANSWERED", "GATE_ROUTE_INVALID"}
+    v2_bad = any(c.startswith("GATE_V2_") or c in v2_codes for c in gc)
+    app_bad = s.current_state == "APPROVED_FOR_MERGE" and (
+        (s.merge_readiness == "gate_required" and not gate.passed)
+        or (s.merge_readiness in {"not_ready", "reverification_required"} and gate.passed)
+        or (not gate.passed and v2_bad)
+    )
+    route_bad = s.route not in {"not_available", "stale"} and (
+        s.route != gate.route or s.verification_level != gate.verification_level
+    )
+    ev_bad = s.evidence == "passed" and (
+        "GATE_EVIDENCE_STALE" in gc or "GATE_EVIDENCE_NOT_PASSED" in gc
+    )
+    ap_bad = s.approvals == "current" and (
+        "GATE_SPEC_APPROVAL_STALE" in gc or (code_app and "GATE_CODE_APPROVAL_STALE" in gc)
+    )
+    return (
+        app_bad
+        or (s.current_state != "APPROVED_FOR_MERGE" and gate.passed)
+        or route_bad
+        or (s.classification == "fresh" and "GATE_CLASSIFICATION_STALE" in gc)
+        or ev_bad
+        or ap_bad
+    )
 
 
 def advise_task(repository_root: Path, task_id: str) -> dict[str, Any]:
     """Compose a strictly read-only, non-scoring advisory report from native services."""
-    summary = summarize_task(repository_root, task_id)
-    record = load_task_record(repository_root, task_id)
+    s = summarize_task(repository_root, task_id)
+    rec = load_task_record(repository_root, task_id)
     reviews = list_review_records(repository_root, task_id)
-
-    gate_decision: GateDecision | None = None
-    gate_error: AiflowError | None = None
+    gate: GateDecision | None = None
+    gate_err: AiflowError | None = None
     try:
-        gate_decision = evaluate_gate(repository_root, task_id)
+        gate = evaluate_gate(repository_root, task_id)
     except AiflowError as error:
-        gate_error = error
-
-    frozen_spec_raw = record.task.get("frozen_spec_sha256")
-    frozen_spec = frozen_spec_raw if isinstance(frozen_spec_raw, str) else None
-    bindings = {
-        "base_commit": summary.base_commit or None,
-        "subject_commit": summary.subject_commit,
-        "frozen_spec_sha256": frozen_spec,
-        "policy_sha256": _latest_policy_sha256(record.events),
-        "worktree_dirty": bool(summary.worktree_dirty),
-    }
-
-    gate_reason_codes = list(gate_decision.reason_codes) if gate_decision is not None else []
-    native_constraints = {
-        "missing_conditions": list(summary.missing_conditions),
-        "gate_passed": gate_decision.passed if gate_decision is not None else None,
-        "gate_reason_codes": gate_reason_codes,
-        "classification_freshness": summary.classification,
-        "approval_freshness": summary.approvals,
-        "evidence_freshness": summary.evidence,
-    }
-
-    dirty_oos = _dirty_out_of_scope_paths(summary, record.task)
-    builder = _AdviceBuilder()
-    _add_scope_and_boundary_advice(builder, summary, dirty_oos, gate_reason_codes)
-    _add_status_gate_consistency_advice(
-        builder,
-        summary,
-        gate_decision,
-        gate_error,
-        frozen_spec_sha256=frozen_spec,
+        gate_err = error
+    frozen_sha = r if isinstance((r := rec.task.get("frozen_spec_sha256")), str) else None
+    policy_sha = next(
+        (
+            p["policy_sha256"]
+            for e in reversed(rec.events)
+            if isinstance((p := e.get("payload")), Mapping)
+            and isinstance(p.get("policy_sha256"), str)
+            and p["policy_sha256"]
+        ),
+        None,
     )
-    _add_condition_advice(
-        builder,
-        summary,
-        record.events,
-        reviews,
-        gate_decision,
-        gate_reason_codes,
-        dirty_oos,
-    )
-
+    codes = list(gate.reason_codes) if gate is not None else []
+    dirty_oos, b = _dirty_oos(s, rec.task), _AdviceBuilder(s)
+    if dirty_oos:
+        sfx = f" (+{len(dirty_oos) - 5} more)" if len(dirty_oos) > 5 else ""
+        b.emit("worktree_dirty_out_of_scope", preview=", ".join(dirty_oos[:5]), suffix=sfx)
+    elif s.worktree_dirty and not s.dirty_paths:
+        b.emit("worktree_dirty_paths_unknown")
+    for gcode in ("GATE_SCOPE_OUT_OF_BOUNDS", "GATE_REPOSITORY_CHANGED"):
+        if gcode in codes:
+            b.emit(gcode)
+    if (
+        "GATE_SCOPE_OUT_OF_BOUNDS" not in codes
+        and "GATE_SCOPE_CHANGED" in codes
+        and not dirty_oos
+        and (not s.worktree_dirty or s.current_state not in {"IMPLEMENTING", "FAILED"})
+    ):
+        b.emit("GATE_SCOPE_CHANGED")
+    if gate_err is not None:
+        if s.current_state != "NEW":
+            b.emit("gate_evaluation_unavailable", err_code=gate_err.code)
+    else:
+        assert gate is not None
+        if _is_mismatch(s, gate):
+            b.emit("status_gate_mismatch", gate_passed=gate.passed)
+        if "reverification" not in s.missing_conditions:
+            if s.classification == "stale" and s.current_state not in {"NEW", "MERGED"}:
+                b.emit("classification_stale")
+            if "GATE_SPEC_STALE" in gate.reason_codes and frozen_sha is not None:
+                b.emit("GATE_SPEC_STALE")
+    _add_condition_advice(b, s, rec.events, reviews, gate, codes, dirty_oos)
     return {
         "schema_version": ADVISORY_SCHEMA_VERSION,
         "design_version": ADVISORY_DESIGN_VERSION,
@@ -979,73 +469,75 @@ def advise_task(repository_root: Path, task_id: str) -> dict[str, Any]:
         "execution_allowed": False,
         "permission_effect": "none",
         "ledger_effect": "none",
-        "task_id": summary.task_id,
-        "repository_id": summary.repository_id,
-        "lifecycle_state": summary.current_state,
-        "merge_readiness": summary.merge_readiness,
-        "effective_route": summary.route,
-        "effective_verification_level": summary.verification_level,
-        "bindings": bindings,
-        "native_constraints": native_constraints,
-        "advice_items": builder.items,
+        "task_id": s.task_id,
+        "repository_id": s.repository_id,
+        "lifecycle_state": s.current_state,
+        "merge_readiness": s.merge_readiness,
+        "effective_route": s.route,
+        "effective_verification_level": s.verification_level,
+        "bindings": {
+            "base_commit": s.base_commit or None,
+            "subject_commit": s.subject_commit,
+            "frozen_spec_sha256": frozen_sha,
+            "policy_sha256": policy_sha,
+            "worktree_dirty": bool(s.worktree_dirty),
+        },
+        "native_constraints": {
+            "missing_conditions": list(s.missing_conditions),
+            "gate_passed": gate.passed if gate is not None else None,
+            "gate_reason_codes": codes,
+            "classification_freshness": s.classification,
+            "approval_freshness": s.approvals,
+            "evidence_freshness": s.evidence,
+        },
+        "advice_items": b.items,
     }
 
 
 def format_advisory_text(report: Mapping[str, Any]) -> str:
     """Render an advisory report dict into concise, non-authorizing human-readable text."""
-    constraints = report.get("native_constraints", {})
-    bindings = report.get("bindings", {})
-    gate_passed = constraints.get("gate_passed")
-    gate_label = "NOT_EVALUATED" if gate_passed is None else ("PASS" if gate_passed else "REJECT")
-    gate_reasons = ", ".join(constraints.get("gate_reason_codes", ())) or "none"
-    missing = ", ".join(constraints.get("missing_conditions", ())) or "none"
-    items = report.get("advice_items", ())
+    r, c, b = report, report.get("native_constraints", {}), report.get("bindings", {})
+    gp = c.get("gate_passed")
+    glabel = "NOT_EVALUATED" if gp is None else ("PASS" if gp else "REJECT")
+    items = r.get("advice_items", ())
 
+    def _low(v: Any) -> str:
+        return str(bool(v)).lower()
+
+    na = (
+        f"Non-authorizing: execution_allowed={_low(r.get('execution_allowed'))} | "
+        f"permission_effect={r.get('permission_effect')} | "
+        f"ledger_effect={r.get('ledger_effect')} | "
+        f"probability_status={r.get('probability_status')}"
+    )
+    fr = (
+        f"Freshness: classification={c.get('classification_freshness')}, "
+        f"approvals={c.get('approval_freshness')}, evidence={c.get('evidence_freshness')}"
+    )
+    bd = (
+        f"Bindings: base={b.get('base_commit')}, subject={b.get('subject_commit')}, "
+        f"spec={b.get('frozen_spec_sha256')}, policy={b.get('policy_sha256')}, "
+        f"worktree_dirty={_low(b.get('worktree_dirty'))}"
+    )
     lines = [
-        f"Advisory: {report.get('task_id')} ({report.get('mode')} / {report.get('purpose')})",
-        (
-            f"State: {report.get('lifecycle_state')} | "
-            f"Merge readiness: {report.get('merge_readiness')}"
-        ),
-        (
-            f"Route / verification: {report.get('effective_route')} / "
-            f"{report.get('effective_verification_level')}"
-        ),
-        (
-            "Non-authorizing: "
-            f"execution_allowed={str(bool(report.get('execution_allowed'))).lower()} | "
-            f"permission_effect={report.get('permission_effect')} | "
-            f"ledger_effect={report.get('ledger_effect')} | "
-            f"probability_status={report.get('probability_status')}"
-        ),
-        f"Gate: {gate_label} (reasons: {gate_reasons})",
-        f"Missing: {missing}",
-        (
-            "Freshness: "
-            f"classification={constraints.get('classification_freshness')}, "
-            f"approvals={constraints.get('approval_freshness')}, "
-            f"evidence={constraints.get('evidence_freshness')}"
-        ),
-        (
-            "Bindings: "
-            f"base={bindings.get('base_commit')}, "
-            f"subject={bindings.get('subject_commit')}, "
-            f"spec={bindings.get('frozen_spec_sha256')}, "
-            f"policy={bindings.get('policy_sha256')}, "
-            f"worktree_dirty={str(bool(bindings.get('worktree_dirty'))).lower()}"
-        ),
+        f"Advisory: {r.get('task_id')} ({r.get('mode')} / {r.get('purpose')})",
+        f"State: {r.get('lifecycle_state')} | Merge readiness: {r.get('merge_readiness')}",
+        f"Route / verification: {r.get('effective_route')} / "
+        f"{r.get('effective_verification_level')}",
+        na,
+        f"Gate: {glabel} (reasons: {', '.join(c.get('gate_reason_codes', ())) or 'none'})",
+        f"Missing: {', '.join(c.get('missing_conditions', ())) or 'none'}",
+        fr,
+        bd,
     ]
     if not items:
-        lines.append("Advice items (0): none")
-        return "\n".join(lines)
+        return "\n".join([*lines, "Advice items (0): none"])
     lines.append(f"Advice items ({len(items)}):")
-    for item in items:
-        human_flag = str(bool(item.get("requires_human"))).lower()
-        refs = ", ".join(item.get("evidence_refs", ())) or "none"
-        lines.append(
-            f"- [{item.get('item_id')}] {item.get('category')} ({item.get('condition')}) "
-            f"[requires_human={human_flag}]: {item.get('reason')}"
+    for i in items:
+        refs = ", ".join(i.get("evidence_refs", ())) or "none"
+        hdr = (
+            f"- [{i.get('item_id')}] {i.get('category')} ({i.get('condition')}) "
+            f"[requires_human={_low(i.get('requires_human'))}]: {i.get('reason')}"
         )
-        lines.append(f"  Next: {item.get('suggested_next_step')}")
-        lines.append(f"  Refs: {refs}")
+        lines.extend([hdr, f"  Next: {i.get('suggested_next_step')}", f"  Refs: {refs}"])
     return "\n".join(lines)

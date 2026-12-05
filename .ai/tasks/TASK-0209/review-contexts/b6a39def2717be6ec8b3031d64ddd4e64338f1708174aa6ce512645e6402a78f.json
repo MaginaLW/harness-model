@@ -1,0 +1,51 @@
+{
+  "base_commit": "b2eebdbfe09837961a5c7c60ac99fad73883d5a6",
+  "branch": "codex/repo-slim-80-governed",
+  "classification_input_sha256": "a6e10a00e6d6afbeed481cb481fcbb57f2f9eaf14e60e2412f6aeca95fa8e38c",
+  "content": {
+    "allowed_scope": [
+      ".ai/tasks/**",
+      "docs/**",
+      "src/aiflow/**",
+      "tests/**",
+      "tools/**",
+      "examples/**",
+      "README.md",
+      "CHANGELOG.md",
+      "setup.py"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Govern and merge 80% repository slimming candidate with fail-closed resolve_task deletion support",
+        "impact_scope": [
+          ".ai/tasks/**",
+          "docs/**",
+          "src/aiflow/**",
+          "tests/**",
+          "tools/**",
+          "examples/**",
+          "README.md",
+          "CHANGELOG.md",
+          "setup.py"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "goal": "Govern and merge 80% repository slimming candidate with fail-closed resolve_task deletion support",
+    "route": "REVIEW",
+    "verification_level": "V2"
+  },
+  "context_sha256": "b6a39def2717be6ec8b3031d64ddd4e64338f1708174aa6ce512645e6402a78f",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "design",
+  "schema_version": "1.0",
+  "spec_sha256": "47e324732dbb3c7728b1bb1de80e8384201d5b3f3be0f823925e67356b1ae433",
+  "task_id": "TASK-0209"
+}

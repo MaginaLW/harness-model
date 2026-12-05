@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Mapping
 
+from aiflow.document_parsing import normalize_newlines, section_bodies, summarize_sections
 from aiflow.errors import ContractError
 
 REQUIRED_REVIEW_SECTIONS: Mapping[str, str] = MappingProxyType(
@@ -24,7 +25,6 @@ REQUIRED_REVIEW_SECTIONS: Mapping[str, str] = MappingProxyType(
 RECOMMENDATIONS = frozenset(
     {"APPROVE", "APPROVE_WITH_CONDITIONS", "REQUEST_CHANGES", "REJECT", "BLOCKED"}
 )
-_HEADING_PATTERN = re.compile(r"^##[ \t]+(.+?)[ \t]*$", re.MULTILINE)
 _RECOMMENDATION_PATTERN = re.compile(
     r"\b(?:APPROVE_WITH_CONDITIONS|REQUEST_CHANGES|APPROVE|REJECT|BLOCKED)\b"
 )
@@ -49,57 +49,34 @@ class ReviewAssessment:
     summary: Mapping[str, str]
 
 
-def _section_bodies(content: str) -> dict[str, str]:
-    normalized = content.replace("\r\n", "\n").replace("\r", "\n")
-    headings = list(_HEADING_PATTERN.finditer(normalized))
-    bodies: dict[str, str] = {}
-    for index, heading in enumerate(headings):
-        end = headings[index + 1].start() if index + 1 < len(headings) else len(normalized)
-        bodies[heading.group(1).strip()] = normalized[heading.end() : end].strip()
-    return bodies
-
-
 def assess_review_package(content: str) -> ReviewAssessment:
     """Validate all required sections and REVIEW-specific evidence semantics."""
     if not isinstance(content, str):
         raise TypeError("Review package content must be text")
-    bodies = _section_bodies(content)
-    issues: list[ReviewIssue] = []
-    for key, title in REQUIRED_REVIEW_SECTIONS.items():
-        body = bodies.get(title)
-        if body is None:
-            issues.append(ReviewIssue("REVIEW_SECTION_MISSING", key))
-        elif not body:
-            issues.append(ReviewIssue("REVIEW_SECTION_EMPTY", key))
-
-    evidence = bodies.get(REQUIRED_REVIEW_SECTIONS["evidence"], "")
-    if evidence and "已验证" not in evidence:
-        issues.append(ReviewIssue("REVIEW_EVIDENCE_VERIFIED_MISSING", "evidence"))
-    if evidence and "未验证" not in evidence:
-        issues.append(ReviewIssue("REVIEW_EVIDENCE_UNVERIFIED_MISSING", "evidence"))
-
-    questions = bodies.get(REQUIRED_REVIEW_SECTIONS["questions"], "")
-    if questions and _QUESTION_PATTERN.search(questions) is None:
-        issues.append(ReviewIssue("REVIEW_QUESTION_MISSING", "questions"))
-
-    recommendation_body = bodies.get(REQUIRED_REVIEW_SECTIONS["recommendation"], "")
-    recommendations = set(_RECOMMENDATION_PATTERN.findall(recommendation_body))
-    recommendation = next(iter(recommendations)) if len(recommendations) == 1 else None
-    if recommendation not in RECOMMENDATIONS:
-        issues.append(ReviewIssue("REVIEW_RECOMMENDATION_INVALID", "recommendation"))
-
-    ordered = tuple(sorted(set(issues), key=lambda issue: (issue.code, issue.section or "")))
-    return ReviewAssessment(
-        valid=not ordered,
-        issues=ordered,
-        recommendation=recommendation,
-        summary=MappingProxyType(
-            {
-                key: "present" if bodies.get(title, "").strip() else "missing"
-                for key, title in REQUIRED_REVIEW_SECTIONS.items()
-            }
-        ),
+    bodies = section_bodies(normalize_newlines(content))
+    issues, summary = summarize_sections(
+        bodies,
+        REQUIRED_REVIEW_SECTIONS,
+        "REVIEW_SECTION_MISSING",
+        "REVIEW_SECTION_EMPTY",
+        ReviewIssue,
     )
+    ev = bodies.get(REQUIRED_REVIEW_SECTIONS["evidence"], "")
+    if ev and "已验证" not in ev:
+        issues.append(ReviewIssue("REVIEW_EVIDENCE_VERIFIED_MISSING", "evidence"))
+    if ev and "未验证" not in ev:
+        issues.append(ReviewIssue("REVIEW_EVIDENCE_UNVERIFIED_MISSING", "evidence"))
+    q = bodies.get(REQUIRED_REVIEW_SECTIONS["questions"], "")
+    if q and _QUESTION_PATTERN.search(q) is None:
+        issues.append(ReviewIssue("REVIEW_QUESTION_MISSING", "questions"))
+    recs = set(
+        _RECOMMENDATION_PATTERN.findall(bodies.get(REQUIRED_REVIEW_SECTIONS["recommendation"], ""))
+    )
+    rec = next(iter(recs)) if len(recs) == 1 else None
+    if rec not in RECOMMENDATIONS:
+        issues.append(ReviewIssue("REVIEW_RECOMMENDATION_INVALID", "recommendation"))
+    ordered = tuple(sorted(set(issues), key=lambda i: (i.code, i.section or "")))
+    return ReviewAssessment(not ordered, ordered, rec, summary)
 
 
 def validate_review_package(content: str) -> ReviewAssessment:
@@ -110,9 +87,5 @@ def validate_review_package(content: str) -> ReviewAssessment:
     raise ContractError(
         "Review package is incomplete or invalid",
         code="REVIEW_PACKAGE_INVALID",
-        details={
-            "issues": [
-                {"code": issue.code, "section": issue.section} for issue in assessment.issues
-            ]
-        },
+        details={"issues": [{"code": i.code, "section": i.section} for i in assessment.issues]},
     )

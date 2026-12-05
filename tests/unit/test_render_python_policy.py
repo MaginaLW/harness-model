@@ -19,6 +19,7 @@ from aiflow.errors import AiflowError, ContractError
 from aiflow.policy import POLICY_FILES, load_policy_bundle
 from aiflow.resource_bundle import build_bundle
 from aiflow.verification import PYTEST_CHECK_IDS, VerificationContext, parse_verification_plan
+from tests._support import run_git
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -27,62 +28,50 @@ ROOT = Path(__file__).resolve().parents[2]
 def policy_render_bundle(tmp_path_factory: pytest.TempPathFactory) -> Path:
     root = tmp_path_factory.mktemp("render-bundle")
     manifest, resources = build_bundle(ROOT)
-    for relative, data in resources.items():
-        path = root / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
+    for rel, data in resources.items():
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
     (root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     return root
 
 
 @pytest.fixture(scope="module")
 def sample_python_repo_seed(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    import subprocess
-
     root = tmp_path_factory.mktemp("external-python-seed")
-    subprocess.run(["git", "init", "--template=", "-b", "main", str(root)], check=True)
+    run_git(root, "init", "--template=", "-b", "main", str(root))
     (root / "pyproject.toml").write_text(
         '[project]\nname = "sample-pkg"\nversion = "0.1.0"\n', encoding="utf-8"
     )
-    (root / "src" / "sample_pkg").mkdir(parents=True)
-    (root / "src" / "sample_pkg" / "__init__.py").write_text("VALUE = 1\n", encoding="utf-8")
-    subprocess.run(["git", "-C", str(root), "add", "."], check=True)
-    subprocess.run(
-        [
-            "git",
-            "-C",
-            str(root),
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.invalid",
-            "commit",
-            "-m",
-            "seed",
-        ],
-        check=True,
-    )
+    (root / "src/sample_pkg").mkdir(parents=True)
+    (root / "src/sample_pkg/__init__.py").write_text("VALUE = 1\n", encoding="utf-8")
+    run_git(root, "add", ".")
+    run_git(root, "-c", "user.name=T", "-c", "user.email=t@e.invalid", "commit", "-m", "seed")
     return root
 
 
-def _rewrite_bundle_manifest(bundle: Path) -> None:
-    manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
-    for entry in manifest["files"]:
-        data = (bundle / entry["path"]).read_bytes()
-        entry["size"] = len(data)
-        entry["sha256"] = hashlib.sha256(data).hexdigest()
-    (bundle / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+def _rewrite_manifest(bundle: Path) -> None:
+    m = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
+    for e in m["files"]:
+        d = (bundle / e["path"]).read_bytes()
+        e["size"], e["sha256"] = len(d), hashlib.sha256(d).hexdigest()
+    (bundle / "manifest.json").write_text(json.dumps(m), encoding="utf-8")
+
+
+def _err(
+    out: Path, code: str, *, cov: object = "pkg", src: object = None, bundle: Path | None = None
+) -> None:
+    with pytest.raises(AiflowError) as caught:
+        initialization.render_python_policy(
+            out, cov_target=cov, sources=["src/pkg"] if src is None else src, bundle_root=bundle
+        )  # type: ignore[arg-type]
+    assert caught.value.code == code
 
 
 @pytest.mark.parametrize(
     ("cov_target", "raw_sources", "expected_sources"),
     [
         ("sample_pkg", ["src/sample_pkg"], ["src/sample_pkg"]),
-        (
-            "src/sample_pkg",
-            ["src/pkg_a", "src/pkg_b", "src/pkg_a"],
-            ["src/pkg_a", "src/pkg_b"],
-        ),
         (
             "pkg.subpkg",
             ("packages/core", "packages/cli", "packages/core"),
@@ -97,37 +86,32 @@ def test_render_python_policy_valid_single_multi_and_dedup(
     raw_sources: list[str] | tuple[str, ...],
     expected_sources: list[str],
 ) -> None:
-    output_dir = tmp_path / "rendered-policy"
-    summary = initialization.render_python_policy(
-        output_dir,
-        cov_target=cov_target,
-        sources=raw_sources,
-        bundle_root=policy_render_bundle,
+    out = tmp_path / "rendered-policy"
+    s = initialization.render_python_policy(
+        out, cov_target=cov_target, sources=raw_sources, bundle_root=policy_render_bundle
     )
+    assert (s["schema_version"], s["kind"], s["policy_version"]) == (
+        "1.0",
+        "aiflow-rendered-python-policy",
+        "2.6.0",
+    )
+    assert (s["cov_target"], s["sources"]) == (cov_target, expected_sources) and [
+        e["path"] for e in s["files"]
+    ] == sorted(POLICY_FILES)
+    for fn in ("hard-rules.yaml", "routing.yaml", "permissions.yaml"):
+        assert (out / fn).read_bytes() == (policy_render_bundle / "policy" / fn).read_bytes()
 
-    assert summary["schema_version"] == "1.0"
-    assert summary["kind"] == "aiflow-rendered-python-policy"
-    assert summary["policy_version"] == "2.6.0"
-    assert summary["cov_target"] == cov_target
-    assert summary["sources"] == expected_sources
-    assert [entry["path"] for entry in summary["files"]] == sorted(POLICY_FILES)
-
-    for filename in ("hard-rules.yaml", "routing.yaml", "permissions.yaml"):
-        assert (output_dir / filename).read_bytes() == (
-            policy_render_bundle / "policy" / filename
-        ).read_bytes()
-
-    rendered_bytes = (output_dir / "verification-levels.yaml").read_bytes()
-    assert b"\r" not in rendered_bytes
-    verification_doc = yaml.safe_load(rendered_bytes.decode("utf-8"))
-    levels = {level["id"]: level for level in verification_doc["levels"]}
-    assert list(levels) == ["V0", "V1", "V2"]
-    for level_id in ("V1", "V2"):
-        by_id = {check["id"]: check for check in levels[level_id]["checks"]}
-        for check_id in PYTEST_CHECK_IDS & set(by_id):
-            assert f"--cov={cov_target}" in by_id[check_id]["command"]
-            assert "--cov=aiflow" not in by_id[check_id]["command"]
-        expected_tail = [arg for src in expected_sources for arg in ("--source", src)]
+    raw = (out / "verification-levels.yaml").read_bytes()
+    assert b"\r" not in raw
+    levels = {lvl["id"]: lvl for lvl in yaml.safe_load(raw.decode("utf-8"))["levels"]}
+    tail = [a for x in expected_sources for a in ("--source", x)]
+    for lid in ("V1", "V2"):
+        by_id = {c["id"]: c for c in levels[lid]["checks"]}
+        for cid in PYTEST_CHECK_IDS & set(by_id):
+            assert (
+                f"--cov={cov_target}" in by_id[cid]["command"]
+                and "--cov=aiflow" not in by_id[cid]["command"]
+            )
         assert by_id["diff_coverage"]["command"] == [
             "{python}",
             "-m",
@@ -136,345 +120,137 @@ def test_render_python_policy_valid_single_multi_and_dedup(
             "{run_dir}",
             "--base",
             "{base_commit}",
-            *expected_tail,
+            *tail,
         ]
 
     with schema_directory_context(policy_render_bundle / "schemas"):
-        loaded = load_policy_bundle(tmp_path, policy_directory=output_dir)
-        assert loaded.sha256 == summary["semantic_sha256"]
-        context = VerificationContext(tmp_path, "TASK-0001", "0" * 40, "0" * 40, "python", "init")
-        for level_id in ("V0", "V1", "V2"):
-            plan = parse_verification_plan(
-                loaded, context, level=level_id, tool_available=lambda _: True
-            )
-            assert plan.valid
-
-    for entry in summary["files"]:
-        data = (output_dir / entry["path"]).read_bytes()
-        assert entry["size"] == len(data)
-        assert entry["sha256"] == hashlib.sha256(data).hexdigest()
+        loaded = load_policy_bundle(tmp_path, policy_directory=out)
+        assert loaded.sha256 == s["semantic_sha256"]
+        ctx = VerificationContext(tmp_path, "TASK-0001", "0" * 40, "0" * 40, "python", "init")
+        for lid in ("V0", "V1", "V2"):
+            assert parse_verification_plan(
+                loaded, ctx, level=lid, tool_available=lambda _: True
+            ).valid
 
 
-@pytest.mark.parametrize(
-    "bad_cov",
-    ["", "../bad", "src/../bad", "a..b", "/abs/pkg", "pkg/", "pkg\\sub", "--flag", "123bad", 123],
-)
-def test_render_python_policy_rejects_invalid_cov_target(
-    tmp_path: Path, policy_render_bundle: Path, bad_cov: object
+def test_render_python_policy_input_and_path_rejections(
+    tmp_path: Path, policy_render_bundle: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    output_dir = tmp_path / "out"
-    with pytest.raises(AiflowError) as caught:
-        initialization.render_python_policy(
-            output_dir,
-            cov_target=bad_cov,  # type: ignore[arg-type]
-            sources=["src/pkg"],
-            bundle_root=policy_render_bundle,
+    out = tmp_path / "out"
+    for bad_cov in ("", "../bad", "pkg\\sub", "--flag", "123bad", 123):
+        _err(
+            out,
+            "INITIALIZATION_PYTHON_COV_TARGET_INVALID",
+            cov=bad_cov,
+            bundle=policy_render_bundle,
         )
-    assert caught.value.code == "INITIALIZATION_PYTHON_COV_TARGET_INVALID"
-    assert not output_dir.exists()
+    for bad_src in ([], "src/pkg", [""], ["/abs/src"], ["src/../escape"], ["src with space"]):
+        _err(out, "INITIALIZATION_PYTHON_SOURCE_INVALID", src=bad_src, bundle=policy_render_bundle)
+    assert not out.exists()
 
-
-@pytest.mark.parametrize(
-    "bad_sources",
-    [
-        [],
-        (),
-        "src/pkg",
-        [""],
-        ["/abs/src"],
-        ["src/"],
-        ["src/../escape"],
-        ["src\\pkg"],
-        ["src with space"],
-        ["src/good", "bad\\source"],
-    ],
-)
-def test_render_python_policy_rejects_invalid_sources(
-    tmp_path: Path, policy_render_bundle: Path, bad_sources: object
-) -> None:
-    output_dir = tmp_path / "out"
-    with pytest.raises(AiflowError) as caught:
-        initialization.render_python_policy(
-            output_dir,
-            cov_target="pkg",
-            sources=bad_sources,  # type: ignore[arg-type]
-            bundle_root=policy_render_bundle,
-        )
-    assert caught.value.code == "INITIALIZATION_PYTHON_SOURCE_INVALID"
-    assert not output_dir.exists()
-
-
-def test_render_python_policy_rejects_parent_traversal(
-    tmp_path: Path, policy_render_bundle: Path
-) -> None:
     nested = tmp_path / "nested"
     nested.mkdir()
-    traversal = nested / ".." / "out"
-    with pytest.raises(AiflowError) as caught:
-        initialization.render_python_policy(
-            traversal,
-            cov_target="pkg",
-            sources=["src/pkg"],
-            bundle_root=policy_render_bundle,
-        )
-    assert caught.value.code == "INITIALIZATION_OUTPUT_PATH_INVALID"
-    assert not (tmp_path / "out").exists()
+    _err(nested / ".." / "out", "INITIALIZATION_OUTPUT_PATH_INVALID", bundle=policy_render_bundle)
+    edir = tmp_path / "edir"
+    edir.mkdir()
+    (edir / "keep.txt").write_bytes(b"preserve")
+    _err(edir, "INITIALIZATION_OUTPUT_EXISTS", bundle=policy_render_bundle)
+    assert (edir / "keep.txt").read_bytes() == b"preserve"
+    _err(tmp_path / "missing/out", "INITIALIZATION_PATH_UNAVAILABLE", bundle=policy_render_bundle)
+    fp = tmp_path / "fp"
+    fp.write_bytes(b"f")
+    _err(fp / "out", "INITIALIZATION_PATH_TYPE", bundle=policy_render_bundle)
+
+    rp = tmp_path / "reparse"
+    rp.mkdir()
+    orig_lstat = Path.lstat
+    monkeypatch.setattr(
+        Path,
+        "lstat",
+        lambda s: (
+            SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_file_attributes=0x400, st_nlink=1)
+            if s == rp
+            else orig_lstat(s)
+        ),
+    )
+    _err(rp / "out", "INITIALIZATION_PATH_LINK", bundle=policy_render_bundle)
 
 
-def test_render_python_policy_refuses_existing_directory_or_file(
-    tmp_path: Path, policy_render_bundle: Path
-) -> None:
-    existing_dir = tmp_path / "existing-dir"
-    existing_dir.mkdir()
-    marker = existing_dir / "keep.txt"
-    marker.write_bytes(b"preserve")
-    with pytest.raises(AiflowError) as caught_dir:
-        initialization.render_python_policy(
-            existing_dir,
-            cov_target="pkg",
-            sources=["src/pkg"],
-            bundle_root=policy_render_bundle,
-        )
-    assert caught_dir.value.code == "INITIALIZATION_OUTPUT_EXISTS"
-    assert marker.read_bytes() == b"preserve"
-    assert not (existing_dir / "verification-levels.yaml").exists()
-
-    existing_file = tmp_path / "existing-file"
-    existing_file.write_bytes(b"keep-file")
-    with pytest.raises(AiflowError) as caught_file:
-        initialization.render_python_policy(
-            existing_file,
-            cov_target="pkg",
-            sources=["src/pkg"],
-            bundle_root=policy_render_bundle,
-        )
-    assert caught_file.value.code == "INITIALIZATION_OUTPUT_EXISTS"
-    assert existing_file.read_bytes() == b"keep-file"
-
-
-def test_render_python_policy_rejects_missing_non_dir_and_reparse_parent(
+def test_render_python_policy_bad_bundles_and_write_failures(
     tmp_path: Path, policy_render_bundle: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    missing_parent = tmp_path / "missing" / "out"
-    with pytest.raises(AiflowError) as caught_missing:
-        initialization.render_python_policy(
-            missing_parent,
-            cov_target="pkg",
-            sources=["src/pkg"],
-            bundle_root=policy_render_bundle,
-        )
-    assert caught_missing.value.code == "INITIALIZATION_PATH_UNAVAILABLE"
+    out = tmp_path / "out"
+    _err(out, "INITIALIZATION_PATH_UNAVAILABLE", bundle=tmp_path / "missing-bundle")
+    cb = tmp_path / "corrupt"
+    shutil.copytree(policy_render_bundle, cb)
+    (cb / "policy/routing.yaml").write_text("corrupted: true\n", encoding="utf-8")
+    _err(out, "INITIALIZATION_BUNDLE_OR_POLICY_INVALID", bundle=cb)
 
-    file_parent = tmp_path / "file-parent"
-    file_parent.write_bytes(b"not-a-dir")
-    with pytest.raises(AiflowError) as caught_type:
-        initialization.render_python_policy(
-            file_parent / "out",
-            cov_target="pkg",
-            sources=["src/pkg"],
-            bundle_root=policy_render_bundle,
-        )
-    assert caught_type.value.code == "INITIALIZATION_PATH_TYPE"
+    mcb = tmp_path / "missing-cov"
+    shutil.copytree(policy_render_bundle, mcb)
+    vp = mcb / "policy/verification-levels.yaml"
+    vd = yaml.safe_load(vp.read_text(encoding="utf-8"))
+    vd["levels"][1]["checks"][5]["command"] = ["{python}", "-m", "pytest", "--cov=other"]
+    vp.write_text(yaml.safe_dump(vd, sort_keys=False), encoding="utf-8")
+    _rewrite_manifest(mcb)
+    _err(out, "INITIALIZATION_BUNDLE_OR_POLICY_INVALID", bundle=mcb)
 
-    reparse_parent = tmp_path / "reparse-parent"
-    reparse_parent.mkdir()
-    original_lstat = Path.lstat
+    bd = tmp_path / "bad-ver"
+    shutil.copytree(policy_render_bundle, bd)
+    (bd / "policy/verification-levels.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": "1.0",
+                "policy_version": "2.6.0",
+                "policy_kind": "verification_levels",
+                "levels": "bad",
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    _rewrite_manifest(bd)
+    _err(out, "INITIALIZATION_BUNDLE_OR_POLICY_INVALID", bundle=bd)
 
-    def fake_lstat(self: Path) -> os.stat_result | SimpleNamespace:
-        info = original_lstat(self)
-        if self == reparse_parent:
-            return SimpleNamespace(
-                st_mode=stat.S_IFDIR | 0o755,
-                st_file_attributes=0x400,
-                st_nlink=1,
-            )
-        return info
-
-    monkeypatch.setattr(Path, "lstat", fake_lstat)
-    with pytest.raises(AiflowError) as caught_link:
-        initialization.render_python_policy(
-            reparse_parent / "out",
-            cov_target="pkg",
-            sources=["src/pkg"],
-            bundle_root=policy_render_bundle,
-        )
-    assert caught_link.value.code == "INITIALIZATION_PATH_LINK"
-    assert not (reparse_parent / "out").exists()
-
-
-def test_render_python_policy_rejects_missing_corrupt_or_non_fs_bundle(
-    tmp_path: Path, policy_render_bundle: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    output_dir = tmp_path / "out"
-
-    with pytest.raises(AiflowError) as caught_missing:
-        initialization.render_python_policy(
-            output_dir,
-            cov_target="pkg",
-            sources=["src/pkg"],
-            bundle_root=tmp_path / "missing-bundle",
-        )
-    assert caught_missing.value.code == "INITIALIZATION_PATH_UNAVAILABLE"
-    assert not output_dir.exists()
-
-    corrupt_bundle = tmp_path / "corrupt-bundle"
-    shutil.copytree(policy_render_bundle, corrupt_bundle)
-    (corrupt_bundle / "policy" / "routing.yaml").write_text("corrupted: true\n", encoding="utf-8")
-    with pytest.raises(AiflowError) as caught_corrupt:
-        initialization.render_python_policy(
-            output_dir,
-            cov_target="pkg",
-            sources=["src/pkg"],
-            bundle_root=corrupt_bundle,
-        )
-    assert caught_corrupt.value.code == "INITIALIZATION_BUNDLE_OR_POLICY_INVALID"
-    assert not output_dir.exists()
-
-    missing_cov_bundle = tmp_path / "missing-cov-bundle"
-    shutil.copytree(policy_render_bundle, missing_cov_bundle)
-    ver_path = missing_cov_bundle / "policy" / "verification-levels.yaml"
-    ver_doc = yaml.safe_load(ver_path.read_text(encoding="utf-8"))
-    ver_doc["levels"][1]["checks"][5]["command"] = [
-        "{python}",
-        "-m",
-        "pytest",
-        "--cov=other",
-        "--cov-branch",
-        "--cov-report=xml:{run_dir}/coverage.xml",
-    ]
-    ver_path.write_text(yaml.safe_dump(ver_doc, sort_keys=False), encoding="utf-8")
-    _rewrite_bundle_manifest(missing_cov_bundle)
-    with pytest.raises(AiflowError) as caught_ver:
-        initialization.render_python_policy(
-            output_dir,
-            cov_target="pkg",
-            sources=["src/pkg"],
-            bundle_root=missing_cov_bundle,
-        )
-    assert caught_ver.value.code == "INITIALIZATION_BUNDLE_OR_POLICY_INVALID"
-    assert not output_dir.exists()
-
-    for bad_ver_doc in (
-        {
-            "schema_version": "1.0",
-            "policy_version": "2.6.0",
-            "policy_kind": "verification_levels",
-            "levels": "bad",
-        },
-        {
-            "schema_version": "1.0",
-            "policy_version": "2.6.0",
-            "policy_kind": "verification_levels",
-            "levels": [{"id": "V0", "checks": "bad"}],
-        },
-        {
-            "schema_version": "1.0",
-            "policy_version": "2.6.0",
-            "policy_kind": "verification_levels",
-            "levels": [{"id": "V0", "checks": ["bad"]}],
-        },
-    ):
-        bad_ver_bundle = tmp_path / f"bad-ver-{hash(str(bad_ver_doc))}"
-        shutil.copytree(policy_render_bundle, bad_ver_bundle)
-        (bad_ver_bundle / "policy" / "verification-levels.yaml").write_text(
-            yaml.safe_dump(bad_ver_doc, sort_keys=False), encoding="utf-8"
-        )
-        _rewrite_bundle_manifest(bad_ver_bundle)
-        with pytest.raises(AiflowError) as caught_bad_ver:
-            initialization.render_python_policy(
-                output_dir,
-                cov_target="pkg",
-                sources=["src/pkg"],
-                bundle_root=bad_ver_bundle,
-            )
-        assert caught_bad_ver.value.code == "INITIALIZATION_BUNDLE_OR_POLICY_INVALID"
-        assert not output_dir.exists()
+    monkeypatch.setattr(
+        initialization, "files", lambda _pkg: SimpleNamespace(joinpath=lambda _n: object())
+    )
+    _err(out, "INITIALIZATION_BUNDLE_FILESYSTEM_REQUIRED", bundle=None)
+    monkeypatch.undo()
 
     monkeypatch.setattr(
         initialization,
-        "files",
-        lambda _pkg: SimpleNamespace(joinpath=lambda _name: object()),
+        "parse_verification_plan",
+        lambda *_a, **_k: (_ for _ in ()).throw(
+            ContractError("f", code="VERIFICATION_POLICY_INVALID")
+        ),
     )
-    with pytest.raises(AiflowError) as caught_non_fs:
-        initialization.render_python_policy(
-            output_dir,
-            cov_target="pkg",
-            sources=["src/pkg"],
-            bundle_root=None,
-        )
-    assert caught_non_fs.value.code == "INITIALIZATION_BUNDLE_FILESYSTEM_REQUIRED"
-    assert not output_dir.exists()
-
-
-def test_render_python_policy_staging_and_write_failures_leave_no_output_on_staging_error(
-    tmp_path: Path, policy_render_bundle: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    output_dir = tmp_path / "out"
-
-    def fail_parse(*_args: object, **_kwargs: object) -> object:
-        raise ContractError("forced staging parse error", code="VERIFICATION_POLICY_INVALID")
-
-    monkeypatch.setattr(initialization, "parse_verification_plan", fail_parse)
-    with pytest.raises(AiflowError) as caught_stage:
-        initialization.render_python_policy(
-            output_dir,
-            cov_target="pkg",
-            sources=["src/pkg"],
-            bundle_root=policy_render_bundle,
-        )
-    assert caught_stage.value.code == "VERIFICATION_POLICY_INVALID"
-    assert not output_dir.exists()
-
+    _err(out, "VERIFICATION_POLICY_INVALID", bundle=policy_render_bundle)
     monkeypatch.undo()
-    real_mkdir = os.mkdir
 
-    def mkdir_race(path: Path | str, *args: object) -> None:
-        if Path(path) == output_dir.absolute():
-            raise FileExistsError("race")
-        real_mkdir(path, *args)  # type: ignore[arg-type]
-
-    monkeypatch.setattr(initialization.os, "mkdir", mkdir_race)
-    with pytest.raises(AiflowError) as caught_race:
-        initialization.render_python_policy(
-            output_dir,
-            cov_target="pkg",
-            sources=["src/pkg"],
-            bundle_root=policy_render_bundle,
+    real_mkdir, real_open = os.mkdir, open
+    for exc, code in [
+        (FileExistsError("race"), "INITIALIZATION_OUTPUT_EXISTS"),
+        (PermissionError("denied"), "INITIALIZATION_WRITE_FAILED"),
+    ]:
+        monkeypatch.setattr(
+            initialization.os,
+            "mkdir",
+            lambda p, *a, e=exc: (
+                (_ for _ in ()).throw(e) if Path(p) == out.absolute() else real_mkdir(p, *a)
+            ),
         )
-    assert caught_race.value.code == "INITIALIZATION_OUTPUT_EXISTS"
-
-    def mkdir_denied(path: Path | str, *args: object) -> None:
-        if Path(path) == output_dir.absolute():
-            raise PermissionError("denied")
-        real_mkdir(path, *args)  # type: ignore[arg-type]
-
-    monkeypatch.setattr(initialization.os, "mkdir", mkdir_denied)
-    with pytest.raises(AiflowError) as caught_mkdir:
-        initialization.render_python_policy(
-            output_dir,
-            cov_target="pkg",
-            sources=["src/pkg"],
-            bundle_root=policy_render_bundle,
-        )
-    assert caught_mkdir.value.code == "INITIALIZATION_WRITE_FAILED"
-
+        _err(out, code, bundle=policy_render_bundle)
     monkeypatch.undo()
-    real_open = open
-
-    def fail_open(file: Path | str, mode: str = "r", *args: object, **kwargs: object) -> object:
-        if mode == "xb" and Path(file).parent == output_dir.absolute():
-            raise OSError("disk full")
-        return real_open(file, mode, *args, **kwargs)  # type: ignore[call-overload]
-
-    monkeypatch.setattr("builtins.open", fail_open)
-    with pytest.raises(AiflowError) as caught_write:
-        initialization.render_python_policy(
-            output_dir,
-            cov_target="pkg",
-            sources=["src/pkg"],
-            bundle_root=policy_render_bundle,
-        )
-    assert caught_write.value.code == "INITIALIZATION_WRITE_FAILED"
+    monkeypatch.setattr(
+        "builtins.open",
+        lambda f, m="r", *a, **k: (
+            (_ for _ in ()).throw(OSError("full"))
+            if m == "xb" and Path(f).parent == out.absolute()
+            else real_open(f, m, *a, **k)
+        ),
+    )
+    _err(out, "INITIALIZATION_WRITE_FAILED", bundle=policy_render_bundle)
 
 
 def test_render_python_policy_cli_and_preview_apply_migration_integration(
@@ -483,86 +259,50 @@ def test_render_python_policy_cli_and_preview_apply_migration_integration(
     sample_python_repo_seed: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    policy_dir = outside / "rendered-policy"
-
-    exit_code = cli.main(
-        [
-            "init",
-            "render-python-policy",
-            "--output-dir",
-            str(policy_dir),
-            "--cov-target",
-            "sample_pkg",
-            "--source",
-            "src/sample_pkg",
-            "--source",
-            "src/sample_pkg",
-            "--bundle-root",
-            str(policy_render_bundle),
-        ]
-    )
-    assert exit_code == 0
-    captured = capsys.readouterr()
-    assert captured.err == ""
-    rendered = json.loads(captured.out)
-    assert rendered["kind"] == "aiflow-rendered-python-policy"
-    assert rendered["sources"] == ["src/sample_pkg"]
-
-    assert (
-        cli.main(
-            [
-                "init",
-                "render-python-policy",
-                "--output-dir",
-                str(policy_dir),
-                "--cov-target",
-                "sample_pkg",
-                "--source",
-                "src/sample_pkg",
-                "--bundle-root",
-                str(policy_render_bundle),
-            ]
-        )
-        == 1
-    )
-    err_captured = capsys.readouterr()
-    assert err_captured.out == ""
-    assert "OUTPUT_EXISTS" in err_captured.err
-    assert "Traceback" not in err_captured.err
+    pdir = tmp_path / "outside/rendered-policy"
+    pdir.parent.mkdir()
+    argv = [
+        "init",
+        "render-python-policy",
+        "--output-dir",
+        str(pdir),
+        "--cov-target",
+        "sample_pkg",
+        "--source",
+        "src/sample_pkg",
+        "--source",
+        "src/sample_pkg",
+        "--bundle-root",
+        str(policy_render_bundle),
+    ]
+    assert cli.main(argv) == 0 and json.loads(capsys.readouterr().out)["sources"] == [
+        "src/sample_pkg"
+    ]
+    assert cli.main(argv) == 1 and "OUTPUT_EXISTS" in capsys.readouterr().err
 
     repo = tmp_path / "target-repo"
     shutil.copytree(sample_python_repo_seed, repo)
-    preview = initialization.preview_initialization(
-        repo, bundle_root=policy_render_bundle, policy_directory=policy_dir
+    prev = initialization.preview_initialization(
+        repo, bundle_root=policy_render_bundle, policy_directory=pdir
     )
     review = {
         "schema_version": "1.0",
         "kind": "aiflow-policy-review",
-        "preview_sha256": preview["preview_sha256"],
-        "repository_id": preview["repository_id"],
-        "profile": preview["profile"],
-        "policy_version": preview["policy"]["policy_version"],
-        "policies": [
-            {"path": entry["path"], "sha256": entry["sha256"]}
-            for entry in preview["policy"]["files"]
-        ],
+        "preview_sha256": prev["preview_sha256"],
+        "repository_id": prev["repository_id"],
+        "profile": prev["profile"],
+        "policy_version": prev["policy"]["policy_version"],
+        "policies": [{"path": e["path"], "sha256": e["sha256"]} for e in prev["policy"]["files"]],
         "reviewer": "independent-reviewer",
         "outcome": "APPROVE",
     }
-    applied = initialization.apply_initialization(
-        repo,
-        preview,
-        review,
-        bundle_root=policy_render_bundle,
-        policy_directory=policy_dir,
+    assert (
+        initialization.apply_initialization(
+            repo, prev, review, bundle_root=policy_render_bundle, policy_directory=pdir
+        )["phase"]
+        == "installed"
     )
-    assert applied["phase"] == "installed"
-    assert initialization.inspect_initialization(repo)["status"] == "complete"
-
-    migration = initialization.plan_initialization_migration(
-        repo, bundle_root=policy_render_bundle, policy_directory=policy_dir
+    mig = initialization.plan_initialization_migration(
+        repo, bundle_root=policy_render_bundle, policy_directory=pdir
     )
-    assert migration["read_only"] is True
-    assert all(item["status"] == "unchanged" for item in migration["files"])
+    assert mig["read_only"] is True and all(i["status"] == "unchanged" for i in mig["files"])

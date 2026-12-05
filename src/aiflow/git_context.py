@@ -61,129 +61,104 @@ class VerificationGitAssessment:
     subject_sync_event: dict[str, object] | None
 
 
-def _error(message: str, code: str, **details: object) -> AiflowError:
-    return AiflowError(message, code=code, details=details)
+def _need(cond: bool, msg: str, code: str, **details: object) -> None:
+    if not cond:
+        raise AiflowError(msg, code=code, details=details)
 
 
-def _run_git_bytes(
-    cwd: Path,
-    arguments: tuple[str, ...],
-    *,
-    failure_code: str,
-    stdin: bytes | None = None,
-) -> bytes:
-    command = ["git", *arguments]
-    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+def _exec_git(
+    cwd: Path, arguments: tuple[str, ...], *, failure_code: str, stdin: bytes | None = None
+) -> subprocess.CompletedProcess[bytes]:
     try:
-        if stdin is None:
-            result = subprocess.run(
-                command,
-                cwd=cwd,
-                capture_output=True,
-                check=False,
-                timeout=GIT_TIMEOUT_SECONDS,
-                env=env,
-            )
-        else:
-            result = subprocess.run(
-                command,
-                cwd=cwd,
-                capture_output=True,
-                check=False,
-                timeout=GIT_TIMEOUT_SECONDS,
-                env=env,
-                input=stdin,
-            )
-    except subprocess.TimeoutExpired as error:
-        raise _error(
-            "Git command timed out",
-            "GIT_COMMAND_TIMEOUT",
-            command=arguments,
-            timeout_seconds=GIT_TIMEOUT_SECONDS,
-        ) from error
-    except OSError as error:
-        raise _error("Could not run Git command", failure_code, command=arguments) from error
-
-    if result.returncode != 0:
-        raise _error(
-            "Git command did not complete successfully",
-            failure_code,
-            command=arguments,
-            returncode=result.returncode,
-        )
-    return result.stdout
-
-
-def _run_git(cwd: Path, arguments: tuple[str, ...], *, failure_code: str) -> str:
-    stdout = _run_git_bytes(cwd, arguments, failure_code=failure_code)
-    try:
-        return stdout.decode("utf-8").rstrip("\r\n")
-    except UnicodeDecodeError as error:
-        raise _error(
-            "Git output is not valid UTF-8",
-            "GIT_OUTPUT_INVALID",
-            command=arguments,
-        ) from error
-
-
-def _read_repository_id(repository_root: Path) -> str:
-    path = repository_root / ".ai" / "repository-id"
-    try:
-        content = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeError) as error:
-        raise _error(
-            "Repository ID is missing or unreadable",
-            "GIT_REPOSITORY_ID_INVALID",
-        ) from error
-
-    lines = content.splitlines()
-    if len(lines) != 1 or lines[0] != lines[0].strip():
-        raise _error("Repository ID must be one canonical UUID line", "GIT_REPOSITORY_ID_INVALID")
-    try:
-        parsed = uuid.UUID(lines[0])
-    except ValueError as error:
-        raise _error("Repository ID is not a valid UUID", "GIT_REPOSITORY_ID_INVALID") from error
-    if str(parsed) != lines[0] or parsed.version != 4:
-        raise _error("Repository ID is not a canonical UUIDv4", "GIT_REPOSITORY_ID_INVALID")
-    return lines[0]
-
-
-def _read_branch(repository_root: Path) -> str:
-    arguments = ("symbolic-ref", "--short", "-q", "HEAD")
-    command = ["git", *arguments]
-    try:
-        result = subprocess.run(
-            command,
-            cwd=repository_root,
+        return subprocess.run(
+            ["git", *arguments],
+            cwd=cwd,
             capture_output=True,
             check=False,
             timeout=GIT_TIMEOUT_SECONDS,
             env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
+            input=stdin,
         )
     except subprocess.TimeoutExpired as error:
-        raise _error(
+        raise AiflowError(
             "Git command timed out",
-            "GIT_COMMAND_TIMEOUT",
-            command=arguments,
-            timeout_seconds=GIT_TIMEOUT_SECONDS,
+            code="GIT_COMMAND_TIMEOUT",
+            details={"command": arguments, "timeout_seconds": GIT_TIMEOUT_SECONDS},
         ) from error
     except OSError as error:
-        raise _error("Could not inspect Git branch", "GIT_BRANCH_UNAVAILABLE") from error
+        raise AiflowError(
+            "Could not run Git command", code=failure_code, details={"command": arguments}
+        ) from error
 
-    if result.returncode == 1:
-        return "DETACHED"
-    if result.returncode != 0:
-        raise _error(
-            "Could not inspect Git branch",
-            "GIT_BRANCH_UNAVAILABLE",
-            returncode=result.returncode,
-        )
+
+def _run_git_bytes(
+    cwd: Path, arguments: tuple[str, ...], *, failure_code: str, stdin: bytes | None = None
+) -> bytes:
+    res = _exec_git(cwd, arguments, failure_code=failure_code, stdin=stdin)
+    _need(
+        res.returncode == 0,
+        "Git command did not complete successfully",
+        failure_code,
+        command=arguments,
+        returncode=res.returncode,
+    )
+    return res.stdout
+
+
+def _run_git(cwd: Path, arguments: tuple[str, ...], *, failure_code: str) -> str:
     try:
-        branch = result.stdout.decode("utf-8").rstrip("\r\n")
+        return (
+            _run_git_bytes(cwd, arguments, failure_code=failure_code).decode("utf-8").rstrip("\r\n")
+        )
     except UnicodeDecodeError as error:
-        raise _error("Git branch is not valid UTF-8", "GIT_OUTPUT_INVALID") from error
-    if not branch:
-        raise _error("Git branch is empty", "GIT_BRANCH_UNAVAILABLE")
+        raise AiflowError("Git output is not valid UTF-8", code="GIT_OUTPUT_INVALID") from error
+
+
+def _read_repository_id(repository_root: Path) -> str:
+    try:
+        lines = (repository_root / ".ai" / "repository-id").read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError) as error:
+        raise AiflowError(
+            "Repository ID is missing or unreadable", code="GIT_REPOSITORY_ID_INVALID"
+        ) from error
+    _need(
+        len(lines) == 1 and lines[0] == lines[0].strip(),
+        "Repository ID must be one canonical UUID line",
+        "GIT_REPOSITORY_ID_INVALID",
+    )
+    try:
+        parsed = uuid.UUID(lines[0])
+    except ValueError as error:
+        raise AiflowError(
+            "Repository ID is not a valid UUID", code="GIT_REPOSITORY_ID_INVALID"
+        ) from error
+    _need(
+        str(parsed) == lines[0] and parsed.version == 4,
+        "Repository ID is not a canonical UUIDv4",
+        "GIT_REPOSITORY_ID_INVALID",
+    )
+    return lines[0]
+
+
+def _read_branch(repository_root: Path) -> str:
+    res = _exec_git(
+        repository_root,
+        ("symbolic-ref", "--short", "-q", "HEAD"),
+        failure_code="GIT_BRANCH_UNAVAILABLE",
+    )
+    if res.returncode == 1:
+        return "DETACHED"
+    _need(
+        res.returncode == 0,
+        "Could not inspect Git branch",
+        "GIT_BRANCH_UNAVAILABLE",
+        returncode=res.returncode,
+    )
+    try:
+        branch = res.stdout.decode("utf-8").rstrip("\r\n")
+    except UnicodeDecodeError as error:
+        raise AiflowError("Git branch is not valid UTF-8", code="GIT_OUTPUT_INVALID") from error
+    _need(bool(branch), "Git branch is empty", "GIT_BRANCH_UNAVAILABLE")
     return branch
 
 
@@ -191,27 +166,23 @@ def _valid_branch(branch: str) -> bool:
     return (
         bool(branch)
         and not branch.endswith(".")
-        and not any(ord(char) <= 32 or ord(char) == 127 or char in "~^:?*[\\" for char in branch)
+        and not any(ord(c) <= 32 or ord(c) == 127 or c in "~^:?*[\\" for c in branch)
         and ".." not in branch
         and "@{" not in branch
-        and all(
-            part and not part.startswith(".") and not part.endswith(".lock")
-            for part in branch.split("/")
-        )
+        and all(p and not p.startswith(".") and not p.endswith(".lock") for p in branch.split("/"))
     )
 
 
-def _normalize_status_path(path: str) -> str:
-    # Porcelain -z paths are literal: quotes and " -> " are part of the filename.
-    if (
-        not path
-        or "\\" in path
-        or re.match(r"^[A-Za-z]:", path) is not None
-        or (os.name == "nt" and ":" in path)
-        or any(ord(char) < 32 or ord(char) == 127 for char in path)
-        or any(part in {"", ".", ".."} for part in path.split("/"))
-    ):
-        raise _error("Git status contained an invalid path", "GIT_STATUS_INVALID")
+def _norm_status_path(path: str) -> str:
+    ok = (
+        bool(path)
+        and "\\" not in path
+        and re.match(r"^[A-Za-z]:", path) is None
+        and not (os.name == "nt" and ":" in path)
+        and not any(ord(c) < 32 or ord(c) == 127 for c in path)
+        and not any(p in {"", ".", ".."} for p in path.split("/"))
+    )
+    _need(ok, "Git status contained an invalid path", "GIT_STATUS_INVALID")
     return path
 
 
@@ -219,160 +190,162 @@ def _parse_status_with_scope_paths(
     status: str,
 ) -> tuple[str, str, tuple[str, ...], bool, tuple[str, ...]]:
     """Validate porcelain-v2 output, tracking dirty paths plus rename/copy sources for scope."""
-    if not status.endswith("\0"):
-        raise _error("Git status records are incomplete", "GIT_STATUS_INVALID")
+    _need(status.endswith("\0"), "Git status records are incomplete", "GIT_STATUS_INVALID")
     records = iter(status[:-1].split("\0"))
     headers: dict[str, str] = {}
     paths: set[str] = set()
     scope_paths: set[str] = set()
     in_paths = False
-    for record in records:
-        if record.startswith("# "):
-            name, separator, value = record[2:].partition(" ")
-            if (
-                in_paths
-                or not separator
-                or name not in {"branch.oid", "branch.head", "branch.upstream", "branch.ab"}
-                or name in headers
-            ):
-                raise _error("Git status headers are invalid", "GIT_STATUS_INVALID")
-            headers[name] = value
+    for rec in records:
+        if rec.startswith("# "):
+            name, sep, val = rec[2:].partition(" ")
+            hdr_ok = (
+                not in_paths
+                and bool(sep)
+                and name in {"branch.oid", "branch.head", "branch.upstream", "branch.ab"}
+                and name not in headers
+            )
+            _need(hdr_ok, "Git status headers are invalid", "GIT_STATUS_INVALID")
+            headers[name] = val
             continue
-        in_paths = True
-        kind = record[:1]
-        if kind == "?" and record.startswith("? "):
-            path = record[2:]
+        in_paths, kind = True, rec[:1]
+        if kind == "?" and rec.startswith("? "):
+            path = rec[2:]
         elif kind in {"1", "2", "u"}:
-            count = {"1": 8, "2": 9, "u": 10}[kind]
-            fields = record.split(" ", maxsplit=count)
-            if len(fields) != count + 1 or fields[0] != kind:
-                raise _error("Git status entry is incomplete", "GIT_STATUS_INVALID")
-            xy, submodule = fields[1:3]
-            if (
-                len(xy) != 2
-                or xy == ".."
-                or (
-                    xy not in {"DD", "AU", "UD", "UA", "DU", "AA", "UU"}
-                    if kind == "u"
-                    else any(char not in (".MTADRC" if kind == "2" else ".MTAD") for char in xy)
-                )
-                or re.fullmatch(r"N\.\.\.|S[.C][.M][.U]", submodule) is None
-            ):
-                raise _error("Git status flags are invalid", "GIT_STATUS_INVALID")
-            modes = fields[3:7] if kind == "u" else fields[3:6]
-            hashes = fields[7:10] if kind == "u" else fields[6:8]
-            if any(
-                mode not in {"000000", "100644", "100755", "120000", "160000"} for mode in modes
-            ):
-                raise _error("Git status modes are invalid", "GIT_STATUS_INVALID")
-            if any(HEAD_PATTERN.fullmatch(commit) is None for commit in hashes):
-                raise _error("Git status object IDs are invalid", "GIT_STATUS_INVALID")
+            cnt = {"1": 8, "2": 9, "u": 10}[kind]
+            f = rec.split(" ", maxsplit=cnt)
+            _need(
+                len(f) == cnt + 1 and f[0] == kind,
+                "Git status entry is incomplete",
+                "GIT_STATUS_INVALID",
+            )
+            xy, sub = f[1], f[2]
+            xy_ok = (
+                xy in {"DD", "AU", "UD", "UA", "DU", "AA", "UU"}
+                if kind == "u"
+                else all(c in (".MTADRC" if kind == "2" else ".MTAD") for c in xy)
+            )
+            _need(
+                len(xy) == 2
+                and xy != ".."
+                and xy_ok
+                and re.fullmatch(r"N\.\.\.|S[.C][.M][.U]", sub) is not None,
+                "Git status flags are invalid",
+                "GIT_STATUS_INVALID",
+            )
+            modes = f[3:7] if kind == "u" else f[3:6]
+            hashes = f[7:10] if kind == "u" else f[6:8]
+            _need(
+                all(m in {"000000", "100644", "100755", "120000", "160000"} for m in modes),
+                "Git status modes are invalid",
+                "GIT_STATUS_INVALID",
+            )
+            _need(
+                all(HEAD_PATTERN.fullmatch(h) is not None for h in hashes),
+                "Git status object IDs are invalid",
+                "GIT_STATUS_INVALID",
+            )
             if kind == "2":
-                score = fields[8]
-                if re.fullmatch(r"[RC](?:100|[1-9]?[0-9])", score) is None or score[0] not in xy:
-                    raise _error("Git status rename score is invalid", "GIT_STATUS_INVALID")
-                original = _normalize_status_path(next(records, ""))
-                scope_paths.add(original)
-            path = fields[-1]
+                score = f[8]
+                _need(
+                    re.fullmatch(r"[RC](?:100|[1-9]?[0-9])", score) is not None and score[0] in xy,
+                    "Git status rename score is invalid",
+                    "GIT_STATUS_INVALID",
+                )
+                scope_paths.add(_norm_status_path(next(records, "")))
+            path = f[-1]
         else:
-            raise _error("Git status record is unknown", "GIT_STATUS_INVALID")
-        path = _normalize_status_path(path)
-        if path in paths:
-            raise _error("Git status path is duplicated", "GIT_STATUS_INVALID")
+            raise AiflowError("Git status record is unknown", code="GIT_STATUS_INVALID")
+        path = _norm_status_path(path)
+        _need(path not in paths, "Git status path is duplicated", "GIT_STATUS_INVALID")
         paths.add(path)
         scope_paths.add(path)
-
     head = headers.get("branch.oid")
-    if head is None or head == "(initial)":
-        raise _error("Git HEAD is unavailable", "GIT_HEAD_UNAVAILABLE")
-    if HEAD_PATTERN.fullmatch(head) is None:
-        raise _error("Git HEAD is not a 40-character commit", "GIT_HEAD_INVALID")
+    _need(
+        head is not None and head != "(initial)", "Git HEAD is unavailable", "GIT_HEAD_UNAVAILABLE"
+    )
+    assert head is not None
+    _need(
+        HEAD_PATTERN.fullmatch(head) is not None,
+        "Git HEAD is not a 40-character commit",
+        "GIT_HEAD_INVALID",
+    )
     branch = headers.get("branch.head", "")
-    if branch != "(detached)" and not _valid_branch(branch):
-        raise _error("Git branch is unavailable or invalid", "GIT_BRANCH_UNAVAILABLE")
-    upstream = headers.get("branch.upstream")
-    ahead_behind = headers.get("branch.ab")
-    if (
-        (upstream is not None and not _valid_branch(upstream))
-        or (ahead_behind is not None and upstream is None)
-        or (ahead_behind is not None and re.fullmatch(r"\+[0-9]+ -[0-9]+", ahead_behind) is None)
-    ):
-        raise _error("Git status tracking headers are invalid", "GIT_STATUS_INVALID")
-    return head, branch, tuple(sorted(paths)), upstream is not None, tuple(sorted(scope_paths))
+    _need(
+        branch == "(detached)" or _valid_branch(branch),
+        "Git branch is unavailable or invalid",
+        "GIT_BRANCH_UNAVAILABLE",
+    )
+    up, ab = headers.get("branch.upstream"), headers.get("branch.ab")
+    trk_ok = (up is None or _valid_branch(up)) and (
+        ab is None or (up is not None and re.fullmatch(r"\+[0-9]+ -[0-9]+", ab) is not None)
+    )
+    _need(trk_ok, "Git status tracking headers are invalid", "GIT_STATUS_INVALID")
+    return head, branch, tuple(sorted(paths)), up is not None, tuple(sorted(scope_paths))
 
 
 def _parse_status(status: str) -> tuple[str, str, tuple[str, ...], bool]:
     """Validate the fixed porcelain-v2 protocol, including every changed path."""
-    head, branch, paths, has_upstream, _scope_paths = _parse_status_with_scope_paths(status)
-    return head, branch, paths, has_upstream
+    head, branch, paths, has_up, _ = _parse_status_with_scope_paths(status)
+    return head, branch, paths, has_up
 
 
 def _parse_tree_task_numbers(payload: bytes, *, hash_bytes: int, code: str) -> set[int]:
-    numbers: set[int] = set()
-    index = 0
-    total = len(payload)
-    while index < total:
-        space = payload.find(b" ", index)
-        nul = payload.find(b"\x00", index)
-        if space == -1 or nul == -1 or space <= index or space > nul:
-            raise _error("Git tree entry header is invalid", code)
-        if not payload[index:space].isdigit():
-            raise _error("Git tree entry mode is invalid", code)
-        name_bytes = payload[space + 1 : nul]
-        end = nul + 1 + hash_bytes
-        if not name_bytes or end > total:
-            raise _error("Git tree entry object is invalid", code)
+    nums: set[int] = set()
+    idx, total = 0, len(payload)
+    while idx < total:
+        sp, nul = payload.find(b" ", idx), payload.find(b"\x00", idx)
+        _need(sp != -1 and nul != -1 and idx < sp <= nul, "Git tree entry header is invalid", code)
+        _need(payload[idx:sp].isdigit(), "Git tree entry mode is invalid", code)
+        name_b, end = payload[sp + 1 : nul], nul + 1 + hash_bytes
+        _need(bool(name_b) and end <= total, "Git tree entry object is invalid", code)
         try:
-            name = name_bytes.decode("utf-8")
+            name = name_b.decode("utf-8")
         except UnicodeDecodeError as error:
-            raise _error("Git tree entry name is not valid UTF-8", code) from error
-        match = TASK_ID_PATTERN.fullmatch(name)
-        if match is not None:
-            numbers.add(int(match.group("number")))
-        index = end
-    return numbers
+            raise AiflowError("Git tree entry name is not valid UTF-8", code=code) from error
+        if (m := TASK_ID_PATTERN.fullmatch(name)) is not None:
+            nums.add(int(m.group("number")))
+        idx = end
+    return nums
 
 
 def _parse_cat_file_batch_tasks(output: bytes, *, expected_count: int, code: str) -> frozenset[int]:
-    numbers: set[int] = set()
-    seen_trees: set[str] = set()
-    offset = 0
-    total = len(output)
-    parsed = 0
-    while offset < total:
-        newline = output.find(b"\n", offset)
-        if newline == -1:
-            raise _error("Git cat-file header is incomplete", code)
+    nums: set[int] = set()
+    seen: set[str] = set()
+    off, total, parsed = 0, len(output), 0
+    while off < total:
+        nl = output.find(b"\n", off)
+        _need(nl != -1, "Git cat-file header is incomplete", code)
         try:
-            header_line = output[offset:newline].decode("utf-8")
+            hdr = output[off:nl].decode("utf-8")
         except UnicodeDecodeError as error:
-            raise _error("Git cat-file header is not valid UTF-8", code) from error
-        offset = newline + 1
-        parsed += 1
-        if header_line.endswith(" missing"):
+            raise AiflowError("Git cat-file header is not valid UTF-8", code=code) from error
+        off, parsed = nl + 1, parsed + 1
+        if hdr.endswith(" missing"):
             continue
-        parts = header_line.split(" ")
-        if len(parts) != 3:
-            raise _error("Git cat-file header is invalid", code)
-        oid, object_type, size_text = parts
-        if (
-            re.fullmatch(r"[0-9a-f]{40,64}", oid) is None
-            or len(oid) % 2 != 0
-            or not size_text.isdigit()
-        ):
-            raise _error("Git cat-file object metadata is invalid", code)
-        size = int(size_text)
-        payload_end = offset + size
-        if payload_end >= total or output[payload_end : payload_end + 1] != b"\n":
-            raise _error("Git cat-file payload is truncated", code)
-        payload = output[offset:payload_end]
-        offset = payload_end + 1
-        if object_type == "tree" and oid not in seen_trees:
-            seen_trees.add(oid)
-            numbers.update(_parse_tree_task_numbers(payload, hash_bytes=len(oid) // 2, code=code))
-    if parsed != expected_count:
-        raise _error("Git cat-file response count mismatch", code)
-    return frozenset(numbers)
+        parts = hdr.split(" ")
+        _need(len(parts) == 3, "Git cat-file header is invalid", code)
+        oid, otype, sz_s = parts
+        meta_ok = (
+            re.fullmatch(r"[0-9a-f]{40,64}", oid) is not None
+            and len(oid) % 2 == 0
+            and sz_s.isdigit()
+        )
+        _need(meta_ok, "Git cat-file object metadata is invalid", code)
+        end = off + int(sz_s)
+        _need(
+            end < total and output[end : end + 1] == b"\n",
+            "Git cat-file payload is truncated",
+            code,
+        )
+        if otype == "tree" and oid not in seen:
+            seen.add(oid)
+            nums.update(
+                _parse_tree_task_numbers(output[off:end], hash_bytes=len(oid) // 2, code=code)
+            )
+        off = end + 1
+    _need(parsed == expected_count, "Git cat-file response count mismatch", code)
+    return frozenset(nums)
 
 
 def task_numbers_in_refs(repository_root: Path) -> frozenset[int]:
@@ -386,61 +359,65 @@ def task_numbers_in_refs(repository_root: Path) -> frozenset[int]:
         )
     except AiflowError as error:
         if error.code == "GIT_COMMAND_TIMEOUT":
-            raise _error("Could not inspect Git branch task refs before timeout", code) from error
+            raise AiflowError(
+                "Could not inspect Git branch task refs before timeout", code=code
+            ) from error
         raise
     commits = sorted(set(refs.split()))
     if not commits:
         return frozenset()
-    if any(re.fullmatch(r"[0-9a-f]{40,64}", commit) is None for commit in commits):
-        raise _error("Git ref object ID is invalid", code)
-    batch_input = "".join(f"{commit}^{{tree}}:.ai/tasks\n" for commit in commits).encode("ascii")
+    _need(
+        all(re.fullmatch(r"[0-9a-f]{40,64}", c) is not None for c in commits),
+        "Git ref object ID is invalid",
+        code,
+    )
+    batch_in = "".join(f"{c}^{{tree}}:.ai/tasks\n" for c in commits).encode("ascii")
     try:
-        batch_output = _run_git_bytes(
-            repository_root,
-            ("cat-file", "--batch"),
-            failure_code=code,
-            stdin=batch_input,
+        batch_out = _run_git_bytes(
+            repository_root, ("cat-file", "--batch"), failure_code=code, stdin=batch_in
         )
     except AiflowError as error:
         if error.code == "GIT_COMMAND_TIMEOUT":
-            raise _error("Could not inspect Git branch task trees before timeout", code) from error
+            raise AiflowError(
+                "Could not inspect Git branch task trees before timeout", code=code
+            ) from error
         raise
-    return _parse_cat_file_batch_tasks(batch_output, expected_count=len(commits), code=code)
+    return _parse_cat_file_batch_tasks(batch_out, expected_count=len(commits), code=code)
 
 
 def resolve_repository_root(path: Path) -> Path:
     """Locate the enclosing Git worktree without crossing a nested Git boundary."""
-    requested_path = path.resolve()
-    root_output = _run_git(
-        requested_path,
-        ("rev-parse", "--show-toplevel"),
-        failure_code="GIT_NOT_REPOSITORY",
+    req_path = path.resolve()
+    root_out = _run_git(
+        req_path, ("rev-parse", "--show-toplevel"), failure_code="GIT_NOT_REPOSITORY"
     )
-    if not root_output:
-        raise _error("Git repository root is empty", "GIT_NOT_REPOSITORY")
-    root_path = Path(root_output)
-    if not root_path.is_absolute():
-        raise _error("Git repository root is not absolute", "GIT_NOT_REPOSITORY")
-    repository_root = root_path.resolve()
-    if not requested_path.is_relative_to(repository_root):
-        raise _error("Git repository root is not an ancestor of the directory", "GIT_ROOT_INVALID")
-    directory = requested_path
-    while directory != repository_root:
-        marker = directory / ".git"
-        if marker.is_file() or marker.is_dir():
-            raise _error("Git repository root crosses a nested Git boundary", "GIT_ROOT_INVALID")
-        directory = directory.parent
-    return repository_root
+    _need(bool(root_out), "Git repository root is empty", "GIT_NOT_REPOSITORY")
+    root_p = Path(root_out)
+    _need(root_p.is_absolute(), "Git repository root is not absolute", "GIT_NOT_REPOSITORY")
+    repo_root = root_p.resolve()
+    _need(
+        req_path.is_relative_to(repo_root),
+        "Git repository root is not an ancestor of the directory",
+        "GIT_ROOT_INVALID",
+    )
+    cur = req_path
+    while cur != repo_root:
+        _need(
+            not ((cur / ".git").is_file() or (cur / ".git").is_dir()),
+            "Git repository root crosses a nested Git boundary",
+            "GIT_ROOT_INVALID",
+        )
+        cur = cur.parent
+    return repo_root
 
 
 def collect_git_context(path: Path) -> GitContext:
     """Collect normalized repository facts without reading business file contents."""
-    repository_root = resolve_repository_root(path)
-    repository_id = _read_repository_id(repository_root)
-
+    root = resolve_repository_root(path)
+    repo_id = _read_repository_id(root)
     try:
         status = _run_git(
-            repository_root,
+            root,
             (
                 "status",
                 "--porcelain=v2",
@@ -452,57 +429,42 @@ def collect_git_context(path: Path) -> GitContext:
             failure_code="GIT_STATUS_UNAVAILABLE",
         )
     except AiflowError:
-        # Preserve the original HEAD/branch failure priority with inherited Git env.
-        # Only the failed aggregate query needs these diagnostic reads.
-        head = _run_git(
-            repository_root,
-            ("rev-parse", "HEAD"),
-            failure_code="GIT_HEAD_UNAVAILABLE",
+        head = _run_git(root, ("rev-parse", "HEAD"), failure_code="GIT_HEAD_UNAVAILABLE")
+        _need(
+            HEAD_PATTERN.fullmatch(head) is not None,
+            "Git HEAD is not a 40-character commit",
+            "GIT_HEAD_INVALID",
         )
-        if HEAD_PATTERN.fullmatch(head) is None:
-            raise _error("Git HEAD is not a 40-character commit", "GIT_HEAD_INVALID")
-        _read_branch(repository_root)
+        _read_branch(root)
         raise
-    head, status_branch, dirty_paths, has_upstream, scope_paths = _parse_status_with_scope_paths(
-        status
-    )
-    # Git's --short spelling may include heads/ or refs/heads/ when tags collide.
-    # Keep that existing fact instead of implementing Git's abbreviation algorithm.
-    branch = _read_branch(repository_root)
-    expected_branches = {status_branch, f"heads/{status_branch}", f"refs/heads/{status_branch}"}
-    if status_branch == "(detached)":
-        # A real branch may be named "(detached)"; symbolic-ref disambiguates it.
-        expected_branches.add("DETACHED")
-        if branch == "DETACHED" and has_upstream:
-            raise _error("Detached HEAD cannot have an upstream", "GIT_STATUS_INVALID")
-    if branch not in expected_branches:
-        raise _error("Git branch observations do not agree", "GIT_BRANCH_UNAVAILABLE")
-    return GitContext(
-        repository_id=repository_id,
-        repository_path=repository_root.as_posix(),
-        branch=branch,
-        head=head,
-        worktree_dirty=bool(dirty_paths),
-        dirty_paths=dirty_paths,
-        worktree_scope_paths=scope_paths,
-    )
+    head, s_branch, dirty, has_up, scope_paths = _parse_status_with_scope_paths(status)
+    branch = _read_branch(root)
+    expected = {s_branch, f"heads/{s_branch}", f"refs/heads/{s_branch}"}
+    if s_branch == "(detached)":
+        expected.add("DETACHED")
+        _need(
+            not (branch == "DETACHED" and has_up),
+            "Detached HEAD cannot have an upstream",
+            "GIT_STATUS_INVALID",
+        )
+    _need(branch in expected, "Git branch observations do not agree", "GIT_BRANCH_UNAVAILABLE")
+    return GitContext(repo_id, root.as_posix(), branch, head, bool(dirty), dirty, scope_paths)
 
 
 def _is_ancestor(repository_root: Path, ancestor: str, descendant: str) -> bool:
     if HEAD_PATTERN.fullmatch(ancestor) is None or HEAD_PATTERN.fullmatch(descendant) is None:
         return False
     try:
-        result = subprocess.run(
-            ["git", "merge-base", "--is-ancestor", ancestor, descendant],
-            cwd=repository_root,
-            capture_output=True,
-            check=False,
-            timeout=GIT_TIMEOUT_SECONDS,
-            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
+        return (
+            _exec_git(
+                repository_root,
+                ("merge-base", "--is-ancestor", ancestor, descendant),
+                failure_code="GIT_ANCESTRY_FAILED",
+            ).returncode
+            == 0
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except AiflowError:
         return False
-    return result.returncode == 0
 
 
 def commits_are_ancestral(
@@ -527,93 +489,77 @@ def evaluate_verification_git_context(
     mode: Literal["provisional", "final"],
 ) -> VerificationGitAssessment:
     """Assess a verification snapshot without mutating task state or Git history."""
-    if mode not in {"provisional", "final"}:
-        raise _error("Verification mode is invalid", "VERIFY_MODE_INVALID")
-    context = collect_git_context(repository_root)
-    reasons: list[str] = []
-    if context.repository_id != binding.repository_id:
-        reasons.append("VERIFY_REPOSITORY_CHANGED")
-    if context.branch != binding.branch:
-        reasons.append("VERIFY_BRANCH_CHANGED")
-    if not _is_ancestor(Path(context.repository_path), binding.base_commit, context.head):
-        reasons.append("VERIFY_BASE_UNREACHABLE")
-
-    initial_changes = collect_verification_changed_paths(
-        Path(context.repository_path),
+    _need(mode in {"provisional", "final"}, "Verification mode is invalid", "VERIFY_MODE_INVALID")
+    ctx = collect_git_context(repository_root)
+    repo = Path(ctx.repository_path)
+    reasons = [
+        r
+        for cond, r in (
+            (ctx.repository_id != binding.repository_id, "VERIFY_REPOSITORY_CHANGED"),
+            (ctx.branch != binding.branch, "VERIFY_BRANCH_CHANGED"),
+            (not _is_ancestor(repo, binding.base_commit, ctx.head), "VERIFY_BASE_UNREACHABLE"),
+        )
+        if cond
+    ]
+    changes = collect_verification_changed_paths(
+        repo,
         base_commit=binding.base_commit,
         subject_commit=binding.subject_commit,
-        head_commit=context.head,
+        head_commit=ctx.head,
     )
-    committed_scope = assess_scope(
-        initial_changes.committed,
-        allowed_scope,
-        task_id=task_id,
-        repository_root=Path(context.repository_path),
-        cache_patterns=(),
+    comm_sc = assess_scope(
+        changes.committed, allowed_scope, task_id=task_id, repository_root=repo, cache_patterns=()
     )
-    attestation_scope = assess_governance_only_scope(
-        initial_changes.attestation,
-        task_id=task_id,
-        repository_root=Path(context.repository_path),
+    att_sc = assess_governance_only_scope(
+        changes.attestation, task_id=task_id, repository_root=repo
     )
-    worktree_scope = assess_governance_only_scope(
-        initial_changes.worktree,
-        task_id=task_id,
-        repository_root=Path(context.repository_path),
-    )
-    subject = binding.subject_commit
-    sync_candidate = False
-    if mode == "final" and not attestation_scope.passed:
-        sync_candidate = any(
-            not path.startswith(".ai/tasks/") for path in attestation_scope.out_of_scope
-        )
-        if sync_candidate:
-            subject = context.head
-            candidate_changes = collect_verification_changed_paths(
-                Path(context.repository_path),
-                base_commit=binding.base_commit,
-                subject_commit=subject,
-                head_commit=context.head,
+    wt_sc = assess_governance_only_scope(changes.worktree, task_id=task_id, repository_root=repo)
+    subject, sync_cand = binding.subject_commit, False
+    if mode == "final" and not att_sc.passed:
+        sync_cand = any(not p.startswith(".ai/tasks/") for p in att_sc.out_of_scope)
+        if sync_cand:
+            subject = ctx.head
+            cand_chg = collect_verification_changed_paths(
+                repo, base_commit=binding.base_commit, subject_commit=subject, head_commit=ctx.head
             )
-            committed_scope = assess_scope(
-                candidate_changes.committed,
+            comm_sc = assess_scope(
+                cand_chg.committed,
                 allowed_scope,
                 task_id=task_id,
-                repository_root=Path(context.repository_path),
+                repository_root=repo,
                 cache_patterns=(),
             )
     if mode == "provisional":
         reasons.append("VERIFY_PROVISIONAL_NOT_GATE")
     else:
-        if not committed_scope.passed or (not sync_candidate and not attestation_scope.passed):
+        if not comm_sc.passed or (not sync_cand and not att_sc.passed):
             reasons.append("VERIFY_SCOPE_EXCEEDED")
-        if not worktree_scope.passed:
+        if not wt_sc.passed:
             reasons.append("VERIFY_WORKTREE_DIRTY")
-
     ordered = tuple(sorted(set(reasons)))
-    synchronized = mode == "final" and sync_candidate and not ordered and subject == context.head
-    event: dict[str, object] | None = (
+    synced = mode == "final" and sync_cand and not ordered and subject == ctx.head
+    ev: dict[str, object] | None = (
         {
             "event_type": "subject_commit_synchronized",
             "old_subject_commit": binding.subject_commit,
-            "new_subject_commit": context.head,
+            "new_subject_commit": ctx.head,
             "base_commit": binding.base_commit,
-            "repository_id": context.repository_id,
-            "branch": context.branch,
-            "observed_head": context.head,
+            "repository_id": ctx.repository_id,
+            "branch": ctx.branch,
+            "observed_head": ctx.head,
             "mode": mode,
         }
-        if synchronized
+        if synced
         else None
     )
     return VerificationGitAssessment(
-        mode=mode,
-        gate_eligible=mode == "final" and not ordered,
-        reason_codes=ordered,
-        subject_commit=subject,
-        attestation_head=context.head,
-        committed_scope=committed_scope,
-        attestation_scope=attestation_scope,
-        worktree_scope=worktree_scope,
-        subject_sync_event=event,
+        mode,
+        mode == "final" and not ordered,
+        ordered,
+        subject,
+        ctx.head,
+        comm_sc,
+        att_sc,
+        wt_sc,
+        ev,
     )

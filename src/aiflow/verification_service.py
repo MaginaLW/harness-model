@@ -9,20 +9,15 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from typing import Literal, cast
+from typing import Any, Literal, cast
 
+from aiflow import evidence as ev_m
+from aiflow import verification as vf_m
+from aiflow import verifier_service as vs
 from aiflow.contracts import require_valid_contract
 from aiflow.decision_units import parse_decision_units
 from aiflow.errors import AiflowError, ContractError
-from aiflow.evidence import (
-    EvidenceFacts,
-    build_evidence,
-    finalize_v2_evidence,
-    prepare_v2_pre_evidence,
-    save_evidence,
-    validate_node_evidence,
-    validate_v2_snapshot,
-)
+from aiflow.evidence import save_evidence, validate_v2_snapshot
 from aiflow.freshness import current_classification_input_digest, evaluate_freshness
 from aiflow.git_context import (
     VerificationGitAssessment,
@@ -47,27 +42,25 @@ from aiflow.task_service import (
     read_task_record_strict,
     transition_task_record,
 )
-from aiflow.verification import (
-    V1_CHECK_IDS,
-    V2_EXTRA_CHECK_IDS,
-    VerificationCheck,
-    VerificationContext,
-    VerificationExecution,
-    VerificationPlan,
-    parse_verification_plan,
-)
+from aiflow.verification import VerificationContext, VerificationPlan, parse_verification_plan
 from aiflow.verifier_service import (
     build_verifier_context,
-    current_implementer_actor,
     load_verifier_context,
-    save_verifier_context,
     validate_verifier_actor,
     validate_verifier_context_current,
 )
 
-VersionProbe = Callable[[VerificationCheck], str]
-_V2_CHAPTER11_CHECK_IDS = frozenset({"targeted_mutation"})
-_NATIVE_MUTATION_TOOL_VERSION = "aiflow-mutation-evidence-v2"
+VersionProbe = Callable[[vf_m.VerificationCheck], str]
+_V2_CH11_IDS = frozenset({"targeted_mutation"})
+_MUT_VER = "aiflow-mutation-evidence-v2"
+_ACTOR_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.@-]*")
+_IMUT_RE = re.compile(r"IMUT-[0-9a-f]{16}")
+_SHA_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def _req(ok: bool, code: str, msg: str = "") -> None:
+    if not ok:
+        raise ContractError(msg or f"Verification failed: {code}", code=code)
 
 
 @dataclass(frozen=True)
@@ -81,20 +74,10 @@ class VerifyResult:
     reason_codes: tuple[str, ...]
 
 
-def _v2_targeted_mutation_artifact(
-    repository_root: Path, task_id: str, subject_commit: str
-) -> TargetedMutationFacts:
-    """Collect once, then replay the exact immutable task-bound artifact.
-
-    The caller is the frozen production seam.  The recorder itself atomically
-    consumes and revalidates the separately approved single-use action before
-    its fixed runner call, so direct recorder use cannot bypass authorization.
-    """
-    recorded = record_targeted_mutation_evidence(repository_root, task_id, subject_commit)
-    facts = consume_targeted_mutation_evidence(
-        repository_root, task_id, {}, recorded_artifact=recorded
-    )
-    return facts
+def _v2_targeted_mutation_artifact(root: Path, tid: str, subj: str) -> TargetedMutationFacts:
+    """Collect once, then replay the exact immutable task-bound artifact."""
+    rec = record_targeted_mutation_evidence(root, tid, subj)
+    return consume_targeted_mutation_evidence(root, tid, {}, recorded_artifact=rec)
 
 
 def _missing_mutation_projection(task_id: str) -> dict[str, object]:
@@ -107,300 +90,222 @@ def _missing_mutation_projection(task_id: str) -> dict[str, object]:
         "mutation_evidence_sha256": "0" * 64,
         "manifest_ref": ".ai/mutations/phase-02-critical-manifest.json",
         "results": [
-            {"mutation_id": f"MUT-V2-{index:03d}", "outcome": "unverified", "log_ref": None}
-            for index in range(1, 6)
+            {"mutation_id": f"MUT-V2-{i:03d}", "outcome": "unverified", "log_ref": None}
+            for i in range(1, 6)
         ],
     }
 
 
-def _targeted_mutation_projection(
-    repository_root: Path,
-    task_id: str,
-    subject_commit: str,
-    *,
-    collect: bool,
+def _mut_from_facts(
+    tid: str, f: TargetedMutationFacts | None, err_code: str = "MUTATION_EVIDENCE_INVALID"
 ) -> tuple[dict[str, object], TargetedMutationFacts]:
-    """Return a schema-valid projection plus loader-backed fail-closed facts."""
+    ok = (
+        f is not None
+        and isinstance(f.evidence_ref, str)
+        and isinstance(f.mutation_evidence_sha256, str)
+        and isinstance(f.manifest_ref, str)
+        and len(f.results) == 5
+    )
+    if ok and f is not None:
+        return {
+            "evidence_ref": f.evidence_ref,
+            "mutation_evidence_sha256": f.mutation_evidence_sha256,
+            "manifest_ref": f.manifest_ref,
+            "results": [dict(i) for i in f.results],
+        }, f
+    p = _missing_mutation_projection(tid)
+    if f is None:
+        res = cast(list[Mapping[str, object]], p["results"])
+        f = TargetedMutationFacts(
+            False, err_code, str(p["evidence_ref"]), "0" * 64, str(p["manifest_ref"]), tuple(res)
+        )
+    return p, f
+
+
+def _targeted_mut(
+    root: Path, tid: str, subj: str, collect: bool
+) -> tuple[dict[str, object], TargetedMutationFacts]:
     if not collect:
-        projection = _missing_mutation_projection(task_id)
-        return projection, TargetedMutationFacts(
-            False,
-            "MUTATION_EVIDENCE_MISSING",
-            str(projection["evidence_ref"]),
-            str(projection["mutation_evidence_sha256"]),
-            str(projection["manifest_ref"]),
-            tuple(cast(list[Mapping[str, object]], projection["results"])),
-        )
+        return _mut_from_facts(tid, None, "MUTATION_EVIDENCE_MISSING")
     try:
-        facts = _v2_targeted_mutation_artifact(repository_root, task_id, subject_commit)
-    except AiflowError as error:
-        projection = _missing_mutation_projection(task_id)
-        return projection, TargetedMutationFacts(
-            False,
-            error.code if error.code.startswith("ACTION_") else "MUTATION_EVIDENCE_INVALID",
-            str(projection["evidence_ref"]),
-            str(projection["mutation_evidence_sha256"]),
-            str(projection["manifest_ref"]),
-            tuple(cast(list[Mapping[str, object]], projection["results"])),
+        return _mut_from_facts(tid, _v2_targeted_mutation_artifact(root, tid, subj))
+    except AiflowError as err:
+        return _mut_from_facts(
+            tid, None, err.code if err.code.startswith("ACTION_") else "MUTATION_EVIDENCE_INVALID"
         )
-    if (
-        not isinstance(facts.evidence_ref, str)
-        or not isinstance(facts.mutation_evidence_sha256, str)
-        or not isinstance(facts.manifest_ref, str)
-        or len(facts.results) != 5
-    ):
-        projection = _missing_mutation_projection(task_id)
-    else:
-        projection = {
-            "evidence_ref": facts.evidence_ref,
-            "mutation_evidence_sha256": facts.mutation_evidence_sha256,
-            "manifest_ref": facts.manifest_ref,
-            "results": [dict(item) for item in facts.results],
-        }
-    return projection, facts
 
 
 def _run_id() -> str:
     return datetime.now(timezone.utc).strftime("run-%Y%m%dT%H%M%S%fZ")
 
 
-def _default_version_probe(check: VerificationCheck) -> str:
-    package = None
-    if len(check.argv) >= 3 and check.argv[1] == "-m":
-        package = check.argv[2].split(".", 1)[0]
-    elif Path(check.argv[0]).name.startswith("diff-cover"):
-        package = "diff-cover"
-    if package == "aiflow":
+def _default_version_probe(chk: vf_m.VerificationCheck) -> str:
+    if len(chk.argv) >= 3 and chk.argv[1] == "-m":
+        pkg: str | None = chk.argv[2].split(".", 1)[0]
+    else:
+        pkg = "diff-cover" if Path(chk.argv[0]).name.startswith("diff-cover") else None
+    if pkg == "aiflow":
         return "aiflow-local"
-    if package is None:
-        return f"{Path(check.argv[0]).name}:available"
+    if pkg is None:
+        return f"{Path(chk.argv[0]).name}:available"
     try:
-        return f"{package}:{version(package)}"
+        return f"{pkg}:{version(pkg)}"
     except PackageNotFoundError:
-        return f"{package}:available"
+        return f"{pkg}:available"
 
 
-def _read_spec(repository_root: Path, task_id: str) -> str:
-    path = resolve_task_path(repository_root, task_id, "spec.md")
-    try:
-        return path.read_text(encoding="utf-8")
-    except (OSError, UnicodeError) as error:
-        raise ContractError(
-            "Frozen specification is unavailable", code="VERIFY_SPEC_STALE"
-        ) from error
+def _read_spec(root: Path, tid: str) -> str:
+    return vs.read_spec_digest(root, tid, code="VERIFY_SPEC_STALE")[0]
 
 
-def _classification(repository_root: Path, task_id: str) -> dict[str, object]:
-    value = read_task_json(
-        repository_root, task_id, "classification.json", contract_name="classification"
-    )
-    if not isinstance(value, dict):
-        raise ContractError("Classification is unavailable", code="VERIFY_CLASSIFICATION_STALE")
-    return value
+def _classification(root: Path, tid: str) -> dict[str, object]:
+    val = read_task_json(root, tid, "classification.json", contract_name="classification")
+    _req(isinstance(val, dict), "VERIFY_CLASSIFICATION_STALE")
+    assert isinstance(val, dict)
+    return val
 
 
 def _require_fresh_inputs(
-    repository_root: Path,
-    record: TaskRecord,
-    classification: Mapping[str, object],
-    bundle: PolicyBundle,
-    spec_sha256: str,
+    root: Path, rec: TaskRecord, cls: Mapping[str, object], bundle: PolicyBundle, spec_sha: str
 ) -> None:
-    task = record.task
-    units = parse_decision_units(task)
-    digest, synchronized = current_classification_input_digest(
-        task, units, classification, record.events
+    task = rec.task
+    dig, synced = current_classification_input_digest(
+        task, parse_decision_units(task), cls, rec.events
     )
-    current = {
-        "task_id": task["task_id"],
-        "base_commit": task["base_commit"],
-        "subject_commit": task["subject_commit"],
-        "policy_sha256": bundle.sha256,
-        "classification_input_sha256": digest,
-        "subject_synchronized": synchronized,
-        "spec_sha256": spec_sha256,
+    cur = vs.base_freshness(task, bundle.sha256, spec_sha, dig, subject_synchronized=synced)
+    _req(
+        evaluate_freshness("classification", cls, cur).status == "fresh",
+        "VERIFY_CLASSIFICATION_STALE",
+    )
+    _req(task.get("frozen_spec_sha256") == spec_sha, "VERIFY_SPEC_STALE")
+    raw_c = cls.get("classifications")
+    entries = raw_c if isinstance(raw_c, list) else ()
+    rev_ids = {
+        str(e["decision_unit_id"])
+        for e in entries
+        if isinstance(e, Mapping) and e.get("route") == "REVIEW"
     }
-    if evaluate_freshness("classification", classification, current).status != "fresh":
-        raise ContractError("Classification is stale", code="VERIFY_CLASSIFICATION_STALE")
-    if task.get("frozen_spec_sha256") != spec_sha256:
-        raise ContractError("Frozen specification is stale", code="VERIFY_SPEC_STALE")
-    raw_classifications = classification.get("classifications")
-    classifications = raw_classifications if isinstance(raw_classifications, list) else []
-    review_ids = {
-        str(entry["decision_unit_id"])
-        for entry in classifications
-        if isinstance(entry, Mapping) and entry.get("route") == "REVIEW"
-    }
-    if not review_ids:
+    if not rev_ids:
         return
-    approvals_path = resolve_task_path(repository_root, str(task["task_id"]), "approvals.json")
-    if not approvals_path.is_file():
-        raise ContractError("Specification approval is missing", code="VERIFY_APPROVAL_STALE")
-    approvals = read_task_json(repository_root, str(task["task_id"]), "approvals.json")
-    if not isinstance(approvals, list):
-        raise ContractError("Specification approval is invalid", code="VERIFY_APPROVAL_STALE")
-    current_approvals: set[str] = set()
-    for approval in approvals:
-        if not isinstance(approval, dict):
+    tid = str(task["task_id"])
+    _req(resolve_task_path(root, tid, "approvals.json").is_file(), "VERIFY_APPROVAL_STALE")
+    apps = read_task_json(root, tid, "approvals.json")
+    _req(isinstance(apps, list), "VERIFY_APPROVAL_STALE")
+    assert isinstance(apps, list)
+    cur_apps: set[str] = set()
+    for app in apps:
+        if not isinstance(app, dict):
             continue
         try:
-            require_valid_contract("approval", approval)
+            require_valid_contract("approval", app)
         except ContractError:
             continue
         if (
-            approval.get("approval_type") == "spec"
-            and evaluate_freshness("spec_approval", approval, current).status == "fresh"
+            app.get("approval_type") == "spec"
+            and evaluate_freshness("spec_approval", app, cur).status == "fresh"
         ):
-            current_approvals.add(str(approval.get("decision_unit_id")))
-    if not review_ids.issubset(current_approvals):
-        raise ContractError("Specification approval is stale", code="VERIFY_APPROVAL_STALE")
+            cur_apps.add(str(app.get("decision_unit_id")))
+    _req(rev_ids.issubset(cur_apps), "VERIFY_APPROVAL_STALE")
+
+
+def _load_fresh(
+    root: Path, tid: str, rec: TaskRecord
+) -> tuple[dict[str, object], PolicyBundle, str]:
+    cls, bundle, spec_sha = (
+        _classification(root, tid),
+        load_policy_bundle(root),
+        specification_digest(_read_spec(root, tid)),
+    )
+    _require_fresh_inputs(root, rec, cls, bundle, spec_sha)
+    return cls, bundle, spec_sha
 
 
 def _ci_paths(ci_run_dir: Path | None, output: Path | None) -> tuple[Path, Path]:
-    if ci_run_dir is None or output is None:
-        raise ContractError("CI verification paths are required", code="CI_RUN_DIR_INVALID")
-    root = ci_run_dir.resolve()
-    target = output.resolve()
-    if not root.is_dir() or target == root or target.parent != root:
-        raise ContractError(
-            "CI output must be a file in the run directory", code="CI_OUTPUT_INVALID"
-        )
+    _req(ci_run_dir is not None and output is not None, "CI_RUN_DIR_INVALID")
+    assert ci_run_dir is not None and output is not None
+    root, target = ci_run_dir.resolve(), output.resolve()
+    _req(root.is_dir() and target != root and target.parent == root, "CI_OUTPUT_INVALID")
     try:
         target.relative_to(root)
-    except ValueError as error:
-        raise ContractError("CI output escapes run directory", code="CI_OUTPUT_INVALID") from error
+    except ValueError as err:
+        raise ContractError("CI output escapes run directory", code="CI_OUTPUT_INVALID") from err
     return root, target
 
 
-def _ci_git_assessment(
-    repository_root: Path, task_id: str, record: TaskRecord
-) -> VerificationGitAssessment:
-    task = record.task
-    allowed_scope = task.get("allowed_scope")
-    if not isinstance(allowed_scope, list) or not all(
-        isinstance(item, str) for item in allowed_scope
-    ):
-        raise ContractError("Task verification scope is invalid", code="VERIFY_BINDING_INVALID")
-    fields = ("repository_id", "branch", "base_commit", "subject_commit")
-    if not all(isinstance(task.get(field), str) for field in fields):
-        raise ContractError("Task Git binding is invalid", code="VERIFY_BINDING_INVALID")
-    assessment = evaluate_verification_git_context(
-        repository_root,
-        task_id=task_id,
-        allowed_scope=tuple(allowed_scope),
-        binding=VerificationGitBinding(
-            repository_id=str(task["repository_id"]),
-            branch=str(task["branch"]),
-            base_commit=str(task["base_commit"]),
-            subject_commit=str(task["subject_commit"]),
-        ),
-        mode="final",
+def _ci_git_assessment(root: Path, tid: str, rec: TaskRecord) -> VerificationGitAssessment:
+    t, fields = rec.task, ("repository_id", "branch", "base_commit", "subject_commit")
+    sc = t.get("allowed_scope")
+    ok_sc = isinstance(sc, list) and all(isinstance(i, str) for i in sc)
+    _req(ok_sc and all(isinstance(t.get(f), str) for f in fields), "VERIFY_BINDING_INVALID")
+    assert isinstance(sc, list)
+    bnd = VerificationGitBinding(*(str(t[f]) for f in fields))
+    res = evaluate_verification_git_context(
+        root, task_id=tid, allowed_scope=tuple(sc), binding=bnd, mode="final"
     )
-    if not assessment.gate_eligible:
-        raise ContractError("CI Git verification context is stale", code="VERIFY_GIT_STALE")
-    return assessment
+    _req(res.gate_eligible, "VERIFY_GIT_STALE")
+    return res
 
 
 def _selected_plan(plan: VerificationPlan, check_ids: Sequence[str]) -> VerificationPlan:
-    selected_ids = tuple(dict.fromkeys(check_ids))
-    if not selected_ids:
+    sel = tuple(dict.fromkeys(check_ids))
+    if not sel:
         return plan
-    known = {check.check_id for check in plan.checks}
-    if any(identifier not in known for identifier in selected_ids):
-        raise ContractError("Verification check is unknown", code="VERIFY_CHECK_UNKNOWN")
-    wanted = set(selected_ids)
-    checks = tuple(check for check in plan.checks if check.check_id in wanted)
-    executions: list[VerificationExecution] = []
-    for execution in plan.executions:
-        retained = tuple(identifier for identifier in execution.check_ids if identifier in wanted)
-        if not retained:
-            continue
-        selected_checks = [check for check in checks if check.check_id in retained]
-        executions.append(
-            VerificationExecution(
-                execution.execution_id,
-                execution.argv,
-                execution.environment,
-                execution.cwd,
-                max(check.timeout_seconds for check in selected_checks),
-                retained,
+    known = {c.check_id for c in plan.checks}
+    _req(not any(i not in known for i in sel), "VERIFY_CHECK_UNKNOWN")
+    w = set(sel)
+    chks = tuple(c for c in plan.checks if c.check_id in w)
+    exs = []
+    for ex in plan.executions:
+        if ret := tuple(i for i in ex.check_ids if i in w):
+            to = max(c.timeout_seconds for c in chks if c.check_id in ret)
+            exs.append(
+                vf_m.VerificationExecution(
+                    ex.execution_id, ex.argv, ex.environment, ex.cwd, to, ret
+                )
             )
-        )
+    blk = tuple(r for r in plan.blocking_reasons if r.rsplit(":", 1)[-1] in w)
+    unv = tuple(i for i in plan.unverified_check_ids if i in w)
     return VerificationPlan(
-        plan.level,
-        plan.run_dir,
-        checks,
-        tuple(executions),
-        tuple(reason for reason in plan.blocking_reasons if reason.rsplit(":", 1)[-1] in wanted),
-        tuple(identifier for identifier in plan.unverified_check_ids if identifier in wanted),
-        plan.comparison_subject,
+        plan.level, plan.run_dir, chks, tuple(exs), blk, unv, plan.comparison_subject
     )
 
 
 def _empty_plan(plan: VerificationPlan) -> VerificationPlan:
-    return VerificationPlan(
-        plan.level,
-        plan.run_dir,
-        (),
-        (),
-        (),
-        (),
-        plan.comparison_subject,
-    )
+    return VerificationPlan(plan.level, plan.run_dir, (), (), (), (), plan.comparison_subject)
 
 
 def _v2_plans(
     plan: VerificationPlan, check_ids: Sequence[str]
-) -> tuple[VerificationPlan, tuple[VerificationCheck, ...]]:
+) -> tuple[VerificationPlan, tuple[vf_m.VerificationCheck, ...]]:
     """Execute V1 plus runnable V2 checks, retaining pending mutation evidence."""
-    selected_ids = tuple(dict.fromkeys(check_ids))
-    known = {check.check_id for check in plan.checks}
-    if any(identifier not in known for identifier in selected_ids):
-        raise ContractError("Verification check is unknown", code="VERIFY_CHECK_UNKNOWN")
-    default_ids = (*V1_CHECK_IDS, "acceptance", "integration")
-    runnable_ids = frozenset((*V1_CHECK_IDS, "acceptance", "integration"))
-    executable_ids = tuple(
-        identifier
-        for identifier in (selected_ids or default_ids)
-        if identifier in known and identifier in runnable_ids
-    )
-    execution_plan = _selected_plan(plan, executable_ids) if executable_ids else _empty_plan(plan)
-    evidence_ids = set(executable_ids) | set(V2_EXTRA_CHECK_IDS)
-    evidence_checks = tuple(check for check in plan.checks if check.check_id in evidence_ids)
-    return execution_plan, evidence_checks
+    sel = tuple(dict.fromkeys(check_ids))
+    known = {c.check_id for c in plan.checks}
+    _req(not any(i not in known for i in sel), "VERIFY_CHECK_UNKNOWN")
+    dflts = (*vf_m.V1_CHECK_IDS, "acceptance", "integration")
+    runnable = frozenset(dflts)
+    ex_ids = tuple(i for i in (sel or dflts) if i in known and i in runnable)
+    ep = _selected_plan(plan, ex_ids) if ex_ids else _empty_plan(plan)
+    ev_ids = set(ex_ids) | set(vf_m.V2_EXTRA_CHECK_IDS)
+    return ep, tuple(c for c in plan.checks if c.check_id in ev_ids)
 
 
-def _review_ref(assessment: ReviewAssessment) -> dict[str, str]:
+def _review_ref(a: ReviewAssessment) -> dict[str, str]:
     return {
-        "review_id": str(assessment.record["review_id"]),
-        "context_sha256": str(assessment.context["context_sha256"]),
+        "review_id": str(a.record["review_id"]),
+        "context_sha256": str(a.context["context_sha256"]),
     }
 
 
 def _independent_verifier_result() -> ProcessResult:
-    observed_at = utc_timestamp()
+    now = utc_timestamp()
+    msg = "task-local implementer and verifier actor labels differ; identity is unauthenticated"
     return ProcessResult(
-        "ROLE-CHECK",
-        "independent_verifier",
-        (
-            "task-local implementer and verifier actor labels differ; "
-            "external identity is not authenticated"
-        ),
-        observed_at,
-        observed_at,
-        0,
-        0,
-        False,
-        "",
-        "",
-        "passed",
-        None,
+        "ROLE-CHECK", "independent_verifier", msg, now, now, 0, 0, False, "", "", "passed", None
     )
 
 
 def _upgrade_v2_pre_evidence(
     evidence: dict[str, object],
-    *,
     mutation_projection: Mapping[str, object],
     mutation_facts: TargetedMutationFacts,
     verifier_actor: str,
@@ -408,225 +313,259 @@ def _upgrade_v2_pre_evidence(
     design_review: ReviewAssessment,
     provisional_check_ids: Sequence[str] = (),
 ) -> dict[str, object]:
-    raw_checks = evidence.get("checks")
-    checks = raw_checks if isinstance(raw_checks, list) else []
-    for check in checks:
-        if not isinstance(check, dict) or check.get("check_id") not in _V2_CHAPTER11_CHECK_IDS:
-            continue
-        check.update(
-            {
-                "status": "passed" if mutation_facts.passed else "failed",
-                "reason_code": mutation_facts.reason_code,
-                "exit_code": 0 if mutation_facts.passed else 1,
-                "timed_out": False,
-                "duration_ms": 0,
-                "stdout_log_ref": None,
-                "stderr_log_ref": None,
-                "command_summary": "loader-validated targeted mutation evidence",
-                "tool_version": _NATIVE_MUTATION_TOOL_VERSION,
-            }
-        )
-    raw_unverified = evidence.get("unverified_scenarios")
-    unverified_values = raw_unverified if isinstance(raw_unverified, list) else []
-    unverified = {
-        str(reason)
-        for reason in unverified_values
-        if not any(f"check:{identifier}:" in str(reason) for identifier in _V2_CHAPTER11_CHECK_IDS)
+    ev, mut_proj, mut_facts = evidence, mutation_projection, mutation_facts
+    actor, ctx_sha, design, prov_ids = (
+        verifier_actor,
+        verifier_context_sha256,
+        design_review,
+        provisional_check_ids,
+    )
+    chks = ev.get("checks") if isinstance(ev.get("checks"), list) else []
+    assert isinstance(chks, list)
+    ok_m, m_rc = mut_facts.passed, mut_facts.reason_code
+    mut_upd = {
+        "status": "passed" if ok_m else "failed",
+        "reason_code": m_rc,
+        "exit_code": 0 if ok_m else 1,
+        "timed_out": False,
+        "duration_ms": 0,
+        "stdout_log_ref": None,
+        "stderr_log_ref": None,
+        "command_summary": "loader-validated targeted mutation evidence",
+        "tool_version": _MUT_VER,
     }
-    if not mutation_facts.passed:
-        unverified.add(
-            f"check:targeted_mutation:{mutation_facts.reason_code or 'MUTATION_EVIDENCE_INVALID'}"
-        )
-    # A selected V2 check is deliberately a partial, non-gating observation.  Its
-    # conclusion may be provisional only when every selected check really passed
-    # and the independent-verifier role fact is present.  In particular, do not
-    # let the pending Chapter 11 mutation (or another unselected real check)
-    # conceal a selected check failure.
+    for c in chks:
+        if isinstance(c, dict) and c.get("check_id") in _V2_CH11_IDS:
+            c.update(mut_upd)
+    raw_u = ev.get("unverified_scenarios")
+    unv_in = raw_u if isinstance(raw_u, list) else ()
+    unv = {str(r) for r in unv_in if not any(f"check:{i}:" in str(r) for i in _V2_CH11_IDS)}
+    if not ok_m:
+        unv.add(f"check:targeted_mutation:{m_rc or 'MUTATION_EVIDENCE_INVALID'}")
     by_id = {
-        str(check.get("check_id")): check
-        for check in checks
-        if isinstance(check, dict) and isinstance(check.get("check_id"), str)
+        str(c["check_id"]): c
+        for c in chks
+        if isinstance(c, dict) and isinstance(c.get("check_id"), str)
     }
-    selected_complete = bool(provisional_check_ids) and all(
-        isinstance(by_id.get(check_id), dict) and by_id[check_id].get("status") == "passed"
-        for check_id in provisional_check_ids
+    sel_ok = bool(prov_ids) and all(
+        isinstance(by_id.get(i), dict) and by_id[i].get("status") == "passed" for i in prov_ids
     )
-    independent_verifier = by_id.get("independent_verifier")
-    role_fact_complete = (
-        isinstance(independent_verifier, dict) and independent_verifier.get("status") == "passed"
+    role_ok = (
+        isinstance(iv := by_id.get("independent_verifier"), dict) and iv.get("status") == "passed"
     )
-    required_complete = bool(checks) and all(
-        check.get("required") is not True or check.get("status") == "passed"
-        for check in checks
-        if isinstance(check, dict)
+    req_ok = bool(chks) and all(
+        c.get("required") is not True or c.get("status") == "passed"
+        for c in chks
+        if isinstance(c, dict)
     )
-    conclusion = (
+    conc = (
         "provisional"
-        if (
-            provisional_check_ids
-            and selected_complete
-            and role_fact_complete
-            and mutation_facts.passed
-        )
-        else "passed"
-        if not provisional_check_ids and required_complete
-        else "failed"
+        if prov_ids and sel_ok and role_ok and ok_m
+        else ("passed" if not prov_ids and req_ok else "failed")
     )
-    evidence.update(
-        {
-            "schema_version": "2.0",
-            "verification_level": "V2",
-            "unverified_scenarios": sorted(unverified),
-            "conclusion": conclusion,
-            "verifier_actor": verifier_actor,
-            "verifier_context_sha256": verifier_context_sha256,
-            "review_refs": {"design": _review_ref(design_review)},
-            "targeted_mutation": dict(mutation_projection),
-        }
+    ev.update(
+        schema_version="2.0",
+        verification_level="V2",
+        unverified_scenarios=sorted(unv),
+        conclusion=conc,
+        verifier_actor=actor,
+        verifier_context_sha256=ctx_sha,
+        review_refs={"design": _review_ref(design)},
+        targeted_mutation=dict(mut_proj),
     )
-    return prepare_v2_pre_evidence(evidence)
+    return ev_m.prepare_v2_pre_evidence(ev)
 
 
-def _execute_plan(
-    repository_root: Path,
-    plan: VerificationPlan,
-) -> list[ProcessResult]:
-    missing_ids = {
-        reason.rsplit(":", 1)[-1]
-        for reason in plan.blocking_reasons
-        if reason.startswith("VERIFICATION_TOOL_MISSING:")
+def _execute_plan(root: Path, plan: VerificationPlan) -> list[ProcessResult]:
+    missing = {
+        r.rsplit(":", 1)[-1]
+        for r in plan.blocking_reasons
+        if r.startswith("VERIFICATION_TOOL_MISSING:")
     }
-    by_id = {check.check_id: check for check in plan.checks}
-    results: list[ProcessResult] = []
-    for sequence, execution in enumerate(plan.executions, start=1):
-        if any(identifier in missing_ids for identifier in execution.check_ids):
-            continue
-        results.extend(
-            run_execution(
-                execution,
-                by_id,
-                run_dir=plan.run_dir,
-                allowed_run_root=plan.run_dir.parent,
-                repository_root=repository_root,
-                sequence=sequence,
+    by_id = {c.check_id: c for c in plan.checks}
+    out: list[ProcessResult] = []
+    for seq, ex in enumerate(plan.executions, 1):
+        if not any(i in missing for i in ex.check_ids):
+            out.extend(
+                run_execution(
+                    ex,
+                    by_id,
+                    run_dir=plan.run_dir,
+                    allowed_run_root=plan.run_dir.parent,
+                    repository_root=root,
+                    sequence=seq,
+                )
             )
-        )
-    return results
+    return out
 
 
-def _start_local_verification(
-    repository_root: Path, task_id: str, record: TaskRecord, actor: str
-) -> None:
-    state = record.task.get("current_state")
-    if state == "IMPLEMENTING":
-        event_type = "verification_started"
-        preconditions = {"implementation_complete"}
-    elif state in {"VERIFIED", "WAITING_FOR_FINAL_REVIEW", "APPROVED_FOR_MERGE"}:
-        event_type = "verification_restarted"
-        preconditions = {"reverification_requested"}
+def _tr(
+    root: Path,
+    tid: str,
+    tgt: str,
+    ev: str,
+    actor: str,
+    pre: str,
+    payload: dict[str, object] | None = None,
+) -> Any:
+    return transition_task_record(
+        root,
+        tid,
+        target_state=tgt,
+        event_type=ev,
+        actor=actor,
+        payload=payload or {},
+        satisfied_preconditions={pre},
+    )
+
+
+def _start_local_verification(root: Path, tid: str, rec: TaskRecord, actor: str) -> None:
+    st = rec.task.get("current_state")
+    if st == "IMPLEMENTING":
+        ev, pre = "verification_started", "implementation_complete"
+    elif st in {"VERIFIED", "WAITING_FOR_FINAL_REVIEW", "APPROVED_FOR_MERGE"}:
+        ev, pre = "verification_restarted", "reverification_requested"
     else:
         raise ContractError("Task is not ready for verification", code="VERIFY_STATE_INVALID")
-    transition_task_record(
-        repository_root,
-        task_id,
-        target_state="VERIFYING",
-        event_type=event_type,
-        actor=actor,
-        payload={},
-        satisfied_preconditions=preconditions,
-    )
+    _tr(root, tid, "VERIFYING", ev, actor, pre)
 
 
 def _abandon_interrupted_verification(
-    repository_root: Path,
-    task_id: str,
-    *,
-    actor: str | None,
-    reason: str | None,
+    root: Path, tid: str, *, actor: str | None, reason: str | None
 ) -> VerifyResult:
     """Record an interrupted verification run as failed without inventing evidence."""
-    normalized_actor = (actor or "").strip()
-    if not normalized_actor:
-        raise ContractError("Verification actor is required", code="VERIFY_ACTOR_REQUIRED")
-    normalized_reason = (reason or "").strip()
-    if not normalized_reason:
-        raise ContractError(
-            "Abandoning a verification run requires a reason",
-            code="VERIFY_ABANDON_REASON_REQUIRED",
-        )
-    root = repository_root.resolve()
-    record = load_task_record(root, task_id)
-    state = str(record.task.get("current_state"))
-    # A recorded verification result always leaves VERIFYING, so this single state
-    # check also rejects a run that already concluded.
-    if state != "VERIFYING":
+    n_act, n_rsn = (actor or "").strip(), (reason or "").strip()
+    _req(bool(n_act), "VERIFY_ACTOR_REQUIRED")
+    _req(bool(n_rsn), "VERIFY_ABANDON_REASON_REQUIRED")
+    rr = root.resolve()
+    st = str(load_task_record(rr, tid).task.get("current_state"))
+    if st != "VERIFYING":
         raise ContractError(
             "Task has no interrupted verification run to abandon",
             code="VERIFY_ABANDON_STATE_INVALID",
-            details={"current_state": state},
+            details={"current_state": st},
         )
-    result = transition_task_record(
-        root,
-        task_id,
-        target_state="FAILED",
-        event_type="verification_failed",
-        actor=normalized_actor,
-        payload={"conclusion": "failed", "abandoned": True, "reason": normalized_reason},
-        satisfied_preconditions={"verification_failed"},
-    )
+    pay: dict[str, object] = {"conclusion": "failed", "abandoned": True, "reason": n_rsn}
+    res = _tr(rr, tid, "FAILED", "verification_failed", n_act, "verification_failed", pay)
+    ep = resolve_task_path(rr, tid, "evidence.json")
     return VerifyResult(
-        task_id,
-        "failed",
-        str(result.task["current_state"]),
-        resolve_task_path(root, task_id, "evidence.json"),
-        ("VERIFY_RUN_ABANDONED",),
+        tid, "failed", str(res.task["current_state"]), ep, ("VERIFY_RUN_ABANDONED",)
     )
 
 
 def _finish_local_verification(
-    repository_root: Path,
-    task_id: str,
-    *,
-    actor: str,
-    conclusion: str,
-    route: str,
+    root: Path, tid: str, *, actor: str, conclusion: str, route: str
 ) -> str:
     if conclusion == "provisional":
-        result = transition_task_record(
-            repository_root,
-            task_id,
-            target_state="IMPLEMENTING",
-            event_type="verification_checked",
-            actor=actor,
-            payload={"conclusion": conclusion},
-            satisfied_preconditions={"provisional_complete"},
+        r = _tr(
+            root,
+            tid,
+            "IMPLEMENTING",
+            "verification_checked",
+            actor,
+            "provisional_complete",
+            {"conclusion": conclusion},
         )
-        return str(result.task["current_state"])
-    passed = conclusion == "passed"
-    first = transition_task_record(
-        repository_root,
-        task_id,
-        target_state="VERIFIED" if passed else "FAILED",
-        event_type="verification_passed" if passed else "verification_failed",
-        actor=actor,
-        payload={"conclusion": conclusion},
-        satisfied_preconditions={"verification_passed" if passed else "verification_failed"},
+        return str(r.task["current_state"])
+    ok = conclusion == "passed"
+    ev = "verification_passed" if ok else "verification_failed"
+    first = _tr(
+        root, tid, "VERIFIED" if ok else "FAILED", ev, actor, ev, {"conclusion": conclusion}
     )
-    if not passed:
+    if not ok:
         return str(first.task["current_state"])
-    review = route == "REVIEW"
-    result = transition_task_record(
-        repository_root,
-        task_id,
-        target_state="WAITING_FOR_FINAL_REVIEW" if review else "APPROVED_FOR_MERGE",
-        event_type="final_review_required" if review else "merge_approved_automatically",
-        actor=actor,
-        payload={},
-        satisfied_preconditions={
-            "final_review_required" if review else "final_review_not_required"
-        },
+    rev = route == "REVIEW"
+    tgt = "WAITING_FOR_FINAL_REVIEW" if rev else "APPROVED_FOR_MERGE"
+    ev2 = "final_review_required" if rev else "merge_approved_automatically"
+    pre2 = "final_review_required" if rev else "final_review_not_required"
+    return str(_tr(root, tid, tgt, ev2, actor, pre2).task["current_state"])
+
+
+def _read_v2_local_ev(
+    root: Path, tid: str, *, schema: str, phase: str, need_pass: bool = False
+) -> tuple[Path, dict[str, object]]:
+    ep = resolve_task_path(root, tid, "evidence.json")
+    _req(ep.is_file(), "VERIFY_FINALIZE_EVIDENCE_INVALID")
+    ev = read_task_json(root, tid, "evidence.json", contract_name="evidence")
+    ok_base = (
+        isinstance(ev, dict)
+        and ev.get("schema_version") == schema
+        and ev.get("verification_level") == "V2"
     )
-    return str(result.task["current_state"])
+    ok = (
+        ok_base
+        and ev.get("phase") == phase
+        and ev.get("mode") == "local"
+        and (not need_pass or ev.get("conclusion") == "passed")
+    )
+    _req(ok, "VERIFY_FINALIZE_EVIDENCE_INVALID")
+    assert isinstance(ev, dict)
+    return ep, ev
+
+
+def _verify_v2_ctx_and_reviews(
+    root: Path, tid: str, ev: Mapping[str, object], rec: TaskRecord
+) -> tuple[str, ReviewAssessment, ReviewAssessment, Mapping[str, object]]:
+    ctx_dig = ev.get("verifier_context_sha256")
+    _req(isinstance(ctx_dig, str), "VERIFY_FINALIZE_CONTEXT_INVALID")
+    assert isinstance(ctx_dig, str)
+    validate_verifier_context_current(
+        load_verifier_context(root, tid, ctx_dig), build_verifier_context(root, tid)
+    )
+    dids = tuple(str(u["decision_unit_id"]) for u in rec.task["decision_units"])
+    design = latest_review_assessment(root, tid, "design", decision_unit_ids=dids)
+    refs = ev.get("review_refs")
+    _req(
+        isinstance(refs, Mapping) and refs.get("design") == _review_ref(design),
+        "VERIFY_FINALIZE_REVIEW_STALE",
+    )
+    assert isinstance(refs, Mapping)
+    snap = ev.get("verification_snapshot_sha256")
+    _req(isinstance(snap, str), "VERIFY_FINALIZE_EVIDENCE_INVALID")
+    assert isinstance(snap, str)
+    impl_rev = latest_review_assessment(
+        root, tid, "implementation", decision_unit_ids=dids, verification_snapshot_sha256=snap
+    )
+    return ctx_dig, design, impl_rev, refs
+
+
+def _recheck_node(root: Path, tid: str, ev: Mapping[str, object]) -> dict[str, object]:
+    nf, fields = vs.node_recheck_fields(root, tid, ev)
+    _req(
+        nf.current and nf.passed and nf.installed_mutation_facts is not None, "NODE_EVIDENCE_STALE"
+    )
+    return fields
+
+
+def _repro(tid: str, *args: str) -> tuple[str, ...]:
+    return ("python", "-m", "aiflow", "verify", tid, *args)
+
+
+def _v2_fresh_and_reviews(
+    root: Path,
+    tid: str,
+    rec: TaskRecord,
+    cls: Mapping[str, object],
+    bundle: PolicyBundle,
+    spec_sha: str,
+    ev: Mapping[str, object],
+    *,
+    node: bool = False,
+) -> tuple[str, ReviewAssessment, ReviewAssessment, Mapping[str, object]]:
+    validate_v2_snapshot(ev)
+    cur = vs.base_freshness(
+        rec.task,
+        bundle.sha256,
+        spec_sha,
+        cls.get("classification_input_sha256"),
+        verification_level="V2",
+    )
+    if node:
+        cur.update(_recheck_node(root, tid, ev))
+    _req(
+        evaluate_freshness("evidence", ev, cur).status == "fresh", "VERIFY_FINALIZE_EVIDENCE_STALE"
+    )
+    return _verify_v2_ctx_and_reviews(root, tid, ev, rec)
 
 
 def _finalize_v2_task(
@@ -640,268 +579,122 @@ def _finalize_v2_task(
     output: Path | None,
 ) -> VerifyResult:
     root = repository_root.resolve()
-    trusted_bundle = _verification_policy(root)
-    node = is_node_policy(trusted_bundle)
+    tb = _verification_policy(root)
+    node = is_node_policy(tb)
+    ci_args = ci or ci_run_dir is not None or output is not None
     if node:
-        if ci or ci_run_dir is not None or output is not None:
-            raise ContractError("Node CI is unavailable", code="VERIFY_NODE_CI_UNSUPPORTED")
-        if (
-            trusted_bundle.policy_version != "3.2.0"
-            or _classification(root, task_id).get("effective_verification_level") != "V2"
-        ):
-            raise ContractError(
-                "Node finalization is unavailable", code="NODE_CAPABILITY_UNAVAILABLE"
-            )
-    if ci or check_ids or ci_run_dir is not None or output is not None:
-        raise ContractError(
-            "V2 finalization cannot run checks or CI verification",
-            code="VERIFY_FINALIZE_ARGUMENT_INVALID",
+        _req(not ci_args, "VERIFY_NODE_CI_UNSUPPORTED")
+        _req(
+            tb.policy_version == "3.2.0"
+            and _classification(root, task_id).get("effective_verification_level") == "V2",
+            "NODE_CAPABILITY_UNAVAILABLE",
         )
-    record = read_task_record_strict(root, task_id) if node else load_task_record(root, task_id)
-    classification = _classification(root, task_id)
-    bundle = load_policy_bundle(root)
-    spec_sha256 = specification_digest(_read_spec(root, task_id))
-    _require_fresh_inputs(root, record, classification, bundle, spec_sha256)
-    if classification.get("effective_verification_level") != "V2":
-        raise ContractError(
-            "Finalization requires V2 verification", code="VERIFY_FINALIZE_LEVEL_INVALID"
-        )
-    _ci_git_assessment(root, task_id, record)
-    implementer = current_implementer_actor(record.events)
-    _implementer, verifier = validate_verifier_actor(implementer, actor or "")
-    if node and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.@-]*", verifier) is None:
-        raise ContractError("Node verification actor is invalid", code="VERIFY_ACTOR_REQUIRED")
-    evidence_path = resolve_task_path(root, task_id, "evidence.json")
-    if not evidence_path.is_file():
-        raise ContractError("V2 pre evidence is missing", code="VERIFY_FINALIZE_EVIDENCE_INVALID")
-    evidence = read_task_json(root, task_id, "evidence.json", contract_name="evidence")
-    if not isinstance(evidence, dict):
-        raise ContractError("V2 pre evidence is invalid", code="VERIFY_FINALIZE_EVIDENCE_INVALID")
-    if (
-        evidence.get("schema_version") != ("3.2" if node else "2.0")
-        or evidence.get("verification_level") != "V2"
-        or evidence.get("phase") != "pre_implementation_review"
-        or evidence.get("mode") != "local"
-    ):
-        raise ContractError("V2 pre evidence is invalid", code="VERIFY_FINALIZE_EVIDENCE_INVALID")
-    if evidence.get("verifier_actor") != verifier:
-        raise ContractError("Verifier actor is stale", code="VERIFY_FINALIZE_ACTOR_STALE")
-    validate_v2_snapshot(evidence)
-    current: dict[str, object] = {
-        "task_id": task_id,
-        "repository_id": record.task.get("repository_id"),
-        "branch": record.task.get("branch"),
-        "base_commit": record.task.get("base_commit"),
-        "subject_commit": record.task.get("subject_commit"),
-        "policy_sha256": bundle.sha256,
-        "spec_sha256": spec_sha256,
-        "classification_input_sha256": classification.get("classification_input_sha256"),
-        "verification_level": "V2",
-    }
+    _req(not (ci_args or check_ids), "VERIFY_FINALIZE_ARGUMENT_INVALID")
+    rec = read_task_record_strict(root, task_id) if node else load_task_record(root, task_id)
+    cls, bundle, spec_sha = _load_fresh(root, task_id, rec)
+    _req(cls.get("effective_verification_level") == "V2", "VERIFY_FINALIZE_LEVEL_INVALID")
+    _ci_git_assessment(root, task_id, rec)
+    _impl, verifier = validate_verifier_actor(vs.current_implementer_actor(rec.events), actor or "")
+    _req(not node or _ACTOR_RE.fullmatch(verifier) is not None, "VERIFY_ACTOR_REQUIRED")
+    ep, ev = _read_v2_local_ev(
+        root, task_id, schema="3.2" if node else "2.0", phase="pre_implementation_review"
+    )
+    validate_v2_snapshot(ev)
+    _req(ev.get("verifier_actor") == verifier, "VERIFY_FINALIZE_ACTOR_STALE")
+    _ctx, _des, impl_rev, _refs = _v2_fresh_and_reviews(
+        root, task_id, rec, cls, bundle, spec_sha, ev, node=node
+    )
+    final = ev_m.finalize_v2_evidence(ev, impl_rev.record)
     if node:
-        from aiflow.node_execution import recheck_node_evidence
-
-        checked = recheck_node_evidence(root, task_id, evidence)
-        if not (checked.current and checked.passed) or checked.installed_mutation_facts is None:
-            raise ContractError(
-                "Node verification originals are not current", code="NODE_EVIDENCE_STALE"
-            )
-        current.update(
-            node_policy=True,
-            node_evidence_current=checked.current,
-            node_evidence_passed=checked.passed,
-            node_materials_sha256=checked.materials_sha256,
-            node_evidence_sha256=checked.evidence_sha256,
-        )
-    if evaluate_freshness("evidence", evidence, current).status != "fresh":
-        raise ContractError("V2 pre evidence is stale", code="VERIFY_FINALIZE_EVIDENCE_STALE")
-    context_digest = evidence.get("verifier_context_sha256")
-    if not isinstance(context_digest, str):
-        raise ContractError("Verifier context is invalid", code="VERIFY_FINALIZE_CONTEXT_INVALID")
-    stored_context = load_verifier_context(root, task_id, context_digest)
-    current_context = build_verifier_context(root, task_id)
-    validate_verifier_context_current(stored_context, current_context)
-    decision_ids = tuple(str(unit["decision_unit_id"]) for unit in record.task["decision_units"])
-    design_review = latest_review_assessment(
-        root, task_id, "design", decision_unit_ids=decision_ids
-    )
-    review_refs = evidence.get("review_refs")
-    if not isinstance(review_refs, Mapping) or review_refs.get("design") != _review_ref(
-        design_review
-    ):
-        raise ContractError("Design review reference is stale", code="VERIFY_FINALIZE_REVIEW_STALE")
-    snapshot = evidence.get("verification_snapshot_sha256")
-    if not isinstance(snapshot, str):
-        raise ContractError("V2 snapshot is invalid", code="VERIFY_FINALIZE_EVIDENCE_INVALID")
-    implementation_review = latest_review_assessment(
-        root,
-        task_id,
-        "implementation",
-        decision_unit_ids=decision_ids,
-        verification_snapshot_sha256=snapshot,
-    )
-    final = finalize_v2_evidence(evidence, implementation_review.record)
-    if node:
-        checked = recheck_node_evidence(root, task_id, final)
-        if not (checked.current and checked.passed) or checked.installed_mutation_facts is None:
-            raise ContractError(
-                "Final Node verification originals are not current", code="NODE_EVIDENCE_STALE"
-            )
-    save_evidence(evidence_path, final)
-    return VerifyResult(
-        task_id,
-        "passed",
-        str(record.task.get("current_state")),
-        evidence_path,
-        (),
-    )
+        _recheck_node(root, task_id, final)
+    save_evidence(ep, final)
+    return VerifyResult(task_id, "passed", str(rec.task.get("current_state")), ep, ())
 
 
 def _load_v2_ci_source_evidence(
-    repository_root: Path,
-    task_id: str,
-    record: TaskRecord,
-    classification: Mapping[str, object],
+    root: Path,
+    tid: str,
+    rec: TaskRecord,
+    cls: Mapping[str, object],
     bundle: PolicyBundle,
-    spec_sha256: str,
+    spec_sha: str,
     actor: str | None,
-) -> tuple[
-    dict[str, object],
-    str,
-    str,
-    ReviewAssessment,
-    dict[str, object],
-    TargetedMutationFacts,
-]:
-    """Load the local-final V2 authority without mutating the task directory.
-
-    CI evidence is an execution attestation, not a second implementation review.
-    It can therefore inherit the verifier identity and mutation projection only
-    from a current, finalized local evidence artifact.
-    """
-    evidence_path = resolve_task_path(repository_root, task_id, "evidence.json")
-    if not evidence_path.is_file():
-        raise ContractError(
-            "V2 local-final evidence is missing", code="VERIFY_FINALIZE_EVIDENCE_INVALID"
-        )
-    evidence = read_task_json(repository_root, task_id, "evidence.json", contract_name="evidence")
-    if not isinstance(evidence, dict):
-        raise ContractError(
-            "V2 local-final evidence is invalid", code="VERIFY_FINALIZE_EVIDENCE_INVALID"
-        )
-    if (
-        evidence.get("schema_version") != "2.0"
-        or evidence.get("verification_level") != "V2"
-        or evidence.get("phase") != "final"
-        or evidence.get("mode") != "local"
-        or evidence.get("conclusion") != "passed"
-    ):
-        raise ContractError(
-            "V2 local-final evidence is invalid", code="VERIFY_FINALIZE_EVIDENCE_INVALID"
-        )
-    validate_v2_snapshot(evidence)
-    current = {
-        "task_id": task_id,
-        "repository_id": record.task.get("repository_id"),
-        "branch": record.task.get("branch"),
-        "base_commit": record.task.get("base_commit"),
-        "subject_commit": record.task.get("subject_commit"),
-        "policy_sha256": bundle.sha256,
-        "spec_sha256": spec_sha256,
-        "classification_input_sha256": classification.get("classification_input_sha256"),
-        "verification_level": "V2",
-    }
-    if evaluate_freshness("evidence", evidence, current).status != "fresh":
-        raise ContractError(
-            "V2 local-final evidence is stale", code="VERIFY_FINALIZE_EVIDENCE_STALE"
-        )
-
-    implementer = current_implementer_actor(record.events)
-    source_actor = evidence.get("verifier_actor")
-    _implementer, verifier_actor = validate_verifier_actor(implementer, source_actor or "")
-    if actor is not None and actor.strip() != verifier_actor:
-        raise ContractError("Verifier actor is stale", code="VERIFY_FINALIZE_ACTOR_STALE")
-
-    context_digest = evidence.get("verifier_context_sha256")
-    if not isinstance(context_digest, str):
-        raise ContractError("Verifier context is invalid", code="VERIFY_FINALIZE_CONTEXT_INVALID")
-    stored_context = load_verifier_context(repository_root, task_id, context_digest)
-    current_context = build_verifier_context(repository_root, task_id)
-    validate_verifier_context_current(stored_context, current_context)
-
-    decision_ids = tuple(str(unit["decision_unit_id"]) for unit in record.task["decision_units"])
-    design_review = latest_review_assessment(
-        repository_root, task_id, "design", decision_unit_ids=decision_ids
+) -> tuple[dict[str, object], str, str, ReviewAssessment, dict[str, object], TargetedMutationFacts]:
+    """Load the local-final V2 authority without mutating the task directory."""
+    _ep, ev = _read_v2_local_ev(root, tid, schema="2.0", phase="final", need_pass=True)
+    ctx_dig, design, impl_rev, refs = _v2_fresh_and_reviews(
+        root, tid, rec, cls, bundle, spec_sha, ev
     )
-    review_refs = evidence.get("review_refs")
-    if not isinstance(review_refs, Mapping) or review_refs.get("design") != _review_ref(
-        design_review
-    ):
-        raise ContractError("Design review reference is stale", code="VERIFY_FINALIZE_REVIEW_STALE")
-    snapshot = evidence.get("verification_snapshot_sha256")
-    if not isinstance(snapshot, str):
-        raise ContractError("V2 snapshot is invalid", code="VERIFY_FINALIZE_EVIDENCE_INVALID")
-    implementation_review = latest_review_assessment(
-        repository_root,
-        task_id,
-        "implementation",
-        decision_unit_ids=decision_ids,
-        verification_snapshot_sha256=snapshot,
+    _impl, verifier = validate_verifier_actor(
+        vs.current_implementer_actor(rec.events), str(ev.get("verifier_actor") or "")
     )
-    if review_refs.get("implementation") != _review_ref(implementation_review):
-        raise ContractError(
-            "Implementation review reference is stale", code="VERIFY_FINALIZE_REVIEW_STALE"
-        )
-    mutation_projection, mutation_facts = _ci_v2_targeted_mutation_projection(
-        repository_root, task_id, evidence
-    )
-    if not mutation_facts.passed:
-        raise ContractError(
-            "V2 local-final mutation evidence is invalid",
-            code=mutation_facts.reason_code or "MUTATION_EVIDENCE_INVALID",
-        )
-    return (
-        evidence,
-        verifier_actor,
-        context_digest,
-        design_review,
-        mutation_projection,
-        mutation_facts,
-    )
-
-
-def _ci_v2_targeted_mutation_projection(
-    repository_root: Path, task_id: str, source_evidence: Mapping[str, object]
-) -> tuple[dict[str, object], TargetedMutationFacts]:
-    """Replay a finalized source projection through the public read-only consumer."""
+    _req(actor is None or actor.strip() == verifier, "VERIFY_FINALIZE_ACTOR_STALE")
+    _req(refs.get("implementation") == _review_ref(impl_rev), "VERIFY_FINALIZE_REVIEW_STALE")
     try:
-        facts = consume_targeted_mutation_evidence(repository_root, task_id, source_evidence)
+        facts: TargetedMutationFacts | None = consume_targeted_mutation_evidence(root, tid, ev)
     except AiflowError:
-        facts = TargetedMutationFacts(False, "MUTATION_EVIDENCE_INVALID", None, None, None, ())
-    if (
-        not isinstance(facts.evidence_ref, str)
-        or not isinstance(facts.mutation_evidence_sha256, str)
-        or not isinstance(facts.manifest_ref, str)
-        or len(facts.results) != 5
-    ):
-        return _missing_mutation_projection(task_id), facts
-    return (
-        {
-            "evidence_ref": facts.evidence_ref,
-            "mutation_evidence_sha256": facts.mutation_evidence_sha256,
-            "manifest_ref": facts.manifest_ref,
-            "results": [dict(item) for item in facts.results],
-        },
-        facts,
-    )
+        facts = None
+    mut_proj, mut_facts = _mut_from_facts(tid, facts)
+    _req(mut_facts.passed, mut_facts.reason_code or "MUTATION_EVIDENCE_INVALID")
+    return ev, verifier, ctx_dig, design, mut_proj, mut_facts
 
 
 def _verification_policy(root: Path) -> PolicyBundle:
     """Establish trusted capability before any recovery-capable task read."""
     bundle = load_policy_bundle(root)
-    if is_node_policy_candidate(bundle.documents) and not is_node_policy(bundle):
-        raise ContractError("Node Policy cannot be trusted", code="VERIFICATION_POLICY_INVALID")
+    bad = is_node_policy_candidate(bundle.documents) and not is_node_policy(bundle)
+    _req(not bad, "VERIFICATION_POLICY_INVALID")
     return bundle
+
+
+def _make_facts(
+    rec: TaskRecord,
+    cls: Mapping[str, object],
+    spec: str,
+    bnd: PolicyBundle,
+    lvl: Literal["V0", "V1"],
+    ident: str,
+    rdir: Path,
+    subj: str,
+    repro: tuple[str, ...],
+    ci_ass: VerificationGitAssessment | None = None,
+) -> ev_m.EvidenceFacts:
+    t, ah = rec.task, ci_ass.attestation_head if ci_ass else None
+    ag = (ci_ass.attestation_scope.passed and ci_ass.worktree_scope.passed) if ci_ass else None
+    dids = tuple(str(u["decision_unit_id"]) for u in t["decision_units"])
+    csha = str(cls["classification_input_sha256"])
+    return ev_m.EvidenceFacts(
+        str(t["task_id"]),
+        dids,
+        str(t["repository_id"]),
+        str(t["branch"]),
+        str(t["base_commit"]),
+        subj,
+        spec,
+        bnd.sha256,
+        csha,
+        lvl,
+        "ci" if ci_ass else "local",
+        ident,
+        rdir,
+        utc_timestamp(),
+        repro,
+        ah,
+        ag,
+    )
+
+
+def _prepare_v2_design(
+    root: Path, tid: str, rec: TaskRecord, *, save_ctx: bool
+) -> tuple[str, ReviewAssessment]:
+    cur_ctx = build_verifier_context(root, tid)
+    vctx_sha = str(cur_ctx["context_sha256"])
+    if save_ctx:
+        vs.save_verifier_context(root, tid, cur_ctx)
+    else:
+        validate_verifier_context_current(load_verifier_context(root, tid, vctx_sha), cur_ctx)
+    dids = tuple(str(u["decision_unit_id"]) for u in rec.task["decision_units"])
+    return vctx_sha, latest_review_assessment(root, tid, "design", decision_unit_ids=dids)
 
 
 def _verify_node_local(
@@ -919,147 +712,119 @@ def _verify_node_local(
 ) -> VerifyResult:
     from aiflow import node_execution as node
     from aiflow.installed_mutations import InstalledMutationReference
-    from aiflow.node_execution import execute_node_verification, recheck_node_evidence
 
-    level = cast(Literal["V0", "V1", "V2"], classification["effective_verification_level"])
-    run_dir = root / ".ai" / "tasks" / task_id / "logs" / context.run_id
-    evidence_path = resolve_task_path(root, task_id, "evidence.json")
-    reference = None
-    claim_identity = None
-    verifier_context_sha256 = None
-    design_review = None
-    if level == "V2":
-        if (
-            bundle.policy_version != "3.2.0"
-            or not isinstance(installed_run, str)
-            or re.fullmatch(r"IMUT-[0-9a-f]{16}", installed_run) is None
-            or context.run_id != installed_run
-        ):
-            raise ContractError(
-                "Node V2 requires its exact installed mutation run",
-                code="NODE_MUTATIONS_INVALID",
-            )
-        implementer = current_implementer_actor(record.events)
-        _implementer, actor = validate_verifier_actor(implementer, actor)
-        if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.@-]*", actor) is None:
-            raise ContractError("Node verification actor is invalid", code="VERIFY_ACTOR_REQUIRED")
-        if record.task.get("current_state") != "IMPLEMENTING":
-            raise ContractError("Node V2 must start from IMPLEMENTING", code="VERIFY_STATE_INVALID")
-        current_context = build_verifier_context(root, task_id)
-        verifier_context_sha256 = str(current_context["context_sha256"])
-        # This immutable role must precede primitive preparation. Creating it
-        # here would invalidate the completed primitive's protected root.
-        stored_context = load_verifier_context(root, task_id, verifier_context_sha256)
-        validate_verifier_context_current(stored_context, current_context)
-        decision_ids = tuple(
-            str(unit["decision_unit_id"]) for unit in record.task["decision_units"]
+    tid, ctx, rec, cls = task_id, context, record, classification
+    lvl = cast(Literal["V0", "V1", "V2"], cls["effective_verification_level"])
+    rdir = root / ".ai/tasks" / tid / "logs" / ctx.run_id
+    ep = resolve_task_path(root, tid, "evidence.json")
+    ref = claim_id = vctx_sha = design = None
+    if lvl == "V2":
+        ok_im = (
+            isinstance(installed_run, str)
+            and _IMUT_RE.fullmatch(installed_run) is not None
+            and ctx.run_id == installed_run
         )
-        design_review = latest_review_assessment(
-            root, task_id, "design", decision_unit_ids=decision_ids
+        _req(bundle.policy_version == "3.2.0" and ok_im, "NODE_MUTATIONS_INVALID")
+        _impl, actor = validate_verifier_actor(vs.current_implementer_actor(rec.events), actor)
+        _req(_ACTOR_RE.fullmatch(actor) is not None, "VERIFY_ACTOR_REQUIRED")
+        _req(rec.task.get("current_state") == "IMPLEMENTING", "VERIFY_STATE_INVALID")
+        vctx_sha, design = _prepare_v2_design(root, tid, rec, save_ctx=False)
+        raw = node._read(rdir / "run.json", limit=node.MAX_JSON_BYTES)
+        ref = InstalledMutationReference(
+            (rdir / "run.json").relative_to(root).as_posix(), len(raw), node._sha(raw)
         )
-        raw = node._read(run_dir / "run.json", limit=node.MAX_JSON_BYTES)
-        reference = InstalledMutationReference(
-            (run_dir / "run.json").relative_to(root).as_posix(), len(raw), node._sha(raw)
+        binding, _b = node._binding(root, tid)
+        _p, manifests = node._load_prepared(root, tid, materials, binding)
+        cur, inst = node._installed_for_node(
+            root, tid, ref, verifier_actor=actor, binding=binding, manifests=manifests
         )
-        binding, _bundle = node._binding(root, task_id)
-        _prepared, manifests = node._load_prepared(root, task_id, materials, binding)
-        current, installed = node._installed_for_node(
-            root,
-            task_id,
-            reference,
-            verifier_actor=actor,
-            binding=binding,
-            manifests=manifests,
+        _req(
+            inst.current and inst.passed and cur.inputs.verifier_context_sha256 == vctx_sha,
+            "NODE_MUTATIONS_INVALID",
         )
-        if (
-            not installed.current
-            or not installed.passed
-            or current.inputs.verifier_context_sha256 != verifier_context_sha256
-        ):
-            raise ContractError(
-                "Node V2 installed mutations or verifier context are stale",
-                code="NODE_MUTATIONS_INVALID",
-            )
-        claim_identity = node.claim_node_v2_run(
-            root, task_id, reference=reference, verifier_actor=actor
-        )
-    elif installed_run is not None:
-        raise ContractError(
-            "Only Node V2 accepts an installed mutation run", code="NODE_MUTATIONS_INVALID"
-        )
-    facts = EvidenceFacts(
-        task_id,
-        tuple(str(unit["decision_unit_id"]) for unit in record.task["decision_units"]),
-        str(record.task["repository_id"]),
-        str(record.task["branch"]),
-        str(record.task["base_commit"]),
-        context.subject_commit,
-        spec_sha256,
-        bundle.sha256,
-        str(classification["classification_input_sha256"]),
-        level,
-        "local",
-        context.run_id,
-        run_dir,
-        utc_timestamp(),
-        (
-            "python",
-            "-m",
-            "aiflow",
-            "verify",
-            task_id,
-            "--actor",
-            actor,
-            "--node-materials",
-            materials,
-            *(("--installed-mutations", installed_run) if installed_run is not None else ()),
-        ),
-    )
-    _start_local_verification(root, task_id, record, actor)
-    if level == "V2":
-        evidence = execute_node_verification(
-            root,
-            task_id,
-            material_sha256=materials,
-            context=context,
-            bundle=bundle,
-            facts=facts,
-            installed_reference=reference,
-            node_claim_identity=claim_identity,
-        )
-        assert verifier_context_sha256 is not None and design_review is not None
-        evidence.update(
-            verifier_actor=actor,
-            verifier_context_sha256=verifier_context_sha256,
-            review_refs={"design": _review_ref(design_review)},
-        )
-        evidence = prepare_v2_pre_evidence(evidence)
-        validate_node_evidence(evidence)
+        claim_id = node.claim_node_v2_run(root, tid, reference=ref, verifier_actor=actor)
     else:
-        evidence = execute_node_verification(
-            root, task_id, material_sha256=materials, context=context, bundle=bundle, facts=facts
-        )
-    checked = recheck_node_evidence(root, task_id, evidence)
-    if evidence["conclusion"] == "passed" and not (checked.current and checked.passed):
-        raise ContractError(
-            "Node verification originals are not current", code="NODE_EVIDENCE_STALE"
-        )
-    if level == "V2":
-        # The primitive owns this exact parent role. It is immutable canonical
-        # JSON, unlike the existing native/rev1 pretty per-run archive.
-        node._write_new(run_dir / "evidence.json", node._canonical(evidence))
-        save_evidence(evidence_path, evidence)
-    else:
-        save_evidence(evidence_path, evidence, archive_path=run_dir / "evidence.json")
-    conclusion = cast(Literal["passed", "failed"], evidence["conclusion"])
-    final_state = _finish_local_verification(
-        root,
-        task_id,
-        actor=actor,
-        conclusion=conclusion,
-        route=str(classification["effective_route"]),
+        _req(installed_run is None, "NODE_MUTATIONS_INVALID")
+    im_args = ("--installed-mutations", installed_run) if installed_run is not None else ()
+    repro = _repro(tid, "--actor", actor, "--node-materials", materials, *im_args)
+    el, ss, sc = cast(Literal["V0", "V1"], lvl), spec_sha256, ctx.subject_commit
+    facts = _make_facts(rec, cls, ss, bundle, el, ctx.run_id, rdir, sc, repro)
+    _start_local_verification(root, tid, rec, actor)
+    kw: dict[str, Any] = (
+        {"installed_reference": ref, "node_claim_identity": claim_id} if lvl == "V2" else {}
     )
-    return VerifyResult(task_id, conclusion, final_state, evidence_path, checked.reason_codes)
+    ev = node.execute_node_verification(
+        root, tid, material_sha256=materials, context=ctx, bundle=bundle, facts=facts, **kw
+    )
+    if lvl == "V2":
+        assert vctx_sha is not None and design is not None
+        rr = {"design": _review_ref(design)}
+        ev.update(verifier_actor=actor, verifier_context_sha256=vctx_sha, review_refs=rr)
+        ev_m.validate_node_evidence(ev := ev_m.prepare_v2_pre_evidence(ev))
+    chk = node.recheck_node_evidence(root, tid, ev)
+    _req(
+        not (ev["conclusion"] == "passed" and not (chk.current and chk.passed)),
+        "NODE_EVIDENCE_STALE",
+    )
+    if lvl == "V2":
+        node._write_new(rdir / "evidence.json", node._canonical(ev))
+    save_evidence(ep, ev, archive_path=None if lvl == "V2" else rdir / "evidence.json")
+    conc = cast(Literal["passed", "failed"], ev["conclusion"])
+    route = str(cls["effective_route"])
+    st = _finish_local_verification(root, tid, actor=actor, conclusion=conc, route=route)
+    return VerifyResult(tid, conc, st, ep, chk.reason_codes)
+
+
+def _validate_node_inputs(
+    root: Path,
+    tid: str,
+    bnd: PolicyBundle,
+    ci_args: bool,
+    unsup: bool,
+    abandon: bool,
+    run_id: str | None,
+    actor: str | None,
+    mats: str | None,
+    im: str | None,
+) -> tuple[bool, str | None]:
+    _req(not ci_args, "VERIFY_NODE_CI_UNSUPPORTED")
+    _req(not unsup, "NODE_CAPABILITY_UNAVAILABLE")
+    nlvl = _classification(root, tid).get("effective_verification_level")
+    nv2 = bnd.policy_version == "3.2.0" and nlvl == "V2"
+    _req(
+        nlvl in ({"V0", "V1", "V2"} if bnd.policy_version == "3.2.0" else {"V0", "V1"}),
+        "NODE_CAPABILITY_UNAVAILABLE",
+    )
+    _req(im is None or nv2, "NODE_MUTATIONS_INVALID")
+    _req(not (nv2 and not abandon and im is None), "NODE_MUTATIONS_INVALID")
+    if not abandon:
+        _req(
+            isinstance(mats, str) and _SHA_RE.fullmatch(mats) is not None, "NODE_MATERIALS_REQUIRED"
+        )
+        if nv2 and isinstance(actor, str):
+            actor = actor.strip()
+        _req(
+            isinstance(actor, str) and _ACTOR_RE.fullmatch(actor) is not None,
+            "VERIFY_ACTOR_REQUIRED",
+        )
+        if run_id is not None:
+            from aiflow.node_verification import validate_canonical_path
+
+            _req(
+                isinstance(run_id, str)
+                and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,254}", run_id) is not None,
+                "VERIFICATION_RUN_ID_INVALID",
+            )
+            assert isinstance(run_id, str)
+            validate_canonical_path(run_id)
+            _req(
+                not (root / ".ai/tasks" / tid / "logs" / run_id).exists(),
+                "VERIFICATION_RUN_ID_INVALID",
+            )
+        from aiflow.node_execution import precheck_node_materials
+
+        precheck_node_materials(root, tid, cast(str, mats))
+    return nv2, actor
 
 
 def verify_task(
@@ -1081,398 +846,169 @@ def verify_task(
     version_probe: VersionProbe = _default_version_probe,
 ) -> VerifyResult:
     """Execute one governed local verification or read-only CI attestation."""
-    root = repository_root.resolve()
-    if node_installed_mutation_run is not None:
-        if (
-            not isinstance(node_installed_mutation_run, str)
-            or re.fullmatch(r"IMUT-[0-9a-f]{16}", node_installed_mutation_run) is None
-        ):
-            raise ContractError(
-                "Installed mutation selector must be one exact IMUT identifier",
-                code="NODE_MUTATIONS_INVALID",
-            )
-        if (
-            ci
-            or ci_run_dir is not None
-            or output is not None
-            or check_ids
-            or provisional
-            or run_id is not None
-            or finalize
-            or abandon
-        ):
-            raise ContractError(
-                "Installed mutation selector is incompatible with this verification mode",
-                code="NODE_CAPABILITY_UNAVAILABLE",
-            )
-    if finalize and not abandon and node_materials_sha256 is None:
-        if (provisional or run_id is not None) and is_node_policy(_verification_policy(root)):
-            raise ContractError(
-                "Node finalization cannot select another run or partial mode",
-                code="NODE_CAPABILITY_UNAVAILABLE",
-            )
+    root, tid = repository_root.resolve(), task_id
+    im, mat = node_installed_mutation_run, node_materials_sha256
+    ci_args = ci or ci_run_dir is not None or output is not None
+    if im is not None:
+        _req(isinstance(im, str) and _IMUT_RE.fullmatch(im) is not None, "NODE_MUTATIONS_INVALID")
+        bad_im = (
+            ci_args or bool(check_ids) or provisional or run_id is not None or finalize or abandon
+        )
+        _req(not bad_im, "NODE_CAPABILITY_UNAVAILABLE")
+    if finalize and not abandon and mat is None:
+        bad_fin = (provisional or run_id is not None) and is_node_policy(_verification_policy(root))
+        _req(not bad_fin, "NODE_CAPABILITY_UNAVAILABLE")
         return _finalize_v2_task(
-            root,
-            task_id,
-            actor=actor,
-            check_ids=check_ids,
-            ci=ci,
-            ci_run_dir=ci_run_dir,
-            output=output,
+            root, tid, actor=actor, check_ids=check_ids, ci=ci, ci_run_dir=ci_run_dir, output=output
         )
     bundle = _verification_policy(root)
-    node = is_node_policy(bundle)
-    node_v2 = False
+    node, node_v2 = is_node_policy(bundle), False
     if node:
-        if ci or ci_run_dir is not None or output is not None:
-            raise ContractError("Node CI is unavailable", code="VERIFY_NODE_CI_UNSUPPORTED")
-        if check_ids or provisional or finalize:
-            raise ContractError(
-                "Node verification mode is unavailable", code="NODE_CAPABILITY_UNAVAILABLE"
-            )
-        classification = _classification(root, task_id)
-        node_level = classification.get("effective_verification_level")
-        node_v2 = bundle.policy_version == "3.2.0" and node_level == "V2"
-        if node_level not in (
-            {"V0", "V1", "V2"} if bundle.policy_version == "3.2.0" else {"V0", "V1"}
-        ):
-            raise ContractError(
-                "Node verification level is unavailable", code="NODE_CAPABILITY_UNAVAILABLE"
-            )
-        if node_installed_mutation_run is not None and not node_v2:
-            raise ContractError(
-                "Only Node revision2 V2 accepts installed mutations",
-                code="NODE_MUTATIONS_INVALID",
-            )
-        if node_v2 and not abandon and node_installed_mutation_run is None:
-            raise ContractError(
-                "Node V2 requires its completed installed mutation run",
-                code="NODE_MUTATIONS_INVALID",
-            )
-        if not abandon and (
-            not isinstance(node_materials_sha256, str)
-            or re.fullmatch(r"[0-9a-f]{64}", node_materials_sha256) is None
-        ):
-            raise ContractError("Node materials SHA is required", code="NODE_MATERIALS_REQUIRED")
-        if not abandon:
-            if node_v2 and isinstance(actor, str):
-                actor = actor.strip()
-            if (
-                not isinstance(actor, str)
-                or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.@-]*", actor) is None
-            ):
-                raise ContractError(
-                    "Node verification actor is invalid", code="VERIFY_ACTOR_REQUIRED"
-                )
-            if run_id is not None:
-                from aiflow.node_verification import validate_canonical_path
-
-                if (
-                    not isinstance(run_id, str)
-                    or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,254}", run_id) is None
-                ):
-                    raise ContractError(
-                        "Node run ID is invalid", code="VERIFICATION_RUN_ID_INVALID"
-                    )
-                validate_canonical_path(run_id)
-                try:
-                    (root / ".ai/tasks" / task_id / "logs" / run_id).lstat()
-                except FileNotFoundError:
-                    pass
-                else:
-                    raise ContractError(
-                        "Node run already exists", code="VERIFICATION_RUN_ID_INVALID"
-                    )
-            from aiflow.node_execution import precheck_node_materials
-
-            precheck_node_materials(root, task_id, cast(str, node_materials_sha256))
-    elif node_installed_mutation_run is not None:
-        raise ContractError(
-            "Python verification cannot use installed Node mutations", code="NODE_MUTATIONS_INVALID"
+        unsup = bool(check_ids) or provisional or finalize
+        node_v2, actor = _validate_node_inputs(
+            root, tid, bundle, ci_args, unsup, abandon, run_id, actor, mat, im
         )
-    elif node_materials_sha256 is not None:
-        raise ContractError(
-            "Python verification cannot use Node materials", code="NODE_MATERIALS_UNEXPECTED"
-        )
+    else:
+        _req(im is None, "NODE_MUTATIONS_INVALID")
+        _req(mat is None, "NODE_MATERIALS_UNEXPECTED")
     if abandon:
-        if ci or check_ids or finalize or ci_run_dir is not None or output is not None:
-            raise ContractError(
-                "Abandoning a verification run cannot be combined with another mode",
-                code="VERIFY_ABANDON_ARGUMENT_INVALID",
-            )
-        return _abandon_interrupted_verification(root, task_id, actor=actor, reason=reason)
-    record = (
-        read_task_record_strict(root, task_id)
+        _req(not (ci_args or check_ids or finalize), "VERIFY_ABANDON_ARGUMENT_INVALID")
+        return _abandon_interrupted_verification(root, tid, actor=actor, reason=reason)
+    rec = (
+        read_task_record_strict(root, tid)
         if ci or (node and node_v2)
-        else load_task_record(root, task_id)
+        else load_task_record(root, tid)
     )
-    state = str(record.task.get("current_state"))
     if ci:
-        if state not in {"VERIFIED", "WAITING_FOR_FINAL_REVIEW", "APPROVED_FOR_MERGE"}:
-            raise ContractError(
-                "Task is not ready for CI verification", code="VERIFY_STATE_INVALID"
-            )
-        run_directory, evidence_path = _ci_paths(ci_run_dir, output)
+        ci_st = {"VERIFIED", "WAITING_FOR_FINAL_REVIEW", "APPROVED_FOR_MERGE"}
+        _req(str(rec.task.get("current_state")) in ci_st, "VERIFY_STATE_INVALID")
+        rdir, ep = _ci_paths(ci_run_dir, output)
     else:
-        run_directory = Path()
-        evidence_path = resolve_task_path(root, task_id, "evidence.json")
-
-    classification = _classification(root, task_id)
-    bundle = load_policy_bundle(root)
-    spec_sha256 = specification_digest(_read_spec(root, task_id))
-    _require_fresh_inputs(root, record, classification, bundle, spec_sha256)
-    level = classification.get("effective_verification_level")
-    if level not in {"V0", "V1", "V2"}:
-        raise ContractError("Verification level is invalid", code="VERIFY_LEVEL_INVALID")
-    if ci and level == "V2" and (check_ids or provisional):
-        raise ContractError(
-            "V2 CI requires a complete verification run", code="VERIFY_CI_V2_PARTIAL_INVALID"
-        )
-    verifier_actor: str | None = None
-    ci_v2_source_evidence: dict[str, object] | None = None
-    ci_v2_design_review: ReviewAssessment | None = None
-    ci_v2_context_sha256: str | None = None
-    ci_v2_mutation_projection: dict[str, object] | None = None
-    ci_v2_mutation_facts: TargetedMutationFacts | None = None
-    if level == "V2":
+        rdir, ep = Path(), resolve_task_path(root, tid, "evidence.json")
+    cls, bundle, spec_sha = _load_fresh(root, tid, rec)
+    lvl = cls.get("effective_verification_level")
+    _req(lvl in {"V0", "V1", "V2"}, "VERIFY_LEVEL_INVALID")
+    _req(not (ci and lvl == "V2" and (check_ids or provisional)), "VERIFY_CI_V2_PARTIAL_INVALID")
+    v_actor: str | None = None
+    ci_v2: tuple[Any, ...] | None = None
+    if lvl == "V2":
         if ci:
-            (
-                ci_v2_source_evidence,
-                verifier_actor,
-                ci_v2_context_sha256,
-                ci_v2_design_review,
-                ci_v2_mutation_projection,
-                ci_v2_mutation_facts,
-            ) = _load_v2_ci_source_evidence(
-                root,
-                task_id,
-                record,
-                classification,
-                bundle,
-                spec_sha256,
-                actor,
-            )
+            ci_v2 = _load_v2_ci_source_evidence(root, tid, rec, cls, bundle, spec_sha, actor)
+            v_actor = ci_v2[1]
         else:
-            implementer = current_implementer_actor(record.events)
-            _implementer, verifier_actor = validate_verifier_actor(implementer, actor or "")
-    elif not ci and (actor is None or not actor.strip()):
-        raise ContractError("Verification actor is required", code="VERIFY_ACTOR_REQUIRED")
-    effective_actor = verifier_actor if level == "V2" else actor
-
-    if ci:
-        assessment = _ci_git_assessment(root, task_id, record)
-        identifier = run_directory.name
-        subject_commit = assessment.subject_commit
-    elif node and level == "V2":
-        # Completed installed originals are already bound to the subject. A
-        # verification may assess it, but must not synchronize a newer one.
-        assessment = _ci_git_assessment(root, task_id, record)
-        if assessment.subject_commit != record.task["subject_commit"]:
-            raise ContractError("Node V2 subject is stale", code="VERIFY_GIT_STALE")
-        identifier = cast(str, node_installed_mutation_run)
-        subject_commit = assessment.subject_commit
+            _impl, v_actor = validate_verifier_actor(
+                vs.current_implementer_actor(rec.events), actor or ""
+            )
+    elif not ci:
+        _req(actor is not None and bool(actor.strip()), "VERIFY_ACTOR_REQUIRED")
+    act_s = cast(str, v_actor if lvl == "V2" else actor)
+    if ci or (node and lvl == "V2"):
+        ass = _ci_git_assessment(root, tid, rec)
+        _req(ci or ass.subject_commit == rec.task["subject_commit"], "VERIFY_GIT_STALE")
+        ident, subj = (rdir.name if ci else cast(str, im)), ass.subject_commit
     else:
-        assessment = evaluate_and_sync_verification_subject(
-            root,
-            task_id,
-            mode="provisional" if check_ids or provisional else "final",
-            actor=cast(str, effective_actor),
+        mode: Literal["final", "provisional"] = (
+            "provisional" if check_ids or provisional else "final"
         )
-        if not check_ids and not assessment.gate_eligible:
-            raise ContractError("Git verification context is stale", code="VERIFY_GIT_STALE")
-        record = load_task_record(root, task_id)
-        _require_fresh_inputs(root, record, classification, bundle, spec_sha256)
-        identifier = run_id or _run_id()
-        subject_commit = assessment.subject_commit
-
-    context = VerificationContext(
-        root,
-        task_id,
-        str(record.task["base_commit"]),
-        subject_commit,
-        sys.executable,
-        identifier,
-        run_directory if ci else None,
+        ass = evaluate_and_sync_verification_subject(root, tid, mode=mode, actor=act_s)
+        _req(bool(check_ids) or ass.gate_eligible, "VERIFY_GIT_STALE")
+        rec = load_task_record(root, tid)
+        _require_fresh_inputs(root, rec, cls, bundle, spec_sha)
+        ident, subj = run_id or _run_id(), ass.subject_commit
+    ctx = VerificationContext(
+        root, tid, str(rec.task["base_commit"]), subj, sys.executable, ident, rdir if ci else None
     )
     if node:
-        return _verify_node_local(
-            root,
-            task_id,
-            actor=cast(str, effective_actor),
-            context=context,
+        kw_n: dict[str, Any] = dict(
+            actor=act_s,
+            context=ctx,
             bundle=bundle,
-            record=record,
-            classification=classification,
-            spec_sha256=spec_sha256,
-            materials=cast(str, node_materials_sha256),
-            **({"installed_run": node_installed_mutation_run} if level == "V2" else {}),
+            record=rec,
+            classification=cls,
+            spec_sha256=spec_sha,
+            materials=cast(str, mat),
+            **({"installed_run": im} if lvl == "V2" else {}),
         )
-    full_plan = parse_verification_plan(
-        bundle, context, level=cast(Literal["V0", "V1", "V2"], level)
-    )
-    design_review: ReviewAssessment | None = None
-    verifier_context_sha256: str | None = None
-    if level == "V2":
-        if ci:
-            assert ci_v2_context_sha256 is not None
-            assert ci_v2_design_review is not None
-            verifier_context_sha256 = ci_v2_context_sha256
-            design_review = ci_v2_design_review
-        else:
-            verifier_context = build_verifier_context(root, task_id)
-            verifier_context_sha256 = str(verifier_context["context_sha256"])
-            save_verifier_context(root, task_id, verifier_context)
-            decision_ids = tuple(
-                str(unit["decision_unit_id"]) for unit in record.task["decision_units"]
-            )
-            design_review = latest_review_assessment(
-                root, task_id, "design", decision_unit_ids=decision_ids
-            )
-        execution_plan, planned_evidence_checks = _v2_plans(full_plan, check_ids)
+        return _verify_node_local(root, tid, **kw_n)
+    full_plan = parse_verification_plan(bundle, ctx, level=cast(Literal["V0", "V1", "V2"], lvl))
+    design_rev: ReviewAssessment | None = None
+    vctx_sha: str | None = None
+    if lvl == "V2":
+        vctx_sha, design_rev = (
+            (ci_v2[2], ci_v2[3])
+            if ci and ci_v2
+            else _prepare_v2_design(root, tid, rec, save_ctx=True)
+        )
+        exec_plan, planned_chks = _v2_plans(full_plan, check_ids)
     else:
-        execution_plan = _selected_plan(full_plan, check_ids)
-        planned_evidence_checks = execution_plan.checks
+        exec_plan, planned_chks = (
+            _selected_plan(full_plan, check_ids),
+            full_plan.checks if not check_ids else (),
+        )
+        if check_ids:
+            planned_chks = exec_plan.checks
     if not ci:
-        _start_local_verification(root, task_id, record, cast(str, effective_actor))
-    results = _execute_plan(root, execution_plan)
-    if level == "V2":
+        _start_local_verification(root, tid, rec, act_s)
+    results = _execute_plan(root, exec_plan)
+    mut_proj: dict[str, object] | None = None
+    mut_facts: TargetedMutationFacts | None = None
+    if lvl == "V2":
         results.append(_independent_verifier_result())
-        if ci:
-            assert ci_v2_source_evidence is not None
-            assert ci_v2_mutation_projection is not None
-            assert ci_v2_mutation_facts is not None
-            mutation_projection = ci_v2_mutation_projection
-            mutation_facts = ci_v2_mutation_facts
-        else:
-            mutation_projection, mutation_facts = _targeted_mutation_projection(
-                root,
-                task_id,
-                subject_commit,
-                collect=not check_ids or "targeted_mutation" in check_ids,
-            )
-    else:
-        mutation_projection = None
-        mutation_facts = None
+        mut_proj, mut_facts = (
+            (ci_v2[4], ci_v2[5])
+            if ci and ci_v2
+            else _targeted_mut(root, tid, subj, not check_ids or "targeted_mutation" in check_ids)
+        )
     versions = {
-        check.check_id: (
-            _NATIVE_MUTATION_TOOL_VERSION
-            if check.check_id in _V2_CHAPTER11_CHECK_IDS
-            else "aiflow-local"
-            if check.check_id == "independent_verifier"
-            else version_probe(check)
-        )
-        for check in planned_evidence_checks
+        c.check_id: _MUT_VER
+        if c.check_id in _V2_CH11_IDS
+        else ("aiflow-local" if c.check_id == "independent_verifier" else version_probe(c))
+        for c in planned_chks
     }
-    provisional = bool(check_ids) or provisional
-    reproduce_command = (
-        (
-            "python",
-            "-m",
-            "aiflow",
-            "verify",
-            task_id,
-            "--ci",
-            "--ci-run-dir",
-            "${CI_RUN_DIR}",
-            "--output",
-            "${CI_EVIDENCE}",
-            *(("--actor", cast(str, verifier_actor)) if level == "V2" else ()),
-        )
-        if ci
-        else (
-            "python",
-            "-m",
-            "aiflow",
-            "verify",
-            task_id,
-            "--actor",
-            cast(str, effective_actor),
-            *(argument for check_id in check_ids for argument in ("--check", check_id)),
-        )
-    )
-    facts_level = "V1" if level == "V2" else level
-    facts = EvidenceFacts(
-        task_id,
-        tuple(str(unit["decision_unit_id"]) for unit in record.task["decision_units"]),
-        str(record.task["repository_id"]),
-        str(record.task["branch"]),
-        str(record.task["base_commit"]),
-        subject_commit,
-        spec_sha256,
-        bundle.sha256,
-        str(classification["classification_input_sha256"]),
-        cast(Literal["V0", "V1"], facts_level),
-        "ci" if ci else "local",
-        identifier,
-        full_plan.run_dir,
-        utc_timestamp(),
-        reproduce_command,
-        assessment.attestation_head if ci else None,
-        (assessment.attestation_scope.passed and assessment.worktree_scope.passed) if ci else None,
-    )
-    evidence = build_evidence(
+    act_f = ("--actor", cast(str, v_actor)) if lvl == "V2" else ()
+    ci_t = ("--ci", "--ci-run-dir", "${CI_RUN_DIR}", "--output", "${CI_EVIDENCE}", *act_f)
+    loc_t = ("--actor", act_s, *(a for cid in check_ids for a in ("--check", cid)))
+    el = cast(Literal["V0", "V1"], "V1" if lvl == "V2" else lvl)
+    repro, rd, ca = _repro(tid, *(ci_t if ci else loc_t)), full_plan.run_dir, (ass if ci else None)
+    facts = _make_facts(rec, cls, spec_sha, bundle, el, ident, rd, subj, repro, ca)
+    unv = (*exec_plan.unverified_check_ids, *exec_plan.blocking_reasons)
+    ev = ev_m.build_evidence(
         facts,
-        planned_evidence_checks,
+        planned_chks,
         results,
         tool_versions=versions,
-        unverified_scenarios=(
-            *execution_plan.unverified_check_ids,
-            *execution_plan.blocking_reasons,
-        ),
-        provisional=provisional,
+        unverified_scenarios=unv,
+        provisional=bool(check_ids) or provisional,
     )
-    if level == "V2":
-        assert verifier_actor is not None
-        assert verifier_context_sha256 is not None
-        assert design_review is not None
-        assert mutation_projection is not None
-        assert mutation_facts is not None
-        evidence = _upgrade_v2_pre_evidence(
-            evidence,
-            mutation_projection=mutation_projection,
-            mutation_facts=mutation_facts,
-            verifier_actor=verifier_actor,
-            verifier_context_sha256=verifier_context_sha256,
-            design_review=design_review,
-            provisional_check_ids=check_ids if check_ids else (),
+    if lvl == "V2":
+        assert (
+            v_actor and vctx_sha and design_rev and mut_proj is not None and mut_facts is not None
+        )
+        ev = _upgrade_v2_pre_evidence(
+            ev, mut_proj, mut_facts, v_actor, vctx_sha, design_rev, check_ids or ()
         )
     try:
-        save_evidence(
-            evidence_path,
-            evidence,
-            archive_path=full_plan.run_dir / "evidence.json" if not ci else None,
-        )
+        save_evidence(ep, ev, archive_path=rd / "evidence.json" if not ci else None)
     except AiflowError:
         if not ci:
-            transition_task_record(
-                root,
-                task_id,
-                target_state="FAILED",
-                event_type="verification_failed",
-                actor=cast(str, effective_actor),
-                payload={"conclusion": "failed", "reason_code": "EVIDENCE_WRITE_FAILED"},
-                satisfied_preconditions={"verification_failed"},
-            )
+            p_f: dict[str, object] = {
+                "conclusion": "failed",
+                "reason_code": "EVIDENCE_WRITE_FAILED",
+            }
+            _tr(root, tid, "FAILED", "verification_failed", act_s, "verification_failed", p_f)
         raise
-    conclusion = cast(Literal["passed", "failed", "provisional"], evidence["conclusion"])
-    final_state = None
-    if not ci:
-        final_state = _finish_local_verification(
-            root,
-            task_id,
-            actor=cast(str, effective_actor),
-            conclusion=conclusion,
-            route=str(classification["effective_route"]),
-        )
-    raw_checks = evidence.get("checks")
-    evidence_checks = raw_checks if isinstance(raw_checks, list) else []
+    conc = cast(Literal["passed", "failed", "provisional"], ev["conclusion"])
+    route = str(cls["effective_route"])
+    final_st = (
+        None
+        if ci
+        else _finish_local_verification(root, tid, actor=act_s, conclusion=conc, route=route)
+    )
+    raw_c = ev.get("checks")
+    chks = raw_c if isinstance(raw_c, list) else ()
     reasons = tuple(
         sorted(
-            {
-                str(check["reason_code"])
-                for check in evidence_checks
-                if isinstance(check, Mapping) and check.get("reason_code")
-            }
+            {str(c["reason_code"]) for c in chks if isinstance(c, Mapping) and c.get("reason_code")}
         )
     )
-    return VerifyResult(task_id, conclusion, final_state, evidence_path, reasons)
+    return VerifyResult(tid, conc, final_st, ep, reasons)
