@@ -11,6 +11,7 @@ Repository administrators configure these settings on `main` (`ai-quality-gate` 
 The `pull_request` workflow ([ai-quality-gate.yml](../../.github/workflows/ai-quality-gate.yml), [resolve_task.py](../../tools/ci/resolve_task.py), 90m timeout) routes by PR base/head diff:
 
 - **Implementation task / governed change**: attaches PR head branch, runs `Validate contracts` and `Verify and Gate`, and uploads `ai-flow-<TASK-ID>` diagnostics (14-day retention).
+- **Authorized historical task deletion**: pure-deletion (`D`-only) paths under `.ai/tasks/TASK-*` are accepted only when a unique active implementation task is selected and its `allowed_scope` explicitly covers every deleted path (rejecting `**`, mixed `D`+`M` touches, unauthorized deletions, and deletions preceding `base_commit`).
 - **Closeout / retained records**: runs `Validate retained task records`.
 - **Maintenance mode (`mode: bootstrap_auto`, `status: active` on base `.ai/bootstrap-mode.yaml`)**: always runs `Maintenance quality checks` (85% branch / 90% diff coverage on `src/aiflow` via [check_coverage.py](../../tools/ci/check_coverage.py), `git diff --check`, Ruff lint/format, and `mypy`).
 

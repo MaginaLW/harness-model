@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- **仓库精简与 V2 治理合入（`TASK-0209`，PR #273 / PR #274）**：保持全部功能、`MUT-V2-001`–`MUT-V2-005` 守卫与 85%/90% 覆盖率门禁不变，全仓由 460,446 行 / 2,994 文件精简至 89,619 行 / 423 文件（-80.54%），完整历史由不可变标签 `archive/pre-slim-80-b2eebdbf` 保全；同步修复 `tests/unit/test_mutation_runner.py` 跨平台替换收据测试（使用 `.replace(...original)` 保留原 inode 占用以防 Linux inode 复用）。
+- **CI 路由历史任务删除支持（`tools/ci/resolve_task.py`）**：`classify_pr` 改用 `--no-renames --name-status -z` 区分纯删除（`all(status == "D")`）的历史 `.ai/tasks/TASK-*` 路径，仅在存在唯一活动实施任务且其 `allowed_scope` 明确覆盖所有被删路径（禁止 `**`）时放行；混合修改、未授权删除与早于 `task_base` 删除保持 fail-closed 拒绝，并补齐 `tests/integration/test_github_workflow.py` 回归测试。
+
 ## 0.5.0 - 2026-11-29
 
 - **版本与发布**：源码包、`__version__`、`CLI_VERSION` 与 `uv.lock` 升至 `0.5.0` 并发布 [v0.5.0 Release](https://github.com/MaginaLW/harness-model/releases/tag/v0.5.0)（`TASK-0208`）。
