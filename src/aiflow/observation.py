@@ -1,8 +1,4 @@
-"""Pure, immutable types for Chapter 12 runtime observations.
-
-This module deliberately validates and represents facts only.  It does not read a
-repository, consult Policy, persist an event, or decide an escalation/refusal.
-"""
+"""Pure, immutable types for Chapter 12 runtime observations."""
 
 from __future__ import annotations
 
@@ -100,87 +96,63 @@ _PATH_KINDS = frozenset(
 )
 
 
-def _parse_error() -> ContractError:
-    """Return a stable error without including any caller-controlled data."""
+def _err() -> ContractError:
     return ContractError("Observation payload is invalid", code="OBSERVATION_INVALID")
 
 
 def parse_observation(value: object) -> Observation:
     """Validate one JSON-compatible observation and return an immutable value."""
     require_valid_contract("observation", value)
-    if not isinstance(value, dict):  # schema validation makes this defensive only.
-        raise _parse_error()
+    if not isinstance(value, dict):
+        raise _err()
     try:
-        kind = ObservationKind(value["kind"])
-        source = ObservationSource(value["source"])
-        summary_value = value["summary"]
-        if not isinstance(summary_value, dict):
-            raise _parse_error()
+        kind, source, sv = (
+            ObservationKind(value["kind"]),
+            ObservationSource(value["source"]),
+            value["summary"],
+        )
+        if not isinstance(sv, dict):
+            raise _err()
         if kind in _PATH_KINDS:
-            paths = summary_value.get("paths")
-            if not isinstance(paths, list) or not all(isinstance(path, str) for path in paths):
-                raise _parse_error()
+            paths = sv.get("paths")
+            if not isinstance(paths, list) or not all(isinstance(p, str) for p in paths):
+                raise _err()
             summary: ObservationSummary = PathsSummary(tuple(paths))
         elif kind is ObservationKind.HIGH_RISK_COMMAND:
-            action = summary_value.get("action")
-            target_ref = summary_value.get("target_ref")
-            if not isinstance(action, str) or not isinstance(target_ref, str):
-                raise _parse_error()
-            summary = CommandSummary(HighRiskAction(action), target_ref)
+            act, tgt = sv.get("action"), sv.get("target_ref")
+            if not isinstance(act, str) or not isinstance(tgt, str):
+                raise _err()
+            summary = CommandSummary(HighRiskAction(act), tgt)
         else:
-            artifact = summary_value.get("artifact")
-            reason_code = summary_value.get("reason_code")
-            if not isinstance(artifact, str) or not isinstance(reason_code, str):
-                raise _parse_error()
-            summary = EvidenceSummary(EvidenceArtifact(artifact), EvidenceReason(reason_code))
-        schema_version = value.get("schema_version")
-        task_id = value.get("task_id")
-        base_commit = value.get("base_commit")
-        subject_commit = value.get("subject_commit")
-        policy_sha256 = value.get("policy_sha256")
-        if not isinstance(schema_version, str):
-            raise _parse_error()
-        if not isinstance(task_id, str):
-            raise _parse_error()
-        if not isinstance(base_commit, str):
-            raise _parse_error()
-        if not isinstance(subject_commit, str):
-            raise _parse_error()
-        if not isinstance(policy_sha256, str):
-            raise _parse_error()
-        return Observation(
-            schema_version=schema_version,
-            task_id=task_id,
-            base_commit=base_commit,
-            subject_commit=subject_commit,
-            policy_sha256=policy_sha256,
-            source=source,
-            kind=kind,
-            summary=summary,
-        )
+            art, rc = sv.get("artifact"), sv.get("reason_code")
+            if not isinstance(art, str) or not isinstance(rc, str):
+                raise _err()
+            summary = EvidenceSummary(EvidenceArtifact(art), EvidenceReason(rc))
+        hdr = [
+            value.get(k)
+            for k in ("schema_version", "task_id", "base_commit", "subject_commit", "policy_sha256")
+        ]
+        if not all(isinstance(v, str) for v in hdr):
+            raise _err()
+        sv_s, tid, base, subj, psha = (str(v) for v in hdr)
+        return Observation(sv_s, tid, base, subj, psha, source, kind, summary)
     except (KeyError, TypeError, ValueError) as error:
-        raise _parse_error() from error
+        raise _err() from error
 
 
 def serialize_observation(observation: Observation) -> dict[str, object]:
     """Return a fresh deterministic JSON-compatible representation."""
     if not isinstance(observation, Observation):
-        raise _parse_error()
-    summary: dict[str, object]
-    if isinstance(observation.summary, PathsSummary):
-        summary = {"paths": list(observation.summary.paths)}
-    elif isinstance(observation.summary, CommandSummary):
-        summary = {
-            "action": observation.summary.action.value,
-            "target_ref": observation.summary.target_ref,
-        }
-    elif isinstance(observation.summary, EvidenceSummary):
-        summary = {
-            "artifact": observation.summary.artifact.value,
-            "reason_code": observation.summary.reason_code.value,
-        }
+        raise _err()
+    s = observation.summary
+    if isinstance(s, PathsSummary):
+        summary: dict[str, object] = {"paths": list(s.paths)}
+    elif isinstance(s, CommandSummary):
+        summary = {"action": s.action.value, "target_ref": s.target_ref}
+    elif isinstance(s, EvidenceSummary):
+        summary = {"artifact": s.artifact.value, "reason_code": s.reason_code.value}
     else:
-        raise _parse_error()
+        raise _err()
     value: dict[str, object] = {
         "schema_version": observation.schema_version,
         "task_id": observation.task_id,

@@ -157,10 +157,7 @@ def _check_versions(source_root: Path) -> None:
             item.value.value
             for item in parsed.body
             if isinstance(item, ast.Assign)
-            and any(
-                isinstance(target, ast.Name) and target.id == "__version__"
-                for target in item.targets
-            )
+            and any(isinstance(t, ast.Name) and t.id == "__version__" for t in item.targets)
             and isinstance(item.value, ast.Constant)
         ]
         if project["project"]["version"] != CLI_VERSION or versions != [CLI_VERSION]:
@@ -218,14 +215,13 @@ def build_bundle(source_root: Path) -> tuple[dict[str, Any], dict[str, bytes]]:
                 "sha256": hashlib.sha256(data).hexdigest(),
             }
         )
-    manifest: dict[str, Any] = {
+    return {
         "schema_version": SCHEMA_VERSION,
         "bundle_version": BUNDLE_VERSION,
         "compatible_cli_versions": [CLI_VERSION],
         "policy_version": POLICY_VERSION,
         "files": entries,
-    }
-    return manifest, files
+    }, files
 
 
 def _validate_zip_metadata(root: zipfile.Path) -> None:
@@ -262,8 +258,7 @@ def _validate_zip_metadata(root: zipfile.Path) -> None:
 
 def _inventory(root: Traversable, prefix: str = "", seen: set[str] | None = None) -> set[str]:
     paths: set[str] = set()
-    if seen is None:
-        seen = set()
+    seen = set() if seen is None else seen
     for entry in root.iterdir():
         path = f"{prefix}/{entry.name}" if prefix else entry.name
         if path in seen:
@@ -294,10 +289,9 @@ def _read_bundle(root: Traversable, cli_version: str) -> tuple[dict[str, Any], d
     if cli_version != CLI_VERSION:
         raise ValueError("bundle is incompatible with the running CLI version")
     try:
-        if isinstance(root, Path):
-            _check_path(root, directory=True)
-        else:
-            _validate_zip_metadata(root)
+        _check_path(root, directory=True) if isinstance(root, Path) else _validate_zip_metadata(
+            root
+        )
         if _inventory(root) != {*RESOURCE_KINDS, "manifest.json"}:
             raise ValueError("bundle inventory does not match the allowlist")
         manifest = json.loads(
@@ -320,12 +314,11 @@ def _read_bundle(root: Traversable, cli_version: str) -> tuple[dict[str, Any], d
         ):
             raise ValueError("incompatible bundle manifest")
         entries = manifest["files"]
-        if not isinstance(entries, list) or len(entries) != len(RESOURCE_KINDS):
+        expected_items = sorted(RESOURCE_KINDS.items())
+        if not isinstance(entries, list) or len(entries) != len(expected_items):
             raise ValueError("invalid bundle file list")
         total_size = 0
-        for entry, (expected_path, kind) in zip(
-            entries, sorted(RESOURCE_KINDS.items()), strict=True
-        ):
+        for entry, (expected_path, kind) in zip(entries, expected_items, strict=True):
             if not isinstance(entry, dict) or set(entry) != {"path", "kind", "size", "sha256"}:
                 raise ValueError("invalid bundle file entry")
             if entry["path"] != expected_path or entry["kind"] != kind:
@@ -337,9 +330,7 @@ def _read_bundle(root: Traversable, cli_version: str) -> tuple[dict[str, Any], d
             if total_size > MAX_BUNDLE_BYTES:
                 raise ValueError("bundle resources exceed size limit")
         files: dict[str, bytes] = {}
-        for entry, (expected_path, kind) in zip(
-            entries, sorted(RESOURCE_KINDS.items()), strict=True
-        ):
+        for entry, (expected_path, kind) in zip(entries, expected_items, strict=True):
             data = _read_limited(root.joinpath(*expected_path.split("/")), entry["size"])
             if (
                 _canonical(data) != data

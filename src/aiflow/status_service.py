@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
-import os
 import stat
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
@@ -12,26 +10,24 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from aiflow.contracts import require_valid_contract
+from aiflow import (
+    errors,
+    freshness,
+    gate,
+    git_context,
+    policy,
+    routing,
+    scope,
+    specification,
+    state,
+    storage,
+)
 from aiflow.decision_units import parse_decision_units
-from aiflow.errors import AiflowError, ContractError, StorageError
-from aiflow.freshness import (
-    V2_CODE_APPROVAL_FACTS,
-    current_classification_input_digest,
-    evaluate_freshness,
-)
-from aiflow.gate import classification_matches_policy, policy_v2_checks, v2_gate_facts
-from aiflow.git_context import GitContext, collect_git_context, commits_are_ancestral
-from aiflow.policy import is_node_policy, is_node_policy_candidate, load_policy_bundle
-from aiflow.routing import ROUTE_ORDER
-from aiflow.scope import (
-    assess_governance_only_scope,
-    assess_scope,
-    collect_verification_changed_paths,
-)
-from aiflow.specification import specification_digest
-from aiflow.state import ALL_STATES, TRANSITIONS
-from aiflow.storage import TASK_ID_PATTERN, read_task_json, resolve_task_path, task_root
+from aiflow.freshness import V2_CODE_APPROVAL_FACTS, evaluate_freshness
+from aiflow.gate import classification_matches_policy
+from aiflow.git_context import collect_git_context
+from aiflow.policy import load_policy_bundle
+from aiflow.storage import canonical_sha256, read_task_json, resolve_task_path
 from aiflow.task_service import TaskRecord, read_task_record_strict
 
 MISSING_BY_STATE: dict[str, tuple[str, ...]] = {
@@ -52,8 +48,16 @@ MISSING_BY_STATE: dict[str, tuple[str, ...]] = {
 }
 
 
+class _JsonReport:
+    def to_dict(self) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def to_json(self) -> str:
+        return json.dumps(self.to_dict(), ensure_ascii=True, sort_keys=True)
+
+
 @dataclass(frozen=True)
-class StatusSummary:
+class StatusSummary(_JsonReport):
     task_id: str
     goal: str
     repository_id: str
@@ -73,18 +77,12 @@ class StatusSummary:
     evidence: str
 
     def to_dict(self) -> dict[str, Any]:
-        value = asdict(self)
-        value["next_events"] = list(self.next_events)
-        value["missing_conditions"] = list(self.missing_conditions)
-        value["dirty_paths"] = list(self.dirty_paths)
-        return value
-
-    def to_json(self) -> str:
-        return json.dumps(self.to_dict(), ensure_ascii=True, sort_keys=True)
+        d = asdict(self)
+        for k in ("next_events", "missing_conditions", "dirty_paths"):
+            d[k] = list(d[k])
+        return d
 
     def to_text(self) -> str:
-        next_events = ", ".join(self.next_events) or "none"
-        missing = ", ".join(self.missing_conditions) or "none"
         return "\n".join(
             (
                 f"Task: {self.task_id}",
@@ -92,35 +90,76 @@ class StatusSummary:
                 f"State: {self.current_state}",
                 f"Merge readiness: {self.merge_readiness}",
                 f"Route / verification: {self.route} / {self.verification_level}",
-                f"Next events: {next_events}",
-                f"Missing: {missing}",
+                f"Next events: {', '.join(self.next_events) or 'none'}",
+                f"Missing: {', '.join(self.missing_conditions) or 'none'}",
                 f"Subject / observed HEAD: {self.subject_commit} / {self.observed_head}",
                 f"Worktree dirty: {str(self.worktree_dirty).lower()}",
-                f"Classification / approvals / evidence: "
-                f"{self.classification} / {self.approvals} / {self.evidence}",
+                (
+                    "Classification / approvals / evidence: "
+                    f"{self.classification} / {self.approvals} / {self.evidence}"
+                ),
             )
         )
+
+
+def _read_optional_dict(
+    root: Path, tid: str, filename: str, contract: str
+) -> tuple[dict[str, Any] | None, bool]:
+    if not resolve_task_path(root, tid, filename).is_file():
+        return None, False
+    try:
+        val = read_task_json(root, tid, filename, contract_name=contract)
+    except errors.AiflowError:
+        return None, True
+    return (val, False) if isinstance(val, dict) else (None, True)
 
 
 def _classification(
     repository_root: Path, task_id: str
 ) -> tuple[str, str, dict[str, Any] | None, bool]:
-    path = resolve_task_path(repository_root, task_id, "classification.json")
-    if not path.is_file():
-        return "not_available", "not_available", None, False
-    try:
-        value = read_task_json(
-            repository_root, task_id, "classification.json", contract_name="classification"
+    cls_val, cls_inv = _read_optional_dict(
+        repository_root, task_id, "classification.json", "classification"
+    )
+    if cls_val is None:
+        return (
+            ("stale", "stale", None, True)
+            if cls_inv
+            else ("not_available", "not_available", None, False)
         )
-    except AiflowError:
-        return "stale", "stale", None, True
-    if not isinstance(value, dict):
-        return "stale", "stale", None, True
-    route = value.get("effective_route")
-    verification = value.get("effective_verification_level")
-    if route not in ROUTE_ORDER or verification not in {"V0", "V1", "V2"}:
-        return "stale", "stale", value, True
-    return str(route), str(verification), value, False
+    r, v = cls_val.get("effective_route"), cls_val.get("effective_verification_level")
+    if r not in routing.ROUTE_ORDER or v not in {"V0", "V1", "V2"}:
+        return "stale", "stale", cls_val, True
+    return str(r), str(v), cls_val, cls_inv
+
+
+def _unit_ids(task: dict[str, Any]) -> list[str]:
+    units = task.get("decision_units", [])
+    return sorted(
+        str(u["decision_unit_id"]) for u in units if isinstance(u, dict) and "decision_unit_id" in u
+    )
+
+
+def _apply_v2_facts(
+    facts: dict[str, object],
+    root: Path,
+    tid: str,
+    task: dict[str, Any],
+    ev: dict[str, Any],
+    events: tuple[dict[str, Any], ...],
+    bundle: policy.PolicyBundle,
+    node_facts: Any = None,
+) -> None:
+    facts.update(
+        gate.v2_gate_facts(
+            root,
+            tid,
+            ev,
+            events=events,
+            policy_checks=gate.policy_v2_checks(bundle),
+            decision_unit_ids=_unit_ids(task),
+            node_facts=node_facts,
+        )
+    )
 
 
 def _current_facts(
@@ -131,213 +170,111 @@ def _current_facts(
     observed_head: str,
     classification: dict[str, Any] | None,
     events: tuple[dict[str, Any], ...],
-    context: GitContext | None = None,
+    context: git_context.GitContext | None = None,
     evidence: dict[str, Any] | None = None,
 ) -> dict[str, object]:
     """Collect the current public bindings once for every freshness consumer."""
+    root, tid, cls = repository_root, task_id, classification
     facts: dict[str, object] = {
-        "task_id": task_id,
-        "repository_id": task.get("repository_id"),
-        "branch": task.get("branch"),
-        "base_commit": task.get("base_commit"),
-        "subject_commit": task.get("subject_commit"),
+        **{k: task.get(k) for k in ("repository_id", "branch", "base_commit", "subject_commit")},
+        "task_id": tid,
         "attestation_head": observed_head,
-        "now": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
         "used_action_sha256s": (),
+        "node_policy": True,
+        "now": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
     }
-    facts["node_policy"] = True
     try:
-        bundle = load_policy_bundle(repository_root)
+        bundle = load_policy_bundle(root)
         facts["policy_sha256"] = bundle.sha256
-        candidate = is_node_policy_candidate(bundle.documents)
-        facts["node_policy"] = candidate
-        if candidate and not is_node_policy(bundle):
+        cand = facts["node_policy"] = policy.is_node_policy_candidate(bundle.documents)
+        if cand and not policy.is_node_policy(bundle):
             facts["policy_sha256"] = "unavailable"
         else:
-            if classification is not None:
+            if cls is not None:
                 try:
                     facts["classification_policy_current"] = classification_matches_policy(
-                        task, classification, bundle
+                        task, cls, bundle
                     )
-                except AiflowError:
+                except errors.AiflowError:
                     facts["classification_policy_current"] = False
-            if (
-                not candidate
-                and classification is not None
-                and classification.get("effective_verification_level") == "V2"
-            ):
+            if not cand and cls is not None and cls.get("effective_verification_level") == "V2":
                 facts.update(dict.fromkeys(V2_CODE_APPROVAL_FACTS, False))
                 if evidence is not None:
-                    decision_unit_ids = sorted(
-                        str(unit["decision_unit_id"])
-                        for unit in task.get("decision_units", [])
-                        if isinstance(unit, dict) and "decision_unit_id" in unit
-                    )
-                    facts.update(
-                        v2_gate_facts(
-                            repository_root,
-                            task_id,
-                            evidence,
-                            events=events,
-                            policy_checks=policy_v2_checks(bundle),
-                            decision_unit_ids=decision_unit_ids,
-                        )
-                    )
-    except AiflowError:
+                    _apply_v2_facts(facts, root, tid, task, evidence, events, bundle)
+    except errors.AiflowError:
         facts["policy_sha256"] = "unavailable"
-    spec_path = resolve_task_path(repository_root, task_id, "spec.md")
     try:
-        facts["spec_sha256"] = specification_digest(spec_path.read_text(encoding="utf-8"))
+        spec_txt = resolve_task_path(root, tid, "spec.md").read_text(encoding="utf-8")
+        facts["spec_sha256"] = specification.specification_digest(spec_txt)
     except (OSError, UnicodeError):
         facts["spec_sha256"] = "unavailable"
     try:
         units = parse_decision_units(task)
-        if classification is None:
-            raise ContractError("Classification is unavailable")
-        digest, synchronized = current_classification_input_digest(
-            task, units, classification, events
+        if cls is None:
+            raise errors.ContractError("Classification is unavailable")
+        facts["classification_input_sha256"], facts["subject_synchronized"] = (
+            freshness.current_classification_input_digest(task, units, cls, events)
         )
-        facts["classification_input_sha256"] = digest
-        facts["subject_synchronized"] = synchronized
-    except AiflowError:
+    except errors.AiflowError:
         facts["classification_input_sha256"] = "unavailable"
-    if classification is not None:
-        facts["verification_level"] = classification.get("effective_verification_level")
-    subject = task.get("subject_commit")
-    base = task.get("base_commit")
-    governance_only = False
-    merge_scope_current = False
-    if isinstance(subject, str) and isinstance(base, str):
+    if cls is not None:
+        facts["verification_level"] = cls.get("effective_verification_level")
+    subj, base = task.get("subject_commit"), task.get("base_commit")
+    gov_only = merge_scope = repo_ok = False
+    if isinstance(subj, str) and isinstance(base, str):
         try:
-            paths = collect_verification_changed_paths(
-                repository_root,
+            paths = scope.collect_verification_changed_paths(
+                root,
                 base_commit=base,
-                subject_commit=subject,
+                subject_commit=subj,
                 head_commit=observed_head,
                 worktree_paths=getattr(context, "worktree_scope_paths", None),
             )
-            governance_only = assess_governance_only_scope(
-                (*paths.attestation, *paths.worktree),
-                task_id=task_id,
-                repository_root=repository_root,
+            gov_only = scope.assess_governance_only_scope(
+                (*paths.attestation, *paths.worktree), task_id=tid, repository_root=root
             ).passed
-            allowed_scope = task.get("allowed_scope")
-            committed_scope_ok = (
-                isinstance(allowed_scope, list)
-                and all(isinstance(item, str) for item in allowed_scope)
-                and assess_scope(
+            allowed = task.get("allowed_scope")
+            comm_ok = (
+                isinstance(allowed, list)
+                and all(isinstance(i, str) for i in allowed)
+                and scope.assess_scope(
                     paths.committed,
-                    tuple(allowed_scope),
-                    task_id=task_id,
-                    repository_root=repository_root,
+                    tuple(allowed),
+                    task_id=tid,
+                    repository_root=root,
                     cache_patterns=(),
                 ).passed
             )
-            merge_scope_current = committed_scope_ok and governance_only
-        except AiflowError:
-            governance_only = False
-            merge_scope_current = False
-    if context is not None and (
-        getattr(context, "repository_id", None) is not None
-        and getattr(context, "branch", None) is not None
-    ):
-        if isinstance(subject, str) and isinstance(base, str):
+            merge_scope = comm_ok and gov_only
+        except errors.AiflowError:
+            gov_only = merge_scope = False
+        if context is not None:
             try:
-                facts["merge_repository_current"] = (
+                repo_ok = (
                     context.repository_id == task.get("repository_id")
                     and context.branch == task.get("branch")
-                    and commits_are_ancestral(
-                        repository_root,
-                        base_commit=base,
-                        subject_commit=subject,
-                        head_commit=observed_head,
+                    and git_context.commits_are_ancestral(
+                        root, base_commit=base, subject_commit=subj, head_commit=observed_head
                     )
                 )
-            except AiflowError:
-                facts["merge_repository_current"] = False
-        else:
-            facts["merge_repository_current"] = False
-    facts["governance_only"] = governance_only
-    facts["attestation_governance_only"] = governance_only
-    facts["merge_scope_current"] = merge_scope_current
-    return facts
-
-
-def _artifact_digest(value: dict[str, Any]) -> str:
-    canonical = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-
-
-def _approval_status(
-    repository_root: Path,
-    task_id: str,
-    current: dict[str, object],
-    evidence: dict[str, Any] | None,
-    *,
-    classification: dict[str, Any] | None,
-    state: str,
-) -> str:
-    path = resolve_task_path(repository_root, task_id, "approvals.json")
-    if not path.is_file():
-        return "not_available"
-    try:
-        value = read_task_json(repository_root, task_id, "approvals.json")
-    except AiflowError:
-        return "stale"
-    if not isinstance(value, list) or not value:
-        return "not_available"
-    try:
-        for approval in value:
-            require_valid_contract("approval", approval)
-    except ContractError:
-        return "stale"
-    approval_facts = dict(current)
-    if evidence is not None:
-        approval_facts["evidence_sha256"] = _artifact_digest(evidence)
-        approval_facts["evidence_current"] = _evidence_status(evidence, current) == "passed"
-    else:
-        approval_facts["evidence_current"] = False
-    relevant = [item for item in value if item.get("approval_type") != "action"]
-    if not relevant:
-        return "not_applicable"
-    if classification is None:
-        return "stale"
-    review_ids = {
-        entry["decision_unit_id"]
-        for entry in classification["classifications"]
-        if entry["route"] == "REVIEW"
-    }
-    if not review_ids:
-        return "not_applicable"
-    required_types = {"spec"}
-    if state in {"WAITING_FOR_FINAL_REVIEW", "APPROVED_FOR_MERGE", "MERGED"}:
-        required_types.add("code")
-    current_approvals: dict[str, set[str]] = {kind: set() for kind in required_types}
-    for item in relevant:
-        kind = item["approval_type"]
-        if kind not in required_types:
-            continue
-        report = evaluate_freshness(
-            "spec_approval" if item.get("approval_type") == "spec" else "code_approval",
-            item,
-            approval_facts,
-        )
-        if report.status == "fresh":
-            current_approvals[kind].add(item["decision_unit_id"])
-    # History is append-only. Like Gate, require fresh coverage per unit/type,
-    # not freshness of records superseded by a later valid approval.
-    return (
-        "current"
-        if all(review_ids.issubset(covered) for covered in current_approvals.values())
-        else "stale"
+            except errors.AiflowError:
+                repo_ok = False
+    if context is not None and all(
+        getattr(context, k, None) is not None for k in ("repository_id", "branch")
+    ):
+        facts["merge_repository_current"] = repo_ok
+    facts.update(
+        governance_only=gov_only,
+        attestation_governance_only=gov_only,
+        merge_scope_current=merge_scope,
     )
+    return facts
 
 
 def _evidence_status(value: dict[str, Any] | None, current: dict[str, object]) -> str:
     if value is None:
         return "not_available"
-    report = evaluate_freshness("evidence", value, current)
-    if report.status != "fresh":
+    if evaluate_freshness("evidence", value, current).status != "fresh":
         return "stale"
     if (
         value.get("schema_version") in {"2.0", "3.2"}
@@ -346,10 +283,64 @@ def _evidence_status(value: dict[str, Any] | None, current: dict[str, object]) -
     ):
         return "awaiting_implementation_review_or_finalization"
     if current.get("verification_level") == "V2" and any(
-        current.get(key) is False for key in V2_CODE_APPROVAL_FACTS
+        current.get(k) is False for k in V2_CODE_APPROVAL_FACTS
     ):
         return "stale"
     return "passed"
+
+
+def _approval_status(
+    root: Path,
+    tid: str,
+    current: dict[str, object],
+    evidence: dict[str, Any] | None,
+    *,
+    classification: dict[str, Any] | None,
+    state: str,
+) -> str:
+    if not resolve_task_path(root, tid, "approvals.json").is_file():
+        return "not_available"
+    try:
+        value = storage.read_task_approvals(root, tid)
+    except errors.AiflowError:
+        return "stale"
+    if not value:
+        return "not_available"
+    ev_cur = _evidence_status(evidence, current) == "passed"
+    ev_bind = (
+        {"evidence_sha256": canonical_sha256(evidence), "evidence_current": ev_cur}
+        if evidence is not None
+        else {"evidence_current": False}
+    )
+    app_facts = {**current, **ev_bind}
+    relevant = [i for i in value if i.get("approval_type") != "action"]
+    if not relevant:
+        return "not_applicable"
+    if classification is None:
+        return "stale"
+    review_ids = {
+        e["decision_unit_id"] for e in classification["classifications"] if e["route"] == "REVIEW"
+    }
+    if not review_ids:
+        return "not_applicable"
+    req = {"spec"} | (
+        {"code"} if state in {"WAITING_FOR_FINAL_REVIEW", "APPROVED_FOR_MERGE", "MERGED"} else set()
+    )
+    covered: dict[str, set[str]] = {k: set() for k in req}
+    for item in relevant:
+        kind = item["approval_type"]
+        if (
+            kind in req
+            and evaluate_freshness(
+                "spec_approval" if kind == "spec" else "code_approval", item, app_facts
+            ).status
+            == "fresh"
+        ):
+            covered[kind].add(item["decision_unit_id"])
+    return "current" if all(review_ids.issubset(c) for c in covered.values()) else "stale"
+
+
+_artifact_digest = canonical_sha256
 
 
 def _merge_readiness(
@@ -363,169 +354,109 @@ def _merge_readiness(
     repository_ready: bool = True,
     scope_ready: bool = True,
 ) -> str:
-    """Project an approved state's current merge posture without rewriting its history."""
     if state != "APPROVED_FOR_MERGE":
         return "not_applicable"
     if evidence == "awaiting_implementation_review_or_finalization":
         return "not_ready"
-    current = (
+    cur = (
         classification == "fresh"
         and evidence == "passed"
         and policy_ready
         and repository_ready
         and scope_ready
+        and (route != "REVIEW" or approvals == "current")
     )
-    if route == "REVIEW":
-        current = current and approvals == "current"
-    return "gate_required" if current else "reverification_required"
-
-
-def _read_evidence(repository_root: Path, task_id: str) -> tuple[dict[str, Any] | None, bool]:
-    path = resolve_task_path(repository_root, task_id, "evidence.json")
-    if not path.is_file():
-        return None, False
-    try:
-        value = read_task_json(repository_root, task_id, "evidence.json", contract_name="evidence")
-    except AiflowError:
-        return None, True
-    if not isinstance(value, dict):
-        return None, True
-    return value, False
+    return "gate_required" if cur else "reverification_required"
 
 
 def summarize_task(repository_root: Path, task_id: str) -> StatusSummary:
     """Build a status summary without changing task files or events."""
-    record: TaskRecord = read_task_record_strict(repository_root, task_id)
-    task = record.task
-    context = collect_git_context(repository_root)
-    state = str(task["current_state"])
-    route, verification, classification, classification_invalid = _classification(
-        repository_root, task_id
-    )
-    evidence_value, evidence_invalid = _read_evidence(repository_root, task_id)
+    root, tid = repository_root, task_id
+    record: TaskRecord = read_task_record_strict(root, tid)
+    task, ctx = record.task, collect_git_context(root)
+    st_val = str(task["current_state"])
+    route, ver_lvl, cls_val, cls_inv = _classification(root, tid)
+    ev_val, ev_inv = _read_optional_dict(root, tid, "evidence.json", "evidence")
     current = _current_facts(
-        repository_root,
-        task_id,
+        root,
+        tid,
         task,
-        observed_head=context.head,
-        classification=classification,
+        observed_head=ctx.head,
+        classification=cls_val,
         events=record.events,
-        context=context,
-        evidence=evidence_value,
+        context=ctx,
+        evidence=ev_val,
     )
-    classification_report = evaluate_freshness(
-        "classification", classification, current, invalid=classification_invalid
-    )
-    classification_status = classification_report.status
-    is_v2 = verification == "V2"
+    cls_status = evaluate_freshness("classification", cls_val, current, invalid=cls_inv).status
+    is_v2 = ver_lvl == "V2"
     node_v2 = current.get("node_policy") is True and is_v2
     if node_v2:
         current.update(dict.fromkeys(V2_CODE_APPROVAL_FACTS, False))
     elif is_v2:
-        for key in V2_CODE_APPROVAL_FACTS:
-            current.setdefault(key, False)
-    if current.get("node_policy") is True and evidence_value is not None:
+        for k in V2_CODE_APPROVAL_FACTS:
+            current.setdefault(k, False)
+    if current.get("node_policy") is True and ev_val is not None:
         from aiflow.node_execution import recheck_node_evidence
 
-        node_facts = recheck_node_evidence(repository_root, task_id, evidence_value)
+        nf = recheck_node_evidence(root, tid, ev_val)
         current.update(
-            node_evidence_current=node_facts.current,
-            node_evidence_passed=node_facts.passed,
-            node_evidence_sha256=node_facts.evidence_sha256,
-            node_materials_sha256=node_facts.materials_sha256,
+            node_evidence_current=nf.current,
+            node_evidence_passed=nf.passed,
+            node_evidence_sha256=nf.evidence_sha256,
+            node_materials_sha256=nf.materials_sha256,
         )
-        if node_v2 and node_facts.current and node_facts.passed:
+        if node_v2 and nf.current and nf.passed:
             try:
-                bundle = load_policy_bundle(repository_root)
-                if is_node_policy(bundle) and bundle.policy_version == "3.2.0":
-                    current.update(
-                        v2_gate_facts(
-                            repository_root,
-                            task_id,
-                            evidence_value,
-                            events=record.events,
-                            policy_checks=policy_v2_checks(bundle),
-                            decision_unit_ids=sorted(
-                                str(unit["decision_unit_id"]) for unit in task["decision_units"]
-                            ),
-                            node_facts=node_facts,
-                        )
-                    )
-            except AiflowError:
+                bundle = load_policy_bundle(root)
+                if policy.is_node_policy(bundle) and bundle.policy_version == "3.2.0":
+                    _apply_v2_facts(current, root, tid, task, ev_val, record.events, bundle, nf)
+            except errors.AiflowError:
                 pass
-    evidence_status = "stale" if evidence_invalid else _evidence_status(evidence_value, current)
-    approval_status = _approval_status(
-        repository_root,
-        task_id,
-        current,
-        evidence_value,
-        classification=classification,
-        state=state,
-    )
-    merge_readiness = _merge_readiness(
-        state=state,
+    ev_status = "stale" if ev_inv else _evidence_status(ev_val, current)
+    app_status = _approval_status(root, tid, current, ev_val, classification=cls_val, state=st_val)
+    readiness = _merge_readiness(
+        state=st_val,
         route=route,
-        classification=classification_status,
-        approvals=approval_status,
-        evidence=evidence_status,
+        classification=cls_status,
+        approvals=app_status,
+        evidence=ev_status,
         policy_ready=current.get("classification_policy_current") is not False,
         repository_ready=current.get("merge_repository_current") is not False,
         scope_ready=current.get("merge_scope_current") is not False,
     )
+    v2_code_ok = not is_v2 or all(current.get(k) is True for k in V2_CODE_APPROVAL_FACTS)
     next_events = tuple(
         sorted(
-            rule.event_type
-            for (source, _target), rule in TRANSITIONS.items()
-            if source == state
-            and (
-                rule.event_type != "code_approved"
-                or not is_v2
-                or all(current.get(key) is True for key in V2_CODE_APPROVAL_FACTS)
-            )
+            r.event_type
+            for (src, _), r in state.TRANSITIONS.items()
+            if src == st_val and (r.event_type != "code_approved" or v2_code_ok)
         )
     )
-    missing_conditions = MISSING_BY_STATE[state]
-    if (
-        evidence_status == "awaiting_implementation_review_or_finalization"
-        and evidence_value is not None
-    ):
+    missing = MISSING_BY_STATE[st_val]
+    if ev_status == "awaiting_implementation_review_or_finalization" and ev_val is not None:
         from aiflow.review_service import latest_review_assessment
 
-        missing_conditions = ("implementation_review", "finalization")
+        missing = ("implementation_review", "finalization")
         try:
             latest_review_assessment(
-                repository_root,
-                task_id,
+                root,
+                tid,
                 "implementation",
-                decision_unit_ids=sorted(
-                    str(unit["decision_unit_id"]) for unit in task["decision_units"]
-                ),
-                verification_snapshot_sha256=evidence_value["verification_snapshot_sha256"],
+                decision_unit_ids=_unit_ids(task),
+                verification_snapshot_sha256=ev_val["verification_snapshot_sha256"],
             )
-        except ContractError:
+        except errors.ContractError:
             pass
         else:
-            missing_conditions = ("finalization",)
-    elif merge_readiness == "reverification_required":
-        missing_conditions = ("reverification",)
+            missing = ("finalization",)
+    elif readiness == "reverification_required":
+        missing = ("reverification",)
+    subj = str(task["subject_commit"]) if task.get("subject_commit") else None
+    g, rid, base = str(task["goal"]), str(task["repository_id"]), str(task["base_commit"])
     return StatusSummary(
-        task_id=task_id,
-        goal=str(task["goal"]),
-        repository_id=str(task["repository_id"]),
-        current_state=state,
-        merge_readiness=merge_readiness,
-        route=route,
-        verification_level=verification,
-        next_events=next_events,
-        missing_conditions=missing_conditions,
-        base_commit=str(task["base_commit"]),
-        subject_commit=str(task["subject_commit"]) if task.get("subject_commit") else None,
-        observed_head=context.head,
-        worktree_dirty=context.worktree_dirty,
-        dirty_paths=context.dirty_paths,
-        classification=classification_status,
-        approvals=approval_status,
-        evidence=evidence_status,
+        *(tid, g, rid, st_val, readiness, route, ver_lvl, next_events, missing),
+        *(base, subj, ctx.head, ctx.worktree_dirty, ctx.dirty_paths, cls_status, app_status),
+        ev_status,
     )
 
 
@@ -541,12 +472,11 @@ class TaskListEntry:
     updated_at: str
 
     def to_dict(self) -> dict[str, Any]:
-        """Return a JSON-serializable representation of one task entry."""
         return asdict(self)
 
 
 @dataclass(frozen=True)
-class TaskListReport:
+class TaskListReport(_JsonReport):
     """Strictly read-only listing of local AI Flow tasks and directory anomalies."""
 
     repository_id: str
@@ -560,219 +490,111 @@ class TaskListReport:
     kind: str = "aiflow-task-list"
 
     def to_dict(self) -> dict[str, Any]:
-        """Return a deterministic dictionary representation of the task listing."""
-        ordered_counts = dict(sorted(self.counts_by_state.items()))
+        counts = dict(sorted(self.counts_by_state.items()))
         return {
-            "schema_version": self.schema_version,
-            "kind": self.kind,
-            "repository_id": self.repository_id,
-            "include_merged": self.include_merged,
+            **asdict(self),
             "states": list(self.states),
-            "total_tasks": sum(ordered_counts.values()),
+            "total_tasks": sum(counts.values()),
             "matched_tasks": len(self.tasks),
-            "counts_by_state": ordered_counts,
-            "tasks": [entry.to_dict() for entry in self.tasks],
+            "counts_by_state": counts,
+            "tasks": [e.to_dict() for e in self.tasks],
             "incomplete_tasks": list(self.incomplete_tasks),
             "logs_only_tasks": list(self.logs_only_tasks),
         }
 
-    def to_json(self) -> str:
-        """Serialize the task listing report to canonical ASCII-escaped JSON."""
-        return json.dumps(self.to_dict(), ensure_ascii=True, sort_keys=True)
-
     def to_text(self) -> str:
-        """Format a human-readable summary of listed tasks."""
-        ordered_counts = dict(sorted(self.counts_by_state.items()))
-        counts_text = (
-            ", ".join(f"{state}={count}" for state, count in ordered_counts.items()) or "none"
-        )
+        counts = dict(sorted(self.counts_by_state.items()))
+        ctext = ", ".join(f"{s}={c}" for s, c in counts.items()) or "none"
+        rows = [f"- {e.task_id} [{e.current_state}] ({e.branch}) {e.goal}" for e in self.tasks]
         lines = [
             f"Repository: {self.repository_id}",
-            f"Tasks: {len(self.tasks)} shown ({sum(ordered_counts.values())} total)",
-            f"Counts by state: {counts_text}",
+            f"Tasks: {len(self.tasks)} shown ({sum(counts.values())} total)",
+            f"Counts by state: {ctext}",
+            *(rows or ["No matching tasks."]),
         ]
-        if self.tasks:
-            for entry in self.tasks:
-                lines.append(
-                    f"- {entry.task_id} [{entry.current_state}] ({entry.branch}) {entry.goal}"
-                )
-        else:
-            lines.append("No matching tasks.")
-        if self.incomplete_tasks:
-            lines.append(f"Incomplete tasks: {', '.join(self.incomplete_tasks)}")
-        if self.logs_only_tasks:
-            lines.append(f"Logs-only tasks: {', '.join(self.logs_only_tasks)}")
+        for label, vals in (
+            ("Incomplete tasks", self.incomplete_tasks),
+            ("Logs-only tasks", self.logs_only_tasks),
+        ):
+            if vals:
+                lines.append(f"{label}: {', '.join(vals)}")
         return "\n".join(lines)
 
 
-def _is_reparse_or_symlink(info: os.stat_result) -> bool:
-    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400)
+def _st_err(msg: str) -> errors.StorageError:
+    return errors.StorageError(msg, code="STORAGE_READ_FAILED")
 
 
-def _require_plain_dir(path: Path, *, message: str, task_id: str | None = None) -> None:
+def _require_plain_entry(
+    path: Path, message: str, *, is_dir: bool = True, allow_missing: bool = False
+) -> bool:
     try:
         info = path.lstat()
+    except FileNotFoundError:
+        if allow_missing:
+            return False
+        raise _st_err(message) from None
     except OSError as error:
-        raise StorageError(
-            message,
-            code="STORAGE_READ_FAILED",
-            details={"task_id": task_id} if task_id is not None else {},
-        ) from error
-    if _is_reparse_or_symlink(info) or not stat.S_ISDIR(info.st_mode):
-        raise StorageError(
-            message,
-            code="STORAGE_READ_FAILED",
-            details={"task_id": task_id} if task_id is not None else {},
-        )
+        raise _st_err(message) from error
+    ok_kind = stat.S_ISDIR(info.st_mode) if is_dir else stat.S_ISREG(info.st_mode)
+    if storage.is_reparse_or_symlink(info) or not ok_kind:
+        raise _st_err(message)
+    return True
 
 
-def _validate_list_filters(
-    states: Sequence[str] | None, *, include_merged: bool
-) -> tuple[str, ...]:
-    if isinstance(states, str):
-        raise ContractError(
-            "Task state filter must be a sequence of state names",
-            code="TASK_LIST_FILTER_INVALID",
-            details={"states": states},
-        )
-    normalized = tuple(dict.fromkeys(states or ()))
-    unknown = [state for state in normalized if state not in ALL_STATES]
-    if unknown:
-        raise ContractError(
-            "Task list filter contains an unknown state",
-            code="TASK_LIST_FILTER_INVALID",
-            details={"states": unknown},
-        )
-    if include_merged and normalized:
-        raise ContractError(
-            "Cannot combine include_merged with explicit state filters",
-            code="TASK_LIST_FILTER_INVALID",
-            details={"states": list(normalized)},
-        )
-    return normalized
+def _sorted_children(path: Path, message: str) -> list[Path]:
+    try:
+        return sorted(path.iterdir(), key=lambda i: i.name)
+    except OSError as error:
+        raise _st_err(message) from error
 
 
 def list_tasks(
-    repository_root: Path,
-    *,
-    states: Sequence[str] | None = None,
-    include_merged: bool = False,
+    repository_root: Path, *, states: Sequence[str] | None = None, include_merged: bool = False
 ) -> TaskListReport:
     """Scan ``.ai/tasks/`` strictly read-only and summarize governed tasks."""
-    normalized_states = _validate_list_filters(states, include_merged=include_merged)
-    repository_id = collect_git_context(repository_root).repository_id
-
-    lexical_tasks_root = repository_root / ".ai" / "tasks"
-    try:
-        root_info = lexical_tasks_root.lstat()
-    except FileNotFoundError:
-        task_root(repository_root)
-        return TaskListReport(
-            repository_id=repository_id,
-            include_merged=include_merged,
-            states=normalized_states,
-            counts_by_state={},
-            tasks=(),
-            incomplete_tasks=(),
-            logs_only_tasks=(),
-        )
-    except OSError as error:
-        raise StorageError("Could not inspect task root", code="STORAGE_READ_FAILED") from error
-
-    if _is_reparse_or_symlink(root_info) or not stat.S_ISDIR(root_info.st_mode):
-        raise StorageError("Task root must be a plain directory", code="STORAGE_READ_FAILED")
-    tasks_dir = task_root(repository_root)
-
-    try:
-        entries = sorted(tasks_dir.iterdir(), key=lambda item: item.name)
-    except OSError as error:
-        raise StorageError("Could not list task root", code="STORAGE_READ_FAILED") from error
-
-    counts_by_state: dict[str, int] = {}
-    matched_entries: list[TaskListEntry] = []
-    incomplete_tasks: list[str] = []
-    logs_only_tasks: list[str] = []
-    state_filter = set(normalized_states)
-
-    for entry in entries:
-        if TASK_ID_PATTERN.fullmatch(entry.name) is None:
+    root = repository_root
+    if isinstance(states, str):
+        raise errors.ContractError("State filter must be sequence", code="TASK_LIST_FILTER_INVALID")
+    norm_states = tuple(dict.fromkeys(states or ()))
+    if [s for s in norm_states if s not in state.ALL_STATES] or (include_merged and norm_states):
+        raise errors.ContractError("Invalid state filter", code="TASK_LIST_FILTER_INVALID")
+    repo_id = collect_git_context(root).repository_id
+    if not _require_plain_entry(
+        root / ".ai" / "tasks", "Task root must be plain dir", allow_missing=True
+    ):
+        storage.task_root(root)
+        return TaskListReport(repo_id, include_merged, norm_states, {}, (), (), ())
+    counts: dict[str, int] = {}
+    matched, incomplete, logs_only, state_filter = [], [], [], set(norm_states)
+    for entry in _sorted_children(storage.task_root(root), "Cannot list task root"):
+        if storage.TASK_ID_PATTERN.fullmatch(entry.name) is None:
             continue
-        task_id = entry.name
-        _require_plain_dir(entry, message="Task entry must be a plain directory", task_id=task_id)
-        try:
-            children = sorted(entry.iterdir(), key=lambda item: item.name)
-        except OSError as error:
-            raise StorageError(
-                "Could not read task directory",
-                code="STORAGE_READ_FAILED",
-                details={"task_id": task_id},
-            ) from error
-        child_names = {child.name: child for child in children}
-
-        if any(name in child_names for name in ("task.yaml", "events.jsonl", "task.yaml.next")):
-            record = read_task_record_strict(repository_root, task_id)
-            task = record.task
-            state = str(task["current_state"])
-            counts_by_state[state] = counts_by_state.get(state, 0) + 1
-            include = (
-                state in state_filter if state_filter else (include_merged or state != "MERGED")
+        tid = entry.name
+        _require_plain_entry(entry, "Task entry must be plain dir")
+        children = _sorted_children(entry, "Cannot read task dir")
+        names = {c.name: c for c in children}
+        if any(n in names for n in ("task.yaml", "events.jsonl", "task.yaml.next")):
+            t = read_task_record_strict(root, tid).task
+            st = str(t["current_state"])
+            counts[st] = counts.get(st, 0) + 1
+            if (st in state_filter) if state_filter else (include_merged or st != "MERGED"):
+                g, b, ca, ua = (str(t[k]) for k in ("goal", "branch", "created_at", "updated_at"))
+                matched.append(TaskListEntry(tid, st, g, b, ca, ua))
+        elif "creation_failed.json" in names:
+            _require_plain_entry(
+                names["creation_failed.json"], "Marker must be plain file", is_dir=False
             )
-            if include:
-                matched_entries.append(
-                    TaskListEntry(
-                        task_id=task_id,
-                        current_state=state,
-                        goal=str(task["goal"]),
-                        branch=str(task["branch"]),
-                        created_at=str(task["created_at"]),
-                        updated_at=str(task["updated_at"]),
-                    )
-                )
-        elif "creation_failed.json" in child_names:
-            marker_path = child_names["creation_failed.json"]
-            try:
-                marker_info = marker_path.lstat()
-            except OSError as error:
-                raise StorageError(
-                    "Could not inspect creation marker",
-                    code="STORAGE_READ_FAILED",
-                    details={"task_id": task_id},
-                ) from error
-            if _is_reparse_or_symlink(marker_info) or not stat.S_ISREG(marker_info.st_mode):
-                raise StorageError(
-                    "Creation marker must be a plain file",
-                    code="STORAGE_READ_FAILED",
-                    details={"task_id": task_id},
-                )
-            marker = read_task_json(repository_root, task_id, "creation_failed.json")
-            if not isinstance(marker, dict):
-                raise StorageError(
-                    "Creation marker must be a JSON object",
-                    code="STORAGE_PARSE_FAILED",
-                    details={"task_id": task_id},
-                )
-            incomplete_tasks.append(task_id)
+            if not isinstance(read_task_json(root, tid, "creation_failed.json"), dict):
+                raise errors.StorageError("Invalid marker", code="STORAGE_PARSE_FAILED")
+            incomplete.append(tid)
         elif not children or (len(children) == 1 and children[0].name == "logs"):
             if children:
-                _require_plain_dir(
-                    children[0],
-                    message="Task logs entry must be a plain directory",
-                    task_id=task_id,
-                )
-            logs_only_tasks.append(task_id)
+                _require_plain_entry(children[0], "Logs entry must be plain dir")
+            logs_only.append(tid)
         else:
-            raise StorageError(
-                "Task directory is incomplete or contains unexpected entries",
-                code="STORAGE_READ_FAILED",
-                details={"task_id": task_id},
-            )
-
+            raise errors.StorageError("Unexpected task dir entries", code="STORAGE_READ_FAILED")
     return TaskListReport(
-        repository_id=repository_id,
-        include_merged=include_merged,
-        states=normalized_states,
-        counts_by_state=dict(sorted(counts_by_state.items())),
-        tasks=tuple(matched_entries),
-        incomplete_tasks=tuple(incomplete_tasks),
-        logs_only_tasks=tuple(logs_only_tasks),
+        *(repo_id, include_merged, norm_states, dict(sorted(counts.items()))),
+        *(tuple(matched), tuple(incomplete), tuple(logs_only)),
     )

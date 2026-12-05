@@ -10,6 +10,7 @@ import subprocess
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -24,216 +25,189 @@ from aiflow.state import replay_events
 from aiflow.task_service import is_subject_sync_staged_patch, require_merge_commit
 
 
+def _req(ok: bool, msg: str) -> None:
+    if not ok:
+        raise ValueError(msg)
+
+
 def _git_bytes(root: Path, *args: str) -> bytes:
-    result = subprocess.run(
-        ["git", *args],
-        cwd=root,
-        capture_output=True,
-        check=False,
-        timeout=20,
-        env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
+    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+    res = subprocess.run(
+        ["git", *args], cwd=root, capture_output=True, check=False, timeout=20, env=env
     )
-    if result.returncode:
-        raise ValueError(
-            result.stderr.decode("utf-8", errors="replace").strip() or "Git check failed"
-        )
-    return result.stdout
+    if res.returncode:
+        raise ValueError(res.stderr.decode("utf-8", errors="replace").strip() or "Git check failed")
+    return res.stdout
 
 
-def _task_directory(task_id: str) -> str:
-    if not re.fullmatch(r"TASK-[A-Z0-9][A-Z0-9-]*", task_id):
-        raise ValueError("invalid task ID")
+def _git_text(root: Path, *args: str, encoding: str = "utf-8") -> str:
+    return _git_bytes(root, *args).decode(encoding).strip()
+
+
+def _load_task(root: Path, rev: str, d: str) -> dict[str, Any]:
+    task: dict[str, Any] = yaml.safe_load(_git_bytes(root, "show", f"{rev}:{d}/task.yaml"))
+    require_valid_contract("task", task)
+    return task
+
+
+def _task_dir(task_id: str) -> str:
+    _req(bool(re.fullmatch(r"TASK-[A-Z0-9][A-Z0-9-]*", task_id)), "invalid task ID")
     return f".ai/tasks/{task_id}"
 
 
 def verify_closeout(root: Path, base: str, head: str, task_id: str) -> None:
     """Verify a post-merge task closeout against the exact PR Git snapshots."""
-    directory = _task_directory(task_id)
+    d = _task_dir(task_id)
     with schema_directory_context(root / SCHEMA_RELATIVE_DIRECTORY):
-        fork = _git_bytes(root, "merge-base", base, head).decode("ascii").strip()
-        changed = (
-            _git_bytes(
-                root, "diff", "--no-renames", "--name-only", "-z", fork, head, "--", directory
-            )
-            .decode("utf-8")
-            .split("\0")
+        fork = _git_text(root, "merge-base", base, head, encoding="ascii")
+        raw = _git_bytes(root, "diff", "--no-renames", "--name-only", "-z", fork, head, "--", d)
+        changed = set(filter(None, raw.decode("utf-8").split("\0")))
+        _req(
+            changed == {f"{d}/task.yaml", f"{d}/events.jsonl"},
+            f"{task_id}: closeout must update only task.yaml and events.jsonl",
         )
-        if set(filter(None, changed)) != {
-            f"{directory}/task.yaml",
-            f"{directory}/events.jsonl",
-        }:
-            raise ValueError(f"{task_id}: closeout must update only task.yaml and events.jsonl")
-
-        original = yaml.safe_load(_git_bytes(root, "show", f"{fork}:{directory}/task.yaml"))
-        current = yaml.safe_load(_git_bytes(root, "show", f"{head}:{directory}/task.yaml"))
-        require_valid_contract("task", original)
-        require_valid_contract("task", current)
-        identity = _git_bytes(root, "show", f"{base}:.ai/repository-id").decode("utf-8").strip()
-        if (original["task_id"], original["repository_id"], original["current_state"]) != (
+        orig, cur = _load_task(root, fork, d), _load_task(root, head, d)
+        ident = _git_text(root, "show", f"{base}:.ai/repository-id")
+        ok_o = (orig["task_id"], orig["repository_id"], orig["current_state"]) == (
             task_id,
-            identity,
+            ident,
             "APPROVED_FOR_MERGE",
-        ):
-            raise ValueError(f"{task_id}: base task must be approved and belong to this repository")
-
-        previous = _git_bytes(root, "show", f"{fork}:{directory}/events.jsonl")
-        history = _git_bytes(root, "show", f"{head}:{directory}/events.jsonl")
-        if not history.startswith(previous) or len(history[len(previous) :].splitlines()) != 1:
-            raise ValueError(f"{task_id}: expected exactly one appended merge event")
-        events = [json.loads(line) for line in history.splitlines()]
-        if replay_events(events, task_id=task_id) != "MERGED":
-            raise ValueError(f"{task_id}: closeout history did not reach MERGED")
-        last = events[-1]
-        if (
-            last["event_type"] != "merge_recorded"
-            or last["from_state"] != "APPROVED_FOR_MERGE"
-            or current != {**original, "current_state": "MERGED", "updated_at": last["occurred_at"]}
-        ):
-            raise ValueError(f"{task_id}: expected the native close transition")
-
-        merge = last["payload"].get("merge_commit")
-        if not isinstance(merge, str) or last["payload"] != {
-            "result": "merged",
-            "merge_commit": merge,
-        }:
-            raise ValueError(f"{task_id}: expected the native merge event payload")
-        require_merge_commit(
-            root,
-            merge,
-            base_commit=original["base_commit"],
-            subject_commit=original["subject_commit"],
         )
-        if _git_bytes(root, "merge-base", merge, base).decode("ascii").strip() != merge:
-            raise ValueError(f"{task_id}: recorded merge is not in the target branch history")
+        _req(ok_o, f"{task_id}: base task must be approved and belong to this repository")
+        prev, hist = (
+            _git_bytes(root, "show", f"{fork}:{d}/events.jsonl"),
+            _git_bytes(root, "show", f"{head}:{d}/events.jsonl"),
+        )
+        _req(
+            hist.startswith(prev) and len(hist[len(prev) :].splitlines()) == 1,
+            f"{task_id}: expected exactly one appended merge event",
+        )
+        events = [json.loads(ln) for ln in hist.splitlines()]
+        _req(
+            replay_events(events, task_id=task_id) == "MERGED",
+            f"{task_id}: closeout history did not reach MERGED",
+        )
+        last = events[-1]
+        ok_l = last["event_type"] == "merge_recorded" and last["from_state"] == "APPROVED_FOR_MERGE"
+        ok_c = cur == {**orig, "current_state": "MERGED", "updated_at": last["occurred_at"]}
+        _req(ok_l and ok_c, f"{task_id}: expected the native close transition")
+        merge = last["payload"].get("merge_commit")
+        _req(
+            isinstance(merge, str)
+            and last["payload"] == {"result": "merged", "merge_commit": merge},
+            f"{task_id}: expected the native merge event payload",
+        )
+        require_merge_commit(
+            root, merge, base_commit=orig["base_commit"], subject_commit=orig["subject_commit"]
+        )
+        _req(
+            _git_text(root, "merge-base", merge, base, encoding="ascii") == merge,
+            f"{task_id}: recorded merge is not in the target branch history",
+        )
 
 
 def verify_retained(root: Path, base: str, head: str, task_id: str) -> None:
     """Verify a retained FAILED or BLOCKED task record against the PR Git snapshots."""
-    directory = _task_directory(task_id)
+    d = _task_dir(task_id)
     with schema_directory_context(root / SCHEMA_RELATIVE_DIRECTORY):
-        fork = _git_bytes(root, "merge-base", base, head).decode("ascii").strip()
-        current = yaml.safe_load(_git_bytes(root, "show", f"{head}:{directory}/task.yaml"))
-        require_valid_contract("task", current)
-        identity = _git_bytes(root, "show", f"{base}:.ai/repository-id").decode("utf-8").strip()
-        history = _git_bytes(root, "show", f"{head}:{directory}/events.jsonl")
-        events = [json.loads(line) for line in history.splitlines()]
+        fork = _git_text(root, "merge-base", base, head, encoding="ascii")
+        cur, ident = _load_task(root, head, d), _git_text(root, "show", f"{base}:.ai/repository-id")
+        hist = _git_bytes(root, "show", f"{head}:{d}/events.jsonl")
+        events = [json.loads(ln) for ln in hist.splitlines()]
         state = replay_events(events, task_id=task_id)
-        if (
-            state not in {"FAILED", "BLOCKED"}
-            or current["current_state"] != state
-            or (current["task_id"], current["repository_id"]) != (task_id, identity)
-        ):
-            raise ValueError(f"{task_id}: expected this repository's failed or blocked task")
-        if not _git_bytes(root, "ls-tree", fork, "--", directory):
+        ok_r = (
+            state in {"FAILED", "BLOCKED"}
+            and cur["current_state"] == state
+            and (cur["task_id"], cur["repository_id"]) == (task_id, ident)
+        )
+        _req(ok_r, f"{task_id}: expected this repository's failed or blocked task")
+        if not _git_bytes(root, "ls-tree", fork, "--", d):
             return
-
-        # Additions keep the old originals. Only these three materializations
-        # may change in a retained ledger, and their content must follow its events.
-        changes = (
-            _git_bytes(
-                root, "diff", "--no-renames", "--name-status", "-z", fork, head, "--", directory
-            )
+        chg = (
+            _git_bytes(root, "diff", "--no-renames", "--name-status", "-z", fork, head, "--", d)
             .decode("utf-8")
             .split("\0")
         )
-        statuses = dict(zip(changes[1::2], changes[::2]))
-        projections = {
-            f"{directory}/{name}" for name in ("task.yaml", "approvals.json", "events.jsonl")
-        }
-        if any(
-            status != "A" and (status != "M" or path not in projections)
-            for path, status in statuses.items()
-        ):
-            raise ValueError(f"{task_id}: retained originals must not be changed or deleted")
-
-        previous = _git_bytes(root, "show", f"{fork}:{directory}/events.jsonl")
-        if not history.startswith(previous):
-            raise ValueError(f"{task_id}: retained event history was rewritten")
-        original = yaml.safe_load(_git_bytes(root, "show", f"{fork}:{directory}/task.yaml"))
-        require_valid_contract("task", original)
-        appended = events[len(previous.splitlines()) :]
-        expected = original
-        for event in appended:
-            if expected["current_state"] != event["from_state"]:
-                raise ValueError(f"{task_id}: retained state does not match original history")
-            payload = event["payload"]
-            kind = event["event_type"]
+        statuses = dict(zip(chg[1::2], chg[::2]))
+        proj = {f"{d}/{n}" for n in ("task.yaml", "approvals.json", "events.jsonl")}
+        _req(
+            not any(st != "A" and (st != "M" or p not in proj) for p, st in statuses.items()),
+            f"{task_id}: retained originals must not be changed or deleted",
+        )
+        prev = _git_bytes(root, "show", f"{fork}:{d}/events.jsonl")
+        _req(hist.startswith(prev), f"{task_id}: retained event history was rewritten")
+        expected = _load_task(root, fork, d)
+        appended = events[len(prev.splitlines()) :]
+        for ev in appended:
+            _req(
+                expected["current_state"] == ev["from_state"],
+                f"{task_id}: retained state does not match original history",
+            )
+            pay, kind = ev["payload"], ev["event_type"]
             if kind == "subject_commit_synchronized":
-                updated = {
+                upd = {
                     **expected,
-                    "subject_commit": payload["new_subject_commit"],
-                    "updated_at": event["occurred_at"],
+                    "subject_commit": pay["new_subject_commit"],
+                    "updated_at": ev["occurred_at"],
                 }
-                if not is_subject_sync_staged_patch(expected, updated, event):
-                    raise ValueError(
-                        f"{task_id}: subject synchronization does not match the original binding"
-                    )
-                expected = updated
+                _req(
+                    is_subject_sync_staged_patch(expected, upd, ev),
+                    f"{task_id}: subject synchronization does not match the original binding",
+                )
+                expected = upd
             elif kind == "risk_facts_recorded":
-                expected, before, after = apply_risk_facts(
-                    expected, payload["decision_unit_id"], payload["after"]
+                expected, bef, aft = apply_risk_facts(
+                    expected, pay["decision_unit_id"], pay["after"]
                 )
-                if before != payload["before"] or after != payload["after"]:
-                    raise ValueError(
-                        f"{task_id}: risk facts do not match their recorded transition"
-                    )
+                _req(
+                    bef == pay["before"] and aft == pay["after"],
+                    f"{task_id}: risk facts do not match their recorded transition",
+                )
             elif kind in {"spec_frozen", "ask_answered"}:
-                digest = (
-                    payload["spec_sha256"]
-                    if kind == "spec_frozen"
-                    else payload["specification_sha256"]
-                )
+                dig = pay["spec_sha256"] if kind == "spec_frozen" else pay["specification_sha256"]
                 expected = {
                     **expected,
-                    "frozen_spec_sha256": digest,
-                    "spec_frozen_at": event["occurred_at"],
+                    "frozen_spec_sha256": dig,
+                    "spec_frozen_at": ev["occurred_at"],
                 }
             expected = {
                 **expected,
-                "current_state": event["to_state"],
-                "updated_at": event["occurred_at"],
+                "current_state": ev["to_state"],
+                "updated_at": ev["occurred_at"],
             }
-        if current != expected:
-            raise ValueError(f"{task_id}: retained task differs from its event projection")
-
-        approvals_path = f"{directory}/approvals.json"
-        if approvals_path in statuses or any(
-            event["event_type"] in {"approval_recorded", "spec_approved", "code_approved"}
-            for event in appended
-        ):
-            original_approvals = (
-                json.loads(_git_bytes(root, "show", f"{fork}:{approvals_path}"))
-                if _git_bytes(root, "ls-tree", fork, "--", approvals_path)
+        _req(cur == expected, f"{task_id}: retained task differs from its event projection")
+        app_path = f"{d}/approvals.json"
+        app_evs = {"approval_recorded", "spec_approved", "code_approved"}
+        if app_path in statuses or any(ev["event_type"] in app_evs for ev in appended):
+            exp_app = (
+                json.loads(_git_bytes(root, "show", f"{fork}:{app_path}"))
+                if _git_bytes(root, "ls-tree", fork, "--", app_path)
                 else []
             )
-            expected_approvals = list(original_approvals)
-            for event in appended:
-                if event["event_type"] in {"approval_recorded", "spec_approved", "code_approved"}:
-                    for approval in event["payload"]["approvals"]:
-                        if approval not in expected_approvals:
-                            expected_approvals.append(approval)
-            if (
-                json.loads(_git_bytes(root, "show", f"{head}:{approvals_path}"))
-                != expected_approvals
-            ):
-                raise ValueError(
-                    f"{task_id}: approvals must preserve and append the recorded approvals"
-                )
+            for ev in appended:
+                if ev["event_type"] in app_evs:
+                    for app in ev["payload"]["approvals"]:
+                        if app not in exp_app:
+                            exp_app.append(app)
+            _req(
+                json.loads(_git_bytes(root, "show", f"{head}:{app_path}")) == exp_app,
+                f"{task_id}: approvals must preserve and append the recorded approvals",
+            )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point for closeout and retained task ledger verification."""
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--base", required=True)
-    parser.add_argument("--head", required=True)
-    parser.add_argument("--task", required=True)
-    parser.add_argument(
+    p = argparse.ArgumentParser(description=__doc__)
+    for opt in ("--base", "--head", "--task"):
+        p.add_argument(opt, required=True)
+    p.add_argument(
         "--retained", action="store_true", help="validate a retained FAILED/BLOCKED record"
     )
-    args = parser.parse_args(argv)
+    args = p.parse_args(argv)
     try:
-        verify = verify_retained if args.retained else verify_closeout
-        verify(Path.cwd(), args.base, args.head, args.task)
+        (verify_retained if args.retained else verify_closeout)(
+            Path.cwd(), args.base, args.head, args.task
+        )
     except (
         ValueError,
         AiflowError,
@@ -241,8 +215,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         OSError,
         subprocess.TimeoutExpired,
         yaml.YAMLError,
-    ) as error:
-        print(f"Ledger verification failed: {error}", file=sys.stderr)
+    ) as err:
+        print(f"Ledger verification failed: {err}", file=sys.stderr)
         return 1
     print(f"Verified {'retained record' if args.retained else 'closeout'} for {args.task}")
     return 0

@@ -1,0 +1,13 @@
+{
+  "context_sha256": "b6a39def2717be6ec8b3031d64ddd4e64338f1708174aa6ce512645e6402a78f",
+  "findings": [],
+  "outcome": "APPROVE",
+  "recorded_at": "2026-12-05T02:50:39Z",
+  "review_id": "REV-0001",
+  "review_stage": "design",
+  "reviewer": "independent-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "Approved design for TASK-0209 on base_commit b2eebdbfe09837961a5c7c60ac99fad73883d5a6 (REVIEW/V2, 9 allowed_scope entries, all 7 spec sections complete, explicit standing authorizations and forbidden_actions verified, zero local paths or usernames).",
+  "task_id": "TASK-0209"
+}

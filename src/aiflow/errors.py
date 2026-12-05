@@ -50,3 +50,16 @@ class PolicyError(AiflowError):
     """Policy loading or evaluation failed."""
 
     default_code = "POLICY_ERROR"
+
+
+def require_that(
+    condition: bool,
+    message: str,
+    code: str,
+    *,
+    error_cls: type[AiflowError] = ContractError,
+    details: Mapping[str, Any] | None = None,
+) -> None:
+    """Raise ``error_cls`` when ``condition`` is false."""
+    if not condition:
+        raise error_cls(message, code=code, details=details)

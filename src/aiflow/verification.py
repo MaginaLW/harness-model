@@ -10,7 +10,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from importlib.util import find_spec
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal, cast
 
 from aiflow.coverage_check import validate_source_domain
 from aiflow.errors import ContractError
@@ -19,25 +19,24 @@ from aiflow.policy import PolicyBundle
 V0_CHECK_IDS = ("contract", "scope", "ruff_check", "ruff_format_check", "smoke")
 V1_EXTRA_CHECK_IDS = ("unit_tests", "regression_tests", "mypy", "coverage_xml", "diff_coverage")
 V1_CHECK_IDS = V0_CHECK_IDS + V1_EXTRA_CHECK_IDS
-V2_EXTRA_CHECK_IDS = (
-    "acceptance",
-    "integration",
-    "targeted_mutation",
-    "independent_verifier",
-)
+V2_EXTRA_CHECK_IDS = ("acceptance", "integration", "targeted_mutation", "independent_verifier")
 V2_CHECK_IDS = V1_CHECK_IDS + V2_EXTRA_CHECK_IDS
 ALLOWED_VARIABLES = frozenset(
-    {"python", "repository_root", "base_commit", "subject_commit", "task_id", "run_dir"}
+    "python repository_root base_commit subject_commit task_id run_dir".split()
 )
-ALLOWED_PARSERS = frozenset({"exit_zero", "pytest", "coverage_xml", "diff_cover"})
-_VARIABLE_PATTERN = re.compile(r"\{([^{}]+)\}")
-_RUN_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
-_COV_TARGET_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*(?:/[A-Za-z_][A-Za-z0-9_.]*)*$")
-# Every pytest check runs the same full coverage suite, so the plan executes it once.
+ALLOWED_PARSERS = frozenset("exit_zero pytest coverage_xml diff_cover".split())
 PYTEST_CHECK_IDS = frozenset(
-    {"unit_tests", "regression_tests", "coverage_xml", "acceptance", "integration"}
+    "unit_tests regression_tests coverage_xml acceptance integration".split()
 )
+_VAR_RE = re.compile(r"\{([^{}]+)\}")
+_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+_COV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*(?:/[A-Za-z_][A-Za-z0-9_.]*)*$")
 FULL_SUITE_TIMEOUT_SECONDS = 3000
+
+
+def _vreq(ok: bool, code: str) -> None:
+    if not ok:
+        raise ContractError(f"Verification error: {code}", code=code)
 
 
 @dataclass(frozen=True)
@@ -122,7 +121,7 @@ class ParsedCheckResult:
     reason_code: str | None = None
 
 
-def _within(path: Path, parent: Path) -> bool:
+def path_within(path: Path, parent: Path) -> bool:
     try:
         path.relative_to(parent)
     except ValueError:
@@ -131,308 +130,220 @@ def _within(path: Path, parent: Path) -> bool:
 
 
 def _strictly_within(path: Path, parent: Path) -> bool:
-    return path != parent and _within(path, parent)
+    return path != parent and path_within(path, parent)
 
 
-def _run_directory(context: VerificationContext) -> Path:
-    root = context.repository_root.resolve()
-    if not root.is_dir():
-        raise ContractError(
-            "Verification repository root is invalid", code="VERIFICATION_CWD_INVALID"
+def _run_directory(ctx: VerificationContext) -> Path:
+    root = ctx.repository_root.resolve()
+    _vreq(root.is_dir(), "VERIFICATION_CWD_INVALID")
+    _vreq(_RUN_ID_RE.fullmatch(ctx.run_id) is not None, "VERIFICATION_RUN_ID_INVALID")
+    if ctx.ci_run_dir is None:
+        logs = (root / ".ai" / "tasks" / ctx.task_id / "logs").resolve()
+        rdir = (logs / ctx.run_id).resolve()
+        _vreq(
+            path_within(logs, root) and _strictly_within(rdir, logs), "VERIFICATION_RUN_DIR_INVALID"
         )
-    if not _RUN_ID_PATTERN.fullmatch(context.run_id):
-        raise ContractError("Verification run ID is invalid", code="VERIFICATION_RUN_ID_INVALID")
-    if context.ci_run_dir is None:
-        run_dir = (root / ".ai" / "tasks" / context.task_id / "logs" / context.run_id).resolve()
-        logs_root = (root / ".ai" / "tasks" / context.task_id / "logs").resolve()
-        if not _within(logs_root, root) or not _strictly_within(run_dir, logs_root):
-            raise ContractError(
-                "Verification run directory escapes task logs", code="VERIFICATION_RUN_DIR_INVALID"
-            )
-        return run_dir
-    ci_root = context.ci_run_dir.resolve()
-    temp_root = Path(tempfile.gettempdir()).resolve()
-    if not ci_root.is_dir() or not _strictly_within(ci_root, temp_root):
-        raise ContractError(
-            "CI run directory is not an operating-system temporary directory",
-            code="CI_RUN_DIR_INVALID",
-        )
+        return rdir
+    ci_root = ctx.ci_run_dir.resolve()
+    ok = ci_root.is_dir() and _strictly_within(ci_root, Path(tempfile.gettempdir()).resolve())
+    _vreq(ok, "CI_RUN_DIR_INVALID")
     return ci_root
 
 
 def _levels(bundle: PolicyBundle) -> Mapping[str, Mapping[str, object]]:
-    document = bundle.documents.get("verification-levels.yaml")
-    if not isinstance(document, Mapping) or not isinstance(document.get("levels"), list):
-        raise ContractError("Verification Policy is invalid", code="VERIFICATION_POLICY_INVALID")
-    raw_levels = [level for level in document["levels"] if isinstance(level, Mapping)]
-    levels = {
-        str(level.get("id")): level for level in raw_levels if isinstance(level.get("id"), str)
-    }
-    if list(levels) not in (["V0", "V1"], ["V0", "V1", "V2"]) or len(raw_levels) != len(levels):
-        raise ContractError(
-            "Verification Policy levels are invalid", code="VERIFICATION_POLICY_INVALID"
-        )
-    return levels
+    doc = bundle.documents.get("verification-levels.yaml")
+    ok_doc = isinstance(doc, Mapping) and isinstance(doc.get("levels"), list)
+    _vreq(ok_doc, "VERIFICATION_POLICY_INVALID")
+    assert isinstance(doc, Mapping)
+    raw = [x for x in cast(list[object], doc["levels"]) if isinstance(x, Mapping)]
+    lvls = {str(x["id"]): x for x in raw if isinstance(x.get("id"), str)}
+    ok_l = list(lvls) in (["V0", "V1"], ["V0", "V1", "V2"]) and len(raw) == len(lvls)
+    _vreq(ok_l, "VERIFICATION_POLICY_INVALID")
+    return lvls
 
 
 def _commands_for(level: Mapping[str, object]) -> Mapping[str, Mapping[str, object]]:
-    checks = level.get("checks")
-    if not isinstance(checks, list):
+    chks = level.get("checks")
+    if not isinstance(chks, list):
         return {}
-    result: dict[str, Mapping[str, object]] = {}
-    for check in checks:
-        if isinstance(check, Mapping) and isinstance(check.get("id"), str):
-            if str(check["id"]) in result:
-                raise ContractError(
-                    "Verification check IDs must be unique",
-                    code="VERIFICATION_CATEGORY_DUPLICATE",
-                )
-            result[str(check["id"])] = check
-    return result
+    out: dict[str, Mapping[str, object]] = {}
+    for c in chks:
+        if isinstance(c, Mapping) and isinstance(c.get("id"), str):
+            cid = str(c["id"])
+            _vreq(cid not in out, "VERIFICATION_CATEGORY_DUPLICATE")
+            out[cid] = c
+    return out
 
 
 def _required_ids(level: str) -> tuple[str, ...]:
-    if level == "V0":
-        return V0_CHECK_IDS
-    if level == "V1":
-        return V1_CHECK_IDS
-    if level == "V2":
-        return V2_CHECK_IDS
-    raise ContractError("Verification level is invalid", code="VERIFICATION_POLICY_INVALID")
+    m = {"V0": V0_CHECK_IDS, "V1": V1_CHECK_IDS, "V2": V2_CHECK_IDS}
+    _vreq(level in m, "VERIFICATION_POLICY_INVALID")
+    return m[level]
 
 
-def _variables(context: VerificationContext, run_dir: Path) -> Mapping[str, str]:
-    return {
-        "python": context.python,
-        "repository_root": context.repository_root.resolve().as_posix(),
-        "base_commit": context.base_commit,
-        "subject_commit": context.subject_commit,
-        "task_id": context.task_id,
-        "run_dir": run_dir.as_posix(),
-    }
-
-
-def _expand_once(value: str, variables: Mapping[str, str]) -> str:
-    unknown = [name for name in _VARIABLE_PATTERN.findall(value) if name not in ALLOWED_VARIABLES]
-    if unknown:
-        raise ContractError(
-            "Verification command has an unknown placeholder",
-            code="VERIFICATION_PLACEHOLDER_INVALID",
-        )
-    expanded = _VARIABLE_PATTERN.sub(lambda match: variables[match.group(1)], value)
-    if (
-        _VARIABLE_PATTERN.search(expanded)
-        or "{" in expanded
-        or "}" in expanded
-        or "$" in expanded
-        or "`" in expanded
-        or re.search(r"%[A-Za-z_][A-Za-z0-9_]*%", expanded)
-    ):
-        raise ContractError(
-            "Verification placeholder expansion is nested or shell-like",
-            code="VERIFICATION_PLACEHOLDER_INVALID",
-        )
-    return expanded
+def _expand_once(val: str, vars_: Mapping[str, str]) -> str:
+    _vreq(
+        all(n in ALLOWED_VARIABLES for n in _VAR_RE.findall(val)),
+        "VERIFICATION_PLACEHOLDER_INVALID",
+    )
+    exp = _VAR_RE.sub(lambda m: vars_[m.group(1)], val)
+    bad = (
+        _VAR_RE.search(exp)
+        or any(c in exp for c in "{}$`")
+        or re.search(r"%[A-Za-z_][A-Za-z0-9_]*%", exp)
+    )
+    _vreq(not bad, "VERIFICATION_PLACEHOLDER_INVALID")
+    return exp
 
 
 def _tool_available(argv: tuple[str, ...]) -> bool:
-    program = argv[0]
+    prog = argv[0]
     if len(argv) >= 3 and argv[1] == "-m":
         try:
             return find_spec(argv[2]) is not None
         except (ImportError, ValueError):
             return False
-    if "/" in program or "\\" in program:
-        return Path(program).is_file()
-    adjacent = Path(sys.executable).resolve().parent / program
-    return (
-        shutil.which(program) is not None
-        or adjacent.is_file()
-        or adjacent.with_suffix(".exe").is_file()
-    )
+    if "/" in prog or "\\" in prog:
+        return Path(prog).is_file()
+    adj = Path(sys.executable).resolve().parent / prog
+    return shutil.which(prog) is not None or adj.is_file() or adj.with_suffix(".exe").is_file()
 
 
 def validate_coverage_target(target: str) -> str:
     """Validate a clean pytest coverage module or relative path target."""
-    if (
-        not isinstance(target, str)
-        or ".." in target
-        or _COV_TARGET_PATTERN.fullmatch(target) is None
-    ):
+    if not isinstance(target, str) or ".." in target or _COV_RE.fullmatch(target) is None:
         raise ValueError("coverage target is invalid")
     return target
 
 
-def _is_valid_pytest_argv(
-    argv: tuple[str, ...], context: VerificationContext, run_dir: Path
-) -> bool:
-    if (
-        len(argv) != 6
-        or argv[:3] != (context.python, "-m", "pytest")
-        or not argv[3].startswith("--cov=")
-        or argv[4:] != ("--cov-branch", f"--cov-report=xml:{(run_dir / 'coverage.xml').as_posix()}")
-    ):
+def _is_valid_pytest_argv(argv: tuple[str, ...], ctx: VerificationContext, rdir: Path) -> bool:
+    xml = (rdir / "coverage.xml").as_posix()
+    pfx = len(argv) == 6 and argv[:3] == (ctx.python, "-m", "pytest")
+    sfx = argv[3].startswith("--cov=") and argv[4:] == ("--cov-branch", f"--cov-report=xml:{xml}")
+    if not (pfx and sfx):
         return False
-    cov_target = argv[3].removeprefix("--cov=")
     try:
-        validate_coverage_target(cov_target)
+        validate_coverage_target(argv[3].removeprefix("--cov="))
     except ValueError:
         return False
     return True
 
 
 def _is_valid_diff_coverage_argv(
-    argv: tuple[str, ...], context: VerificationContext, run_dir: Path
+    argv: tuple[str, ...], ctx: VerificationContext, rdir: Path
 ) -> bool:
-    common_args = ("--run-dir", run_dir.as_posix(), "--base", context.base_commit)
-    if argv == (context.python, "tools/ci/check_coverage.py", *common_args):
+    common = ("--run-dir", rdir.as_posix(), "--base", ctx.base_commit)
+    if argv == (ctx.python, "tools/ci/check_coverage.py", *common):
         return True
-    portable_prefix = (context.python, "-m", "aiflow.coverage_check", *common_args)
-    if argv[: len(portable_prefix)] != portable_prefix:
+    pfx = (ctx.python, "-m", "aiflow.coverage_check", *common)
+    tail = argv[len(pfx) :]
+    if argv[: len(pfx)] != pfx or len(tail) % 2 != 0:
         return False
-    trailing = argv[len(portable_prefix) :]
-    if len(trailing) % 2 != 0:
-        return False
-    for index in range(0, len(trailing), 2):
-        if trailing[index] != "--source":
+    for i in range(0, len(tail), 2):
+        if tail[i] != "--source":
             return False
         try:
-            validate_source_domain(trailing[index + 1])
+            validate_source_domain(tail[i + 1])
         except ValueError:
             return False
     return True
 
 
-def _require_output_semantics(
-    check: VerificationCheck, context: VerificationContext, run_dir: Path
-) -> None:
-    if check.check_id == "smoke" and check.argv[1:] != ("-m", "aiflow", "--help"):
-        raise ContractError("Smoke command is invalid", code="VERIFICATION_COMMAND_INVALID")
-    if check.check_id in PYTEST_CHECK_IDS:
-        expected_parser = "coverage_xml" if check.check_id == "coverage_xml" else "pytest"
-        if (
-            not _is_valid_pytest_argv(check.argv, context, run_dir)
-            or check.environment != {"COVERAGE_FILE": (run_dir / ".coverage").as_posix()}
-            or check.timeout_seconds != FULL_SUITE_TIMEOUT_SECONDS
-            or check.result_parser != expected_parser
-        ):
-            raise ContractError(
-                "Pytest checks must share the run-directory-bound full coverage suite",
-                code="VERIFICATION_COVERAGE_CONFIG_INVALID"
-                if check.check_id == "coverage_xml"
-                else "VERIFICATION_COMMAND_INVALID",
-            )
-    if check.check_id == "diff_coverage":
-        if (
-            not _is_valid_diff_coverage_argv(check.argv, context, run_dir)
-            or check.environment != {}
-            or check.timeout_seconds != 120
-            or check.required is not True
-            or check.result_parser != "exit_zero"
-            or check.threshold != 90
-        ):
-            raise ContractError(
-                "Diff coverage configuration is invalid",
-                code="VERIFICATION_DIFF_COVERAGE_CONFIG_INVALID",
-            )
+def _require_output_semantics(chk: VerificationCheck, ctx: VerificationContext, rdir: Path) -> None:
+    cid = chk.check_id
+    if cid == "smoke":
+        _vreq(chk.argv[1:] == ("-m", "aiflow", "--help"), "VERIFICATION_COMMAND_INVALID")
+    if cid in PYTEST_CHECK_IDS:
+        exp = "coverage_xml" if cid == "coverage_xml" else "pytest"
+        env_ok = chk.environment == {"COVERAGE_FILE": (rdir / ".coverage").as_posix()}
+        to_ok = chk.timeout_seconds == FULL_SUITE_TIMEOUT_SECONDS and chk.result_parser == exp
+        code = (
+            "VERIFICATION_COVERAGE_CONFIG_INVALID"
+            if cid == "coverage_xml"
+            else "VERIFICATION_COMMAND_INVALID"
+        )
+        _vreq(_is_valid_pytest_argv(chk.argv, ctx, rdir) and env_ok and to_ok, code)
+    if cid == "diff_coverage":
+        ok = (
+            _is_valid_diff_coverage_argv(chk.argv, ctx, rdir)
+            and chk.environment == {}
+            and chk.timeout_seconds == 120
+            and chk.required is True
+            and chk.result_parser == "exit_zero"
+            and chk.threshold == 90
+        )
+        _vreq(ok, "VERIFICATION_DIFF_COVERAGE_CONFIG_INVALID")
 
 
 def _parse_check(
     raw: Mapping[str, object],
-    *,
-    level: str,
-    context: VerificationContext,
-    run_dir: Path,
-    allowed_commands: set[str],
-    allowed_environment: set[str],
+    lvl: str,
+    ctx: VerificationContext,
+    rdir: Path,
+    cmds: set[str],
+    envs: set[str],
 ) -> VerificationCheck:
-    identifier = raw.get("id")
-    command = raw.get("command")
-    timeout = raw.get("timeout_seconds")
-    parser = raw.get("result_parser")
-    required = raw.get("required")
-    threshold = raw.get("threshold")
-    if not isinstance(identifier, str) or not isinstance(command, list) or not command:
-        raise ContractError(
-            "Verification check command is invalid", code="VERIFICATION_COMMAND_INVALID"
-        )
-    if not all(isinstance(argument, str) and argument for argument in command):
-        raise ContractError(
-            "Verification command must be an argument array", code="VERIFICATION_COMMAND_INVALID"
-        )
-    if command[0] not in allowed_commands:
-        raise ContractError(
-            "Verification command is not allowed", code="VERIFICATION_COMMAND_DENIED"
-        )
-    if not isinstance(timeout, int) or timeout <= 0:
-        raise ContractError("Verification timeout is invalid", code="VERIFICATION_TIMEOUT_INVALID")
-    if not isinstance(required, bool) or parser not in ALLOWED_PARSERS:
-        raise ContractError(
-            "Verification check metadata is invalid", code="VERIFICATION_CHECK_INVALID"
-        )
-    if threshold is not None and (not isinstance(threshold, int) or isinstance(threshold, bool)):
-        raise ContractError("Verification threshold is invalid", code="VERIFICATION_CHECK_INVALID")
-    variables = _variables(context, run_dir)
-    argv = tuple(_expand_once(argument, variables) for argument in command)
-    environment = raw.get("environment", {})
-    if not isinstance(environment, Mapping) or not all(
-        isinstance(key, str) and isinstance(value, str) for key, value in environment.items()
-    ):
-        raise ContractError("Verification environment is invalid", code="VERIFICATION_ENV_INVALID")
-    if set(environment) - allowed_environment:
-        raise ContractError(
-            "Verification environment is not allowed", code="VERIFICATION_ENV_INVALID"
-        )
-    expanded_environment = {
-        key: _expand_once(value, variables) for key, value in environment.items()
-    }
-    for value in expanded_environment.values():
-        candidate = Path(value)
-        if not candidate.is_absolute() or not _strictly_within(candidate.resolve(), run_dir):
-            raise ContractError(
-                "Verification environment escapes run directory", code="VERIFICATION_ENV_INVALID"
-            )
-    check = VerificationCheck(
-        check_id=identifier,
-        level=level,
-        argv=argv,
-        environment=expanded_environment,
-        cwd=context.repository_root.resolve(),
-        timeout_seconds=timeout,
-        required=required,
-        result_parser=str(parser),
-        threshold=threshold,
+    cid, cmd, to = raw.get("id"), raw.get("command"), raw.get("timeout_seconds")
+    parser, req, thr = raw.get("result_parser"), raw.get("required"), raw.get("threshold")
+    ok_id = isinstance(cid, str)
+    _vreq(ok_id and isinstance(cmd, list) and bool(cmd), "VERIFICATION_COMMAND_INVALID")
+    assert isinstance(cid, str) and isinstance(cmd, list)
+    _vreq(all(isinstance(a, str) and a for a in cmd), "VERIFICATION_COMMAND_INVALID")
+    _vreq(cmd[0] in cmds, "VERIFICATION_COMMAND_DENIED")
+    _vreq(isinstance(to, int) and to > 0, "VERIFICATION_TIMEOUT_INVALID")
+    assert isinstance(to, int)
+    ok_thr = thr is None or (isinstance(thr, int) and not isinstance(thr, bool))
+    _vreq(
+        isinstance(req, bool) and parser in ALLOWED_PARSERS and ok_thr, "VERIFICATION_CHECK_INVALID"
     )
-    _require_output_semantics(check, context, run_dir)
-    return check
-
-
-def _node_plan(bundle: PolicyBundle, context: VerificationContext, level: str) -> VerificationPlan:
-    """Expand fixed roles, never commands supplied by a Node Policy."""
-    from aiflow.node_execution import NODE_COVERAGE_HELPER, NODE_ISTANBUL_HELPER
-
-    revision2 = bundle.policy_version == "3.2.0"
-    if context.ci_run_dir is not None or (level == "V2" and not revision2):
-        raise ContractError(
-            "Node execution capability is unavailable", code="NODE_CAPABILITY_UNAVAILABLE"
+    assert isinstance(req, bool) and (thr is None or isinstance(thr, int))
+    vars_ = {
+        "python": ctx.python,
+        "repository_root": ctx.repository_root.resolve().as_posix(),
+        "base_commit": ctx.base_commit,
+        "subject_commit": ctx.subject_commit,
+        "task_id": ctx.task_id,
+        "run_dir": rdir.as_posix(),
+    }
+    argv = tuple(_expand_once(a, vars_) for a in cmd)
+    env = raw.get("environment", {})
+    _vreq(isinstance(env, Mapping), "VERIFICATION_ENV_INVALID")
+    assert isinstance(env, Mapping)
+    ok_e = all(isinstance(k, str) and isinstance(v, str) for k, v in env.items())
+    _vreq(ok_e and not (set(env) - envs), "VERIFICATION_ENV_INVALID")
+    exp_env = {k: _expand_once(v, vars_) for k, v in env.items()}
+    for v in exp_env.values():
+        _vreq(
+            Path(v).is_absolute() and _strictly_within(Path(v).resolve(), rdir),
+            "VERIFICATION_ENV_INVALID",
         )
-    run_dir = _run_directory(context)
-    roles = context.node_bindings
-    if roles is None:
-        raise ContractError("Node material bindings are required", code="NODE_MATERIALS_REQUIRED")
-    python = (context.python, "-I", "-B", "-m", "aiflow")
+    chk = VerificationCheck(
+        cid, lvl, argv, exp_env, ctx.repository_root.resolve(), to, req, str(parser), thr
+    )
+    _require_output_semantics(chk, ctx, rdir)
+    return chk
+
+
+def build_node_plan_items(
+    level: str, revision2: bool, r: Mapping[str, str]
+) -> tuple[
+    list[tuple[str, int, tuple[tuple[str, ...], ...], str, str, int | None]],
+    list[tuple[str, tuple[str, ...], str, int, tuple[str, ...]]],
+]:
+    """Return shared ordered (checks, executions) specifications for Node verification."""
+    py = (r["py"], "-I", "-B", "-m", "aiflow")
     npm = (
-        roles.node_executable,
-        roles.npm_cli,
+        r["node"],
+        r["npm"],
         "--userconfig",
-        str(roles.user_config),
+        r["ucfg"],
         "--globalconfig",
-        str(roles.global_config),
+        r["gcfg"],
         "--offline",
         "run",
     )
     git = (
-        roles.git_executable,
+        r["git"],
         "--no-optional-locks",
         "-c",
         "core.fsmonitor=false",
@@ -440,119 +351,99 @@ def _node_plan(bundle: PolicyBundle, context: VerificationContext, level: str) -
         "--no-ext-diff",
         "--no-textconv",
     )
-    definitions: list[tuple[str, int, tuple[tuple[str, ...], ...], Path, str, int | None]] = [
-        (
-            "contract",
-            30,
-            (python + ("validate", context.task_id),),
-            context.repository_root,
-            "exit_zero",
-            None,
-        ),
-        (
-            "scope",
-            30,
-            (python + ("scope", context.task_id),),
-            context.repository_root,
-            "exit_zero",
-            None,
-        ),
-        ("smoke", 30, (python + ("--help",),), context.repository_root, "exit_zero", None),
-        ("node_build", 300, (npm + ("build",),), roles.execution_root, "exit_zero", None),
-        ("node_check", 600, (npm + ("check",),), roles.execution_root, "exit_zero", None),
-        (
-            "diff_whitespace",
-            30,
-            (
-                git + ("--check", "--"),
-                git + ("--cached", "--check", "--"),
-                git + ("--check", context.base_commit, context.subject_commit, "--"),
-            ),
-            context.repository_root,
-            "exit_zero",
-            None,
-        ),
+    ws = (
+        git + ("--check", "--"),
+        git + ("--cached", "--check", "--"),
+        git + ("--check", r["base"], r["subj"], "--"),
+    )
+    defs: list[tuple[str, int, tuple[tuple[str, ...], ...], str, str, int | None]] = [
+        ("contract", 30, (py + ("validate", r["task"]),), "original", "exit_zero", None),
+        ("scope", 30, (py + ("scope", r["task"]),), "original", "exit_zero", None),
+        ("smoke", 30, (py + ("--help",),), "original", "exit_zero", None),
+        ("node_build", 300, (npm + ("build",),), "isolated", "exit_zero", None),
+        ("node_check", 600, (npm + ("check",),), "isolated", "exit_zero", None),
+        ("diff_whitespace", 30, ws, "original", "exit_zero", None),
     ]
     if level in {"V1", "V2"}:
-        coverage: tuple[str, ...] = npm + (
+        prov = "istanbul" if revision2 else "v8"
+        cov: tuple[str, ...] = npm + (
             "test",
             "--",
             "--coverage.enabled",
-            "--coverage.provider=istanbul" if revision2 else "--coverage.provider=v8",
+            f"--coverage.provider={prov}",
             "--coverage.include=src/local/**/*.ts",
             "--coverage.reporter=json-summary",
             "--coverage.reporter=json",
             "--coverage.reporter=text",
-            "--coverage.reportsDirectory=" + str(roles.coverage_directory),
+            f"--coverage.reportsDirectory={r['cov']}",
             "--coverage.reportOnFailure",
         )
         if revision2:
-            coverage += (
-                "--config=" + str(roles.execution_root / "vitest.config.ts"),
+            cov += (
+                f"--config={r['vcfg']}",
                 "--dangerouslyIgnoreUnhandledErrors=false",
                 "--reporter=default",
                 "--reporter=json",
-                "--outputFile.json=" + str(roles.coverage_directory.parent / "vitest.json"),
+                f"--outputFile.json={r['vrep']}",
             )
-        helper = (
-            roles.node_executable,
-            "--input-type=module",
-            "--eval",
-            NODE_ISTANBUL_HELPER if revision2 else NODE_COVERAGE_HELPER,
-            str(roles.source_manifest_file),
-            str(roles.expected_map_file),
-        )
-        definitions.extend(
-            [
-                ("ts_coverage", 600, (coverage, helper), roles.execution_root, "exit_zero", None),
-                ("ts_total_lines", 30, (), roles.execution_root, "ts_total_lines", 85),
-                ("ts_diff_lines", 30, (), roles.execution_root, "ts_diff_lines", 90),
-            ]
-        )
-    elif level != "V0":
-        raise ContractError("Node verification level is invalid", code="VERIFY_LEVEL_INVALID")
+        hlp = (r["node"], "--input-type=module", "--eval", r["eval"], r["man"], r["emap"])
+        defs += [
+            ("ts_coverage", 600, (cov, hlp), "isolated", "exit_zero", None),
+            ("ts_total_lines", 30, (), "isolated", "ts_total_lines", 85),
+            ("ts_diff_lines", 30, (), "isolated", "ts_diff_lines", 90),
+        ]
     if level == "V2":
-        definitions.extend(
-            (check_id, 30, (), roles.execution_root, check_id, None)
-            for check_id in (
-                "acceptance",
-                "integration",
-                "targeted_mutation",
-                "independent_verifier",
+        defs.extend((cid, 30, (), "isolated", cid, None) for cid in V2_EXTRA_CHECK_IDS)
+    execs: list[tuple[str, tuple[str, ...], str, int, tuple[str, ...]]] = []
+    for cid, to, cmds, role, _p, _t in defs:
+        for idx, argv in enumerate(cmds):
+            cids = (
+                ("ts_coverage", "acceptance", "integration")
+                if level == "V2" and cid == "ts_coverage" and idx == 0
+                else (cid,)
             )
-        )
-    checks: list[VerificationCheck] = []
-    executions: list[VerificationExecution] = []
-    for check_id, timeout, commands, cwd, parser, threshold in definitions:
-        checks.append(
-            VerificationCheck(
-                check_id,
-                level,
-                commands[0] if commands else (),
-                {},
-                cwd,
-                timeout,
-                True,
-                parser,
-                threshold,
-            )
-        )
-        for index, argv in enumerate(commands):
-            executions.append(
-                VerificationExecution(
-                    f"EXEC-{len(executions) + 1:03d}",
-                    argv,
-                    {},
-                    cwd,
-                    30 if check_id == "ts_coverage" and index == 1 else timeout,
-                    ("ts_coverage", "acceptance", "integration")
-                    if level == "V2" and check_id == "ts_coverage" and index == 0
-                    else (check_id,),
-                )
-            )
-    return VerificationPlan(
-        level, run_dir, tuple(checks), tuple(executions), (), (), context.subject_commit
+            ex_to = 30 if cid == "ts_coverage" and idx == 1 else to
+            execs.append((f"EXEC-{len(execs) + 1:03d}", argv, role, ex_to, cids))
+    return defs, execs
+
+
+def _node_plan(bundle: PolicyBundle, ctx: VerificationContext, level: str) -> VerificationPlan:
+    """Expand fixed roles, never commands supplied by a Node Policy."""
+    from aiflow.node_execution import NODE_COVERAGE_HELPER, NODE_ISTANBUL_HELPER
+
+    rev2 = bundle.policy_version == "3.2.0"
+    _vreq(ctx.ci_run_dir is None and (level != "V2" or rev2), "NODE_CAPABILITY_UNAVAILABLE")
+    _vreq(level in {"V0", "V1", "V2"}, "VERIFY_LEVEL_INVALID")
+    rdir, roles = _run_directory(ctx), ctx.node_bindings
+    _vreq(roles is not None, "NODE_MATERIALS_REQUIRED")
+    assert roles is not None
+    toks = {
+        "py": ctx.python,
+        "node": roles.node_executable,
+        "npm": roles.npm_cli,
+        "ucfg": str(roles.user_config),
+        "gcfg": str(roles.global_config),
+        "git": roles.git_executable,
+        "task": ctx.task_id,
+        "base": ctx.base_commit,
+        "subj": ctx.subject_commit,
+        "cov": str(roles.coverage_directory),
+        "vcfg": str(roles.execution_root / "vitest.config.ts"),
+        "vrep": str(roles.coverage_directory.parent / "vitest.json"),
+        "eval": NODE_ISTANBUL_HELPER if rev2 else NODE_COVERAGE_HELPER,
+        "man": str(roles.source_manifest_file),
+        "emap": str(roles.expected_map_file),
+    }
+    cwds = {"original": ctx.repository_root, "isolated": roles.execution_root}
+    defs, raw_ex = build_node_plan_items(level, rev2, toks)
+    chks = tuple(
+        VerificationCheck(c, level, cmds[0] if cmds else (), {}, cwds[role], to, True, p, thr)
+        for c, to, cmds, role, p, thr in defs
     )
+    execs = tuple(
+        VerificationExecution(e, a, {}, cwds[role], to, cids) for e, a, role, to, cids in raw_ex
+    )
+    return VerificationPlan(level, rdir, chks, execs, (), (), ctx.subject_commit)
 
 
 def parse_verification_plan(
@@ -567,115 +458,68 @@ def parse_verification_plan(
 
     if is_node_policy(bundle):
         return _node_plan(bundle, context, level)
-    document = bundle.documents["verification-levels.yaml"]
-    expected_placeholders = {f"{{{name}}}" for name in ALLOWED_VARIABLES}
-    if (
-        not isinstance(document, Mapping)
-        or set(document.get("allowed_placeholders", [])) != expected_placeholders
-    ):
-        raise ContractError(
-            "Verification placeholder allow-list is invalid",
-            code="VERIFICATION_PLACEHOLDER_INVALID",
-        )
-    allowed_commands = (
-        set(document.get("allowed_commands", [])) if isinstance(document, Mapping) else set()
+    doc: Any = bundle.documents["verification-levels.yaml"]
+    raw_ph = doc.get("allowed_placeholders", []) if isinstance(doc, Mapping) else ()
+    exp_ph = {f"{{{n}}}" for n in ALLOWED_VARIABLES}
+    _vreq(
+        isinstance(doc, Mapping) and isinstance(raw_ph, list) and set(raw_ph) == exp_ph,
+        "VERIFICATION_PLACEHOLDER_INVALID",
     )
-    allowed_environment = (
-        set(document.get("allowed_environment", [])) if isinstance(document, Mapping) else set()
+    rc, re_ = doc.get("allowed_commands", []), doc.get("allowed_environment", [])
+    cmds = {str(x) for x in rc} if isinstance(rc, list) else set()
+    envs = {str(x) for x in re_} if isinstance(re_, list) else set()
+    _vreq(
+        cmds == {"{python}", "diff-cover"} and envs == {"COVERAGE_FILE"},
+        "VERIFICATION_POLICY_INVALID",
     )
-    if allowed_commands != {"{python}", "diff-cover"} or allowed_environment != {"COVERAGE_FILE"}:
-        raise ContractError(
-            "Verification command or environment allow-list is invalid",
-            code="VERIFICATION_POLICY_INVALID",
-        )
-    run_dir = _run_directory(context)
-    levels = _levels(bundle)
-    if level not in levels:
-        raise ContractError("Verification level is invalid", code="VERIFICATION_POLICY_INVALID")
-    by_id = _commands_for(levels[level])
-    required_ids = _required_ids(level)
-    if set(by_id) != set(required_ids):
-        raise ContractError(
-            "Verification Policy check categories are incomplete or unknown",
-            code="VERIFICATION_CATEGORY_MISSING",
-        )
-    if level == "V1":
-        v0 = _commands_for(levels["V0"])
-        if any(dict(by_id[check_id]) != dict(v0[check_id]) for check_id in V0_CHECK_IDS):
-            raise ContractError(
-                "V1 must contain the complete V0 checks",
-                code="VERIFICATION_V1_PREFIX_INVALID",
-            )
+    rdir, levels = _run_directory(context), _levels(bundle)
+    _vreq(level in levels, "VERIFICATION_POLICY_INVALID")
+    by_id, req_ids = _commands_for(levels[level]), _required_ids(level)
+    _vreq(set(by_id) == set(req_ids), "VERIFICATION_CATEGORY_MISSING")
+    pfx_rules = {
+        "V1": ("V0", V0_CHECK_IDS, "VERIFICATION_V1_PREFIX_INVALID"),
+        "V2": ("V1", V1_CHECK_IDS, "VERIFICATION_V2_PREFIX_INVALID"),
+    }
+    if level in pfx_rules:
+        prev_l, p_ids, p_code = pfx_rules[level]
+        prev = _commands_for(levels[prev_l])
+        _vreq(not any(dict(by_id[c]) != dict(prev[c]) for c in p_ids), p_code)
     if level == "V2":
-        v1 = _commands_for(levels["V1"])
-        if any(dict(by_id[check_id]) != dict(v1[check_id]) for check_id in V1_CHECK_IDS):
-            raise ContractError(
-                "V2 must contain the complete V1 checks",
-                code="VERIFICATION_V2_PREFIX_INVALID",
-            )
-        if any(by_id[check_id].get("required") is not True for check_id in V2_EXTRA_CHECK_IDS):
-            raise ContractError(
-                "V2 extra checks must be required", code="VERIFICATION_V2_EXTRA_INVALID"
-            )
-    checks = tuple(
-        _parse_check(
-            by_id[check_id],
-            level=level,
-            context=context,
-            run_dir=run_dir,
-            allowed_commands=allowed_commands,
-            allowed_environment=allowed_environment,
+        _vreq(
+            not any(by_id[c].get("required") is not True for c in V2_EXTRA_CHECK_IDS),
+            "VERIFICATION_V2_EXTRA_INVALID",
         )
-        for check_id in required_ids
+    chks = tuple(_parse_check(by_id[c], level, context, rdir, cmds, envs) for c in req_ids)
+    _vreq(
+        len({c.argv[3] for c in chks if c.check_id in PYTEST_CHECK_IDS}) <= 1,
+        "VERIFICATION_COVERAGE_CONFIG_INVALID",
     )
-    pytest_cov_targets = {check.argv[3] for check in checks if check.check_id in PYTEST_CHECK_IDS}
-    if len(pytest_cov_targets) > 1:
-        raise ContractError(
-            "Pytest checks must share the same coverage target",
-            code="VERIFICATION_COVERAGE_CONFIG_INVALID",
-        )
-    grouped: dict[tuple[object, ...], list[str]] = {}
-    execution_checks: dict[tuple[object, ...], VerificationCheck] = {}
-    for check in checks:
-        identity = (
-            check.argv,
-            tuple(sorted(check.environment.items())),
-            check.cwd,
-            check.log_sensitivity,
-        )
-        grouped.setdefault(identity, []).append(check.check_id)
-        execution_checks.setdefault(identity, check)
-    executions = tuple(
+    grp: dict[tuple[object, ...], list[str]] = {}
+    fst: dict[tuple[object, ...], VerificationCheck] = {}
+    for c in chks:
+        ident = (c.argv, tuple(sorted(c.environment.items())), c.cwd, c.log_sensitivity)
+        grp.setdefault(ident, []).append(c.check_id)
+        fst.setdefault(ident, c)
+    execs = tuple(
         VerificationExecution(
-            execution_id=f"EXEC-{index:03d}",
-            argv=execution_checks[identity].argv,
-            environment=execution_checks[identity].environment,
-            cwd=execution_checks[identity].cwd,
-            timeout_seconds=max(
-                check.timeout_seconds for check in checks if check.check_id in grouped[identity]
-            ),
-            check_ids=tuple(grouped[identity]),
+            f"EXEC-{i:03d}",
+            fst[id_].argv,
+            fst[id_].environment,
+            fst[id_].cwd,
+            max(c.timeout_seconds for c in chks if c.check_id in grp[id_]),
+            tuple(grp[id_]),
         )
-        for index, identity in enumerate(grouped, start=1)
+        for i, id_ in enumerate(grp, 1)
     )
-    blocking: list[str] = []
-    unverified: list[str] = []
-    for check in checks:
-        if tool_available(check.argv):
-            continue
-        if check.required:
-            blocking.append(f"VERIFICATION_TOOL_MISSING:{check.check_id}")
-        else:
-            unverified.append(check.check_id)
-    return VerificationPlan(
-        level,
-        run_dir,
-        checks,
-        executions,
-        tuple(sorted(blocking)),
-        tuple(sorted(unverified)),
-        context.subject_commit,
+    blk = tuple(
+        sorted(
+            f"VERIFICATION_TOOL_MISSING:{c.check_id}"
+            for c in chks
+            if c.required and not tool_available(c.argv)
+        )
     )
+    unv = tuple(sorted(c.check_id for c in chks if not c.required and not tool_available(c.argv)))
+    return VerificationPlan(level, rdir, chks, execs, blk, unv, context.subject_commit)
 
 
 def parse_check_result(
@@ -695,13 +539,13 @@ def parse_check_result(
     if check.result_parser == "diff_cover":
         if "No lines with coverage information in this diff." in output:
             return ParsedCheckResult("passed")
-        match = re.search(r"(?:TOTAL|coverage)[^0-9]*([0-9]+(?:\.[0-9]+)?)%", output, re.I)
-        if match is None:
+        m = re.search(r"(?:TOTAL|coverage)[^0-9]*([0-9]+(?:\.[0-9]+)?)%", output, re.I)
+        if m is None:
             return ParsedCheckResult("failed", "VERIFICATION_DIFF_COVERAGE_UNPARSEABLE")
         try:
-            threshold = float(check.threshold or check.argv[check.argv.index("--fail-under") + 1])
+            thr = float(check.threshold or check.argv[check.argv.index("--fail-under") + 1])
         except (ValueError, IndexError):
             return ParsedCheckResult("failed", "VERIFICATION_DIFF_COVERAGE_UNPARSEABLE")
-        if float(match.group(1)) < threshold:
+        if float(m.group(1)) < thr:
             return ParsedCheckResult("failed", "VERIFICATION_DIFF_COVERAGE_BELOW_THRESHOLD")
     return ParsedCheckResult("passed")

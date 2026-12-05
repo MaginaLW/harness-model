@@ -1,8 +1,4 @@
-"""Offline acceptance contract for the Chapter 11.1 V2 verification plan.
-
-This suite intentionally only parses Policy and exercises pure planning helpers: invoking
-``aiflow verify`` here would recursively run the acceptance suite itself.
-"""
+"""Offline acceptance contract for the Chapter 11.1 V2 verification plan."""
 
 from __future__ import annotations
 
@@ -30,67 +26,40 @@ from aiflow.verification_service import (
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def _plan(tmp_path: Path):
+def _plan(tmp_path: Path, level: str = "V2"):
     return parse_verification_plan(
         load_policy_bundle(ROOT),
         VerificationContext(
-            tmp_path,
-            "TASK-ACCEPTANCE",
-            "a" * 40,
-            "b" * 40,
-            sys.executable,
-            "offline-acceptance",
+            tmp_path, "TASK-ACCEPTANCE", "a" * 40, "b" * 40, sys.executable, "offline"
         ),
-        level="V2",
-        tool_available=lambda _argv: True,
+        level=level,
+        tool_available=lambda _a: True,
     )
 
 
-def test_v2_policy_exposes_real_offline_acceptance_and_integration(tmp_path: Path) -> None:
-    plan = _plan(tmp_path)
-    by_id = {check.check_id: check for check in plan.checks}
-
-    assert tuple(check.check_id for check in plan.checks) == V1_CHECK_IDS + V2_EXTRA_CHECK_IDS
-    assert by_id["acceptance"].argv == by_id["integration"].argv == by_id["coverage_xml"].argv
-    assert by_id["acceptance"].argv[1:4] == ("-m", "pytest", "--cov=aiflow")
-    shared = [item for item in plan.executions if "acceptance" in item.check_ids]
+def test_v2_policy_scheduling_and_v1_isolation(tmp_path: Path) -> None:
+    full = _plan(tmp_path, "V2")
+    by_id = {c.check_id: c for c in full.checks}
+    assert tuple(c.check_id for c in full.checks) == V1_CHECK_IDS + V2_EXTRA_CHECK_IDS
+    assert by_id["acceptance"].argv == by_id["integration"].argv == by_id[
+        "coverage_xml"
+    ].argv and by_id["acceptance"].argv[1:4] == ("-m", "pytest", "--cov=aiflow")
+    shared = [e for e in full.executions if "acceptance" in e.check_ids]
     assert len(shared) == 1 and "integration" in shared[0].check_ids
 
-
-def test_selected_acceptance_never_schedules_mutation(tmp_path: Path) -> None:
-    full = _plan(tmp_path)
-    execution, evidence_checks = _v2_plans(full, ("acceptance",))
-
-    assert tuple(check.check_id for check in execution.checks) == ("acceptance",)
-    assert tuple(check.check_id for check in evidence_checks) == (
+    exe, ev_chks = _v2_plans(full, ("acceptance",))
+    assert tuple(c.check_id for c in exe.checks) == ("acceptance",)
+    assert tuple(c.check_id for c in ev_chks) == (
         "acceptance",
         "integration",
         "targeted_mutation",
         "independent_verifier",
     )
-    assert "targeted_mutation" not in {
-        item for run in execution.executions for item in run.check_ids
-    }
+    assert "targeted_mutation" not in {i for r in exe.executions for i in r.check_ids}
 
-
-def test_v1_never_requires_or_schedules_targeted_mutation(tmp_path: Path) -> None:
-    plan = parse_verification_plan(
-        load_policy_bundle(ROOT),
-        VerificationContext(
-            tmp_path,
-            "TASK-ACCEPTANCE",
-            "a" * 40,
-            "b" * 40,
-            sys.executable,
-            "offline-v1-acceptance",
-        ),
-        level="V1",
-        tool_available=lambda _argv: True,
-    )
-
-    assert tuple(check.check_id for check in plan.checks) == V1_CHECK_IDS
-    assert "targeted_mutation" not in {
-        item for execution in plan.executions for item in execution.check_ids
+    v1 = _plan(tmp_path, "V1")
+    assert tuple(c.check_id for c in v1.checks) == V1_CHECK_IDS and "targeted_mutation" not in {
+        i for r in v1.executions for i in r.check_ids
     }
 
 
@@ -105,39 +74,39 @@ def test_v1_never_requires_or_schedules_targeted_mutation(tmp_path: Path) -> Non
 def test_v2_mutation_projection_cannot_hide_uncovered_results(
     outcome: str, passed: bool, reason: str | None
 ) -> None:
-    fixture = ROOT / "tests" / "fixtures" / "contracts" / "valid" / "evidence-v2.json"
-    evidence = json.loads(fixture.read_text(encoding="utf-8"))
-    projection = evidence["targeted_mutation"]
-    for result in projection["results"]:
-        result["outcome"] = outcome
+    ev = json.loads(
+        (ROOT / "tests/fixtures/contracts/valid/evidence-v2.json").read_text(encoding="utf-8")
+    )
+    proj = ev["targeted_mutation"]
+    for r in proj["results"]:
+        r["outcome"] = outcome
     facts = TargetedMutationFacts(
         passed,
         reason,
-        projection["evidence_ref"],
-        projection["mutation_evidence_sha256"],
-        projection["manifest_ref"],
-        tuple(projection["results"]),
+        proj["evidence_ref"],
+        proj["mutation_evidence_sha256"],
+        proj["manifest_ref"],
+        tuple(proj["results"]),
     )
-
-    upgraded = _upgrade_v2_pre_evidence(
-        evidence,
-        mutation_projection=projection,
+    up = _upgrade_v2_pre_evidence(
+        ev,
+        mutation_projection=proj,
         mutation_facts=facts,
         verifier_actor="offline-verifier",
         verifier_context_sha256="d" * 64,
         design_review=ReviewAssessment({"context_sha256": "e" * 64}, {"review_id": "REV-0001"}),
     )
-    checks = {check["check_id"]: check for check in upgraded["checks"]}
-    assert checks["targeted_mutation"]["status"] == ("passed" if passed else "failed")
-    assert checks["targeted_mutation"]["reason_code"] == reason
-    assert upgraded["conclusion"] == ("passed" if passed else "failed")
+    chks = {c["check_id"]: c for c in up["checks"]}
+    assert (
+        chks["targeted_mutation"]["status"],
+        chks["targeted_mutation"]["reason_code"],
+        up["conclusion"],
+    ) == ("passed" if passed else "failed", reason, "passed" if passed else "failed")
 
 
-def test_missing_mutation_projection_is_explicit_and_manifest_complete() -> None:
-    projection = _missing_mutation_projection("TASK-0001")
-
-    assert projection["mutation_evidence_sha256"] == "0" * 64
-    assert [item["mutation_id"] for item in projection["results"]] == [
-        f"MUT-V2-{index:03d}" for index in range(1, 6)
-    ]
-    assert {item["outcome"] for item in projection["results"]} == {"unverified"}
+def test_missing_mutation_projection_is_manifest_complete() -> None:
+    proj = _missing_mutation_projection("TASK-0001")
+    assert proj["mutation_evidence_sha256"] == "0" * 64 and [
+        i["mutation_id"] for i in proj["results"]
+    ] == [f"MUT-V2-{i:03d}" for i in range(1, 6)]
+    assert {i["outcome"] for i in proj["results"]} == {"unverified"}

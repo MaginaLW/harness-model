@@ -14,40 +14,49 @@ from aiflow.policy import (
 )
 from aiflow.verification import V0_CHECK_IDS
 
-V0 = "V0"
-V1 = "V1"
-V2 = "V2"
-_V2_REQUIREMENTS = (
-    (
-        "acceptance_required",
-        "VERIFICATION-V2-ACCEPTANCE-REQUIRED",
-        "Acceptance verification requires V2.",
-    ),
-    (
-        "integration_required",
-        "VERIFICATION-V2-INTEGRATION-REQUIRED",
-        "Integration verification requires V2.",
-    ),
+V0, V1, V2 = "V0", "V1", "V2"
+_V2_REQS = (
+    ("acceptance_required", "VERIFICATION-V2-ACCEPTANCE-REQUIRED", "Acceptance requires V2."),
+    ("integration_required", "VERIFICATION-V2-INTEGRATION-REQUIRED", "Integration requires V2."),
     (
         "targeted_mutation_required",
         "VERIFICATION-V2-TARGETED-MUTATION-REQUIRED",
-        "Targeted mutation verification requires V2.",
+        "Targeted mutation requires V2.",
     ),
     (
         "independent_verifier_required",
         "VERIFICATION-V2-INDEPENDENT-VERIFIER-REQUIRED",
-        "Independent verifier evidence requires V2.",
+        "Independent verifier requires V2.",
     ),
 )
-_CHARACTERISTIC_KEYS = frozenset(
-    {
+_V1_RULES: tuple[tuple[str, object, str, str], ...] = (
+    ("behavior_changed", True, "VERIFICATION-BEHAVIOR-CHANGED", "Behavior changes require V1."),
+    ("code_modified", True, "VERIFICATION-CODE-MODIFIED", "Code changes require V1."),
+    ("interaction_scope", "cross_file", "VERIFICATION-CROSS-FILE", "Cross-file scope requires V1."),
+    (
+        "interaction_scope",
+        "cross_module",
+        "VERIFICATION-CROSS-MODULE",
+        "Cross-module scope requires V1.",
+    ),
+    ("regression_risk", True, "VERIFICATION-REGRESSION-RISK", "Regression risk requires V1."),
+    (
+        "error_detectability",
+        "low",
+        "VERIFICATION-LOW-DETECTABILITY",
+        "Low detectability requires V1.",
+    ),
+    ("mechanical", False, "VERIFICATION-NON-MECHANICAL", "Non-mechanical work requires V1."),
+)
+_CHARS = frozenset(
+    (
         "mechanical",
         "behavior_changed",
         "code_modified",
         "interaction_scope",
         "regression_risk",
         "error_detectability",
-    }
+    )
 )
 
 
@@ -90,219 +99,138 @@ class TaskVerificationDecision:
     def to_dict(self) -> dict[str, object]:
         return {
             "verification_level": self.level,
-            "unit_decisions": [decision.to_dict() for decision in self.unit_decisions],
+            "unit_decisions": [d.to_dict() for d in self.unit_decisions],
             "blocking_reasons": list(self.blocking_reasons),
         }
 
 
+def _policy_levels(bundle: PolicyBundle) -> list[Mapping[str, object]] | None:
+    doc = bundle.documents.get("verification-levels.yaml")
+    lvls = doc.get("levels") if isinstance(doc, Mapping) else None
+    if isinstance(lvls, list) and all(isinstance(x, Mapping) for x in lvls):
+        return [x for x in lvls if isinstance(x, Mapping)]
+    return None
+
+
 def _policy_v0_complete(bundle: PolicyBundle) -> bool:
-    """Require the baseline V0 gates by ID and mark each as required."""
     if is_node_policy_candidate(bundle.documents):
         return is_node_policy(bundle)
-    document = bundle.documents.get("verification-levels.yaml")
-    if not isinstance(document, Mapping):
+    v0s = [x for x in (_policy_levels(bundle) or ()) if x.get("id") == V0]
+    chks = v0s[0].get("checks") if len(v0s) == 1 else None
+    if not isinstance(chks, list):
         return False
-    levels = document.get("levels")
-    if not isinstance(levels, list):
-        return False
-    v0_levels = [level for level in levels if isinstance(level, Mapping) and level.get("id") == V0]
-    if len(v0_levels) != 1:
-        return False
-    checks = v0_levels[0].get("checks")
-    if not isinstance(checks, list):
-        return False
-    required = {
-        check.get("id")
-        for check in checks
-        if isinstance(check, Mapping) and check.get("required") is True
-    }
-    return required.issuperset(V0_CHECK_IDS)
+    return {
+        c.get("id") for c in chks if isinstance(c, Mapping) and c.get("required") is True
+    }.issuperset(V0_CHECK_IDS)
 
 
 def _policy_v2_complete(bundle: PolicyBundle) -> bool:
     if is_node_policy_candidate(bundle.documents):
         return bundle.policy_version == NODE_V2_POLICY_VERSION and is_node_policy(bundle)
-    document = bundle.documents.get("verification-levels.yaml")
-    if not isinstance(document, Mapping) or not isinstance(document.get("levels"), list):
+    lvls = _policy_levels(bundle)
+    if lvls is None or len(lvls) != 3 or [x.get("id") for x in lvls] != [V0, V1, V2]:
         return False
-    levels = document["levels"]
-    if len(levels) != 3 or [level.get("id") for level in levels if isinstance(level, Mapping)] != [
-        V0,
-        V1,
-        V2,
-    ]:
+    c1, c2 = lvls[1].get("checks"), lvls[2].get("checks")
+    if not isinstance(c1, list) or not isinstance(c2, list):
         return False
-    v1 = cast(Mapping[str, object], levels[1])
-    v2 = cast(Mapping[str, object], levels[2])
-    v1_checks, v2_checks = v1.get("checks"), v2.get("checks")
-    if not isinstance(v1_checks, list) or not isinstance(v2_checks, list):
-        return False
-    extras = v2_checks[len(v1_checks) :]
+    ext = c2[len(c1) :]
+    exp = [r[0].removesuffix("_required") for r in _V2_REQS]
+    got = [x.get("id") for x in ext if isinstance(x, Mapping)]
     return (
-        v2_checks[: len(v1_checks)] == v1_checks
-        and [item.get("id") for item in extras if isinstance(item, Mapping)]
-        == [item[0].removesuffix("_required") for item in _V2_REQUIREMENTS]
-        and len(extras) == len(_V2_REQUIREMENTS)
-        and all(isinstance(item, Mapping) and item.get("required") is True for item in extras)
+        c2[: len(c1)] == c1
+        and got == exp
+        and len(ext) == len(_V2_REQS)
+        and all(isinstance(x, Mapping) and x.get("required") is True for x in ext)
     )
 
 
 def _v2_reasons(unit: Mapping[str, object]) -> tuple[tuple[str, str], ...] | None:
-    requirements = unit.get("verification_requirements")
-    if requirements is None:
+    reqs = unit.get("verification_requirements")
+    if reqs is None:
         return ()
-    if not isinstance(requirements, Mapping):
+    if not isinstance(reqs, Mapping) or (set(reqs) - {r[0] for r in _V2_REQS}):
         return None
-    if set(requirements) - {item[0] for item in _V2_REQUIREMENTS}:
+    if not all(isinstance(v, bool) for v in reqs.values()):
         return None
-    if not all(isinstance(value, bool) for value in requirements.values()):
-        return None
-    return tuple(
-        (rule_id, explanation)
-        for key, rule_id, explanation in _V2_REQUIREMENTS
-        if requirements.get(key) is True
-    )
+    return tuple((rid, exp) for k, rid, exp in _V2_REQS if reqs.get(k) is True)
 
 
 def _characteristics(unit: Mapping[str, object]) -> tuple[Mapping[str, object] | None, str | None]:
-    facts = unit.get("change_characteristics")
-    if not isinstance(facts, Mapping) or not _CHARACTERISTIC_KEYS.issubset(facts):
+    f = unit.get("change_characteristics")
+    if not isinstance(f, Mapping) or not _CHARS.issubset(f):
         return None, "VERIFICATION-FACTS-INCOMPLETE"
-    mechanical = facts.get("mechanical")
-    behavior_changed = facts.get("behavior_changed")
-    code_modified = facts.get("code_modified")
-    regression_risk = facts.get("regression_risk")
-    interaction_scope = facts.get("interaction_scope")
-    error_detectability = facts.get("error_detectability")
-    if (
-        not all(
-            isinstance(value, bool)
-            for value in (mechanical, behavior_changed, code_modified, regression_risk)
-        )
-        or interaction_scope not in {"local", "cross_file", "cross_module"}
-        or error_detectability not in {"high", "low"}
-    ):
-        return None, "VERIFICATION-FACTS-INVALID"
-    return facts, None
+    ok_b = all(
+        isinstance(f.get(k), bool)
+        for k in ("mechanical", "behavior_changed", "code_modified", "regression_risk")
+    )
+    ok_s = f.get("interaction_scope") in {"local", "cross_file", "cross_module"}
+    ok_d = f.get("error_detectability") in {"high", "low"}
+    return (f, None) if ok_b and ok_s and ok_d else (None, "VERIFICATION-FACTS-INVALID")
 
 
 def _is_completed(unit: Mapping[str, object]) -> bool:
-    return (
-        unit.get("completed") is True
-        or str(unit.get("status", unit.get("state", ""))).upper() == "COMPLETED"
-    )
+    st = str(unit.get("status", unit.get("state", ""))).upper()
+    return unit.get("completed") is True or st == "COMPLETED"
 
 
 def determine_verification_level(
     unit: Mapping[str, object], bundle: PolicyBundle
 ) -> VerificationDecision:
     """Select V0/V1 strictly from unit facts; routing is intentionally absent."""
-    identifier = unit.get("decision_unit_id")
-    decision_unit_id = identifier if isinstance(identifier, str) and identifier else "unknown"
-    v2_reasons = _v2_reasons(unit)
-    if v2_reasons is None:
+    ident = unit.get("decision_unit_id")
+    uid = ident if isinstance(ident, str) and ident else "unknown"
+    v2 = _v2_reasons(unit)
+    if v2 is None:
         return VerificationDecision(
-            decision_unit_id,
-            V1,
-            ("VERIFICATION-V2-FACTS-INVALID",),
-            ("V2 verification requirements are invalid; V1 is required.",),
+            uid, V1, ("VERIFICATION-V2-FACTS-INVALID",), ("V2 requirements invalid.",)
         )
-    if v2_reasons:
-        if is_node_policy_candidate(bundle.documents) and not _policy_v2_complete(bundle):
-            return VerificationDecision(
-                decision_unit_id,
-                V2,
-                tuple(reason[0] for reason in v2_reasons),
-                tuple(reason[1] for reason in v2_reasons),
-                ("installed_engine_evidence_unavailable",),
-            )
-        if not _policy_v2_complete(bundle):
-            return VerificationDecision(
-                decision_unit_id,
-                V1,
-                ("VERIFICATION-V2-POLICY-INCOMPLETE",),
-                ("V2 requirements are present but the V2 Policy is incomplete.",),
-                ("VERIFICATION-V2-POLICY-INCOMPLETE",),
-            )
+    if v2:
+        v2_ok = _policy_v2_complete(bundle)
+        if not v2_ok and not is_node_policy_candidate(bundle.documents):
+            code = "VERIFICATION-V2-POLICY-INCOMPLETE"
+            return VerificationDecision(uid, V1, (code,), ("V2 Policy is incomplete.",), (code,))
+        blk = ("installed_engine_evidence_unavailable",) if not v2_ok else ()
+        return VerificationDecision(uid, V2, tuple(r[0] for r in v2), tuple(r[1] for r in v2), blk)
+    facts, ferr = _characteristics(unit)
+    if ferr is not None:
         return VerificationDecision(
-            decision_unit_id,
-            V2,
-            tuple(reason[0] for reason in v2_reasons),
-            tuple(reason[1] for reason in v2_reasons),
-        )
-
-    facts, fact_error = _characteristics(unit)
-    if fact_error is not None:
-        return VerificationDecision(
-            decision_unit_id,
-            V1,
-            (fact_error,),
-            ("Explicit low-risk verification facts are unavailable; V1 is required.",),
+            uid, V1, (ferr,), ("Low-risk facts unavailable; V1 is required.",)
         )
     assert facts is not None
-
-    v1_reasons: list[tuple[str, str]] = []
-    if facts["behavior_changed"] is True:
-        v1_reasons.append(("VERIFICATION-BEHAVIOR-CHANGED", "Behavior changes require V1."))
-    if facts["code_modified"] is True:
-        v1_reasons.append(("VERIFICATION-CODE-MODIFIED", "Code changes require V1."))
-    scope = facts["interaction_scope"]
-    if scope == "cross_file":
-        v1_reasons.append(("VERIFICATION-CROSS-FILE", "Cross-file interaction requires V1."))
-    elif scope == "cross_module":
-        v1_reasons.append(("VERIFICATION-CROSS-MODULE", "Cross-module interaction requires V1."))
-    if facts["regression_risk"] is True:
-        v1_reasons.append(("VERIFICATION-REGRESSION-RISK", "Regression risk requires V1."))
-    if facts["error_detectability"] == "low":
-        v1_reasons.append(
-            ("VERIFICATION-LOW-DETECTABILITY", "Low error detectability requires V1.")
+    v1 = [(rid, exp) for fld, tgt, rid, exp in _V1_RULES if facts[fld] is tgt or facts[fld] == tgt]
+    v0_ok = _policy_v0_complete(bundle)
+    if v1:
+        lvl, rids, exps = V1, tuple(r[0] for r in v1), tuple(r[1] for r in v1)
+    elif not v0_ok:
+        lvl, rids, exps = (
+            V1,
+            ("VERIFICATION-V1-POLICY-INCOMPLETE",),
+            ("V0 checks incomplete; V1 is required.",),
         )
-    if facts["mechanical"] is not True:
-        v1_reasons.append(("VERIFICATION-NON-MECHANICAL", "Non-mechanical work requires V1."))
-
-    if v1_reasons:
-        level = V1
-        rule_ids = tuple(reason[0] for reason in v1_reasons)
-        explanations = tuple(reason[1] for reason in v1_reasons)
-    elif not _policy_v0_complete(bundle):
-        level = V1
-        rule_ids = ("VERIFICATION-V1-POLICY-INCOMPLETE",)
-        explanations = ("The V0 Policy checks are incomplete; V1 is required.",)
     else:
-        level = V0
-        rule_ids = ("VERIFICATION-V0-LOW-RISK",)
-        explanations = ("Explicit low-risk facts and complete V0 checks permit V0.",)
-
-    verification = unit.get("verification")
-    blocking: tuple[str, ...] = ()
-    if not _policy_v0_complete(bundle):
-        blocking += ("VERIFICATION-V0-POLICY-INCOMPLETE",)
-    if isinstance(verification, Mapping) and verification.get("tools_missing") is True:
-        blocking += ("VERIFICATION-TOOLS-MISSING",)
-    return VerificationDecision(decision_unit_id, level, rule_ids, explanations, blocking)
+        lvl, rids, exps = V0, ("VERIFICATION-V0-LOW-RISK",), ("Low-risk facts permit V0.",)
+    verif = unit.get("verification")
+    miss_t = isinstance(verif, Mapping) and verif.get("tools_missing") is True
+    blks = [
+        *(("VERIFICATION-V0-POLICY-INCOMPLETE",) if not v0_ok else ()),
+        *(("VERIFICATION-TOOLS-MISSING",) if miss_t else ()),
+    ]
+    return VerificationDecision(uid, lvl, rids, exps, tuple(blks))
 
 
 def summarize_task_verification(
     units: Sequence[Mapping[str, object]], bundle: PolicyBundle
 ) -> TaskVerificationDecision:
     """Aggregate unfinished units while preserving completed-unit evidence."""
-    decisions = tuple(determine_verification_level(unit, bundle) for unit in units)
-    unfinished = [
-        decision for unit, decision in zip(units, decisions, strict=True) if not _is_completed(unit)
-    ]
-    if not unfinished:
-        return TaskVerificationDecision("completed", decisions)
-    level = (
-        V2
-        if any(decision.level == V2 for decision in unfinished)
-        else V1
-        if any(decision.level == V1 for decision in unfinished)
-        else V0
+    decs = tuple(determine_verification_level(u, bundle) for u in units)
+    unf = [d for u, d in zip(units, decs, strict=True) if not _is_completed(u)]
+    if not unf:
+        return TaskVerificationDecision("completed", decs)
+    lvls = {d.level for d in unf}
+    lvl = V2 if V2 in lvls else (V1 if V1 in lvls else V0)
+    return TaskVerificationDecision(
+        lvl, decs, tuple(dict.fromkeys(r for d in unf for r in d.blocking_reasons))
     )
-    blocking_reasons = tuple(
-        dict.fromkeys(reason for decision in unfinished for reason in decision.blocking_reasons)
-    )
-    return TaskVerificationDecision(level, decisions, blocking_reasons)
 
 
 def verification_for_task(
@@ -310,21 +238,13 @@ def verification_for_task(
 ) -> TaskVerificationDecision:
     """Determine verification for a task's decision units without route input."""
     units = task.get("decision_units")
-    if not isinstance(units, list) or not all(isinstance(unit, Mapping) for unit in units):
-        return TaskVerificationDecision(
-            V1,
-            (
-                VerificationDecision(
-                    "unknown",
-                    V1,
-                    ("VERIFICATION-DECISION-UNITS-INVALID",),
-                    ("Decision units are unavailable; V1 is required.",),
-                    ("VERIFICATION-DECISION-UNITS-INVALID",),
-                ),
-            ),
-            ("VERIFICATION-DECISION-UNITS-INVALID",),
+    if not isinstance(units, list) or not all(isinstance(u, Mapping) for u in units):
+        code = "VERIFICATION-DECISION-UNITS-INVALID"
+        dec = VerificationDecision(
+            "unknown", V1, (code,), ("Decision units unavailable.",), (code,)
         )
-    return summarize_task_verification(units, bundle)
+        return TaskVerificationDecision(V1, (dec,), (code,))
+    return summarize_task_verification(cast(Sequence[Mapping[str, object]], units), bundle)
 
 
 evaluate_verification_level = determine_verification_level

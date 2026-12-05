@@ -2,41 +2,35 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Literal
 
 from aiflow.decision_units import classification_input_digest
+from aiflow.storage import canonical_sha256
 
 FreshnessStatus = Literal["fresh", "stale", "missing", "not_applicable"]
 V2_CODE_APPROVAL_FACTS = (
-    "v2_final_evidence",
-    "v2_snapshot_current",
-    "v2_verifier_independent",
-    "v2_context_current",
-    "v2_reviews_current",
-    "v2_checks_current",
-    "v2_mutation_killed",
-)
+    "v2_final_evidence v2_snapshot_current v2_verifier_independent v2_context_current "
+    "v2_reviews_current v2_checks_current v2_mutation_killed"
+).split()
 _ORDER = (
-    "FRESHNESS_ARTIFACT_INVALID",
-    "FRESHNESS_SUBJECT_CHANGED",
-    "FRESHNESS_ATTESTATION_CHANGED",
-    "FRESHNESS_GOVERNANCE_CHANGED",
-    "FRESHNESS_SPEC_CHANGED",
-    "FRESHNESS_POLICY_CHANGED",
-    "FRESHNESS_CLASSIFICATION_CHANGED",
-    "FRESHNESS_VERIFICATION_CHANGED",
-    "FRESHNESS_EVIDENCE_CHANGED",
-    "FRESHNESS_EVIDENCE_NOT_PASSED",
-    "FRESHNESS_SCOPE_CHANGED",
-    "FRESHNESS_ACTION_CHANGED",
-    "FRESHNESS_ACTION_EXPIRED",
-    "FRESHNESS_ACTION_USED",
-)
+    "FRESHNESS_ARTIFACT_INVALID FRESHNESS_SUBJECT_CHANGED FRESHNESS_ATTESTATION_CHANGED "
+    "FRESHNESS_GOVERNANCE_CHANGED FRESHNESS_SPEC_CHANGED FRESHNESS_POLICY_CHANGED "
+    "FRESHNESS_CLASSIFICATION_CHANGED FRESHNESS_VERIFICATION_CHANGED FRESHNESS_EVIDENCE_CHANGED "
+    "FRESHNESS_EVIDENCE_NOT_PASSED FRESHNESS_SCOPE_CHANGED FRESHNESS_ACTION_CHANGED "
+    "FRESHNESS_ACTION_EXPIRED FRESHNESS_ACTION_USED"
+).split()
+_FIELD_REASON = {
+    "repository_id": "FRESHNESS_SCOPE_CHANGED",
+    "branch": "FRESHNESS_SCOPE_CHANGED",
+    "base_commit": "FRESHNESS_SCOPE_CHANGED",
+    "policy_sha256": "FRESHNESS_POLICY_CHANGED",
+    "subject_commit": "FRESHNESS_SUBJECT_CHANGED",
+    "spec_sha256": "FRESHNESS_SPEC_CHANGED",
+    "classification_input_sha256": "FRESHNESS_CLASSIFICATION_CHANGED",
+}
 
 
 @dataclass(frozen=True)
@@ -53,21 +47,21 @@ def current_classification_input_digest(
     events: Sequence[Mapping[str, object]],
 ) -> tuple[str, bool]:
     """Preserve classification facts across an ordered audited subject synchronization chain."""
-    current_subject = task.get("subject_commit")
-    classified_subject = classification.get("subject_commit")
-    cursor = classified_subject
-    for event in events:
-        payload = event.get("payload")
+    cur_subj, cls_subj = task.get("subject_commit"), classification.get("subject_commit")
+    cursor = cls_subj
+    for ev in events:
+        pl = ev.get("payload")
         if (
-            event.get("event_type") == "subject_commit_synchronized"
-            and isinstance(payload, Mapping)
-            and payload.get("old_subject_commit") == cursor
-            and isinstance(payload.get("new_subject_commit"), str)
+            ev.get("event_type") == "subject_commit_synchronized"
+            and isinstance(pl, Mapping)
+            and pl.get("old_subject_commit") == cursor
+            and isinstance(pl.get("new_subject_commit"), str)
         ):
-            cursor = payload["new_subject_commit"]
-    synchronized = current_subject != classified_subject and cursor == current_subject
-    digest_task = {**task, "subject_commit": classified_subject} if synchronized else dict(task)
-    return classification_input_digest(digest_task, units), synchronized
+            cursor = pl["new_subject_commit"]
+    synced = cur_subj != cls_subj and cursor == cur_subj
+    return classification_input_digest(
+        {**task, "subject_commit": cls_subj} if synced else dict(task), units
+    ), synced
 
 
 def evaluate_freshness(
@@ -80,28 +74,26 @@ def evaluate_freshness(
     invalid: bool = False,
 ) -> ArtifactFreshness:
     """Compare public binding facts without reading or modifying artifact contents."""
-    task_id = str(current.get("task_id", "TASK-0000"))
-    command = {
-        "classification": ("aiflow", "classify", task_id),
-        "evidence": ("aiflow", "verify", task_id),
-        "spec_approval": ("aiflow", "approve", task_id, "--type", "spec"),
-        "code_approval": ("aiflow", "approve", task_id, "--type", "code"),
-        "action_approval": ("aiflow", "approve", task_id, "--type", "action"),
+    tid = str(current.get("task_id", "TASK-0000"))
+    cmd = {
+        "classification": ("aiflow", "classify", tid),
+        "evidence": ("aiflow", "verify", tid),
+        "spec_approval": ("aiflow", "approve", tid, "--type", "spec"),
+        "code_approval": ("aiflow", "approve", tid, "--type", "code"),
+        "action_approval": ("aiflow", "approve", tid, "--type", "action"),
     }[artifact_type]
     if artifact is None:
-        if current.get("applicable") is False:
-            return ArtifactFreshness("not_applicable", (), ())
-        return ArtifactFreshness("missing", ("FRESHNESS_ARTIFACT_MISSING",), command)
+        return (
+            ArtifactFreshness("not_applicable", (), ())
+            if current.get("applicable") is False
+            else ArtifactFreshness("missing", ("FRESHNESS_ARTIFACT_MISSING",), cmd)
+        )
     reasons: list[str] = ["FRESHNESS_ARTIFACT_INVALID"] if invalid else []
-    classification_fields = [
-        "base_commit",
-        "policy_sha256",
-        "classification_input_sha256",
-    ]
-    if current.get("subject_synchronized") is not True:
-        classification_fields.append("subject_commit")
+    cls_fields = ("base_commit", "policy_sha256", "classification_input_sha256") + (
+        () if current.get("subject_synchronized") is True else ("subject_commit",)
+    )
     fields = {
-        "classification": (*classification_fields,),
+        "classification": cls_fields,
         "evidence": (
             "repository_id",
             "branch",
@@ -113,25 +105,13 @@ def evaluate_freshness(
         ),
         "spec_approval": ("base_commit", "policy_sha256", "spec_sha256"),
         "code_approval": ("base_commit", "subject_commit", "policy_sha256", "spec_sha256"),
-        "action_approval": (
-            "base_commit",
-            "subject_commit",
-            "policy_sha256",
-            "spec_sha256",
-        ),
+        "action_approval": ("base_commit", "subject_commit", "policy_sha256", "spec_sha256"),
     }[artifact_type]
-    reason_for_field = {
-        "repository_id": "FRESHNESS_SCOPE_CHANGED",
-        "branch": "FRESHNESS_SCOPE_CHANGED",
-        "base_commit": "FRESHNESS_SCOPE_CHANGED",
-        "policy_sha256": "FRESHNESS_POLICY_CHANGED",
-        "subject_commit": "FRESHNESS_SUBJECT_CHANGED",
-        "spec_sha256": "FRESHNESS_SPEC_CHANGED",
-        "classification_input_sha256": "FRESHNESS_CLASSIFICATION_CHANGED",
-    }
-    for field in fields:
-        if current.get(field) is not None and artifact.get(field) != current.get(field):
-            reasons.append(reason_for_field[field])
+    reasons.extend(
+        _FIELD_REASON[f]
+        for f in fields
+        if current.get(f) is not None and artifact.get(f) != current.get(f)
+    )
     if (
         artifact_type == "evidence"
         and artifact.get("mode") == "ci"
@@ -143,7 +123,7 @@ def evaluate_freshness(
         if (
             artifact_type == "code_approval"
             and current.get("verification_level") == "V2"
-            and not all(current.get(key) is True for key in V2_CODE_APPROVAL_FACTS)
+            and not all(current.get(k) is True for k in V2_CODE_APPROVAL_FACTS)
         ):
             reasons.append("FRESHNESS_EVIDENCE_NOT_PASSED")
         if (
@@ -159,15 +139,7 @@ def evaluate_freshness(
             reasons.append("FRESHNESS_EVIDENCE_CHANGED")
         if artifact_type == "evidence":
             try:
-                digest = hashlib.sha256(
-                    json.dumps(
-                        dict(artifact),
-                        ensure_ascii=False,
-                        sort_keys=True,
-                        separators=(",", ":"),
-                        allow_nan=False,
-                    ).encode("utf-8")
-                ).hexdigest()
+                digest: str | None = canonical_sha256(dict(artifact), allow_nan=False)
             except (TypeError, ValueError):
                 digest = None
             binding = artifact.get("node_binding")
@@ -197,17 +169,16 @@ def evaluate_freshness(
             if current.get("evidence_current") is False:
                 reasons.append("FRESHNESS_EVIDENCE_NOT_PASSED")
     if artifact_type == "action_approval":
-        action_sha256 = current.get("action_sha256")
-        if action_sha256 is None:
+        action_sha = current.get("action_sha256")
+        if action_sha is None or artifact.get("action_sha256") != action_sha:
             reasons.append("FRESHNESS_ACTION_CHANGED")
-        elif artifact.get("action_sha256") != action_sha256:
-            reasons.append("FRESHNESS_ACTION_CHANGED")
-        expires_at = artifact.get("expires_at")
-        now = current.get("now")
-        if isinstance(expires_at, str) and isinstance(now, str):
+        exp, now = artifact.get("expires_at"), current.get("now")
+        if isinstance(exp, str) and isinstance(now, str):
             try:
-                expiry = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
-                observed = datetime.fromisoformat(now.replace("Z", "+00:00"))
+                expiry, observed = (
+                    datetime.fromisoformat(exp.replace("Z", "+00:00")),
+                    datetime.fromisoformat(now.replace("Z", "+00:00")),
+                )
                 if expiry.tzinfo is None or observed.tzinfo is None:
                     raise ValueError
             except ValueError:
@@ -219,10 +190,10 @@ def evaluate_freshness(
             reasons.append("FRESHNESS_ACTION_EXPIRED")
         used = current.get("used_action_sha256s")
         if (
-            isinstance(action_sha256, str)
+            isinstance(action_sha, str)
             and isinstance(used, (list, tuple, set, frozenset))
-            and action_sha256 in used
+            and action_sha in used
         ) or current.get("action_used") is True:
             reasons.append("FRESHNESS_ACTION_USED")
-    ordered = tuple(code for code in _ORDER if code in reasons)
-    return ArtifactFreshness("stale" if ordered else "fresh", ordered, command)
+    ordered = tuple(c for c in _ORDER if c in reasons)
+    return ArtifactFreshness("stale" if ordered else "fresh", ordered, cmd)

@@ -5,9 +5,9 @@ from __future__ import annotations
 import json
 import sys
 from argparse import ArgumentParser, Namespace
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, TextIO, cast
 
 from aiflow import __version__
 from aiflow.advisory_service import advise_task, format_advisory_text
@@ -48,401 +48,309 @@ from aiflow.verification_service import verify_task
 
 DESCRIPTION = "Auditable AI code collaboration CLI"
 
+_CHOICES: dict[str, list[str]] = {
+    "stage": ["design", "implementation"],
+    "fmt": ["text", "json"],
+    "res": ["merged"],
+    "atype": ["spec", "code", "action"],
+    "auth": ["direct_human", "standing_delegation"],
+    "route": ["ASK", "REVIEW", "BLOCK"],
+    "erc": sorted(ESCALATION_REASON_CODES),
+    "states": sorted(ALL_STATES),
+}
+
+_CMD_TABLE = """
+start|create or recover an AI Flow task|--objective|--allow:+:=[]|--forbid-action:+:=[]|\
+--allow-detached:*|--recover:m=TASK-ID
+facts|record explicit risk facts before classification|task_id|--decision-unit:!|--input:!:p|\
+--actor:!|--dry-run:*
+begin|begin implementation or retry|task_id|--actor:!|--reason
+close|record an externally completed merge|task_id|--result:!:c=res|--merge-commit:!|--actor:!
+classify|classify a task using the active Policy|task_id|--actor:!
+freeze|validate and freeze a task specification|task_id|--actor:!
+sync|synchronize an explicitly scoped task subject|task_id|--actor:!
+answer|record an ASK selection and freeze its spec|task_id|--options-file:!:p|--select:!|\
+--actor:!|--reason:!
+approve|record a version-bound approval|task_id|--type:!:c=atype|--actor:!|--reason:!|\
+--action-file:p|--authorization-mode:c=auth:h=explicit authorization mode \
+(direct_human or standing_delegation)
+escalate|raise a task's governance route|task_id|--to:!:c=route|--reason-code:!:c=erc|\
+--impact:!|--next-step:!|--actor:!|--existing-work:=preserve_and_reassess
+resolve|record evidence for an escalation condition|task_id|--condition:!|--evidence-ref:!:^+|\
+--reason:!|--actor:!|--authorize-downgrade:*
+status|show a read-only task summary|task_id|--format:c=fmt:=text
+advise|show a read-only non-scoring advisory report|task_id|--format:c=fmt:=text
+gate|evaluate the read-only merge gate|task_id|--evidence:p|--format:c=fmt:=text
+validate|validate governed task artifacts|task_id
+scope|validate the final task Git scope|task_id
+list|list governed tasks without mutating files|--format:c=fmt:=text
+verify|run controlled verification|task_id|--actor|--reason|--ci:*|--ci-run-dir:p|--output:p|\
+--node-materials:m=SHA256:h=bound Node material selector|\
+--installed-mutations:m=IMUT-ID:h=completed local Node V2 mutation run
+""".strip()
+
+_REVIEW_TABLE = """
+context|build a deterministic minimal review context|task_id|--stage:!:c=stage|--output:p|\
+--sdk-review-enable-once:*:h=explicitly request one supplemental SDK document review once|\
+--sdk-review-document:+|--sdk-review-reference-document:+|--sdk-review-question|\
+--sdk-review-output:p|--sdk-review-global-instructions-sha256
+record|persist an immutable structured review|task_id|--input:!:p|--actor:!
+resolve|append a finding-resolution revision|task_id|--review:!|--finding:!|--reason:!|--actor:!
+show|show latest structured reviews|task_id|--stage:c=stage|--format:c=fmt:=text
+""".strip()
+
+_INIT_TABLE = """
+inspect|--target:!:p
+preview|--target:!:p|--bundle-root:p|--policy-candidate-root:p|--profile:=native-python-v1
+migration-plan|--target:!:p|--bundle-root:p|--policy-candidate-root:p|--profile:=native-python-v1
+apply|--target:!:p|--bundle-root:p|--policy-candidate-root:p|--preview:!:p|--policy-review:!:p
+render-python-policy|--output-dir:!:p|--cov-target:!|--source:!:^+|--bundle-root:p
+install|--target:!:p|--bundle-root:p|--policy-candidate-root:p|--cov-target|--source:+|--dry-run:*|\
+--profile:=native-python-v1|--reviewer:=self-install|--with-agents:*|--with-ci:*
+upgrade|--target:!:p|--bundle-root:p|--policy-candidate-root:p|--cov-target|--source:+|--dry-run:*|\
+--profile|--reviewer:=self-upgrade|--force:*
+uninstall|--target:!:p|--dry-run:*|--force:*
+""".strip()
+
+
+def _jdump(obj: object) -> str:
+    return json.dumps(obj, ensure_ascii=True, sort_keys=True)
+
 
 def _write_line(text: str, *, stream: TextIO | None = None) -> None:
     """Write a line, backslash-escaping characters the target encoding cannot represent."""
-    target = sys.stdout if stream is None else stream
-    encoding = getattr(target, "encoding", None)
-    if isinstance(encoding, str) and encoding:
+    t = sys.stdout if stream is None else stream
+    enc = getattr(t, "encoding", None)
+    if isinstance(enc, str) and enc:
         try:
-            text.encode(encoding)
+            text.encode(enc)
         except UnicodeEncodeError:
-            text = text.encode(encoding, errors="backslashreplace").decode(encoding)
-    print(text, file=target)
+            text = text.encode(enc, errors="backslashreplace").decode(enc)
+    print(text, file=t)
+
+
+def _add_specs(target: Any, specs: Sequence[str]) -> None:
+    for spec in specs:
+        flag, *parts = spec.split(":")
+        kw: dict[str, Any] = {}
+        for p in parts:
+            if p == "!":
+                kw["required"] = True
+            elif p == "p":
+                kw["type"] = Path
+            elif p in {"+", "^+"}:
+                kw["action"] = "append"
+            elif p == "*":
+                kw["action"] = "store_true"
+            elif p.startswith("="):
+                kw["default"] = [] if p[1:] == "[]" else p[1:]
+            elif p.startswith("c="):
+                kw["choices"] = _CHOICES[p[2:]]
+            elif p.startswith("n="):
+                kw["nargs"] = p[2:]
+            elif p[:2] in {"m=", "d=", "h="}:
+                kw[{"m": "metavar", "d": "dest", "h": "help"}[p[0]]] = p[2:]
+        target.add_argument(flag, **kw)
+
+
+def _cmd(sp: Any, name: str, hlp: str | None, specs: Sequence[str], **extra: Any) -> ArgumentParser:
+    if hlp is not None:
+        extra["help"] = hlp
+    p = cast(ArgumentParser, sp.add_parser(name, **extra))
+    _add_specs(p, specs)
+    return p
 
 
 def build_parser() -> ArgumentParser:
     """Build the stage-one command parser."""
     parser = ArgumentParser(prog="aiflow", description=DESCRIPTION)
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-    subparsers = parser.add_subparsers(dest="command")
-    start = subparsers.add_parser("start", help="create or recover an AI Flow task")
-    start.add_argument("--objective")
-    start.add_argument("--allow", action="append", default=[])
-    start.add_argument("--forbid-action", action="append", default=[])
-    start.add_argument("--allow-detached", action="store_true")
-    start.add_argument("--recover", metavar="TASK-ID")
-    facts = subparsers.add_parser("facts", help="record explicit risk facts before classification")
-    facts.add_argument("task_id")
-    facts.add_argument("--decision-unit", required=True)
-    facts.add_argument("--input", required=True, type=Path)
-    facts.add_argument("--actor", required=True)
-    facts.add_argument("--dry-run", action="store_true")
-    begin = subparsers.add_parser("begin", help="begin implementation or retry")
-    begin.add_argument("task_id")
-    begin.add_argument("--actor", required=True)
-    begin.add_argument("--reason")
-    close = subparsers.add_parser("close", help="record an externally completed merge")
-    close.add_argument("task_id")
-    close.add_argument("--result", required=True, choices=["merged"])
-    close.add_argument("--merge-commit", required=True)
-    close.add_argument("--actor", required=True)
-    classify = subparsers.add_parser("classify", help="classify a task using the active Policy")
-    classify.add_argument("task_id")
-    classify.add_argument("--actor", required=True)
-    freeze = subparsers.add_parser("freeze", help="validate and freeze a task specification")
-    freeze.add_argument("task_id")
-    freeze.add_argument("--actor", required=True)
-    answer = subparsers.add_parser("answer", help="record an ASK selection and freeze its spec")
-    answer.add_argument("task_id")
-    answer.add_argument("--options-file", required=True, type=Path)
-    answer.add_argument("--select", required=True)
-    answer.add_argument("--actor", required=True)
-    answer.add_argument("--reason", required=True)
-    approve = subparsers.add_parser("approve", help="record a version-bound approval")
-    approve.add_argument("task_id")
-    approve.add_argument("--type", required=True, choices=["spec", "code", "action"])
-    approve.add_argument("--actor", required=True)
-    approve.add_argument("--reason", required=True)
-    approve.add_argument("--action-file", type=Path)
-    approve.add_argument(
-        "--authorization-mode",
-        choices=["direct_human", "standing_delegation"],
-        help="explicit authorization mode (direct_human or standing_delegation)",
+    sub = parser.add_subparsers(dest="command")
+    cmds = {
+        name: _cmd(sub, name, hlp, args)
+        for row in _CMD_TABLE.splitlines()
+        for name, hlp, *args in (row.split("|"),)
+    }
+    rev = _cmd(sub, "review", "manage structured staged reviews", ()).add_subparsers(
+        dest="review_command", required=True
     )
-    escalate = subparsers.add_parser("escalate", help="raise a task's governance route")
-    escalate.add_argument("task_id")
-    escalate.add_argument("--to", required=True, choices=["ASK", "REVIEW", "BLOCK"])
-    escalate.add_argument("--reason-code", required=True, choices=sorted(ESCALATION_REASON_CODES))
-    escalate.add_argument("--impact", required=True)
-    escalate.add_argument("--next-step", required=True)
-    escalate.add_argument("--actor", required=True)
-    escalate.add_argument("--existing-work", default="preserve_and_reassess")
-    resolve = subparsers.add_parser("resolve", help="record evidence for an escalation condition")
-    resolve.add_argument("task_id")
-    resolve.add_argument("--condition", required=True)
-    resolve.add_argument("--evidence-ref", action="append", required=True)
-    resolve.add_argument("--reason", required=True)
-    resolve.add_argument("--actor", required=True)
-    resolve.add_argument("--authorize-downgrade", action="store_true")
-    review = subparsers.add_parser("review", help="manage structured staged reviews")
-    review_commands = review.add_subparsers(dest="review_command", required=True)
-    review_context = review_commands.add_parser(
-        "context", help="build a deterministic minimal review context"
+    for row in _REVIEW_TABLE.splitlines():
+        name, hlp, *args = row.split("|")
+        _cmd(rev, name, hlp, args)
+    _add_specs(
+        cmds["list"].add_mutually_exclusive_group(),
+        (
+            "--all:*:d=include_merged:h=include MERGED tasks in the output",
+            "--state:+:d=states:=[]:c=states:h=filter to explicit task states",
+        ),
     )
-    review_context.add_argument("task_id")
-    review_context.add_argument("--stage", required=True, choices=["design", "implementation"])
-    review_context.add_argument("--output", type=Path)
-    review_context.add_argument(
-        "--sdk-review-enable-once",
-        action="store_true",
-        help="explicitly request one supplemental SDK document review after this context",
-    )
-    review_context.add_argument("--sdk-review-document", action="append")
-    review_context.add_argument("--sdk-review-reference-document", action="append")
-    review_context.add_argument("--sdk-review-question")
-    review_context.add_argument("--sdk-review-output", type=Path)
-    review_context.add_argument("--sdk-review-global-instructions-sha256")
-    review_record = review_commands.add_parser(
-        "record", help="persist an immutable structured review"
-    )
-    review_record.add_argument("task_id")
-    review_record.add_argument("--input", required=True, type=Path)
-    review_record.add_argument("--actor", required=True)
-    review_resolve = review_commands.add_parser(
-        "resolve", help="append a finding-resolution revision"
-    )
-    review_resolve.add_argument("task_id")
-    review_resolve.add_argument("--review", required=True)
-    review_resolve.add_argument("--finding", required=True)
-    review_resolve.add_argument("--reason", required=True)
-    review_resolve.add_argument("--actor", required=True)
-    review_show = review_commands.add_parser("show", help="show latest structured reviews")
-    review_show.add_argument("task_id")
-    review_show.add_argument("--stage", choices=["design", "implementation"])
-    review_show.add_argument("--format", choices=["text", "json"], default="text")
-    status = subparsers.add_parser("status", help="show a read-only task summary")
-    status.add_argument("task_id")
-    status.add_argument("--format", choices=["text", "json"], default="text")
-    list_parser = subparsers.add_parser("list", help="list governed tasks without mutating files")
-    list_filter = list_parser.add_mutually_exclusive_group()
-    list_filter.add_argument(
-        "--all",
-        action="store_true",
-        dest="include_merged",
-        help="include MERGED tasks in the output",
-    )
-    list_filter.add_argument(
-        "--state",
-        action="append",
-        dest="states",
-        default=[],
-        choices=sorted(ALL_STATES),
-        help="filter to one or more explicit task states",
-    )
-    list_parser.add_argument("--format", choices=["text", "json"], default="text")
-    advise = subparsers.add_parser("advise", help="show a read-only non-scoring advisory report")
-    advise.add_argument("task_id")
-    advise.add_argument("--format", choices=["text", "json"], default="text")
-    observe = subparsers.add_parser(
+    obs_h = "required; apply writes task audit, dry-run and ci are read-only"
+    _cmd(
+        sub,
         "observe",
-        help="apply or read-only evaluate one immutable observation",
-        usage=("aiflow observe TASK-ID --input FILE --mode {apply,dry-run,ci} [--actor ACTOR]"),
+        "apply or read-only evaluate one immutable observation",
+        (
+            "task_id:n=?:m=TASK-ID:h=required explicit task ID",
+            "--input:p:m=FILE:h=required local UTF-8 observation JSON file",
+            f"--mode:m={{apply,dry-run,ci}}:h={obs_h}",
+            "--actor:m=ACTOR:h=required for apply; forbidden for dry-run and ci",
+        ),
+        usage="aiflow observe TASK-ID --input FILE --mode {apply,dry-run,ci} [--actor ACTOR]",
     )
-    observe.add_argument("task_id", nargs="?", metavar="TASK-ID", help="required explicit task ID")
-    observe.add_argument(
-        "--input", type=Path, metavar="FILE", help="required local UTF-8 observation JSON file"
+    _add_specs(
+        cmds["verify"].add_mutually_exclusive_group(),
+        ("--check:+:=[]", "--finalize:*", "--abandon:*"),
     )
-    observe.add_argument(
-        "--mode",
-        metavar="{apply,dry-run,ci}",
-        help="required; apply writes task audit, dry-run and ci are read-only",
+    init = _cmd(sub, "init", "preview or apply reviewed repository resources", ()).add_subparsers(
+        dest="init_command", required=True
     )
-    observe.add_argument(
-        "--actor", metavar="ACTOR", help="required for apply; forbidden for dry-run and ci"
+    init_cmds = {
+        name: _cmd(init, name, None, args)
+        for row in _INIT_TABLE.splitlines()
+        for name, *args in (row.split("|"),)
+    }
+    _add_specs(
+        init_cmds["uninstall"].add_mutually_exclusive_group(),
+        ("--keep-history:*", "--purge-history:*"),
     )
-    verify = subparsers.add_parser("verify", help="run controlled verification")
-    verify.add_argument("task_id")
-    verify.add_argument("--actor")
-    verify_mode = verify.add_mutually_exclusive_group()
-    verify_mode.add_argument("--check", action="append", default=[])
-    verify_mode.add_argument("--finalize", action="store_true")
-    verify_mode.add_argument("--abandon", action="store_true")
-    verify.add_argument("--reason")
-    verify.add_argument("--ci", action="store_true")
-    verify.add_argument("--ci-run-dir", type=Path)
-    verify.add_argument("--output", type=Path)
-    verify.add_argument("--node-materials", metavar="SHA256", help="bound Node material selector")
-    verify.add_argument(
-        "--installed-mutations", metavar="IMUT-ID", help="completed local Node V2 mutation run"
-    )
-    gate = subparsers.add_parser("gate", help="evaluate the read-only merge gate")
-    gate.add_argument("task_id")
-    gate.add_argument("--evidence", type=Path)
-    gate.add_argument("--format", choices=["text", "json"], default="text")
-    validate = subparsers.add_parser("validate", help="validate governed task artifacts")
-    validate.add_argument("task_id")
-    scope = subparsers.add_parser("scope", help="validate the final task Git scope")
-    scope.add_argument("task_id")
-    sync = subparsers.add_parser("sync", help="synchronize an explicitly scoped task subject")
-    sync.add_argument("task_id")
-    sync.add_argument("--actor", required=True)
-    initialize = subparsers.add_parser(
-        "init", help="preview or apply reviewed repository resources"
-    )
-    init_commands = initialize.add_subparsers(dest="init_command", required=True)
-    for name in ("preview", "apply", "inspect", "migration-plan"):
-        command = init_commands.add_parser(name)
-        command.add_argument("--target", required=True, type=Path)
-        if name != "inspect":
-            command.add_argument("--bundle-root", type=Path)
-            command.add_argument("--policy-candidate-root", type=Path)
-        if name in {"preview", "migration-plan"}:
-            command.add_argument("--profile", default="native-python-v1")
-        if name == "apply":
-            command.add_argument("--preview", required=True, type=Path)
-            command.add_argument("--policy-review", required=True, type=Path)
-    render_python = init_commands.add_parser("render-python-policy")
-    render_python.add_argument("--output-dir", required=True, type=Path)
-    render_python.add_argument("--cov-target", required=True)
-    render_python.add_argument("--source", required=True, action="append")
-    render_python.add_argument("--bundle-root", type=Path)
-    install_cmd = init_commands.add_parser("install")
-    install_cmd.add_argument("--target", required=True, type=Path)
-    install_cmd.add_argument("--profile", default="native-python-v1")
-    install_cmd.add_argument("--bundle-root", type=Path)
-    install_cmd.add_argument("--policy-candidate-root", type=Path)
-    install_cmd.add_argument("--cov-target")
-    install_cmd.add_argument("--source", action="append")
-    install_cmd.add_argument("--reviewer", default="self-install")
-    install_cmd.add_argument("--with-agents", action="store_true")
-    install_cmd.add_argument("--with-ci", action="store_true")
-    install_cmd.add_argument("--dry-run", action="store_true")
-    uninstall_cmd = init_commands.add_parser("uninstall")
-    uninstall_cmd.add_argument("--target", required=True, type=Path)
-    uninstall_cmd.add_argument("--dry-run", action="store_true")
-    history_mode = uninstall_cmd.add_mutually_exclusive_group()
-    history_mode.add_argument("--keep-history", action="store_true")
-    history_mode.add_argument("--purge-history", action="store_true")
-    uninstall_cmd.add_argument("--force", action="store_true")
-    upgrade_cmd = init_commands.add_parser("upgrade")
-    upgrade_cmd.add_argument("--target", required=True, type=Path)
-    upgrade_cmd.add_argument("--profile")
-    upgrade_cmd.add_argument("--bundle-root", type=Path)
-    upgrade_cmd.add_argument("--policy-candidate-root", type=Path)
-    upgrade_cmd.add_argument("--cov-target")
-    upgrade_cmd.add_argument("--source", action="append")
-    upgrade_cmd.add_argument("--reviewer", default="self-upgrade")
-    upgrade_cmd.add_argument("--dry-run", action="store_true")
-    upgrade_cmd.add_argument("--force", action="store_true")
     return parser
 
 
-def _dispatch_initialization(arguments: Namespace) -> int:
-    from aiflow import initialization, initialization_manage
+def _kw(args: Namespace, spec: str) -> dict[str, Any]:
+    return {s.split("=")[0]: getattr(args, s.split("=")[-1]) for s in spec.split()}
+
+
+def _dispatch_initialization(args: Namespace) -> int:
+    from aiflow import initialization as init
+    from aiflow import initialization_manage as init_m
     from aiflow.initialization_git import resolve_initialization_root
 
-    name = arguments.init_command
-    if name == "inspect":
-        result = initialization.inspect_initialization(arguments.target)
-    elif name == "render-python-policy":
-        result = initialization.render_python_policy(
-            arguments.output_dir,
-            cov_target=arguments.cov_target,
-            sources=arguments.source,
-            bundle_root=arguments.bundle_root,
+    n = args.init_command
+    pre_kw = "profile bundle_root policy_directory=policy_candidate_root"
+    inst_kw = f"{pre_kw} cov_target sources=source reviewer dry_run"
+    if n == "apply":
+        root = resolve_initialization_root(args.target)
+        _need(
+            not any(p.resolve().is_relative_to(root) for p in (args.preview, args.policy_review)),
+            "Initialization inputs must be outside target worktree",
+            "INITIALIZATION_INPUT_LOCATION_INVALID",
         )
-    elif name == "install":
-        result = initialization_manage.install_initialization(
-            arguments.target,
-            profile=arguments.profile,
-            bundle_root=arguments.bundle_root,
-            policy_directory=arguments.policy_candidate_root,
-            cov_target=arguments.cov_target,
-            sources=arguments.source,
-            reviewer=arguments.reviewer,
-            with_agents=arguments.with_agents,
-            with_ci=arguments.with_ci,
-            dry_run=arguments.dry_run,
+        fn: Callable[..., Any] = init.apply_initialization
+        pos: tuple[Any, ...] = (
+            args.target,
+            init.read_initialization_json(args.preview),
+            init.read_initialization_json(args.policy_review),
         )
-    elif name == "uninstall":
-        result = initialization_manage.uninstall_initialization(
-            arguments.target,
-            keep_history=arguments.keep_history,
-            purge_history=arguments.purge_history,
-            force=arguments.force,
-            dry_run=arguments.dry_run,
-        )
-    elif name == "upgrade":
-        result = initialization_manage.upgrade_initialization(
-            arguments.target,
-            profile=arguments.profile,
-            bundle_root=arguments.bundle_root,
-            policy_directory=arguments.policy_candidate_root,
-            cov_target=arguments.cov_target,
-            sources=arguments.source,
-            reviewer=arguments.reviewer,
-            dry_run=arguments.dry_run,
-            force=arguments.force,
+        ks = "bundle_root policy_directory=policy_candidate_root"
+    elif n == "render-python-policy":
+        fn, pos, ks = (
+            init.render_python_policy,
+            (args.output_dir,),
+            "cov_target sources=source bundle_root",
         )
     else:
-        options = {
-            "bundle_root": arguments.bundle_root,
-            "policy_directory": arguments.policy_candidate_root,
+        ops: dict[str, tuple[Callable[..., Any], str]] = {
+            "inspect": (init.inspect_initialization, ""),
+            "install": (init_m.install_initialization, f"{inst_kw} with_agents with_ci"),
+            "upgrade": (init_m.upgrade_initialization, f"{inst_kw} force"),
+            "uninstall": (
+                init_m.uninstall_initialization,
+                "keep_history purge_history force dry_run",
+            ),
+            "preview": (init.preview_initialization, pre_kw),
+            "migration-plan": (init.plan_initialization_migration, pre_kw),
         }
-        if name == "apply":
-            root = resolve_initialization_root(arguments.target)
-            if any(
-                path.resolve().is_relative_to(root)
-                for path in (arguments.preview, arguments.policy_review)
-            ):
-                raise AiflowError(
-                    "Initialization inputs must be outside the target worktree",
-                    code="INITIALIZATION_INPUT_LOCATION_INVALID",
-                )
-            result = initialization.apply_initialization(
-                arguments.target,
-                initialization.read_initialization_json(arguments.preview),
-                initialization.read_initialization_json(arguments.policy_review),
-                **options,
-            )
-        elif name == "preview":
-            result = initialization.preview_initialization(
-                arguments.target, profile=arguments.profile, **options
-            )
-        else:
-            result = initialization.plan_initialization_migration(
-                arguments.target, profile=arguments.profile, **options
-            )
-    _write_line(json.dumps(result, sort_keys=True))
+        fn, ks = ops[n]
+        pos = (args.target,)
+    _write_line(json.dumps(fn(*pos, **_kw(args, ks)), sort_keys=True))
     return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Parse repository-free entry points, then dispatch within one repository scope."""
-    raw_arguments = list(sys.argv[1:] if argv is None else argv)
-    arguments: Namespace | None = None
+    raw = list(sys.argv[1:] if argv is None else argv)
+    args: Namespace | None = None
     try:
-        parser = build_parser()
-        arguments = parser.parse_args(raw_arguments)
-        if arguments.command is None:
+        args = build_parser().parse_args(raw)
+        if args.command is None:
             return 0
-        if arguments.command == "init":
-            return _dispatch_initialization(arguments)
-        repository_root = resolve_repository_root(Path.cwd())
+        if args.command == "init":
+            return _dispatch_initialization(args)
+        root = resolve_repository_root(Path.cwd())
         from aiflow.initialization import require_initialization_ready
 
-        require_initialization_ready(repository_root)
-        with schema_directory_context(repository_root / SCHEMA_RELATIVE_DIRECTORY):
-            return _dispatch(arguments, repository_root)
-    except AiflowError as error:
-        if arguments is not None and getattr(arguments, "format", None) == "json":
-            _write_line(
-                json.dumps({"code": error.code, "message": error.message}), stream=sys.stderr
-            )
-        else:
-            _write_line(error.message, stream=sys.stderr)
+        require_initialization_ready(root)
+        with schema_directory_context(root / SCHEMA_RELATIVE_DIRECTORY):
+            return _dispatch(args, root)
+    except AiflowError as err:
+        msg = (
+            json.dumps({"code": err.code, "message": err.message})
+            if args is not None and getattr(args, "format", None) == "json"
+            else err.message
+        )
+        _write_line(msg, stream=sys.stderr)
         return 1
 
 
-def _require_sdk_context_ready(
-    repository_root: Path, task_id: str, context: Mapping[str, Any]
-) -> None:
-    validate_review_context(context)
-    status = summarize_task(repository_root, task_id)
-    if (
-        status.current_state != "WAITING_FOR_FINAL_REVIEW"
-        or status.classification != "fresh"
-        or status.evidence != "passed"
-        or context.get("review_stage") != "implementation"
-        or context.get("task_id") != status.task_id
-        or context.get("repository_id") != status.repository_id
-        or context.get("base_commit") != status.base_commit
-        or context.get("subject_commit") != status.subject_commit
-        or build_review_context(repository_root, task_id, "implementation") != context
-    ):
-        raise AiflowError(
-            "Supplemental SDK review requires a current implementation context and passed evidence",
-            code="SDK_REVIEW_CONTEXT_NOT_READY",
-        )
+def _need(cond: bool, msg: str, code: str) -> None:
+    if not cond:
+        raise AiflowError(msg, code=code)
 
 
-def _run_sdk_context_supplement(
-    arguments: Namespace, repository_root: Path, context: Mapping[str, Any]
-) -> int:
-    _require_sdk_context_ready(repository_root, arguments.task_id, context)
-    changed = set(context["content"]["diff_summary"]["changed_paths"])
-    if (
-        not all(path.startswith("docs/") for path in arguments.sdk_review_document)
-        or not set(arguments.sdk_review_document) <= changed
-    ):
-        raise AiflowError(
-            "Supplemental SDK documents must be changed paths in this context",
-            code="SDK_REVIEW_DOCUMENT_NOT_CHANGED",
+def _require_sdk_context_ready(root: Path, task_id: str, ctx: Mapping[str, Any]) -> None:
+    validate_review_context(ctx)
+    s = summarize_task(root, task_id)
+    bad = (
+        s.current_state != "WAITING_FOR_FINAL_REVIEW"
+        or s.classification != "fresh"
+        or s.evidence != "passed"
+        or ctx.get("review_stage") != "implementation"
+        or any(
+            ctx.get(k) != getattr(s, k)
+            for k in ("task_id", "repository_id", "base_commit", "subject_commit")
         )
+        or build_review_context(root, task_id, "implementation") != ctx
+    )
+    _need(
+        not bad,
+        "Supplemental SDK review requires current implementation context and evidence",
+        "SDK_REVIEW_CONTEXT_NOT_READY",
+    )
+
+
+def _run_sdk_context_supplement(args: Namespace, root: Path, ctx: Mapping[str, Any]) -> int:
+    _require_sdk_context_ready(root, args.task_id, ctx)
+    changed = set(ctx["content"]["diff_summary"]["changed_paths"])
+    _need(
+        all(p.startswith("docs/") for p in args.sdk_review_document)
+        and set(args.sdk_review_document) <= changed,
+        "Supplemental SDK documents must be changed paths in context",
+        "SDK_REVIEW_DOCUMENT_NOT_CHANGED",
+    )
     try:
         # The ordinary context path does not even import the optional runner module.
         from aiflow.sdk_review import execute_review, prepare_request
 
-        request = prepare_request(
-            repository_root,
-            context["subject_commit"],
-            context["base_commit"],
-            arguments.sdk_review_document,
-            arguments.sdk_review_reference_document,
-            arguments.sdk_review_question,
+        req = prepare_request(
+            root,
+            ctx["subject_commit"],
+            ctx["base_commit"],
+            args.sdk_review_document,
+            args.sdk_review_reference_document,
+            args.sdk_review_question,
         )
-        _require_sdk_context_ready(repository_root, arguments.task_id, context)
-        receipt = execute_review(
-            repository_root,
-            request,
-            arguments.sdk_review_output,
-            global_instructions_sha256=arguments.sdk_review_global_instructions_sha256,
-            trigger_binding={
-                "node": "review_context_implementation",
-                "task_id": arguments.task_id,
-                "context_sha256": context["context_sha256"],
-            },
+        _require_sdk_context_ready(root, args.task_id, ctx)
+        binding = {
+            "node": "review_context_implementation",
+            "task_id": args.task_id,
+            "context_sha256": ctx["context_sha256"],
+        }
+        rcpt = execute_review(
+            root,
+            req,
+            args.sdk_review_output,
+            global_instructions_sha256=args.sdk_review_global_instructions_sha256,
+            trigger_binding=binding,
         )
     except AiflowError:
         raise
@@ -451,266 +359,177 @@ def _run_sdk_context_supplement(
             "Supplemental SDK review is unavailable; no automatic retry",
             code="SDK_REVIEW_UNAVAILABLE",
         ) from error
-    status = receipt.get("status", "unknown")
-    _write_line(f"Supplemental SDK review: {status}", stream=sys.stderr)
-    return 0 if status == "completed" else 1
+    st = rcpt.get("status", "unknown")
+    _write_line(f"Supplemental SDK review: {st}", stream=sys.stderr)
+    return 0 if st == "completed" else 1
 
 
-def _dispatch(arguments: Namespace, repository_root: Path) -> int:
-    """Pass the root to services while explicit file arguments retain invocation cwd."""
-    if arguments.command == "start":
-        if arguments.recover is not None:
-            if arguments.objective is not None or arguments.allow or arguments.forbid_action:
-                raise AiflowError(
-                    "Recovery cannot be combined with creation arguments",
-                    code="START_INPUT_INVALID",
-                )
-            start_result = recover_task(repository_root, arguments.recover)
+def _dispatch_review(args: Namespace, root: Path) -> int:
+    sub = args.review_command
+    if sub == "context":
+        sdk_opts = (
+            args.sdk_review_document,
+            args.sdk_review_reference_document,
+            args.sdk_review_question,
+            args.sdk_review_output,
+            args.sdk_review_global_instructions_sha256,
+        )
+        _need(
+            args.sdk_review_enable_once or not any(v is not None for v in sdk_opts),
+            "Supplemental SDK options require --sdk-review-enable-once",
+            "SDK_REVIEW_NOT_ENABLED",
+        )
+        if args.sdk_review_enable_once:
+            _need(
+                args.stage == "implementation",
+                "Supplemental SDK review requires an implementation context",
+                "SDK_REVIEW_STAGE_INVALID",
+            )
+            ok_in = bool(
+                args.sdk_review_document
+                and args.sdk_review_reference_document
+                and args.sdk_review_question
+                and args.sdk_review_question.strip()
+                and args.sdk_review_output is not None
+            )
+            _need(
+                ok_in,
+                "Supplemental SDK documents, references, question and output are required",
+                "SDK_REVIEW_INPUT_REQUIRED",
+            )
+        ctx = build_review_context(root, args.task_id, args.stage)
+        if args.output is not None:
+            atomic_write_json(args.output, ctx)
+            _write_line(str(args.output.resolve()))
         else:
-            start_result = start_task(
-                repository_root,
-                objective=arguments.objective,
-                allowed_scope=arguments.allow,
-                forbidden_actions=arguments.forbid_action,
-                allow_detached=arguments.allow_detached,
+            _write_line(_jdump(ctx))
+        return _run_sdk_context_supplement(args, root, ctx) if args.sdk_review_enable_once else 0
+    if sub in {"record", "resolve"}:
+        res = (
+            record_review(root, args.task_id, input_path=args.input, actor=args.actor)
+            if sub == "record"
+            else resolve_review_finding(
+                root, args.task_id, **_kw(args, "review_id=review finding_id=finding reason actor")
             )
-        _write_line(start_result.task_id)
-        _write_line(str(start_result.task_directory.resolve()))
-    elif arguments.command == "facts":
-        facts_result = record_risk_facts(
-            repository_root,
-            arguments.task_id,
-            decision_unit_id=arguments.decision_unit,
-            input_path=arguments.input,
-            actor=arguments.actor,
-            dry_run=arguments.dry_run,
         )
-        _write_line(json.dumps(facts_result, ensure_ascii=True, sort_keys=True))
-    elif arguments.command == "begin":
-        transition_result = begin_task(
-            repository_root,
-            arguments.task_id,
-            actor=arguments.actor,
-            reason=arguments.reason,
-        )
-        _write_line(f"{arguments.task_id} {transition_result.task['current_state']}")
-    elif arguments.command == "close":
-        transition_result = close_task(
-            repository_root,
-            arguments.task_id,
-            result=arguments.result,
-            merge_commit=arguments.merge_commit,
-            actor=arguments.actor,
-        )
-        _write_line(f"{arguments.task_id} {transition_result.task['current_state']}")
-    elif arguments.command == "classify":
-        classification = classify_task(repository_root, arguments.task_id, actor=arguments.actor)
-        _write_line(f"{arguments.task_id} {classification['effective_route']}")
-    elif arguments.command == "freeze":
-        freeze_result = freeze_task(repository_root, arguments.task_id, actor=arguments.actor)
-        _write_line(f"{arguments.task_id} {freeze_result.task['current_state']}")
-    elif arguments.command == "answer":
-        answer_result = answer_task(
-            repository_root,
-            arguments.task_id,
-            options_file=arguments.options_file,
-            selected_option_id=arguments.select,
-            actor=arguments.actor,
-            reason=arguments.reason,
-        )
-        _write_line(f"{arguments.task_id} {answer_result.task['current_state']}")
-        _write_line("ASK option structure was validated; semantic exclusivity was not proven.")
-    elif arguments.command == "approve":
-        approval_result = approve_task(
-            repository_root,
-            arguments.task_id,
-            approval_type=arguments.type,
-            actor=arguments.actor,
-            reason=arguments.reason,
-            action_file=arguments.action_file,
-            authorization_mode=arguments.authorization_mode,
-        )
-        _write_line(f"{arguments.task_id} {approval_result.task['current_state']}")
-    elif arguments.command == "escalate":
-        escalation_result = escalate_task(
-            repository_root,
-            arguments.task_id,
-            target_route=arguments.to,
-            reason_code=arguments.reason_code,
-            impact=arguments.impact,
-            next_step=arguments.next_step,
-            actor=arguments.actor,
-            existing_work_disposition=arguments.existing_work,
-        )
-        _write_line(f"{arguments.task_id} {escalation_result.task['current_state']}")
-    elif arguments.command == "resolve":
-        resolution_result = record_resolution(
-            repository_root,
-            arguments.task_id,
-            condition=arguments.condition,
-            evidence_refs=arguments.evidence_ref,
-            actor=arguments.actor,
-            reason=arguments.reason,
-            authorize_downgrade=arguments.authorize_downgrade,
-        )
-        _write_line(f"{arguments.task_id} {resolution_result.task['current_state']}")
-    elif arguments.command == "review":
-        if arguments.review_command == "context":
-            sdk_options = (
-                arguments.sdk_review_document,
-                arguments.sdk_review_reference_document,
-                arguments.sdk_review_question,
-                arguments.sdk_review_output,
-                arguments.sdk_review_global_instructions_sha256,
-            )
-            if not arguments.sdk_review_enable_once and any(
-                value is not None for value in sdk_options
-            ):
-                raise AiflowError(
-                    "Supplemental SDK options require --sdk-review-enable-once",
-                    code="SDK_REVIEW_NOT_ENABLED",
-                )
-            if arguments.sdk_review_enable_once:
-                if arguments.stage != "implementation":
-                    raise AiflowError(
-                        "Supplemental SDK review is only available after an implementation context",
-                        code="SDK_REVIEW_STAGE_INVALID",
-                    )
-                if (
-                    not arguments.sdk_review_document
-                    or not arguments.sdk_review_reference_document
-                    or not arguments.sdk_review_question
-                    or not arguments.sdk_review_question.strip()
-                    or arguments.sdk_review_output is None
-                ):
-                    raise AiflowError(
-                        "Supplemental SDK documents, references, question and output are required",
-                        code="SDK_REVIEW_INPUT_REQUIRED",
-                    )
-            context = build_review_context(repository_root, arguments.task_id, arguments.stage)
-            if arguments.output is not None:
-                atomic_write_json(arguments.output, context)
-                _write_line(str(arguments.output.resolve()))
-            else:
-                _write_line(json.dumps(context, ensure_ascii=True, sort_keys=True))
-            if arguments.sdk_review_enable_once:
-                return _run_sdk_context_supplement(arguments, repository_root, context)
-        elif arguments.review_command == "record":
-            record_result = record_review(
-                repository_root,
-                arguments.task_id,
-                input_path=arguments.input,
-                actor=arguments.actor,
-            )
+        _write_line(f"{args.task_id} {res.record['review_id']} r{int(res.record['revision']):04d}")
+        return 0
+    reviews = list_review_records(root, args.task_id, stage=args.stage)
+    if args.format == "json":
+        _write_line(_jdump({"task_id": args.task_id, "reviews": list(reviews)}))
+    else:
+        for r in reviews:
             _write_line(
-                f"{arguments.task_id} {record_result.record['review_id']} "
-                f"r{int(record_result.record['revision']):04d}"
+                f"{r['review_id']} r{int(r['revision']):04d} {r['review_stage']} {r['outcome']}"
             )
-        elif arguments.review_command == "resolve":
-            finding_result = resolve_review_finding(
-                repository_root,
-                arguments.task_id,
-                review_id=arguments.review,
-                finding_id=arguments.finding,
-                reason=arguments.reason,
-                actor=arguments.actor,
+    return 0
+
+
+_STATE_CMDS: dict[str, tuple[Callable[[], Callable[..., Any]], str]] = {
+    "approve": (
+        lambda: approve_task,
+        "approval_type=type actor reason action_file authorization_mode",
+    ),
+    "begin": (lambda: begin_task, "actor reason"),
+    "close": (lambda: close_task, "result merge_commit actor"),
+    "freeze": (lambda: freeze_task, "actor"),
+    "answer": (lambda: answer_task, "options_file selected_option_id=select actor reason"),
+    "escalate": (
+        lambda: escalate_task,
+        "target_route=to reason_code impact next_step actor "
+        "existing_work_disposition=existing_work",
+    ),
+    "resolve": (
+        lambda: record_resolution,
+        "condition evidence_refs=evidence_ref actor reason authorize_downgrade",
+    ),
+}
+
+
+def _dispatch(args: Namespace, root: Path) -> int:
+    """Pass the root to services while explicit file arguments retain invocation cwd."""
+    cmd = args.command
+    if cmd == "start":
+        if args.recover is not None:
+            _need(
+                args.objective is None and not args.allow and not args.forbid_action,
+                "Recovery cannot combine with creation arguments",
+                "START_INPUT_INVALID",
             )
-            _write_line(
-                f"{arguments.task_id} {finding_result.record['review_id']} "
-                f"r{int(finding_result.record['revision']):04d}"
-            )
-        elif arguments.review_command == "show":
-            reviews = list_review_records(repository_root, arguments.task_id, stage=arguments.stage)
-            if arguments.format == "json":
-                _write_line(
-                    json.dumps(
-                        {"task_id": arguments.task_id, "reviews": list(reviews)},
-                        ensure_ascii=True,
-                        sort_keys=True,
-                    )
-                )
-            else:
-                for record in reviews:
-                    _write_line(
-                        f"{record['review_id']} r{int(record['revision']):04d} "
-                        f"{record['review_stage']} {record['outcome']}"
-                    )
-    elif arguments.command == "status":
-        summary = summarize_task(repository_root, arguments.task_id)
-        _write_line(summary.to_json() if arguments.format == "json" else summary.to_text())
-    elif arguments.command == "list":
-        task_list = list_tasks(
-            repository_root,
-            states=arguments.states,
-            include_merged=arguments.include_merged,
-        )
-        _write_line(task_list.to_json() if arguments.format == "json" else task_list.to_text())
-    elif arguments.command == "advise":
-        report = advise_task(repository_root, arguments.task_id)
-        _write_line(
-            json.dumps(report, ensure_ascii=True, sort_keys=True)
-            if arguments.format == "json"
-            else format_advisory_text(report)
-        )
-    elif arguments.command == "observe":
-        if arguments.task_id is None or arguments.input is None or arguments.mode is None:
-            raise AiflowError(
-                "Observation task, input and mode are required",
-                code="OBSERVATION_ADAPTER_INVALID",
-            )
-        observe_result = run_observation_file(
-            repository_root,
-            arguments.task_id,
-            arguments.input,
-            mode=parse_observation_mode(arguments.mode),
-            actor=arguments.actor,
-        )
-        print(
-            json.dumps(
-                serialize_observation_result(observe_result),
-                ensure_ascii=False,
-                sort_keys=True,
-                separators=(",", ":"),
+            sres = recover_task(root, args.recover)
+        else:
+            sk = "objective allowed_scope=allow forbidden_actions=forbid_action allow_detached"
+            sres = start_task(root, **_kw(args, sk))
+        _write_line(sres.task_id)
+        _write_line(str(sres.task_directory.resolve()))
+    elif cmd == "facts":
+        fk = "decision_unit_id=decision_unit input_path=input actor dry_run"
+        _write_line(_jdump(record_risk_facts(root, args.task_id, **_kw(args, fk))))
+    elif cmd in _STATE_CMDS:
+        get_fn, specs = _STATE_CMDS[cmd]
+        st = get_fn()(root, args.task_id, **_kw(args, specs)).task["current_state"]
+        _write_line(f"{args.task_id} {st}")
+        if cmd == "answer":
+            _write_line("ASK option structure was validated; semantic exclusivity was not proven.")
+    elif cmd == "classify":
+        route = classify_task(root, args.task_id, actor=args.actor)["effective_route"]
+        _write_line(f"{args.task_id} {route}")
+    elif cmd == "review":
+        return _dispatch_review(args, root)
+    elif cmd in {"status", "list", "gate"}:
+        obj: Any = (
+            summarize_task(root, args.task_id)
+            if cmd == "status"
+            else (
+                list_tasks(root, states=args.states, include_merged=args.include_merged)
+                if cmd == "list"
+                else evaluate_gate(root, args.task_id, evidence_path=args.evidence)
             )
         )
-        return 0 if observe_result.decision.execution_allowed else 2
-    elif arguments.command == "verify":
-        verify_result = verify_task(
-            repository_root,
-            arguments.task_id,
-            actor=arguments.actor,
-            check_ids=arguments.check,
-            ci=arguments.ci,
-            ci_run_dir=arguments.ci_run_dir,
-            output=arguments.output,
-            finalize=arguments.finalize,
-            abandon=arguments.abandon,
-            reason=arguments.reason,
-            node_materials_sha256=arguments.node_materials,
-            **(
-                {"node_installed_mutation_run": arguments.installed_mutations}
-                if arguments.installed_mutations is not None
-                else {}
-            ),
+        _write_line(obj.to_json() if args.format == "json" else obj.to_text())
+        return 0 if cmd != "gate" or obj.passed else 2
+    elif cmd == "advise":
+        rep = advise_task(root, args.task_id)
+        _write_line(_jdump(rep) if args.format == "json" else format_advisory_text(rep))
+    elif cmd == "observe":
+        _need(
+            args.task_id is not None and args.input is not None and args.mode is not None,
+            "Observation task, input and mode are required",
+            "OBSERVATION_ADAPTER_INVALID",
         )
-        _write_line(
-            f"{verify_result.task_id} {verify_result.state or 'CI'} {verify_result.conclusion}"
+        obs = run_observation_file(
+            root, args.task_id, args.input, mode=parse_observation_mode(args.mode), actor=args.actor
         )
-    elif arguments.command == "gate":
-        decision = evaluate_gate(
-            repository_root, arguments.task_id, evidence_path=arguments.evidence
+        obs_out = json.dumps(
+            serialize_observation_result(obs),
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
         )
-        _write_line(decision.to_json() if arguments.format == "json" else decision.to_text())
-        return 0 if decision.passed else 2
-    elif arguments.command == "validate":
-        validate_task_artifacts(repository_root, arguments.task_id)
-        _write_line(f"{arguments.task_id} valid")
-    elif arguments.command == "scope":
-        validate_task_scope(repository_root, arguments.task_id)
-        _write_line(f"{arguments.task_id} scope-valid")
-    elif arguments.command == "sync":
-        assessment = evaluate_and_sync_verification_subject(
-            repository_root, arguments.task_id, mode="final", actor=arguments.actor
+        print(obs_out)
+        return 0 if obs.decision.execution_allowed else 2
+    elif cmd == "verify":
+        ex = (
+            {"node_installed_mutation_run": args.installed_mutations}
+            if args.installed_mutations
+            else {}
         )
-        _write_line(f"{arguments.task_id} {assessment.subject_commit}")
+        vk = (
+            "actor check_ids=check ci ci_run_dir output finalize abandon reason "
+            "node_materials_sha256=node_materials"
+        )
+        vr = verify_task(root, args.task_id, **_kw(args, vk), **ex)
+        _write_line(f"{vr.task_id} {vr.state or 'CI'} {vr.conclusion}")
+    elif cmd in {"validate", "scope", "sync"}:
+        if cmd == "validate":
+            validate_task_artifacts(root, args.task_id)
+            out = "valid"
+        elif cmd == "scope":
+            validate_task_scope(root, args.task_id)
+            out = "scope-valid"
+        else:
+            out = evaluate_and_sync_verification_subject(
+                root, args.task_id, mode="final", actor=args.actor
+            ).subject_commit
+        _write_line(f"{args.task_id} {out}")
     return 0

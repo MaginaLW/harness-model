@@ -11,31 +11,20 @@ from pathlib import Path
 from typing import Any
 
 from jsonschema import Draft202012Validator, FormatChecker  # type: ignore[import-untyped]
-from jsonschema.exceptions import ValidationError  # type: ignore[import-untyped]
 from referencing import Registry, Resource
 
 from aiflow.errors import ContractError
 
 JsonObject = dict[str, Any]
-
 SCHEMA_RELATIVE_DIRECTORY = Path(".ai") / "schemas"
 _SCHEMA_DIRECTORY: ContextVar[Path | None] = ContextVar("schema_directory", default=None)
 SCHEMA_FILES = {
-    "approval": "approval.schema.json",
-    "ask-options": "ask-options.schema.json",
-    "classification": "classification.schema.json",
-    "decision-unit": "decision-unit.schema.json",
-    "event": "event.schema.json",
-    "evidence": "evidence.schema.json",
-    "mutation-evidence": "mutation-evidence.schema.json",
-    "mutation-manifest": "mutation-manifest.schema.json",
-    "observation": "observation.schema.json",
-    "observation-decision": "observation-decision.schema.json",
-    "policy": "policy.schema.json",
-    "review-context": "review-context.schema.json",
-    "review-record": "review-record.schema.json",
-    "task": "task.schema.json",
-    "verifier-context": "verifier-context.schema.json",
+    n: f"{n}.schema.json"
+    for n in (
+        "approval ask-options classification decision-unit event evidence mutation-evidence "
+        "mutation-manifest observation observation-decision policy review-context review-record "
+        "task verifier-context"
+    ).split()
 }
 
 
@@ -43,8 +32,7 @@ class ContractValidationError(ContractError):
     """Raised when a value does not satisfy a named machine contract."""
 
     def __init__(self, contract_name: str, errors: list[str]) -> None:
-        self.contract_name = contract_name
-        self.errors = errors
+        self.contract_name, self.errors = contract_name, errors
         super().__init__(
             f"Invalid {contract_name} contract: {'; '.join(errors)}",
             code="CONTRACT_VALIDATION_FAILED",
@@ -62,10 +50,12 @@ def schema_directory_context(directory: Path) -> Iterator[None]:
         _SCHEMA_DIRECTORY.reset(token)
 
 
-def _effective_schema_directory(schema_directory: Path | None) -> Path:
-    if schema_directory is not None:
-        return schema_directory
-    return _SCHEMA_DIRECTORY.get() or SCHEMA_RELATIVE_DIRECTORY
+def _effective_dir(schema_directory: Path | None) -> Path:
+    return (
+        schema_directory
+        if schema_directory is not None
+        else (_SCHEMA_DIRECTORY.get() or SCHEMA_RELATIVE_DIRECTORY)
+    )
 
 
 def load_schema(contract_name: str, schema_directory: Path | None = None) -> JsonObject:
@@ -74,9 +64,7 @@ def load_schema(contract_name: str, schema_directory: Path | None = None) -> Jso
         filename = SCHEMA_FILES[contract_name]
     except KeyError as error:
         raise KeyError(f"Unknown contract: {contract_name}") from error
-
-    directory = _effective_schema_directory(schema_directory)
-    value = json.loads((directory / filename).read_text(encoding="utf-8"))
+    value = json.loads((_effective_dir(schema_directory) / filename).read_text(encoding="utf-8"))
     if not isinstance(value, dict):
         raise TypeError(f"Schema {contract_name} must contain a JSON object")
     return value
@@ -84,13 +72,13 @@ def load_schema(contract_name: str, schema_directory: Path | None = None) -> Jso
 
 @lru_cache(maxsize=8)
 def _schema_registry(contents: tuple[bytes | None, ...]) -> Registry[Any]:
-    resources: list[tuple[str, Resource[Any]]] = []
-    for raw in contents:
-        if raw is None:
-            continue
-        schema = json.loads(raw.decode("utf-8"))
-        if isinstance(schema, dict) and isinstance(schema.get("$id"), str):
-            resources.append((schema["$id"], Resource.from_contents(schema)))
+    resources = [
+        (schema["$id"], Resource.from_contents(schema))
+        for raw in contents
+        if raw is not None
+        and isinstance((schema := json.loads(raw.decode("utf-8"))), dict)
+        and isinstance(schema.get("$id"), str)
+    ]
     return Registry().with_resources(resources)
 
 
@@ -106,86 +94,61 @@ def _compiled_validator(
     )
 
 
-def _validator_from_contents(
-    contract_name: str, directory: Path, contents: dict[str, bytes | None]
-) -> Draft202012Validator:
-    root = contents.get(contract_name)
-    if root is None:
-        # Preserve the public loader's unknown-contract and required-file errors.
-        load_schema(contract_name, directory)
-        raise FileNotFoundError(directory / SCHEMA_FILES[contract_name])
-    return _compiled_validator(contract_name, root, tuple(contents.values()))
-
-
-def _escape_pointer_part(part: object) -> str:
-    return str(part).replace("~", "~0").replace("/", "~1")
-
-
 def _pointer(parts: Sequence[object]) -> str:
-    return "/" + "/".join(_escape_pointer_part(part) for part in parts)
-
-
-def _required_errors(error: ValidationError) -> list[str]:
-    if not isinstance(error.instance, Mapping) or not isinstance(error.validator_value, list):
-        return [f"{_pointer(list(error.absolute_path))}: required property is missing"]
-
-    missing = sorted(str(name) for name in error.validator_value if str(name) not in error.instance)
-    base = list(error.absolute_path)
-    return [f"{_pointer([*base, name])}: required property is missing" for name in missing]
-
-
-def _additional_property_errors(error: ValidationError) -> list[str]:
-    if not isinstance(error.instance, Mapping) or not isinstance(error.schema, Mapping):
-        return [f"{_pointer(list(error.absolute_path))}: unexpected property"]
-
-    properties = error.schema.get("properties", {})
-    known = set(properties) if isinstance(properties, Mapping) else set()
-    extras = sorted(str(name) for name in error.instance if name not in known)
-    base = list(error.absolute_path)
-    return [f"{_pointer([*base, name])}: unexpected property" for name in extras]
-
-
-def _safe_schema_errors(
-    contract_name: str,
-    value: object,
-    schema_directory: Path | None = None,
-) -> list[str]:
-    directory = _effective_schema_directory(schema_directory)
-    validator = _validator_from_contents(contract_name, directory, _schema_contents(directory))
-    return _validator_errors(validator, value)
+    return "/" + "/".join(str(p).replace("~", "~0").replace("/", "~1") for p in parts)
 
 
 def _validator_errors(validator: Draft202012Validator, value: object) -> list[str]:
     errors: list[str] = []
-    for error in validator.iter_errors(value):
-        if error.validator == "required":
-            errors.extend(_required_errors(error))
-        elif error.validator == "additionalProperties":
-            errors.extend(_additional_property_errors(error))
+    for err in validator.iter_errors(value):
+        base = list(err.absolute_path)
+        if err.validator == "required":
+            if isinstance(err.instance, Mapping) and isinstance(err.validator_value, list):
+                errors.extend(
+                    f"{_pointer([*base, n])}: required property is missing"
+                    for n in sorted(
+                        str(x) for x in err.validator_value if str(x) not in err.instance
+                    )
+                )
+            else:
+                errors.append(f"{_pointer(base)}: required property is missing")
+        elif err.validator == "additionalProperties":
+            if isinstance(err.instance, Mapping) and isinstance(err.schema, Mapping):
+                props = err.schema.get("properties", {})
+                known = set(props) if isinstance(props, Mapping) else set()
+                errors.extend(
+                    f"{_pointer([*base, n])}: unexpected property"
+                    for n in sorted(str(x) for x in err.instance if x not in known)
+                )
+            else:
+                errors.append(f"{_pointer(base)}: unexpected property")
         else:
-            pointer = _pointer(list(error.absolute_path))
-            errors.append(f"{pointer}: contract constraint failed ({error.validator})")
+            errors.append(f"{_pointer(base)}: contract constraint failed ({err.validator})")
     return errors
 
 
 def _schema_contents(directory: Path) -> dict[str, bytes | None]:
     return {
-        name: (path.read_bytes() if path.is_file() else None)
-        for name, filename in SCHEMA_FILES.items()
-        for path in (directory / filename,)
+        n: (p.read_bytes() if (p := directory / fn).is_file() else None)
+        for n, fn in SCHEMA_FILES.items()
     }
+
+
+def _validator_from_contents(
+    contract_name: str, directory: Path, contents: dict[str, bytes | None]
+) -> Draft202012Validator:
+    root = contents.get(contract_name)
+    if root is None:
+        load_schema(contract_name, directory)
+        raise FileNotFoundError(directory / SCHEMA_FILES[contract_name])
+    return _compiled_validator(contract_name, root, tuple(contents.values()))
 
 
 @contextmanager
 def contract_validation_batch(
     contract_name: str, count: int
 ) -> Iterator[Callable[[object], list[str]]]:
-    """Validate a no-write batch against fresh resources, checking them before return.
-
-    The callable is local to this block. Callers must complete only reads and
-    validation inside it; persistence must follow successful block exit.
-    Preparation is lazy so earlier parsing/semantic failures retain their order.
-    """
+    """Validate a no-write batch against fresh resources, checking them before return."""
     active = True
     if count < 2:
 
@@ -201,7 +164,7 @@ def contract_validation_batch(
         return
     if contract_name not in SCHEMA_FILES:
         raise KeyError(contract_name)
-    directory = _effective_schema_directory(None)
+    directory = _effective_dir(None)
     contents: dict[str, bytes | None] | None = None
     validator: Draft202012Validator | None = None
 
@@ -220,9 +183,7 @@ def contract_validation_batch(
         yield validate
         if contents is not None and _schema_contents(directory) != contents:
             raise ContractError(
-                "Contract resources changed during validation",
-                code="CONTRACT_RESOURCES_CHANGED",
-                details={},
+                "Contract resources changed during validation", code="CONTRACT_RESOURCES_CHANGED"
             )
     finally:
         active = False
@@ -231,77 +192,59 @@ def contract_validation_batch(
 def _cross_field_errors(contract_name: str, value: object) -> list[str]:
     if not isinstance(value, Mapping):
         return []
-
     errors: list[str] = []
-    if contract_name == "ask-options":
-        options = value.get("options")
-        if isinstance(options, list):
-            recommended = sum(
-                1
-                for option in options
-                if isinstance(option, Mapping) and option.get("recommended") is True
-            )
-            if recommended > 1:
-                errors.append("/options: at most one option may be recommended")
-
+    if contract_name == "ask-options" and isinstance((opts := value.get("options")), list):
+        if sum(1 for o in opts if isinstance(o, Mapping) and o.get("recommended") is True) > 1:
+            errors.append("/options: at most one option may be recommended")
     if contract_name == "evidence":
-        if value.get("mode") == "ci" and "attestation_head" not in value:
+        mode = value.get("mode")
+        if mode == "ci" and "attestation_head" not in value:
             errors.append("/attestation_head: required for CI evidence")
-        if value.get("mode") == "ci" and value.get("attestation_governance_only") is not True:
+        if mode == "ci" and value.get("attestation_governance_only") is not True:
             errors.append(
                 "/attestation_governance_only: CI evidence requires governance-only attestation"
             )
-        if value.get("mode") == "local" and (
+        if mode == "local" and (
             "attestation_head" in value or "attestation_governance_only" in value
         ):
             errors.append("/mode: local evidence cannot claim CI attestation")
-
         checks = value.get("checks")
         if value.get("conclusion") == "passed" and isinstance(checks, list):
-            required = [
-                check
-                for check in checks
-                if isinstance(check, Mapping) and check.get("required") is True
-            ]
+            req = [c for c in checks if isinstance(c, Mapping) and c.get("required") is True]
             if (
                 not checks
-                or not required
+                or not req
                 or any(
-                    isinstance(check, Mapping)
-                    and check.get("required") is True
-                    and check.get("status") != "passed"
-                    for check in checks
+                    isinstance(c, Mapping)
+                    and c.get("required") is True
+                    and c.get("status") != "passed"
+                    for c in checks
                 )
             ):
                 errors.append("/conclusion: passed evidence contains an incomplete required check")
-
     return errors
 
 
 def _validate_contract_with_schema_directory(
-    contract_name: str,
-    value: object,
-    schema_directory: Path,
+    contract_name: str, value: object, schema_directory: Path
 ) -> list[str]:
-    schema_errors = _safe_schema_errors(contract_name, value, schema_directory)
-    cross_field_errors = _cross_field_errors(contract_name, value)
-    return sorted(set(schema_errors + cross_field_errors))
+    validator = _validator_from_contents(
+        contract_name, schema_directory, _schema_contents(schema_directory)
+    )
+    return sorted(
+        set(_validator_errors(validator, value) + _cross_field_errors(contract_name, value))
+    )
 
 
 def validate_contract(contract_name: str, value: object) -> list[str]:
     """Return stable, JSON Pointer-addressed validation errors."""
-    return _validate_contract_with_schema_directory(
-        contract_name, value, _effective_schema_directory(None)
-    )
+    return _validate_contract_with_schema_directory(contract_name, value, _effective_dir(None))
 
 
 def require_valid_contract_with_schema_directory(
-    contract_name: str,
-    value: object,
-    schema_directory: Path,
+    contract_name: str, value: object, schema_directory: Path
 ) -> None:
-    errors = _validate_contract_with_schema_directory(contract_name, value, schema_directory)
-    if errors:
+    if errors := _validate_contract_with_schema_directory(contract_name, value, schema_directory):
         raise ContractValidationError(contract_name, errors)
 
 
@@ -310,16 +253,16 @@ _require_valid_contract_with_schema_directory = require_valid_contract_with_sche
 
 def require_valid_contract(contract_name: str, value: object) -> None:
     """Raise a domain exception when a value violates the fixed local contract."""
-    errors = validate_contract(contract_name, value)
-    if errors:
+    if errors := validate_contract(contract_name, value):
         raise ContractValidationError(contract_name, errors)
 
 
 def validate_task_event_consistency(
-    task: Mapping[str, object],
-    events: Sequence[Mapping[str, object]],
+    task: Mapping[str, object], events: Sequence[Mapping[str, object]]
 ) -> list[str]:
     """Verify that a materialized task matches the last recorded event."""
-    if events and task.get("current_state") != events[-1].get("to_state"):
-        return ["/current_state: does not match the last event to_state"]
-    return []
+    return (
+        ["/current_state: does not match the last event to_state"]
+        if events and task.get("current_state") != events[-1].get("to_state")
+        else []
+    )

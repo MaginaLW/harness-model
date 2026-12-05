@@ -2,33 +2,25 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 from dataclasses import dataclass
 from enum import Enum
 
 from aiflow.contracts import require_valid_contract
 from aiflow.errors import ContractError
 from aiflow.observation import Observation, ObservationKind, serialize_observation
+from aiflow.storage import canonical_sha256
 
 
 class DecisionDisposition(str, Enum):
-    RECORD = "record"
-    ESCALATE = "escalate"
-    REFUSE = "refuse"
+    RECORD, ESCALATE, REFUSE = "record", "escalate", "refuse"
 
 
 class DecisionRoute(str, Enum):
-    AUTO = "AUTO"
-    ASK = "ASK"
-    REVIEW = "REVIEW"
-    BLOCK = "BLOCK"
+    AUTO, ASK, REVIEW, BLOCK = "AUTO", "ASK", "REVIEW", "BLOCK"
 
 
 class VerificationLevel(str, Enum):
-    V0 = "V0"
-    V1 = "V1"
-    V2 = "V2"
+    V0, V1, V2 = "V0", "V1", "V2"
 
 
 class DecisionReason(str, Enum):
@@ -74,103 +66,80 @@ def observation_digest(observation: Observation) -> str:
     """Hash exactly the canonical serialized observation bytes."""
     if not isinstance(observation, Observation):
         raise _invalid()
-    canonical = json.dumps(
-        serialize_observation(observation),
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    return hashlib.sha256(canonical).hexdigest()
+    return canonical_sha256(serialize_observation(observation))
 
 
-def _decision(
-    observation: Observation,
-    *,
-    disposition: DecisionDisposition,
-    reason_code: DecisionReason,
-    current_route: DecisionRoute,
-    current_verification_level: VerificationLevel,
-    conditions: tuple[RequiredCondition, ...],
-    target_route: DecisionRoute | None = None,
-) -> ObservationDecision:
-    return ObservationDecision(
-        schema_version="1.0",
-        observation_sha256=observation_digest(observation),
-        disposition=disposition,
-        reason_code=reason_code,
-        current_route=current_route,
-        current_verification_level=current_verification_level,
-        execution_allowed=False,
-        required_conditions=conditions,
-        target_route=target_route,
-    )
+_Rule = tuple[
+    DecisionDisposition, DecisionReason, tuple[RequiredCondition, ...], DecisionRoute | None
+]
+_SIMPLE_RULES: dict[ObservationKind, tuple[DecisionReason, RequiredCondition]] = {
+    ObservationKind.CONTROLLED_FILE_CHANGED: (
+        DecisionReason.CONTROLLED_FILE_CHANGED,
+        RequiredCondition.CONTROLLED_FILE_CONFIRMATION_AND_RECLASSIFICATION,
+    ),
+    ObservationKind.EVIDENCE_MISSING: (
+        DecisionReason.EVIDENCE_CURRENT_AND_PASSED_REQUIRED,
+        RequiredCondition.ARTIFACT_CURRENT_AND_PASSED,
+    ),
+}
+
+
+def _matrix_rule(kind: ObservationKind, route: DecisionRoute) -> _Rule:
+    """Single source of truth for the Chapter 12.2 observation decision matrix."""
+    is_block = route is DecisionRoute.BLOCK
+    if kind is ObservationKind.SCOPE_OUT_OF_BOUNDS:
+        cond = (RequiredCondition.SCOPE_RECLASSIFICATION_AND_SPEC_FREEZE,)
+        if route in {DecisionRoute.AUTO, DecisionRoute.ASK}:
+            return (
+                DecisionDisposition.ESCALATE,
+                DecisionReason.SCOPE_EXPANDED,
+                cond,
+                DecisionRoute.REVIEW,
+            )
+        return (
+            DecisionDisposition.RECORD if is_block else DecisionDisposition.REFUSE,
+            DecisionReason.SCOPE_RECLASSIFICATION_REQUIRED,
+            cond,
+            None,
+        )
+    if kind is ObservationKind.POLICY_CHANGED:
+        cond = (RequiredCondition.POLICY_RECLASSIFICATION,)
+        return (
+            (DecisionDisposition.RECORD, DecisionReason.POLICY_CHANGED, cond, None)
+            if is_block
+            else (
+                DecisionDisposition.ESCALATE,
+                DecisionReason.POLICY_CHANGED,
+                cond,
+                DecisionRoute.REVIEW,
+            )
+        )
+    if kind in _SIMPLE_RULES:
+        rsn, req = _SIMPLE_RULES[kind]
+        return (
+            DecisionDisposition.RECORD if is_block else DecisionDisposition.REFUSE,
+            rsn,
+            (req,),
+            None,
+        )
+    if kind is ObservationKind.HIGH_RISK_COMMAND:
+        return (
+            DecisionDisposition.REFUSE,
+            DecisionReason.ACTION_APPROVAL_REQUIRED,
+            (RequiredCondition.CURRENT_VERSION_SINGLE_USE_ACTION_APPROVAL,),
+            None,
+        )
+    raise _invalid()
 
 
 def _matches_matrix(decision: ObservationDecision) -> bool:
-    """Keep parser and serializer closed over the fixed Chapter 12.2 matrix."""
-    conditions = decision.required_conditions
-    route = decision.current_route
-    if decision.reason_code is DecisionReason.SCOPE_EXPANDED:
-        return (
-            decision.disposition is DecisionDisposition.ESCALATE
-            and route in {DecisionRoute.AUTO, DecisionRoute.ASK}
-            and decision.target_route is DecisionRoute.REVIEW
-            and conditions == (RequiredCondition.SCOPE_RECLASSIFICATION_AND_SPEC_FREEZE,)
-        )
-    if decision.reason_code is DecisionReason.SCOPE_RECLASSIFICATION_REQUIRED:
-        return (
-            decision.disposition
-            is (
-                DecisionDisposition.REFUSE
-                if route is DecisionRoute.REVIEW
-                else DecisionDisposition.RECORD
-            )
-            and route in {DecisionRoute.REVIEW, DecisionRoute.BLOCK}
-            and decision.target_route is None
-            and conditions == (RequiredCondition.SCOPE_RECLASSIFICATION_AND_SPEC_FREEZE,)
-        )
-    if decision.reason_code is DecisionReason.POLICY_CHANGED:
-        if route is DecisionRoute.BLOCK:
-            return (
-                decision.disposition is DecisionDisposition.RECORD
-                and decision.target_route is None
-                and conditions == (RequiredCondition.POLICY_RECLASSIFICATION,)
-            )
-        return (
-            decision.disposition is DecisionDisposition.ESCALATE
-            and route in {DecisionRoute.AUTO, DecisionRoute.ASK, DecisionRoute.REVIEW}
-            and decision.target_route is DecisionRoute.REVIEW
-            and conditions == (RequiredCondition.POLICY_RECLASSIFICATION,)
-        )
-    if decision.reason_code is DecisionReason.CONTROLLED_FILE_CHANGED:
-        return (
-            decision.disposition
-            is (
-                DecisionDisposition.RECORD
-                if route is DecisionRoute.BLOCK
-                else DecisionDisposition.REFUSE
-            )
-            and decision.target_route is None
-            and conditions == (RequiredCondition.CONTROLLED_FILE_CONFIRMATION_AND_RECLASSIFICATION,)
-        )
-    if decision.reason_code is DecisionReason.ACTION_APPROVAL_REQUIRED:
-        return (
-            decision.disposition is DecisionDisposition.REFUSE
-            and decision.target_route is None
-            and conditions == (RequiredCondition.CURRENT_VERSION_SINGLE_USE_ACTION_APPROVAL,)
-        )
-    if decision.reason_code is DecisionReason.EVIDENCE_CURRENT_AND_PASSED_REQUIRED:
-        return (
-            decision.disposition
-            is (
-                DecisionDisposition.RECORD
-                if route is DecisionRoute.BLOCK
-                else DecisionDisposition.REFUSE
-            )
-            and decision.target_route is None
-            and conditions == (RequiredCondition.ARTIFACT_CURRENT_AND_PASSED,)
-        )
-    return False
+    target = (
+        decision.disposition,
+        decision.reason_code,
+        decision.required_conditions,
+        decision.target_route,
+    )
+    return any(_matrix_rule(kind, decision.current_route) == target for kind in ObservationKind)
 
 
 def decide_observation(
@@ -179,105 +148,24 @@ def decide_observation(
     current_verification_level: VerificationLevel,
 ) -> ObservationDecision:
     """Map a current observation to a non-authorizing, monotonic disposition."""
-    if not isinstance(observation, Observation):
-        raise _invalid()
-    if not isinstance(current_route, DecisionRoute) or not isinstance(
-        current_verification_level, VerificationLevel
+    if (
+        not isinstance(observation, Observation)
+        or not isinstance(current_route, DecisionRoute)
+        or not isinstance(current_verification_level, VerificationLevel)
     ):
         raise _invalid()
-    if observation.kind is ObservationKind.SCOPE_OUT_OF_BOUNDS:
-        if current_route in {DecisionRoute.AUTO, DecisionRoute.ASK}:
-            return _decision(
-                observation,
-                disposition=DecisionDisposition.ESCALATE,
-                reason_code=DecisionReason.SCOPE_EXPANDED,
-                current_route=current_route,
-                current_verification_level=current_verification_level,
-                conditions=(RequiredCondition.SCOPE_RECLASSIFICATION_AND_SPEC_FREEZE,),
-                target_route=DecisionRoute.REVIEW,
-            )
-        if current_route is DecisionRoute.REVIEW:
-            return _decision(
-                observation,
-                disposition=DecisionDisposition.REFUSE,
-                reason_code=DecisionReason.SCOPE_RECLASSIFICATION_REQUIRED,
-                current_route=current_route,
-                current_verification_level=current_verification_level,
-                conditions=(RequiredCondition.SCOPE_RECLASSIFICATION_AND_SPEC_FREEZE,),
-            )
-        return _decision(
-            observation,
-            disposition=DecisionDisposition.RECORD,
-            reason_code=DecisionReason.SCOPE_RECLASSIFICATION_REQUIRED,
-            current_route=current_route,
-            current_verification_level=current_verification_level,
-            conditions=(RequiredCondition.SCOPE_RECLASSIFICATION_AND_SPEC_FREEZE,),
-        )
-    if observation.kind is ObservationKind.POLICY_CHANGED:
-        if current_route is DecisionRoute.BLOCK:
-            return _decision(
-                observation,
-                disposition=DecisionDisposition.RECORD,
-                reason_code=DecisionReason.POLICY_CHANGED,
-                current_route=current_route,
-                current_verification_level=current_verification_level,
-                conditions=(RequiredCondition.POLICY_RECLASSIFICATION,),
-            )
-        return _decision(
-            observation,
-            disposition=DecisionDisposition.ESCALATE,
-            reason_code=DecisionReason.POLICY_CHANGED,
-            current_route=current_route,
-            current_verification_level=current_verification_level,
-            conditions=(RequiredCondition.POLICY_RECLASSIFICATION,),
-            target_route=DecisionRoute.REVIEW,
-        )
-    if observation.kind is ObservationKind.CONTROLLED_FILE_CHANGED:
-        if current_route is DecisionRoute.BLOCK:
-            return _decision(
-                observation,
-                disposition=DecisionDisposition.RECORD,
-                reason_code=DecisionReason.CONTROLLED_FILE_CHANGED,
-                current_route=current_route,
-                current_verification_level=current_verification_level,
-                conditions=(RequiredCondition.CONTROLLED_FILE_CONFIRMATION_AND_RECLASSIFICATION,),
-            )
-        return _decision(
-            observation,
-            disposition=DecisionDisposition.REFUSE,
-            reason_code=DecisionReason.CONTROLLED_FILE_CHANGED,
-            current_route=current_route,
-            current_verification_level=current_verification_level,
-            conditions=(RequiredCondition.CONTROLLED_FILE_CONFIRMATION_AND_RECLASSIFICATION,),
-        )
-    if observation.kind is ObservationKind.HIGH_RISK_COMMAND:
-        return _decision(
-            observation,
-            disposition=DecisionDisposition.REFUSE,
-            reason_code=DecisionReason.ACTION_APPROVAL_REQUIRED,
-            current_route=current_route,
-            current_verification_level=current_verification_level,
-            conditions=(RequiredCondition.CURRENT_VERSION_SINGLE_USE_ACTION_APPROVAL,),
-        )
-    if observation.kind is ObservationKind.EVIDENCE_MISSING:
-        if current_route is DecisionRoute.BLOCK:
-            return _decision(
-                observation,
-                disposition=DecisionDisposition.RECORD,
-                reason_code=DecisionReason.EVIDENCE_CURRENT_AND_PASSED_REQUIRED,
-                current_route=current_route,
-                current_verification_level=current_verification_level,
-                conditions=(RequiredCondition.ARTIFACT_CURRENT_AND_PASSED,),
-            )
-        return _decision(
-            observation,
-            disposition=DecisionDisposition.REFUSE,
-            reason_code=DecisionReason.EVIDENCE_CURRENT_AND_PASSED_REQUIRED,
-            current_route=current_route,
-            current_verification_level=current_verification_level,
-            conditions=(RequiredCondition.ARTIFACT_CURRENT_AND_PASSED,),
-        )
-    raise _invalid()
+    disp, rsn, conds, tgt = _matrix_rule(observation.kind, current_route)
+    return ObservationDecision(
+        "1.0",
+        observation_digest(observation),
+        disp,
+        rsn,
+        current_route,
+        current_verification_level,
+        False,
+        conds,
+        tgt,
+    )
 
 
 def parse_observation_decision(value: object) -> ObservationDecision:
@@ -286,42 +174,37 @@ def parse_observation_decision(value: object) -> ObservationDecision:
     if not isinstance(value, dict):
         raise _invalid()
     try:
-        disposition = DecisionDisposition(value["disposition"])
-        current_route = DecisionRoute(value["current_route"])
-        target_value = value.get("target_route")
-        target_route = DecisionRoute(target_value) if isinstance(target_value, str) else None
-        if target_route is not None and _ROUTE_ORDER.index(target_route) < _ROUTE_ORDER.index(
-            current_route
-        ):
+        disp, cur = DecisionDisposition(value["disposition"]), DecisionRoute(value["current_route"])
+        tv = value.get("target_route")
+        tgt = DecisionRoute(tv) if isinstance(tv, str) else None
+        if tgt is not None and _ROUTE_ORDER.index(tgt) < _ROUTE_ORDER.index(cur):
             raise _invalid()
-        if disposition is DecisionDisposition.ESCALATE and target_route is None:
+        if (disp is DecisionDisposition.ESCALATE) != (tgt is not None):
             raise _invalid()
-        if disposition is not DecisionDisposition.ESCALATE and target_route is not None:
-            raise _invalid()
-        conditions = value["required_conditions"]
-        if not isinstance(conditions, list) or not all(
-            isinstance(item, str) for item in conditions
-        ):
-            raise _invalid()
-        fields = ("schema_version", "observation_sha256")
-        schema_version, observation_sha256 = (value[field] for field in fields)
-        execution_allowed = value["execution_allowed"]
+        conds = value["required_conditions"]
+        sv, osha, ex = (
+            value["schema_version"],
+            value["observation_sha256"],
+            value["execution_allowed"],
+        )
         if (
-            not isinstance(schema_version, str)
-            or not isinstance(observation_sha256, str)
-            or execution_allowed is not False
+            not isinstance(conds, list)
+            or not all(isinstance(i, str) for i in conds)
+            or not isinstance(sv, str)
+            or not isinstance(osha, str)
+            or ex is not False
         ):
             raise _invalid()
         decision = ObservationDecision(
-            schema_version,
-            observation_sha256,
-            disposition,
+            sv,
+            osha,
+            disp,
             DecisionReason(value["reason_code"]),
-            current_route,
+            cur,
             VerificationLevel(value["current_verification_level"]),
             False,
-            tuple(RequiredCondition(item) for item in conditions),
-            target_route,
+            tuple(RequiredCondition(i) for i in conds),
+            tgt,
         )
         if not _matches_matrix(decision):
             raise _invalid()
@@ -342,12 +225,11 @@ def serialize_observation_decision(decision: ObservationDecision) -> dict[str, o
         "current_route": decision.current_route.value,
         "current_verification_level": decision.current_verification_level.value,
         "execution_allowed": decision.execution_allowed,
-        "required_conditions": [condition.value for condition in decision.required_conditions],
+        "required_conditions": [c.value for c in decision.required_conditions],
     }
     if decision.target_route is not None:
         value["target_route"] = decision.target_route.value
     require_valid_contract("observation-decision", value)
-    parsed = parse_observation_decision(value)
-    if parsed != decision:
+    if parse_observation_decision(value) != decision:
         raise _invalid()
     return value
