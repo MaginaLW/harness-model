@@ -11,7 +11,7 @@
 
 ## 当前状态
 
-- **已交付能力**：源码包 `0.5.1`（仓内维护版本准备完成，尚未创建 `v0.5.1` Git tag 或 GitHub Release；上个已发布版本为 [v0.5.0 Release](https://github.com/MaginaLW/harness-model/releases/tag/v0.5.0)）、active Policy `2.6.0`；支持确定性分流、版本绑定证据、结构化审核、V2、独立 Verifier、`ai-quality-gate` CI 门禁、跨仓覆盖率与收尾校验（`aiflow.coverage_check` / `aiflow.closeout_check`）、Windows/POSIX 原子非覆盖初始化（`init install` / `upgrade` / `uninstall` / `render-python-policy`）、只读 `aiflow advise` 与 `aiflow list`。
+- **已交付能力**：源码包 `0.5.1`（[v0.5.1 Release](https://github.com/MaginaLW/harness-model/releases/tag/v0.5.1)，附带 wheel / sdist / `SHA256SUMS.txt`）、active Policy `2.6.0`；支持确定性分流、版本绑定证据、结构化审核、V2、独立 Verifier、`ai-quality-gate` CI 门禁、跨仓覆盖率与收尾校验（`aiflow.coverage_check` / `aiflow.closeout_check`）、Windows/POSIX 原子非覆盖初始化（`init install` / `upgrade` / `uninstall` / `render-python-policy`）、只读 `aiflow advise` 与 `aiflow list`。
 - **明确边界**：Phase 3 仍为 `not_started`，Phase 4 依赖其退出；当前不提供 V3、真实自动评分/模型路由、通用命令拦截器或 OS 沙箱，`aiflow observe` 与 wrapper 只提供反馈和拒绝，不授予执行权（见 [Hooks](docs/operations/hooks.md)）。实时状态见[维护收尾与待办](docs/operations/maintenance-status.md)。
 
 ## 文档地图
