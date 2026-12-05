@@ -1,0 +1,48 @@
+[
+  {
+    "actor": "project-owner",
+    "approval_type": "spec",
+    "approved_at": "2026-12-05T05:10:15Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "5757463f43d262d00f9ab19877db012b93d3672f",
+    "decision_unit_id": "DU-001",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权: independent design review REV-0001 APPROVE for TASK-0210 anchor restoration, fail-closed CI restoration routing, and regression guards",
+    "schema_version": "1.0",
+    "spec_sha256": "1e9c4d8491f236e7c55bd78bd5513dc29cbfc545c43c9d65a993ce0221f428eb",
+    "subject_commit": "5757463f43d262d00f9ab19877db012b93d3672f",
+    "task_id": "TASK-0210"
+  },
+  {
+    "action_sha256": "01e99f22c05a31e0c4a9b8be3374016cf5e032236f2d2a2ead4dbe900fbc9285",
+    "actor": "project-owner",
+    "approval_type": "action",
+    "approved_at": "2026-12-05T05:21:14Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "5757463f43d262d00f9ab19877db012b93d3672f",
+    "decision_unit_id": "DU-001",
+    "expires_at": "2026-12-07T05:20:00Z",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权: independent reviewer verified action-v2-targeted-mutation-01.json for TASK-0210 V2 targeted mutation",
+    "schema_version": "1.0",
+    "single_use": true,
+    "spec_sha256": "1e9c4d8491f236e7c55bd78bd5513dc29cbfc545c43c9d65a993ce0221f428eb",
+    "subject_commit": "d308c7a860c076eedfe4693b6d837bdea976bdfc",
+    "task_id": "TASK-0210"
+  },
+  {
+    "actor": "project-owner",
+    "approval_type": "code",
+    "approved_at": "2026-12-05T05:45:42Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "5757463f43d262d00f9ab19877db012b93d3672f",
+    "decision_unit_id": "DU-001",
+    "evidence_sha256": "577f22a8728c2c2434db3138cd3c00882304bf00e7649ea877689eb1000acc2d",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权: independent implementation review REV-0002 APPROVE and finalized V2 evidence (14/14 passed, 5/5 killed) for TASK-0210",
+    "schema_version": "1.0",
+    "spec_sha256": "1e9c4d8491f236e7c55bd78bd5513dc29cbfc545c43c9d65a993ce0221f428eb",
+    "subject_commit": "d308c7a860c076eedfe4693b6d837bdea976bdfc",
+    "task_id": "TASK-0210"
+  }
+]

@@ -11,10 +11,14 @@ from pathlib import Path
 import pytest
 
 from aiflow.cli import main
+from aiflow.contracts import SCHEMA_RELATIVE_DIRECTORY, schema_directory_context
 from aiflow.state import create_transition_event
 from aiflow.storage import atomic_write_yaml, read_task_yaml, resolve_task_path
+from aiflow.verification_checks import validate_task_artifacts
 from tests._support import run_git
 from tests.e2e.scenario_support import commit_git, create_test_repo, snap_tree
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _create_merged_task(repo: Path, task_id: str) -> None:
@@ -166,3 +170,41 @@ def test_list_command_fails_closed_and_real_repo_smoke(
         by_id["TASK-0001"]["current_state"] == "NEW"
         and by_id["TASK-0002"]["current_state"] == "MERGED"
     )
+
+
+def test_list_command_real_repository_smoke_and_anchors() -> None:
+    res_all = subprocess.run(
+        [sys.executable, "-m", "aiflow", "list", "--all", "--format", "json"],
+        cwd=PROJECT_ROOT,
+        check=False,
+        capture_output=True,
+        encoding="utf-8",
+        timeout=60,
+    )
+    assert res_all.returncode == 0 and res_all.stderr == "", res_all.stderr
+    pl = json.loads(res_all.stdout)
+    assert (pl["schema_version"], pl["kind"], pl["include_merged"]) == (
+        "1.0",
+        "aiflow-task-list",
+        True,
+    )
+    assert pl["incomplete_tasks"] == []
+    listed_ids = {item["task_id"] for item in pl["tasks"]}
+    assert {"TASK-0001", "TASK-0025", "TASK-0028", "TASK-0209"} <= listed_ids
+
+    res_def = subprocess.run(
+        [sys.executable, "-m", "aiflow", "list", "--format", "json"],
+        cwd=PROJECT_ROOT,
+        check=False,
+        capture_output=True,
+        encoding="utf-8",
+        timeout=60,
+    )
+    assert res_def.returncode == 0 and res_def.stderr == "", res_def.stderr
+    def_ids = {item["task_id"] for item in json.loads(res_def.stdout)["tasks"]}
+    assert "TASK-0028" in def_ids
+
+    with schema_directory_context(PROJECT_ROOT / SCHEMA_RELATIVE_DIRECTORY):
+        for entry in sorted((PROJECT_ROOT / ".ai/tasks").glob("TASK-*")):
+            if (entry / "task.yaml").is_file():
+                validate_task_artifacts(PROJECT_ROOT, entry.name)

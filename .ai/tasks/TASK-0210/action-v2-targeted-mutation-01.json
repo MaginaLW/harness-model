@@ -1,0 +1,16 @@
+{
+  "decision_unit_id": "DU-001",
+  "classification_input_sha256": "ae6e5687023c8921a4bfd34a533185bcccb01cc29e663073a4c414b3a8c22849",
+  "action_type": "targeted_mutation_v2",
+  "target": "TASK-0210",
+  "parameter_summary": "Standing delegation authorized single-round Windows V2 native targeted mutation on governed anchor-restoration candidate d308c7a8 (base 5757463f, 5 phase-02-critical declarations serially).",
+  "subject_commit": "d308c7a860c076eedfe4693b6d837bdea976bdfc",
+  "conditions": [
+    "Require frozen TASK-0210 specification (1e9c4d8491f236e7c55bd78bd5513dc29cbfc545c43c9d65a993ce0221f428eb), independent design review REV-0001 APPROVE, and spec approval. Match 280 canonical materials with materials_sha256 7feddcf4cb82d9fff6a3374d92ccf63a7077f01b098391751b5cc56b32c0e73a, manifest SHA-256 1dac9624e5a221784d56dc189e5bb225662334b550238b13ecf7587c96d277c0, and runner SHA-256 1e82888aff38325160a1da6a015fcbf0185db31322c8a2560d0832916329d8af.",
+    "Start only within one complete local aiflow verify TASK-0210 --actor independent-verifier invocation. One complete pytest run is bounded to 3000 seconds; the eight ordinary process limits sum to 3750 seconds.",
+    "Pre-consumption Windows Job probe is bounded to 10 seconds. For each of the five declarations allow one baseline and one mutant, each bounded to 60 seconds and 16 KiB per stream. Follow the native contract for early failure or unconfirmed cleanup.",
+    "Stop after completion, failure, or interruption. No automatic retries, cross-repository writes, external transfers of unauthorized logs/secrets, paid calls, or local machine paths/usernames."
+  ],
+  "expires_at": "2026-12-07T05:20:00Z",
+  "single_use": true
+}

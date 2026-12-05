@@ -143,19 +143,32 @@ def classify_pr(root: Path, base: str, head: str, explicit: str | None = None) -
     cands: list[str] = []
     deleted_tasks: set[str] = set()
     deleted_paths: list[str] = []
+    restored_tasks: set[str] = set()
+    restored_paths: list[str] = []
     recs: dict[str, dict[str, Any]] = {}
     for tid, task_entries in sorted(by_task.items()):
         if all(st == "D" for st, _ in task_entries):
             deleted_tasks.add(tid)
             deleted_paths.extend(path for _, path in task_entries)
             continue
+        task_yaml_path = f".ai/tasks/{tid}/task.yaml"
+        if (
+            all(st == "A" for st, _ in task_entries)
+            and task_yaml_path not in {p for _, p in task_entries}
+            and git_bytes(root, "ls-tree", base, "--", task_yaml_path)
+        ):
+            rec = _task_at_commit(root, head, tid)
+            if rec["current_state"] in {"MERGED", "APPROVED_FOR_MERGE"}:
+                restored_tasks.add(tid)
+                restored_paths.extend(path for _, path in task_entries)
+                continue
         rec = _task_at_commit(root, head, tid)
         recs[tid] = rec
         st = rec["current_state"]
         (
             closeouts if st == "MERGED" else retained if st in {"FAILED", "BLOCKED"} else cands
         ).append(tid)
-    needs_task = bool(cands or retained or deleted_paths) or (
+    needs_task = bool(cands or retained or deleted_paths or restored_paths) or (
         bool(_governed_paths(root, base, outside)) if active else bool(outside) or not closeouts
     )
     selected = None
@@ -163,7 +176,7 @@ def classify_pr(root: Path, base: str, head: str, explicit: str | None = None) -
         req = (explicit or os.environ.get("AI_FLOW_TASK_ID", "")).strip()
         if req:
             selected = resolve_task_id(root, base, head, req)
-            if selected in deleted_tasks:
+            if selected in deleted_tasks or selected in restored_tasks:
                 raise ValueError("explicit task is not an implementation candidate for this PR")
             if (
                 selected not in recs
@@ -178,11 +191,16 @@ def classify_pr(root: Path, base: str, head: str, explicit: str | None = None) -
             raise ValueError(
                 "PR requires exactly one implementation task; set AI_FLOW_TASK_ID if ambiguous"
             )
-        if deleted_paths:
+        governed_task_paths = [*deleted_paths, *restored_paths]
+        if governed_task_paths:
             if selected is None or selected not in cands:
-                raise ValueError("deleted task paths require an active implementation candidate")
-            if not _scope_covers(recs[selected].get("allowed_scope"), deleted_paths):
-                raise ValueError("selected task allowed_scope does not cover deleted task paths")
+                raise ValueError(
+                    "deleted or restored task paths require an active implementation candidate"
+                )
+            if not _scope_covers(recs[selected].get("allowed_scope"), governed_task_paths):
+                raise ValueError(
+                    "selected task allowed_scope does not cover deleted or restored task paths"
+                )
     return PullRequestRoute(active, selected, tuple(closeouts), tuple(retained))
 
 
