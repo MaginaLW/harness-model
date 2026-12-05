@@ -27,9 +27,7 @@ PRIVACY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 DATED_FILENAME_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 GRANDFATHERED_DATED_DOCS = frozenset(
     {
-        "docs/superpowers/plans/2026-08-01-ai-code-collaboration-mvp-implementation-directory.md",
         "docs/superpowers/plans/2026-08-22-phase-02-review-verification-implementation-directory.md",
-        "docs/superpowers/specs/2026-08-01-ai-code-collaboration-mvp-design.md",
         "docs/superpowers/specs/2026-08-22-phase-02-review-verification-design.md",
     }
 )
@@ -39,6 +37,19 @@ RETIRED_REFERENCES = (
     "tools/gauntlet.py",
     "--pytest-temp-root",
     "aiflow external-review",
+)
+RETIRED_WORKFLOW_AND_DOC_REFERENCES = (
+    "S / Q / U / H",
+    "S/Q/U/H",
+    "打断评价",
+    "A01",
+    "effect-observations.md",
+    "low-intervention.md",
+    "feedback-loop.md",
+    "adoption.md",
+    "initialization.md",
+    "接入指南",
+    "非覆盖初始化",
 )
 
 
@@ -181,6 +192,28 @@ def test_no_retired_references_in_active_docs() -> None:
                 violations.append(f"{rel}: retired reference {ref!r}")
 
     assert not violations, "Retired references found:\n" + "\n".join(violations)
+
+
+def test_no_retired_squh_or_pruned_doc_references_in_active_docs_and_templates() -> None:
+    targets = [
+        rel
+        for rel in _tracked_files()
+        if (
+            rel in {"AGENTS.md", "README.md"}
+            or rel.startswith((".ai/templates/", "docs/operations/", ".agents/", "examples/"))
+        )
+        and not rel.startswith(".ai/tasks/")
+    ]
+    assert targets
+
+    violations: list[str] = []
+    for rel in targets:
+        text = (ROOT / rel).read_text(encoding="utf-8")
+        for ref in RETIRED_WORKFLOW_AND_DOC_REFERENCES:
+            if ref in text:
+                violations.append(f"{rel}: retired reference {ref!r}")
+
+    assert not violations, "Retired workflow/doc references found:\n" + "\n".join(violations)
 
 
 def test_agents_byte_budget_and_no_unverified_skills() -> None:
