@@ -20,8 +20,8 @@ def test_help_version_metadata_and_retired_args(
     assert root.returncode == ver.returncode == vhelp.returncode == 0
     assert "Auditable AI code collaboration CLI" in root.stdout and "observe" in root.stdout
     assert "external-review" not in root.stdout and "--pytest-temp-root" not in vhelp.stdout
-    assert "--finalize" in vhelp.stdout and ver.stdout == "aiflow 0.5.0\n"
-    assert version("aiflow") == aiflow.__version__ == "0.5.0"
+    assert "--finalize" in vhelp.stdout and ver.stdout == "aiflow 0.5.1\n"
+    assert version("aiflow") == aiflow.__version__ == "0.5.1"
     meta = metadata("aiflow")
     assert meta["License-Expression"] == "MIT" and meta.get_all("License-File") == ["LICENSE"]
 

@@ -1,0 +1,13 @@
+{
+  "context_sha256": "b248326481998ef43c9f47acca6092eceffd196177ccd118da547c3ada575a10",
+  "findings": [],
+  "outcome": "APPROVE",
+  "recorded_at": "2026-12-05T08:55:58Z",
+  "review_id": "REV-0001",
+  "review_stage": "design",
+  "reviewer": "independent-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "Approved design for TASK-0211 on branch codex/release-051-prep (base_commit 8dc94c7e69825bcd9bfd162f982ff1ad9cb931cf, REVIEW/V1, 10 exact allowed_scope paths, all 7 spec sections complete, zero placeholders or local path leakage).",
+  "task_id": "TASK-0211"
+}

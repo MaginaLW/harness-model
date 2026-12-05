@@ -1,0 +1,31 @@
+[
+  {
+    "actor": "project-owner",
+    "approval_type": "spec",
+    "approved_at": "2026-12-05T08:55:58Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "8dc94c7e69825bcd9bfd162f982ff1ad9cb931cf",
+    "decision_unit_id": "DU-001",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权: independent design review REV-0001 APPROVE for TASK-0211 0.5.1 maintenance version prep",
+    "schema_version": "1.0",
+    "spec_sha256": "e3e84c602cc3d554868ebba4a52301fb0262f364a8ad8b23a4f8cd49abed3336",
+    "subject_commit": "8dc94c7e69825bcd9bfd162f982ff1ad9cb931cf",
+    "task_id": "TASK-0211"
+  },
+  {
+    "actor": "project-owner",
+    "approval_type": "code",
+    "approved_at": "2026-12-05T09:20:33Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "8dc94c7e69825bcd9bfd162f982ff1ad9cb931cf",
+    "decision_unit_id": "DU-001",
+    "evidence_sha256": "75693e590c7ca5cf4244e5657c86e814f896b238383faa7173438afb6b22e258",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权: independent implementation review REV-0002 APPROVE and V1 evidence (10/10 passed) for TASK-0211",
+    "schema_version": "1.0",
+    "spec_sha256": "e3e84c602cc3d554868ebba4a52301fb0262f364a8ad8b23a4f8cd49abed3336",
+    "subject_commit": "dd314b7b4ab58df7747e970d2c0b6613515e24af",
+    "task_id": "TASK-0211"
+  }
+]

@@ -267,8 +267,8 @@ def test_bundle_read_caps_reject_without_unbounded_reads(
 def test_builder_limits_zip_duplicates_and_invalid_manifest(
     source: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    (source / "pyproject.toml").write_text('[project]\nversion = "0.5.0"\n', encoding="utf-8")
-    (source / "src/aiflow/__init__.py").write_text('__version__ = "0.5.0"\n', encoding="utf-8")
+    (source / "pyproject.toml").write_text('[project]\nversion = "0.5.1"\n', encoding="utf-8")
+    (source / "src/aiflow/__init__.py").write_text('__version__ = "0.5.1"\n', encoding="utf-8")
     for rel in PATHS:
         p = source / ".ai" / rel
         if rel.startswith("policy/"):
