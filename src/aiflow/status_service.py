@@ -541,7 +541,7 @@ class TaskListReport(_JsonReport):
             st_w = max(len(e.current_state) + 2 for e in self.tasks)
             br_w = max(_dw(f"({e.branch})") for e in self.tasks)
             for e in self.tasks:
-                id_tok = e.task_id.ljust(id_w)
+                id_tok = e.task_id.rjust(id_w)
                 st_tok = f"[{e.current_state}]".ljust(st_w)
                 br_tok = _pad(f"({e.branch})", br_w)
                 goal = " ".join(e.goal.split())

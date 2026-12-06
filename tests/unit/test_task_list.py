@@ -305,8 +305,9 @@ def test_task_list_to_text_aligns_variable_id_width_and_combining_marks() -> Non
         (),
         (),
     )
-    rows = [ln for ln in report.to_text().splitlines() if ln.startswith("- TASK-")]
+    rows = [ln for ln in report.to_text().splitlines() if ln.startswith("- ")]
     assert len(rows) == 3
+    assert "TASK-9999 [NEW]" in rows[0] and "TASK-10000 [MERGED]" in rows[1]
     state_cols = [_cells(r.split("[", 1)[0]) for r in rows]
     branch_cols = [_cells(r.split("(", 1)[0]) for r in rows]
     goal_cols = [
