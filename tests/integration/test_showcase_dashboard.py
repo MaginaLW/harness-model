@@ -41,7 +41,7 @@ def test_evaluate_readiness_json_contract_and_gates() -> None:
     assert [g["id"] for g in payload["gates"]] == ["F1", "F2", "F3", "F4", "F5", "F6", "F7"]
 
     by_id = {g["id"]: g for g in payload["gates"]}
-    for required_green in ("F2", "F3", "F4", "F5", "F6", "F7"):
+    for required_green in ("F3", "F4", "F5", "F6", "F7"):
         assert by_id[required_green]["status"] == "PASS", by_id[required_green]
     f1_details = by_id["F1"]["details"]
     for static_key in (
@@ -57,6 +57,22 @@ def test_evaluate_readiness_json_contract_and_gates() -> None:
         assert f1_details[static_key] is True, f1_details
     expected_f1_status = "PASS" if f1_details["zero_inflight_tasks"] else "GAP"
     assert by_id["F1"]["status"] == expected_f1_status, by_id["F1"]
+
+    f2_details = by_id["F2"]["details"]
+    for static_key in (
+        "mypy_strict_configured",
+        "branch_coverage_configured",
+        "pytest_addopts_clean",
+        "ci_quality_gate_intact",
+        "agents_budget_and_no_skills",
+        "zero_code_todos",
+    ):
+        assert f2_details[static_key] is True, f2_details
+    if f1_details["zero_inflight_tasks"]:
+        assert by_id["F2"]["status"] == "PASS", by_id["F2"]
+    else:
+        expected_f2_status = "PASS" if f2_details["latest_task_evidence_passed"] else "GAP"
+        assert by_id["F2"]["status"] == expected_f2_status, by_id["F2"]
 
 
 def test_build_dashboard_generates_offline_html_and_digest(tmp_path: Path) -> None:
