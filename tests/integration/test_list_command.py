@@ -215,6 +215,7 @@ def test_list_text_alignment_and_single_line_truncation(
 ) -> None:
     repo = create_test_repo(tmp_path / "repo")
     monkeypatch.chdir(repo)
+    assert main(["start", "--objective", "Short first goal", "--allow", "tracked.txt"]) == 0
     long_branch = "codex/very-long-branch-name-exceeding-thirty-two-characters"
     long_goal = (
         "A deliberately long objective string that spans more than seventy six characters "
@@ -226,11 +227,15 @@ def test_list_text_alignment_and_single_line_truncation(
 
     assert main(["list"]) == 0
     text_out = capsys.readouterr().out
-    assert "TASK-0001 [NEW]" in text_out
-    task_line = next(ln for ln in text_out.splitlines() if ln.startswith("- TASK-0001"))
-    assert "..." in task_line
-    assert long_goal not in task_line
+    assert "TASK-0001 [NEW]" in text_out and "TASK-0002 [NEW]" in text_out
+    row1 = next(ln for ln in text_out.splitlines() if ln.startswith("- TASK-0001"))
+    row2 = next(ln for ln in text_out.splitlines() if ln.startswith("- TASK-0002"))
+    # Branch suffix preserved and goals start at identical aligned column.
+    assert f"({long_branch})" in row2
+    assert row1.index("Short first goal") == row2.index("A deliberately long objective")
+    assert row2.endswith("...")
+    assert long_goal not in row2
 
     assert main(["list", "--format", "json"]) == 0
     json_out = json.loads(capsys.readouterr().out)
-    assert json_out["tasks"][0]["goal"] == long_goal
+    assert json_out["tasks"][1]["goal"] == long_goal

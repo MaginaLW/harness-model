@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import stat
+import unicodedata
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -462,11 +463,13 @@ def summarize_task(repository_root: Path, task_id: str) -> StatusSummary:
     g, rid, base = str(task["goal"]), str(task["repository_id"]), str(task["base_commit"])
     merge_commit: str | None = None
     for ev in reversed(record.events):
-        if ev.get("event_type") == "merge_recorded" and isinstance(ev.get("payload"), dict):
-            mc = ev["payload"].get("merge_commit")
-            if isinstance(mc, str) and mc.strip():
-                merge_commit = mc.strip()
-                break
+        if ev.get("event_type") == "merge_recorded":
+            payload = ev.get("payload")
+            if isinstance(payload, dict):
+                mc = payload.get("merge_commit")
+                if isinstance(mc, str) and mc.strip():
+                    merge_commit = mc.strip()
+            break
     return StatusSummary(
         *(tid, g, rid, st_val, readiness, route, ver_lvl, next_events, missing),
         *(base, subj, ctx.head, ctx.worktree_dirty, ctx.dirty_paths, cls_status, app_status),
@@ -520,14 +523,20 @@ class TaskListReport(_JsonReport):
     def to_text(self) -> str:
         counts = dict(sorted(self.counts_by_state.items()))
         ctext = ", ".join(f"{s}={c}" for s, c in counts.items()) or "none"
+
+        def _dw(text: str) -> int:
+            return sum(2 if unicodedata.east_asian_width(c) in {"F", "W"} else 1 for c in text)
+
+        def _pad(text: str, width: int) -> str:
+            return text + " " * max(0, width - _dw(text))
+
         rows: list[str] = []
         if self.tasks:
             st_w = max(len(e.current_state) + 2 for e in self.tasks)
-            br_w = min(max(len(e.branch) + 2 for e in self.tasks), 32)
+            br_w = max(_dw(f"({e.branch})") for e in self.tasks)
             for e in self.tasks:
                 st_tok = f"[{e.current_state}]".ljust(st_w)
-                br_raw = f"({e.branch})"
-                br_tok = (br_raw if len(br_raw) <= 32 else f"{br_raw[:29]}...)").ljust(br_w)
+                br_tok = _pad(f"({e.branch})", br_w)
                 goal = " ".join(e.goal.split())
                 goal_txt = goal if len(goal) <= 76 else f"{goal[:73]}..."
                 rows.append(f"- {e.task_id} {st_tok} {br_tok} {goal_txt}")

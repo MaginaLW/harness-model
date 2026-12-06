@@ -302,8 +302,8 @@ def _merged_commit(events: Sequence[Mapping[str, Any]]) -> str | None:
         payload = ev.get("payload")
         if isinstance(payload, Mapping):
             mc = payload.get("merge_commit")
-            if isinstance(mc, str) and mc.strip():
-                return mc.strip()
+            return mc.strip() if isinstance(mc, str) and mc.strip() else None
+        return None
     return None
 
 

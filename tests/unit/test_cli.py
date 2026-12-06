@@ -44,21 +44,29 @@ def test_unknown_or_retired_arguments_use_argparse_error_contract(
 
 def test_help_grouping_lifecycle_order_and_init_subcommand_descriptions(
     run_aiflow: Callable[..., subprocess.CompletedProcess[str]],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("COLUMNS", "80")
     root = run_aiflow("--help")
     init = run_aiflow("init", "--help")
     assert root.returncode == init.returncode == 0
     assert 0 <= root.stdout.find("classify") < root.stdout.find("close")
     for band in ("Lifecycle", "Review & Governance", "Read-Only Inspect", "Cross-Repo Init"):
         assert band in root.stdout
-    for subcmd, expected_fragment in (
-        ("inspect", "inspect target repository layout"),
-        ("preview", "read-only initialization preview"),
-        ("migration-plan", "migration from unmanaged"),
-        ("apply", "reviewed preview and policy-review"),
-        ("render-python-policy", "portable Python coverage"),
-        ("install", "one-step install"),
-        ("upgrade", "non-destructively upgrade"),
-        ("uninstall", "cleanly remove managed"),
+    init_lines = init.stdout.splitlines()
+    for subcmd, expected_desc in (
+        ("inspect", "inspect repo layout and existing .ai/ state"),
+        ("preview", "render a read-only initialization preview plan"),
+        ("migration-plan", "plan migration from unmanaged .ai/ files"),
+        ("apply", "apply a reviewed preview and policy-review pair"),
+        ("render-python-policy", "render portable Python coverage/CI policy files"),
+        ("install", "one-step install of .ai/, AGENTS, CI (recommended)"),
+        ("upgrade", "non-destructively upgrade .ai/ files (recommended)"),
+        ("uninstall", "cleanly remove managed aiflow setup (recommended)"),
     ):
-        assert subcmd in init.stdout and expected_fragment in init.stdout
+        assert any(expected_desc in line for line in init_lines), (subcmd, init.stdout)
+        if subcmd != "render-python-policy":
+            assert any(subcmd in line and expected_desc in line for line in init_lines), (
+                subcmd,
+                init.stdout,
+            )

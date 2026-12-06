@@ -113,22 +113,22 @@ show|show latest structured reviews|task_id|--stage:c=stage|--format:c=fmt:=text
 """.strip()
 
 _INIT_TABLE = """
-inspect|inspect target repository layout and existing .ai/ state|--target:!:p
+inspect|inspect repo layout and existing .ai/ state|--target:!:p
 preview|render a read-only initialization preview plan|--target:!:p|--bundle-root:p|\
 --policy-candidate-root:p|--profile:=native-python-v1
 migration-plan|plan migration from unmanaged .ai/ files|--target:!:p|--bundle-root:p|\
 --policy-candidate-root:p|--profile:=native-python-v1
 apply|apply a reviewed preview and policy-review pair|--target:!:p|--bundle-root:p|\
 --policy-candidate-root:p|--preview:!:p|--policy-review:!:p
-render-python-policy|render portable Python coverage and CI policy files|--output-dir:!:p|\
+render-python-policy|render portable Python coverage/CI policy files|--output-dir:!:p|\
 --cov-target:!|--source:!:^+|--bundle-root:p
-install|one-step install of .ai/ policy, AGENTS block, and portable CI (recommended)|\
+install|one-step install of .ai/, AGENTS, CI (recommended)|\
 --target:!:p|--bundle-root:p|--policy-candidate-root:p|--cov-target|--source:+|--dry-run:*|\
 --profile:=native-python-v1|--reviewer:=self-install|--with-agents:*|--with-ci:*
-upgrade|non-destructively upgrade managed .ai/ policy files (recommended)|--target:!:p|\
+upgrade|non-destructively upgrade .ai/ files (recommended)|--target:!:p|\
 --bundle-root:p|--policy-candidate-root:p|--cov-target|--source:+|--dry-run:*|\
 --profile|--reviewer:=self-upgrade|--force:*
-uninstall|cleanly remove managed aiflow installation (recommended)|--target:!:p|--dry-run:*|\
+uninstall|cleanly remove managed aiflow setup (recommended)|--target:!:p|--dry-run:*|\
 --force:*
 """.strip()
 

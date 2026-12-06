@@ -432,13 +432,30 @@ def test_advise_terminal_merged_after_branch_deleted_and_error_visibility(
         assert "Gate: NOT_EVALUATED" in err_text
         assert "Gate: HISTORICAL" not in err_text
 
-    # Non-empty missing_conditions on MERGED must also avoid HISTORICAL masking.
-    non_empty_missing = deepcopy(payload)
-    non_empty_missing["native_constraints"]["missing_conditions"] = ["finalization"]
-    missing_text = advisory_service.format_advisory_text(non_empty_missing)
-    assert "Gate: REJECT" in missing_text and "Gate: HISTORICAL" not in missing_text
+    # Non-empty missing_conditions on MERGED must run advise_task() visibly without masking Gate.
+    from dataclasses import replace as dc_replace
 
-    # Helper handles events without a merge_commit payload cleanly.
+    orig_sum = advisory_service.summarize_task(repo, "TASK-0001")
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            advisory_service,
+            "summarize_task",
+            lambda *_a, **_kw: dc_replace(orig_sum, missing_conditions=("finalization",)),
+        )
+        assert main(["advise", "TASK-0001", "--format", "json"]) == 0
+        miss_payload = json.loads(capsys.readouterr().out)
+        assert any(i["condition"] == "finalization" for i in miss_payload["advice_items"])
+        assert main(["advise", "TASK-0001"]) == 0
+        missing_text = capsys.readouterr().out
+        assert "Gate: REJECT" in missing_text and "Gate: HISTORICAL" not in missing_text
+
+    # Helper stops at the latest merge_recorded event rather than falling back to an older SHA.
     assert (
-        advisory_service._merged_commit([{"event_type": "merge_recorded", "payload": {}}]) is None
+        advisory_service._merged_commit(
+            [
+                {"event_type": "merge_recorded", "payload": {"merge_commit": "b" * 40}},
+                {"event_type": "merge_recorded", "payload": {}},
+            ]
+        )
+        is None
     )
