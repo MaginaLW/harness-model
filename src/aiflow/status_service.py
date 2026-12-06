@@ -525,21 +525,28 @@ class TaskListReport(_JsonReport):
         ctext = ", ".join(f"{s}={c}" for s, c in counts.items()) or "none"
 
         def _dw(text: str) -> int:
-            return sum(2 if unicodedata.east_asian_width(c) in {"F", "W"} else 1 for c in text)
+            total = 0
+            for c in text:
+                if unicodedata.combining(c) or unicodedata.category(c) in {"Mn", "Me", "Cf"}:
+                    continue
+                total += 2 if unicodedata.east_asian_width(c) in {"F", "W"} else 1
+            return total
 
         def _pad(text: str, width: int) -> str:
             return text + " " * max(0, width - _dw(text))
 
         rows: list[str] = []
         if self.tasks:
+            id_w = max(len(e.task_id) for e in self.tasks)
             st_w = max(len(e.current_state) + 2 for e in self.tasks)
             br_w = max(_dw(f"({e.branch})") for e in self.tasks)
             for e in self.tasks:
+                id_tok = e.task_id.ljust(id_w)
                 st_tok = f"[{e.current_state}]".ljust(st_w)
                 br_tok = _pad(f"({e.branch})", br_w)
                 goal = " ".join(e.goal.split())
                 goal_txt = goal if len(goal) <= 76 else f"{goal[:73]}..."
-                rows.append(f"- {e.task_id} {st_tok} {br_tok} {goal_txt}")
+                rows.append(f"- {id_tok} {st_tok} {br_tok} {goal_txt}")
         lines = [
             f"Repository: {self.repository_id}",
             f"Tasks: {len(self.tasks)} shown ({sum(counts.values())} total)",

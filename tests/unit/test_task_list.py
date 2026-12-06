@@ -278,3 +278,41 @@ def test_list_cli_dispatch_help_and_json_error_contract(
         "message": "Task directory anomaly",
     }
     assert "private-marker" not in ec.err and "Traceback" not in ec.err
+
+
+def test_task_list_to_text_aligns_variable_id_width_and_combining_marks() -> None:
+    import unicodedata
+
+    def _cells(text: str) -> int:
+        return sum(
+            0
+            if (unicodedata.combining(ch) or unicodedata.category(ch) in {"Mn", "Me", "Cf"})
+            else (2 if unicodedata.east_asian_width(ch) in {"F", "W"} else 1)
+            for ch in text
+        )
+
+    ts = "2026-12-06T00:00:00Z"
+    report = TaskListReport(
+        REPO_ID,
+        True,
+        (),
+        {"MERGED": 1, "NEW": 2},
+        (
+            TaskListEntry("TASK-9999", "NEW", "Alpha goal", "main", ts, ts),
+            TaskListEntry("TASK-10000", "MERGED", "Beta goal", "cafe\u0301", ts, ts),
+            TaskListEntry("TASK-10001", "NEW", "Gamma goal", "中文", ts, ts),
+        ),
+        (),
+        (),
+    )
+    rows = [ln for ln in report.to_text().splitlines() if ln.startswith("- TASK-")]
+    assert len(rows) == 3
+    state_cols = [_cells(r.split("[", 1)[0]) for r in rows]
+    branch_cols = [_cells(r.split("(", 1)[0]) for r in rows]
+    goal_cols = [
+        _cells(r.split(marker, 1)[0])
+        for r, marker in zip(rows, ("Alpha goal", "Beta goal", "Gamma goal"), strict=True)
+    ]
+    assert len(set(state_cols)) == 1, rows
+    assert len(set(branch_cols)) == 1, rows
+    assert len(set(goal_cols)) == 1, rows
