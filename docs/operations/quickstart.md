@@ -1,6 +1,6 @@
 # AI Flow Quickstart
 
-本指南从干净 `git clone` 开始，只在当前克隆内创建虚拟环境和演示任务记录，不执行 commit、push、merge、deploy 或外部动作。要求 Python >= 3.11；推荐使用根 `uv.lock` 建立可复现环境，或回退至标准 `venv` + `pip`。外部已有仓库请用 `python -m aiflow init --help` 初始化，勿复制本仓身份、账本或维护标记。
+本指南从干净 `git clone` 开始，先用 **30 秒安装 + 60 秒离线实证演示与控制面板** 直观验证 `aiflow` 核心护栏，再提供跨仓库一键接入与底层手工参考。整个过程只在当前克隆或临时沙箱内运行，不执行 commit、push、merge、deploy 或外部动作。要求 Python >= 3.11；推荐使用根 `uv.lock` 建立可复现环境，或回退至标准 `venv` + `pip`。外部已有仓库请用 `python -m aiflow init --help` 初始化，勿复制本仓身份、账本或维护标记。
 
 <!-- required-path: pyproject.toml -->
 <!-- required-path: .ai/policy/routing.yaml -->
@@ -8,7 +8,7 @@
 <!-- verify-command: python -m aiflow --help -->
 <!-- verify-command: python -m pytest tests/unit/test_specification.py -q -->
 
-## 推荐：使用锁文件安装
+## 1. 30 秒可复现安装（推荐 `uv.lock`）
 
 `uv sync --locked --all-extras` 会在仓库内创建或更新 `.venv`，并在 `pyproject.toml` 与 `uv.lock` 不一致时失败。显式调用项目解释器可避免误用系统 Python。
 
@@ -20,7 +20,6 @@ Set-Location harness-model
 uv lock --check
 uv sync --locked --all-extras
 uv pip check --python .\.venv\Scripts\python.exe
-.\.venv\Scripts\python.exe -m pytest -q
 .\.venv\Scripts\python.exe -m aiflow --help
 ```
 
@@ -32,13 +31,13 @@ cd harness-model
 uv lock --check
 uv sync --locked --all-extras
 uv pip check --python .venv/bin/python
-.venv/bin/python -m pytest -q
 .venv/bin/python -m aiflow --help
 ```
 
-## 无 uv 时的标准安装
+<details>
+<summary>无 uv 时的标准 venv + pip 安装</summary>
 
-### PowerShell
+PowerShell：
 
 ```powershell
 git clone <REPOSITORY-URL> harness-model
@@ -46,11 +45,10 @@ Set-Location harness-model
 py -3.11 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e ".[dev]"
 .\.venv\Scripts\python.exe -m pip check
-.\.venv\Scripts\python.exe -m pytest -q
 .\.venv\Scripts\python.exe -m aiflow --help
 ```
 
-### macOS/Linux
+macOS/Linux：
 
 ```sh
 git clone <REPOSITORY-URL> harness-model
@@ -58,11 +56,53 @@ cd harness-model
 python3 -m venv .venv
 .venv/bin/python -m pip install -e ".[dev]"
 .venv/bin/python -m pip check
-.venv/bin/python -m pytest -q
 .venv/bin/python -m aiflow --help
 ```
 
-完成安装后，CLI 可从 Git 工作树根或内部子目录调用；内部任务、Policy、模板与 Schema 来自 `<root>/.ai`，用户输入/输出相对路径仍以调用目录为准。跨仓库初始化命令见 `python -m aiflow init --help`。
+</details>
+
+完成安装后，CLI 可从 Git 工作树根或内部子目录调用；内部任务、Policy、模板与 Schema 来自 `<root>/.ai`，用户输入/输出相对路径仍以调用目录为准。
+
+## 2. 60 秒离线实证演示与控制面板（零宿主写入）
+
+无需手写任何 JSON，先在隔离临时 Git 沙箱中亲眼看三幕硬核治理证明（Act 1 `BLOCK` 零篡改 SHA-256、Act 2 `TASK-0212` 审查拦截与 `GATE_EVIDENCE_STALE`、Act 3 单次 OS-inode 凭据防重放与 `5/5` 关键防线变异体全杀），再打开本地单文件 HTML 交互控制面板：
+
+### PowerShell
+
+```powershell
+# 1) 离线三幕实证演示（默认完整运行，或加 --fast 4 秒内跨平台回放；零修改宿主仓库）
+.\.venv\Scripts\python.exe examples/showcase/run_demo.py
+
+# 2) 生成单文件离线 HTML 控制面板（build/local/aiflow-dashboard.html）与 25 行增量摘要
+.\.venv\Scripts\python.exe examples/showcase/build_dashboard.py --open
+
+# 3) 查看可机检 v1.0 冻结评分卡（7 项二元门禁）
+.\.venv\Scripts\python.exe examples/showcase/evaluate_readiness.py --format json
+```
+
+### macOS/Linux
+
+```sh
+.venv/bin/python examples/showcase/run_demo.py
+.venv/bin/python examples/showcase/build_dashboard.py --open
+.venv/bin/python examples/showcase/evaluate_readiness.py --format json
+```
+
+## 3. 一条命令预览接入外部 Python 仓库
+
+```sh
+# 只读预览（不写入任何文件）
+python -m aiflow init install --target /path/to/your-python-repo --with-agents --with-ci --dry-run
+
+# 实际安装 .ai/ 策略、受管 AGENTS.md 治理区块与便携 GitHub Actions CI
+python -m aiflow init install --target /path/to/your-python-repo --with-agents --with-ci
+
+# 后续升级或干净卸载
+python -m aiflow init upgrade   --target /path/to/your-python-repo
+python -m aiflow init uninstall --target /path/to/your-python-repo --keep-history
+```
+
+参考便携 CI 配置：[external-python-ci.yml](../../examples/adoption/external-python-ci.yml)；完整子命令见 `python -m aiflow init --help`。
 
 ## 环境自检与常见问题
 
@@ -71,14 +111,18 @@ uv lock --check
 uv sync --locked --all-extras --dry-run
 .\.venv\Scripts\python.exe -c "import sys; print(sys.executable)"
 uv pip check --python .\.venv\Scripts\python.exe
-.\.venv\Scripts\python.exe -m aiflow --help
+.\.venv\Scripts\python.exe -m pytest tests/unit/test_specification.py -q
 ```
 
 - `No module named aiflow` 表示命中了系统 Python，改用项目 `.venv` 解释器。
 - `uv sync --locked` 报锁文件过期时，先运行 `uv lock --check`，勿擅自移除 `--locked`。
 - 复用旧 `.venv` 遇 `ValueError: unknown RECORD path`（例如曾用 `pip` 安装的依赖在 `.dist-info/RECORD` 留下 `__pycache__`）时，新建 `.venv` 或运行 `uv sync --locked --all-extras --reinstall-package <包名>`。
 
-## 运行无外部动作示例
+---
+
+## 底层手工参考：无外部动作最小任务闭环
+
+如需逐步体验底层 CLI 账本与 fail-closed Gate：
 
 1. 创建仅允许修改本地演示文档的任务并记录输出的 `TASK-ID`：
 
