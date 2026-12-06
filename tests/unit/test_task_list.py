@@ -118,7 +118,7 @@ def test_list_tasks_empty_and_filtering_behaviors(
     txt = arep.to_text()
     assert (
         "Tasks: 4 shown (4 total)" in txt
-        and "- TASK-0001 [MERGED] (codex/sample) Goal TASK-0001" in txt
+        and "- TASK-0001 [MERGED]       (codex/sample) Goal TASK-0001" in txt
     )
     assert "Incomplete tasks: TASK-0005" in txt and "Logs-only tasks: TASK-0006, TASK-0165" in txt
 

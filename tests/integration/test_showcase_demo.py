@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -15,9 +16,11 @@ DEMO_SCRIPT = ROOT / "examples/showcase/run_demo.py"
 
 def test_showcase_demo_fast_json_passes_offline_without_mutating_host() -> None:
     status_before = run_git(ROOT, "status", "--porcelain")
+    env = {**os.environ, "PYTHONUTF8": "1"}
     res = subprocess.run(
         [sys.executable, str(DEMO_SCRIPT), "--fast", "--json"],
         cwd=ROOT,
+        env=env,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -62,9 +65,11 @@ def test_showcase_demo_fast_json_passes_offline_without_mutating_host() -> None:
 
 
 def test_showcase_demo_fast_text_output_renders_cleanly() -> None:
+    env = {**os.environ, "PYTHONUTF8": "1"}
     res = subprocess.run(
         [sys.executable, str(DEMO_SCRIPT), "--fast", "--no-color"],
         cwd=ROOT,
+        env=env,
         capture_output=True,
         text=True,
         encoding="utf-8",
