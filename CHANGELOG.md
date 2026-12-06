@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- **移除 `S / Q / U / H` 与 `A01` 残留并修复 Quickstart 断引（`TASK-0213`，PR #288 / PR #289；PR #290）**：受治理任务 `TASK-0213`（PR #288 / PR #289）经独立设计/实现审核（`REV-0001` / `REV-0002` `APPROVE`）、V1 10/10 验证与 `ai-quality-gate` 合入并完成 `MERGED` 收尾，移除 `.ai/templates/ask.md` 残留的 `A01` 提问编号要求；随后安全面 PR #290（task-free）将 `docs/operations/quickstart.md` 中 3 处已删运维文档断引更新为 `python -m aiflow init --help`，清理 `tests/integration/test_doc_hygiene.py` 中 2 条已删 `2026-08-01` 豁免项，并新增活动文档/模板的退役术语与已删文档引用防回归测试。
 - **面向代理文本审计、实证盲测消融与治理面精简（`TASK-0212`，PR #284 / PR #285）**：完成 `AGENTS.md`（`12,845 B -> 4,284 B` LF，保留实质常设授权、所有者专属与不绕过边界）及 `.ai/templates/{ask.md,review-package.md}` 精简，经独立跨家族设计/实现审核（`REV-0001` `APPROVE`、`REV-0002` `REQUEST_CHANGES` 留痕并闭环、`REV-0003` `APPROVE`）、V1 10/10 验证与 `ai-quality-gate` 合入并完成 `MERGED` 收尾。
 - **安全文档/技能修剪与可执行卫生门禁（PR #286，task-free）**：依据 18 轮盲测消融实证裁决（`cond-C` 胜出，71/72 份非代码文件在基线从未被打开），删除 `.agents/skills/ai-flow/SKILL.md` 及 18 份未锁定散文文档/示例（保留全部 30 份测试锁定历史/试点/模板文件及 `examples/adoption/external-python-ci.yml`、`examples/scenarios/README.md`），精简 `README.md` 与 `.codex/config.toml`；新增 `tests/integration/test_doc_hygiene.py`（隐私/本地路径、无新增日期文档、`.codex/config.toml`、AST `shell=True`/安全 `yaml.load`、`AGENTS.md <= 4500 B` 字节预算与防未验证技能回流）及 `test_cli_error_output.py` / `test_tool_wrappers.py` 失败模式测试。
 
