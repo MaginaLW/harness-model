@@ -208,3 +208,29 @@ def test_list_command_real_repository_smoke_and_anchors() -> None:
         for entry in sorted((PROJECT_ROOT / ".ai/tasks").glob("TASK-*")):
             if (entry / "task.yaml").is_file():
                 validate_task_artifacts(PROJECT_ROOT, entry.name)
+
+
+def test_list_text_alignment_and_single_line_truncation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = create_test_repo(tmp_path / "repo")
+    monkeypatch.chdir(repo)
+    long_branch = "codex/very-long-branch-name-exceeding-thirty-two-characters"
+    long_goal = (
+        "A deliberately long objective string that spans more than seventy six characters "
+        "so single line truncation in text output is exercised cleanly"
+    )
+    run_git(repo, "checkout", "-b", long_branch)
+    assert main(["start", "--objective", long_goal, "--allow", "tracked.txt"]) == 0
+    capsys.readouterr()
+
+    assert main(["list"]) == 0
+    text_out = capsys.readouterr().out
+    assert "TASK-0001 [NEW]" in text_out
+    task_line = next(ln for ln in text_out.splitlines() if ln.startswith("- TASK-0001"))
+    assert "..." in task_line
+    assert long_goal not in task_line
+
+    assert main(["list", "--format", "json"]) == 0
+    json_out = json.loads(capsys.readouterr().out)
+    assert json_out["tasks"][0]["goal"] == long_goal

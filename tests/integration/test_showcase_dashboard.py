@@ -41,9 +41,22 @@ def test_evaluate_readiness_json_contract_and_gates() -> None:
     assert [g["id"] for g in payload["gates"]] == ["F1", "F2", "F3", "F4", "F5", "F6", "F7"]
 
     by_id = {g["id"]: g for g in payload["gates"]}
-    for required_green in ("F1", "F2", "F3", "F4", "F5", "F6"):
+    for required_green in ("F2", "F3", "F4", "F5", "F6", "F7"):
         assert by_id[required_green]["status"] == "PASS", by_id[required_green]
-    assert by_id["F7"]["details"]["quickstart_ok"] is True
+    f1_details = by_id["F1"]["details"]
+    for static_key in (
+        "states_14",
+        "routes_4",
+        "policy_loaded",
+        "manifest_5_mutants",
+        "task_0209_mutants_5_of_5",
+        "task_0212_review_proof",
+        "phase_1_12_of_12",
+        "phase_2_6_of_6",
+    ):
+        assert f1_details[static_key] is True, f1_details
+    expected_f1_status = "PASS" if f1_details["zero_inflight_tasks"] else "GAP"
+    assert by_id["F1"]["status"] == expected_f1_status, by_id["F1"]
 
 
 def test_build_dashboard_generates_offline_html_and_digest(tmp_path: Path) -> None:

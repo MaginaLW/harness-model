@@ -86,7 +86,7 @@ After verify, run `aiflow approve {task_id}` (or standing_delegation).|\
 status:approvals,task:approvals.json|1
 reverify_fallback|ME|Merge readiness is {merge_readiness}; reverification needed.|\
 Inspect stale bindings and run `aiflow verify {task_id}`.|status:merge_readiness|0
-merged|CM|Task is already in terminal state MERGED.|\
+merged|CM|Task is already in terminal state MERGED{merge_note}.|\
 No ledger steps remain (execution_allowed=false).|status:MERGED|0
 ask_answer|HD|Task is WAITING_FOR_ASK; explicit selection required.|\
 Run `aiflow answer {task_id} --options-file <F> --select <O> ...`.|\
@@ -295,6 +295,18 @@ def _add_reverification(
         b.emit("reverify_fallback", "reverification")
 
 
+def _merged_commit(events: Sequence[Mapping[str, Any]]) -> str | None:
+    for ev in reversed(events):
+        if ev.get("event_type") != "merge_recorded":
+            continue
+        payload = ev.get("payload")
+        if isinstance(payload, Mapping):
+            mc = payload.get("merge_commit")
+            if isinstance(mc, str) and mc.strip():
+                return mc.strip()
+    return None
+
+
 def _add_condition_advice(
     b: _AdviceBuilder,
     s: StatusSummary,
@@ -305,7 +317,8 @@ def _add_condition_advice(
     dirty_oos: tuple[str, ...],
 ) -> None:
     if s.current_state == "MERGED" and not s.missing_conditions:
-        b.emit("merged")
+        mc = _merged_commit(events)
+        b.emit("merged", merge_note=f" (merge commit {mc[:12]})" if mc else "")
         return
     for cond in s.missing_conditions:
         if cond in {"ask_answer", "verification_result", "finalization"}:
@@ -432,33 +445,35 @@ def advise_task(repository_root: Path, task_id: str) -> dict[str, Any]:
     )
     codes = list(gate.reason_codes) if gate is not None else []
     dirty_oos, b = _dirty_oos(s, rec.task), _AdviceBuilder(s)
-    if dirty_oos:
-        sfx = f" (+{len(dirty_oos) - 5} more)" if len(dirty_oos) > 5 else ""
-        b.emit("worktree_dirty_out_of_scope", preview=", ".join(dirty_oos[:5]), suffix=sfx)
-    elif s.worktree_dirty and not s.dirty_paths:
-        b.emit("worktree_dirty_paths_unknown")
-    for gcode in ("GATE_SCOPE_OUT_OF_BOUNDS", "GATE_REPOSITORY_CHANGED"):
-        if gcode in codes:
-            b.emit(gcode)
-    if (
-        "GATE_SCOPE_OUT_OF_BOUNDS" not in codes
-        and "GATE_SCOPE_CHANGED" in codes
-        and not dirty_oos
-        and (not s.worktree_dirty or s.current_state not in {"IMPLEMENTING", "FAILED"})
-    ):
-        b.emit("GATE_SCOPE_CHANGED")
-    if gate_err is not None:
-        if s.current_state != "NEW":
-            b.emit("gate_evaluation_unavailable", err_code=gate_err.code)
-    else:
-        assert gate is not None
-        if _is_mismatch(s, gate):
-            b.emit("status_gate_mismatch", gate_passed=gate.passed)
-        if "reverification" not in s.missing_conditions:
-            if s.classification == "stale" and s.current_state not in {"NEW", "MERGED"}:
-                b.emit("classification_stale")
-            if "GATE_SPEC_STALE" in gate.reason_codes and frozen_sha is not None:
-                b.emit("GATE_SPEC_STALE")
+    terminal_merged = s.current_state == "MERGED" and not s.missing_conditions and gate_err is None
+    if not terminal_merged:
+        if dirty_oos:
+            sfx = f" (+{len(dirty_oos) - 5} more)" if len(dirty_oos) > 5 else ""
+            b.emit("worktree_dirty_out_of_scope", preview=", ".join(dirty_oos[:5]), suffix=sfx)
+        elif s.worktree_dirty and not s.dirty_paths:
+            b.emit("worktree_dirty_paths_unknown")
+        for gcode in ("GATE_SCOPE_OUT_OF_BOUNDS", "GATE_REPOSITORY_CHANGED"):
+            if gcode in codes:
+                b.emit(gcode)
+        if (
+            "GATE_SCOPE_OUT_OF_BOUNDS" not in codes
+            and "GATE_SCOPE_CHANGED" in codes
+            and not dirty_oos
+            and (not s.worktree_dirty or s.current_state not in {"IMPLEMENTING", "FAILED"})
+        ):
+            b.emit("GATE_SCOPE_CHANGED")
+        if gate_err is not None:
+            if s.current_state != "NEW":
+                b.emit("gate_evaluation_unavailable", err_code=gate_err.code)
+        else:
+            assert gate is not None
+            if _is_mismatch(s, gate):
+                b.emit("status_gate_mismatch", gate_passed=gate.passed)
+            if "reverification" not in s.missing_conditions:
+                if s.classification == "stale" and s.current_state not in {"NEW", "MERGED"}:
+                    b.emit("classification_stale")
+                if "GATE_SPEC_STALE" in gate.reason_codes and frozen_sha is not None:
+                    b.emit("GATE_SPEC_STALE")
     _add_condition_advice(b, s, rec.events, reviews, gate, codes, dirty_oos)
     return {
         "schema_version": ADVISORY_SCHEMA_VERSION,
@@ -498,7 +513,15 @@ def format_advisory_text(report: Mapping[str, Any]) -> str:
     """Render an advisory report dict into concise, non-authorizing human-readable text."""
     r, c, b = report, report.get("native_constraints", {}), report.get("bindings", {})
     gp = c.get("gate_passed")
+    terminal_merged = (
+        r.get("lifecycle_state") == "MERGED" and not c.get("missing_conditions") and gp is not None
+    )
     glabel = "NOT_EVALUATED" if gp is None else ("PASS" if gp else "REJECT")
+    gate_line = (
+        "Gate: HISTORICAL (terminal MERGED)"
+        if terminal_merged
+        else f"Gate: {glabel} (reasons: {', '.join(c.get('gate_reason_codes', ())) or 'none'})"
+    )
     items = r.get("advice_items", ())
 
     def _low(v: Any) -> str:
@@ -525,7 +548,7 @@ def format_advisory_text(report: Mapping[str, Any]) -> str:
         f"Route / verification: {r.get('effective_route')} / "
         f"{r.get('effective_verification_level')}",
         na,
-        f"Gate: {glabel} (reasons: {', '.join(c.get('gate_reason_codes', ())) or 'none'})",
+        gate_line,
         f"Missing: {', '.join(c.get('missing_conditions', ())) or 'none'}",
         fr,
         bd,

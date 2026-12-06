@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import stat
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -75,31 +75,38 @@ class StatusSummary(_JsonReport):
     classification: str
     approvals: str
     evidence: str
+    merge_commit: str | None = field(default=None, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
+        d.pop("merge_commit", None)
         for k in ("next_events", "missing_conditions", "dirty_paths"):
             d[k] = list(d[k])
         return d
 
     def to_text(self) -> str:
-        return "\n".join(
+        freshness = f"{self.classification} / {self.approvals} / {self.evidence}"
+        if self.current_state == "MERGED":
+            freshness += " (historical — task MERGED)"
+        lines = [
+            f"Task: {self.task_id}",
+            f"Goal: {self.goal}",
+            f"State: {self.current_state}",
+        ]
+        if self.current_state == "MERGED" and self.merge_commit:
+            lines.append(f"Merge commit: {self.merge_commit}")
+        lines.extend(
             (
-                f"Task: {self.task_id}",
-                f"Goal: {self.goal}",
-                f"State: {self.current_state}",
                 f"Merge readiness: {self.merge_readiness}",
                 f"Route / verification: {self.route} / {self.verification_level}",
                 f"Next events: {', '.join(self.next_events) or 'none'}",
                 f"Missing: {', '.join(self.missing_conditions) or 'none'}",
                 f"Subject / observed HEAD: {self.subject_commit} / {self.observed_head}",
                 f"Worktree dirty: {str(self.worktree_dirty).lower()}",
-                (
-                    "Classification / approvals / evidence: "
-                    f"{self.classification} / {self.approvals} / {self.evidence}"
-                ),
+                f"Classification / approvals / evidence: {freshness}",
             )
         )
+        return "\n".join(lines)
 
 
 def _read_optional_dict(
@@ -453,10 +460,18 @@ def summarize_task(repository_root: Path, task_id: str) -> StatusSummary:
         missing = ("reverification",)
     subj = str(task["subject_commit"]) if task.get("subject_commit") else None
     g, rid, base = str(task["goal"]), str(task["repository_id"]), str(task["base_commit"])
+    merge_commit: str | None = None
+    for ev in reversed(record.events):
+        if ev.get("event_type") == "merge_recorded" and isinstance(ev.get("payload"), dict):
+            mc = ev["payload"].get("merge_commit")
+            if isinstance(mc, str) and mc.strip():
+                merge_commit = mc.strip()
+                break
     return StatusSummary(
         *(tid, g, rid, st_val, readiness, route, ver_lvl, next_events, missing),
         *(base, subj, ctx.head, ctx.worktree_dirty, ctx.dirty_paths, cls_status, app_status),
         ev_status,
+        merge_commit=merge_commit,
     )
 
 
@@ -505,7 +520,17 @@ class TaskListReport(_JsonReport):
     def to_text(self) -> str:
         counts = dict(sorted(self.counts_by_state.items()))
         ctext = ", ".join(f"{s}={c}" for s, c in counts.items()) or "none"
-        rows = [f"- {e.task_id} [{e.current_state}] ({e.branch}) {e.goal}" for e in self.tasks]
+        rows: list[str] = []
+        if self.tasks:
+            st_w = max(len(e.current_state) + 2 for e in self.tasks)
+            br_w = min(max(len(e.branch) + 2 for e in self.tasks), 32)
+            for e in self.tasks:
+                st_tok = f"[{e.current_state}]".ljust(st_w)
+                br_raw = f"({e.branch})"
+                br_tok = (br_raw if len(br_raw) <= 32 else f"{br_raw[:29]}...)").ljust(br_w)
+                goal = " ".join(e.goal.split())
+                goal_txt = goal if len(goal) <= 76 else f"{goal[:73]}..."
+                rows.append(f"- {e.task_id} {st_tok} {br_tok} {goal_txt}")
         lines = [
             f"Repository: {self.repository_id}",
             f"Tasks: {len(self.tasks)} shown ({sum(counts.values())} total)",

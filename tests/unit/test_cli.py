@@ -40,3 +40,25 @@ def test_unknown_or_retired_arguments_use_argparse_error_contract(
     res = run_aiflow(*arguments)
     assert res.returncode == 2 and "usage:" in res.stderr and "error:" in res.stderr
     assert "Traceback" not in res.stdout + res.stderr
+
+
+def test_help_grouping_lifecycle_order_and_init_subcommand_descriptions(
+    run_aiflow: Callable[..., subprocess.CompletedProcess[str]],
+) -> None:
+    root = run_aiflow("--help")
+    init = run_aiflow("init", "--help")
+    assert root.returncode == init.returncode == 0
+    assert 0 <= root.stdout.find("classify") < root.stdout.find("close")
+    for band in ("Lifecycle", "Review & Governance", "Read-Only Inspect", "Cross-Repo Init"):
+        assert band in root.stdout
+    for subcmd, expected_fragment in (
+        ("inspect", "inspect target repository layout"),
+        ("preview", "read-only initialization preview"),
+        ("migration-plan", "migration from unmanaged"),
+        ("apply", "reviewed preview and policy-review"),
+        ("render-python-policy", "portable Python coverage"),
+        ("install", "one-step install"),
+        ("upgrade", "non-destructively upgrade"),
+        ("uninstall", "cleanly remove managed"),
+    ):
+        assert subcmd in init.stdout and expected_fragment in init.stdout
