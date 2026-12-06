@@ -326,3 +326,136 @@ def test_advise_waiting_for_ask_blocked_and_missing(
         "repair_in_scope",
         "block_resolution",
     )
+
+
+def test_advise_terminal_merged_after_branch_deleted_and_error_visibility(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from aiflow import advisory_service
+    from aiflow.errors import AiflowError
+
+    repo = create_test_repo(tmp_path / "repo")
+    monkeypatch.chdir(repo)
+    run_git(repo, "checkout", "-b", "codex/merged-feature")
+
+    assert main(["start", "--objective", "merged feature", "--allow", "tracked.txt"]) == 0
+    resolve_task_path(repo, "TASK-0001", "spec.md").write_text(SPEC_TEXT, encoding="utf-8")
+    facts_p = tmp_path / "facts.json"
+    facts_p.write_text(json.dumps(_facts_dict("low", False)), encoding="utf-8")
+    assert (
+        main(
+            [
+                "facts",
+                "TASK-0001",
+                "--decision-unit",
+                "DU-001",
+                "--input",
+                str(facts_p),
+                "--actor",
+                "p",
+            ]
+        )
+        == 0
+    )
+    assert main(["classify", "TASK-0001", "--actor", "p"]) == 0
+    assert main(["freeze", "TASK-0001", "--actor", "p"]) == 0
+    assert main(["begin", "TASK-0001", "--actor", "impl"]) == 0
+    (repo / "tracked.txt").write_text("feature change\n", encoding="utf-8")
+    feat_sha = commit_git(repo, "feature commit", "tracked.txt")
+    assert main(["sync", "TASK-0001", "--actor", "impl"]) == 0
+    monkeypatch.setattr(verification_service, "parse_verification_plan", _plan_builder(True))
+    assert main(["verify", "TASK-0001", "--actor", "verifier"]) == 0
+
+    run_git(repo, "checkout", "main")
+    run_git(
+        repo,
+        "-c",
+        "user.name=T",
+        "-c",
+        "user.email=t@e.i",
+        "merge",
+        "--no-ff",
+        feat_sha,
+        "-m",
+        "merge feature",
+    )
+    merge_sha = run_git(repo, "rev-parse", "HEAD")
+    run_git(repo, "branch", "-D", "codex/merged-feature")
+    assert (
+        main(
+            [
+                "close",
+                "TASK-0001",
+                "--result",
+                "merged",
+                "--merge-commit",
+                merge_sha,
+                "--actor",
+                "int",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    # Even with an unrelated untracked file on main, terminal MERGED emits no false out-of-scope.
+    (repo / "unrelated-note.txt").write_text("local\n", encoding="utf-8")
+    assert main(["advise", "TASK-0001", "--format", "json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert "native_constraints" in payload
+    assert [(i["category"], i["condition"]) for i in payload["advice_items"]] == [
+        ("continue_mechanical", "merged")
+    ]
+    assert merge_sha[:12] in payload["advice_items"][0]["reason"]
+
+    assert main(["advise", "TASK-0001"]) == 0
+    text_out = capsys.readouterr().out
+    assert "Gate: HISTORICAL (terminal MERGED)" in text_out
+    assert "Gate: REJECT" not in text_out
+    assert "stop_out_of_scope" not in text_out
+    (repo / "unrelated-note.txt").unlink()
+
+    # Gate evaluation failure on MERGED must remain visible (never masked as HISTORICAL).
+    def _gate_boom(*_a: object, **_kw: object) -> Any:
+        raise AiflowError("gate broken", code="GATE_EVALUATION_FAILED")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(advisory_service, "evaluate_gate", _gate_boom)
+        assert main(["advise", "TASK-0001", "--format", "json"]) == 0
+        err_payload = json.loads(capsys.readouterr().out)
+        assert err_payload["native_constraints"]["gate_passed"] is None
+        assert any(
+            i["condition"] == "gate_evaluation_unavailable" for i in err_payload["advice_items"]
+        )
+        assert main(["advise", "TASK-0001"]) == 0
+        err_text = capsys.readouterr().out
+        assert "Gate: NOT_EVALUATED" in err_text
+        assert "Gate: HISTORICAL" not in err_text
+
+    # Non-empty missing_conditions on MERGED must run advise_task() visibly without masking Gate.
+    from dataclasses import replace as dc_replace
+
+    orig_sum = advisory_service.summarize_task(repo, "TASK-0001")
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            advisory_service,
+            "summarize_task",
+            lambda *_a, **_kw: dc_replace(orig_sum, missing_conditions=("finalization",)),
+        )
+        assert main(["advise", "TASK-0001", "--format", "json"]) == 0
+        miss_payload = json.loads(capsys.readouterr().out)
+        assert any(i["condition"] == "finalization" for i in miss_payload["advice_items"])
+        assert main(["advise", "TASK-0001"]) == 0
+        missing_text = capsys.readouterr().out
+        assert "Gate: REJECT" in missing_text and "Gate: HISTORICAL" not in missing_text
+
+    # Helper stops at the latest merge_recorded event rather than falling back to an older SHA.
+    assert (
+        advisory_service._merged_commit(
+            [
+                {"event_type": "merge_recorded", "payload": {"merge_commit": "b" * 40}},
+                {"event_type": "merge_recorded", "payload": {}},
+            ]
+        )
+        is None
+    )

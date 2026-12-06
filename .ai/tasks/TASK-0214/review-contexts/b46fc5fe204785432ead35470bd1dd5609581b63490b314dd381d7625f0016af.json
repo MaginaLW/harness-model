@@ -1,0 +1,49 @@
+{
+  "base_commit": "74b2e74d86ab6e73e3dfe7413fcc0ec70f0807c3",
+  "branch": "codex/v1-cli-polish",
+  "classification_input_sha256": "2f5b75b2e9a23178025f70af877a76ff271027d882bdef9d7cd5f267c9b0e93f",
+  "content": {
+    "allowed_scope": [
+      "src/aiflow/cli.py",
+      "src/aiflow/advisory_service.py",
+      "src/aiflow/status_service.py",
+      "pyproject.toml",
+      "tests/unit/test_cli.py",
+      "tests/integration/test_advise_command.py",
+      "tests/integration/test_status_command.py",
+      "tests/integration/test_list_command.py"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Polish first-impression CLI help, terminal MERGED advise/status output, aligned list text, and pyproject.toml metadata (Wave 2A F7)",
+        "impact_scope": [
+          "src/aiflow/cli.py",
+          "src/aiflow/advisory_service.py",
+          "src/aiflow/status_service.py",
+          "pyproject.toml",
+          "tests/unit/test_cli.py",
+          "tests/integration/test_advise_command.py",
+          "tests/integration/test_status_command.py",
+          "tests/integration/test_list_command.py"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "goal": "Polish first-impression CLI help, terminal MERGED advise/status output, aligned list text, and pyproject.toml metadata (Wave 2A F7)",
+    "route": "REVIEW",
+    "verification_level": "V1"
+  },
+  "context_sha256": "b46fc5fe204785432ead35470bd1dd5609581b63490b314dd381d7625f0016af",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "design",
+  "schema_version": "1.0",
+  "spec_sha256": "a0193fc2b13e10ac88a2def296eb2673ea568f726c86236304a3071a35831557",
+  "task_id": "TASK-0214"
+}

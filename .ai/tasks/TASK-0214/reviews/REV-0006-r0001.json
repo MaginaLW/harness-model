@@ -1,0 +1,30 @@
+{
+  "context_sha256": "e337652b43bcd70126b86895e7aa19d65001afd1b41fdf0daf16a55b7af8fc63",
+  "findings": [
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0214/spec.md:46",
+        ".ai/tasks/TASK-0214/task.yaml:16",
+        "examples/showcase/evaluate_readiness.py:131",
+        "tests/integration/test_showcase_dashboard.py:71"
+      ],
+      "finding_id": "RF-001",
+      "location": {
+        "line": 7,
+        "path": ".ai/tasks/TASK-0214/resolution-03.md"
+      },
+      "severity": "low",
+      "status": "open",
+      "title": "Document the F2 exception using its actual predicate. The resolution says it applies only during a verify retry, but a logs-only task directory also makes zero_inflight_tasks false. The live review snapshot already accepts F2 GAP while TASK-0214 is waiting for spec review. Describe retry as the motivating case and retain the specified test predicate."
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-06T03:55:27Z",
+  "review_id": "REV-0006",
+  "review_stage": "design",
+  "reviewer": "codex-gpt-6-2-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "The regenerated context and frozen spec hashes match, and the diff from base contains exactly the 11 allowed files. The test change resolves the retry loop, enforces all six static F2 checks, and requires F2 PASS when zero_inflight_tasks is true. The production evaluator is unchanged. Rollback preserves the ledger, and the JSON contracts and V1 criteria remain intact. One correction is needed to document when the test accepts F2 GAP.",
+  "task_id": "TASK-0214"
+}

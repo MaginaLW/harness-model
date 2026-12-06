@@ -534,3 +534,58 @@ def test_status_native_v2_lifecycle_and_freshness(
         st["evidence"] == st["approvals"] == "stale"
         and st["merge_readiness"] == "reverification_required"
     )
+
+
+def test_status_merged_historical_text_and_json_key_stability(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    expected_json_keys = {
+        "task_id",
+        "goal",
+        "repository_id",
+        "current_state",
+        "merge_readiness",
+        "route",
+        "verification_level",
+        "next_events",
+        "missing_conditions",
+        "base_commit",
+        "subject_commit",
+        "observed_head",
+        "worktree_dirty",
+        "dirty_paths",
+        "classification",
+        "approvals",
+        "evidence",
+    }
+
+    # Case 1: MERGED fixture with empty merge_recorded payload omits Merge commit line.
+    repo = create_repository(tmp_path / "merged-empty")
+    td = create_task(repo, "MERGED")
+    monkeypatch.chdir(repo)
+    assert main(["status", TID, "--format", "json"]) == 0
+    payload_empty = json.loads(capsys.readouterr().out)
+    assert set(payload_empty.keys()) == expected_json_keys
+    assert main(["status", TID]) == 0
+    text_empty = capsys.readouterr().out
+    assert "(historical — task MERGED)" in text_empty
+    assert "Merge commit:" not in text_empty
+
+    # Case 2: MERGED event carrying merge_commit surfaces Merge commit in text, keeps JSON keys.
+    merge_sha = "a" * 40
+    evs = [
+        json.loads(line)
+        for line in (td / "events.jsonl").read_text(encoding="utf-8").splitlines()
+        if line
+    ]
+    evs[-1]["payload"] = {"result": "merged", "merge_commit": merge_sha}
+    atomic_write_text(
+        td / "events.jsonl", "".join(json.dumps(e, sort_keys=True) + "\n" for e in evs)
+    )
+    assert main(["status", TID, "--format", "json"]) == 0
+    payload_sha = json.loads(capsys.readouterr().out)
+    assert set(payload_sha.keys()) == expected_json_keys
+    assert main(["status", TID]) == 0
+    text_sha = capsys.readouterr().out
+    assert f"Merge commit: {merge_sha}" in text_sha
+    assert "(historical — task MERGED)" in text_sha

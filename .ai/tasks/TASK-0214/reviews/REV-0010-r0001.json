@@ -1,0 +1,45 @@
+{
+  "context_sha256": "a43ddf2f251fab73f765e3265d3c809b093e22c03dd2ffbf2392906c5928e0d6",
+  "findings": [
+    {
+      "evidence_refs": [
+        "With TASK-9999 and TASK-10000 in one report, the shorter row renders `TASK-9999  [NEW]` with two spaces. Move the width padding before the shorter ID to retain one space before the state.",
+        ".ai/tasks/TASK-0214/spec.md:44 requires the literal four-digit form.",
+        "tests/integration/test_list_command.py:230 checks the literal form only with four-digit IDs. tests/unit/test_task_list.py:316 checks mixed-width column positions only."
+      ],
+      "finding_id": "RF-001",
+      "location": {
+        "line": 544,
+        "path": "src/aiflow/status_service.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Mixed-width rows align, but padding after a four-digit ID breaks the frozen `TASK-XXXX [STATE]` text contract"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0214/logs/run-20261206T042705726023Z/coverage.xml:2 reports 13,800 of 14,705 lines across all packages, including five temporary fixture packages.",
+        ".ai/tasks/TASK-0214/logs/run-20261206T042705726023Z/coverage.xml:62 reports line-rate 0.9386 and branch-rate 0.8519 for src.aiflow. Its line entries give 13,794 of 14,696 covered.",
+        ".ai/tasks/TASK-0214/logs/run-20261206T042705726023Z/diff_coverage-008.stdout.log:78 confirms 14,696 core statements, 902 missed, and 92% combined coverage. The 85.19% core branch coverage passes the 85% threshold.",
+        ".ai/tasks/TASK-0214/review-package.md:14 and .ai/tasks/TASK-0214/review-package.md:90 repeat the core line-rate attribution."
+      ],
+      "finding_id": "RF-003",
+      "location": {
+        "line": 58,
+        "path": ".ai/tasks/TASK-0214/review-package.md"
+      },
+      "severity": "low",
+      "status": "open",
+      "title": "The review package labels the XML-wide line rate of 93.85% as core coverage. The core package records 93.86%."
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-06T04:54:27Z",
+  "review_id": "REV-0010",
+  "review_stage": "implementation",
+  "reviewer": "codex-gpt-6-2-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "RF-002 and RF-004 are resolved. The alignment regression passed, and the skip guards support the documented Ubuntu behavior. The pinned commits and hashes match, the diff contains exactly the 11 allowed files, git diff --check passed, and all 10 V1 checks recorded success. Two corrections remain for four-digit text compatibility and core line coverage.",
+  "task_id": "TASK-0214"
+}

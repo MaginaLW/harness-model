@@ -1,0 +1,55 @@
+{
+  "base_commit": "74b2e74d86ab6e73e3dfe7413fcc0ec70f0807c3",
+  "branch": "codex/v1-cli-polish",
+  "classification_input_sha256": "e172b518a1df9a293e8097ce4dc92e4d0a9933e98681d21d77c64fe39d1fd33b",
+  "content": {
+    "allowed_scope": [
+      "src/aiflow/cli.py",
+      "src/aiflow/advisory_service.py",
+      "src/aiflow/status_service.py",
+      "pyproject.toml",
+      "tests/unit/test_cli.py",
+      "tests/integration/test_advise_command.py",
+      "tests/integration/test_status_command.py",
+      "tests/integration/test_list_command.py",
+      "tests/integration/test_showcase_dashboard.py",
+      "tests/unit/test_task_list.py",
+      "tests/integration/test_showcase_demo.py"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Polish first-impression CLI help, terminal MERGED advise/status output, aligned list text, and pyproject.toml metadata (Wave 2A F7)",
+        "impact_scope": [
+          "src/aiflow/cli.py",
+          "src/aiflow/advisory_service.py",
+          "src/aiflow/status_service.py",
+          "pyproject.toml",
+          "tests/unit/test_cli.py",
+          "tests/integration/test_advise_command.py",
+          "tests/integration/test_status_command.py",
+          "tests/integration/test_list_command.py",
+          "tests/integration/test_showcase_dashboard.py",
+          "tests/unit/test_task_list.py",
+          "tests/integration/test_showcase_demo.py"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "goal": "Polish first-impression CLI help, terminal MERGED advise/status output, aligned list text, and pyproject.toml metadata (Wave 2A F7)",
+    "route": "REVIEW",
+    "verification_level": "V1"
+  },
+  "context_sha256": "e337652b43bcd70126b86895e7aa19d65001afd1b41fdf0daf16a55b7af8fc63",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "design",
+  "schema_version": "1.0",
+  "spec_sha256": "6c62f4dec347e8808165ff8600a24633daae96726c5d66ea2b8647ae7f78268b",
+  "task_id": "TASK-0214"
+}

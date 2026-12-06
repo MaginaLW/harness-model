@@ -1,0 +1,28 @@
+{
+  "context_sha256": "b46fc5fe204785432ead35470bd1dd5609581b63490b314dd381d7625f0016af",
+  "findings": [
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0214/spec.md:60",
+        ".ai/tasks/TASK-0214/spec.md:62"
+      ],
+      "finding_id": "RF-007",
+      "location": {
+        "line": 62,
+        "path": ".ai/tasks/TASK-0214/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Restoring all eight files to their pre-merge versions would erase later edits to those files. Reverse only the TASK-0214 merge diff on those paths and resolve conflicts against the current branch."
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-06T02:49:42Z",
+  "review_id": "REV-0002",
+  "review_stage": "design",
+  "reviewer": "codex-gpt-6-2-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "The frozen spec hash matches the REVIEW/V1 context. The revised design resolves RF-001 through RF-006. It limits tests to directly coupled regressions, preserves the ledger, keeps Gate errors and pending conditions visible, handles absent merge SHAs, preserves JSON contracts, and uses neutral historical labels. One new defect remains in the post-merge rollback procedure.",
+  "task_id": "TASK-0214"
+}

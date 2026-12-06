@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
-from argparse import ArgumentParser, Namespace
+from argparse import ArgumentParser, Namespace, RawDescriptionHelpFormatter
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, TextIO, cast
@@ -48,6 +48,19 @@ from aiflow.verification_service import verify_task
 
 DESCRIPTION = "Auditable AI code collaboration CLI"
 
+_EPILOG = (
+    "Command groups:\n"
+    "  Lifecycle          : start, facts, classify, freeze, answer, begin, sync, "
+    "verify, gate, close\n"
+    "  Review & Governance: review, approve, escalate, resolve, observe\n"
+    "  Read-Only Inspect  : list, status, advise, validate, scope\n"
+    "  Cross-Repo Init    : init (install, upgrade, uninstall, inspect, preview, "
+    "migration-plan, apply, render-python-policy)\n\n"
+    "Quick start:\n"
+    "  python examples/showcase/run_demo.py\n"
+    "  python -m aiflow init install --target <DIR> --with-agents --with-ci --dry-run"
+)
+
 _CHOICES: dict[str, list[str]] = {
     "stage": ["design", "implementation"],
     "fmt": ["text", "json"],
@@ -64,29 +77,29 @@ start|create or recover an AI Flow task|--objective|--allow:+:=[]|--forbid-actio
 --allow-detached:*|--recover:m=TASK-ID
 facts|record explicit risk facts before classification|task_id|--decision-unit:!|--input:!:p|\
 --actor:!|--dry-run:*
-begin|begin implementation or retry|task_id|--actor:!|--reason
-close|record an externally completed merge|task_id|--result:!:c=res|--merge-commit:!|--actor:!
 classify|classify a task using the active Policy|task_id|--actor:!
 freeze|validate and freeze a task specification|task_id|--actor:!
-sync|synchronize an explicitly scoped task subject|task_id|--actor:!
 answer|record an ASK selection and freeze its spec|task_id|--options-file:!:p|--select:!|\
 --actor:!|--reason:!
+begin|begin implementation or retry|task_id|--actor:!|--reason
+sync|synchronize an explicitly scoped task subject|task_id|--actor:!
+verify|run controlled verification|task_id|--actor|--reason|--ci:*|--ci-run-dir:p|--output:p|\
+--node-materials:m=SHA256:h=bound Node material selector|\
+--installed-mutations:m=IMUT-ID:h=completed local Node V2 mutation run
 approve|record a version-bound approval|task_id|--type:!:c=atype|--actor:!|--reason:!|\
 --action-file:p|--authorization-mode:c=auth:h=explicit authorization mode \
 (direct_human or standing_delegation)
+gate|evaluate the read-only merge gate|task_id|--evidence:p|--format:c=fmt:=text
+close|record an externally completed merge|task_id|--result:!:c=res|--merge-commit:!|--actor:!
 escalate|raise a task's governance route|task_id|--to:!:c=route|--reason-code:!:c=erc|\
 --impact:!|--next-step:!|--actor:!|--existing-work:=preserve_and_reassess
 resolve|record evidence for an escalation condition|task_id|--condition:!|--evidence-ref:!:^+|\
 --reason:!|--actor:!|--authorize-downgrade:*
+list|list governed tasks without mutating files|--format:c=fmt:=text
 status|show a read-only task summary|task_id|--format:c=fmt:=text
 advise|show a read-only non-scoring advisory report|task_id|--format:c=fmt:=text
-gate|evaluate the read-only merge gate|task_id|--evidence:p|--format:c=fmt:=text
 validate|validate governed task artifacts|task_id
 scope|validate the final task Git scope|task_id
-list|list governed tasks without mutating files|--format:c=fmt:=text
-verify|run controlled verification|task_id|--actor|--reason|--ci:*|--ci-run-dir:p|--output:p|\
---node-materials:m=SHA256:h=bound Node material selector|\
---installed-mutations:m=IMUT-ID:h=completed local Node V2 mutation run
 """.strip()
 
 _REVIEW_TABLE = """
@@ -100,16 +113,23 @@ show|show latest structured reviews|task_id|--stage:c=stage|--format:c=fmt:=text
 """.strip()
 
 _INIT_TABLE = """
-inspect|--target:!:p
-preview|--target:!:p|--bundle-root:p|--policy-candidate-root:p|--profile:=native-python-v1
-migration-plan|--target:!:p|--bundle-root:p|--policy-candidate-root:p|--profile:=native-python-v1
-apply|--target:!:p|--bundle-root:p|--policy-candidate-root:p|--preview:!:p|--policy-review:!:p
-render-python-policy|--output-dir:!:p|--cov-target:!|--source:!:^+|--bundle-root:p
-install|--target:!:p|--bundle-root:p|--policy-candidate-root:p|--cov-target|--source:+|--dry-run:*|\
+inspect|inspect repo layout and existing .ai/ state|--target:!:p
+preview|render a read-only initialization preview plan|--target:!:p|--bundle-root:p|\
+--policy-candidate-root:p|--profile:=native-python-v1
+migration-plan|plan migration from unmanaged .ai/ files|--target:!:p|--bundle-root:p|\
+--policy-candidate-root:p|--profile:=native-python-v1
+apply|apply a reviewed preview and policy-review pair|--target:!:p|--bundle-root:p|\
+--policy-candidate-root:p|--preview:!:p|--policy-review:!:p
+render-python-policy|render portable Python coverage/CI policy files|--output-dir:!:p|\
+--cov-target:!|--source:!:^+|--bundle-root:p
+install|one-step install of .ai/, AGENTS, CI (recommended)|\
+--target:!:p|--bundle-root:p|--policy-candidate-root:p|--cov-target|--source:+|--dry-run:*|\
 --profile:=native-python-v1|--reviewer:=self-install|--with-agents:*|--with-ci:*
-upgrade|--target:!:p|--bundle-root:p|--policy-candidate-root:p|--cov-target|--source:+|--dry-run:*|\
+upgrade|non-destructively upgrade .ai/ files (recommended)|--target:!:p|\
+--bundle-root:p|--policy-candidate-root:p|--cov-target|--source:+|--dry-run:*|\
 --profile|--reviewer:=self-upgrade|--force:*
-uninstall|--target:!:p|--dry-run:*|--force:*
+uninstall|cleanly remove managed aiflow setup (recommended)|--target:!:p|--dry-run:*|\
+--force:*
 """.strip()
 
 
@@ -163,7 +183,12 @@ def _cmd(sp: Any, name: str, hlp: str | None, specs: Sequence[str], **extra: Any
 
 def build_parser() -> ArgumentParser:
     """Build the stage-one command parser."""
-    parser = ArgumentParser(prog="aiflow", description=DESCRIPTION)
+    parser = ArgumentParser(
+        prog="aiflow",
+        description=DESCRIPTION,
+        epilog=_EPILOG,
+        formatter_class=RawDescriptionHelpFormatter,
+    )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command")
     cmds = {
@@ -205,9 +230,9 @@ def build_parser() -> ArgumentParser:
         dest="init_command", required=True
     )
     init_cmds = {
-        name: _cmd(init, name, None, args)
+        name: _cmd(init, name, hlp, args)
         for row in _INIT_TABLE.splitlines()
-        for name, *args in (row.split("|"),)
+        for name, hlp, *args in (row.split("|"),)
     }
     _add_specs(
         init_cmds["uninstall"].add_mutually_exclusive_group(),

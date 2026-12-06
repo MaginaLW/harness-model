@@ -1,0 +1,13 @@
+{
+  "context_sha256": "13f5935efd4c718b6936232b487147ee1bd0b5b0d60f0d10b50755927eec1da3",
+  "findings": [],
+  "outcome": "APPROVE",
+  "recorded_at": "2026-12-06T02:58:32Z",
+  "review_id": "REV-0004",
+  "review_stage": "design",
+  "reviewer": "codex-gpt-6-2-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "The frozen spec and review context hashes match. Both scope lists include the dashboard test as the ninth file. An open task makes zero_inflight_tasks false, so F1 reports GAP and blocks freeze eligibility. The dashboard test accepts that result while requiring all eight other F1 checks and F2 through F7 to pass. R4 retains the RF-001 through RF-007 resolutions, including stable JSON keys, visible Gate errors and pending conditions, and rollback that preserves the append-only ledger and later edits. Verification was read-only.",
+  "task_id": "TASK-0214"
+}

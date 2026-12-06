@@ -208,3 +208,34 @@ def test_list_command_real_repository_smoke_and_anchors() -> None:
         for entry in sorted((PROJECT_ROOT / ".ai/tasks").glob("TASK-*")):
             if (entry / "task.yaml").is_file():
                 validate_task_artifacts(PROJECT_ROOT, entry.name)
+
+
+def test_list_text_alignment_and_single_line_truncation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = create_test_repo(tmp_path / "repo")
+    monkeypatch.chdir(repo)
+    assert main(["start", "--objective", "Short first goal", "--allow", "tracked.txt"]) == 0
+    long_branch = "codex/very-long-branch-name-exceeding-thirty-two-characters"
+    long_goal = (
+        "A deliberately long objective string that spans more than seventy six characters "
+        "so single line truncation in text output is exercised cleanly"
+    )
+    run_git(repo, "checkout", "-b", long_branch)
+    assert main(["start", "--objective", long_goal, "--allow", "tracked.txt"]) == 0
+    capsys.readouterr()
+
+    assert main(["list"]) == 0
+    text_out = capsys.readouterr().out
+    assert "TASK-0001 [NEW]" in text_out and "TASK-0002 [NEW]" in text_out
+    row1 = next(ln for ln in text_out.splitlines() if ln.startswith("- TASK-0001"))
+    row2 = next(ln for ln in text_out.splitlines() if ln.startswith("- TASK-0002"))
+    # Branch suffix preserved and goals start at identical aligned column.
+    assert f"({long_branch})" in row2
+    assert row1.index("Short first goal") == row2.index("A deliberately long objective")
+    assert row2.endswith("...")
+    assert long_goal not in row2
+
+    assert main(["list", "--format", "json"]) == 0
+    json_out = json.loads(capsys.readouterr().out)
+    assert json_out["tasks"][1]["goal"] == long_goal

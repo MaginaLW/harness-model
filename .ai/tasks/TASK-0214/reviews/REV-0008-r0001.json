@@ -1,0 +1,13 @@
+{
+  "context_sha256": "e06e1152cfffe2ce7dc82784e780e4b68f8628f41a0ac1a1c41ac4b90cf69a20",
+  "findings": [],
+  "outcome": "APPROVE",
+  "recorded_at": "2026-12-06T04:00:02Z",
+  "review_id": "REV-0008",
+  "review_stage": "design",
+  "reviewer": "codex-gpt-6-2-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "RF-001 is resolved. The resolution and frozen spec identify an in-flight aiflow verify retry as the motivating case. Both match the evaluator: incomplete directories, logs-only directories, or tasks counted as active make zero_inflight_tasks false. The active count excludes TASK-0028 while it is APPROVED_FOR_MERGE. The dashboard test enforces the specified F2 behavior in both branches. The recomputed spec and context hashes match their recorded values, and all three artifacts agree on the same 11 allowed files.",
+  "task_id": "TASK-0214"
+}

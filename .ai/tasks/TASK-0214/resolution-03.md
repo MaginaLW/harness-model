@@ -1,0 +1,7 @@
+# Escalation Resolution Round 3 (`spec_changed`)
+
+Full V1 `aiflow verify` on `b4913dc9` passed 1,216/1,217 executed tests (including `test_task_list.py` and `test_showcase_demo.py`) and 98% `diff_coverage`, hitting a single self-referential Catch-22 on `tests/integration/test_showcase_dashboard.py:45`:
+
+- While `aiflow verify` retries after a prior `FAILED` run, `.ai/tasks/TASK-0214/evidence.json` on disk still contains `"conclusion": "failed"` until pytest finishes and writes the new passing `evidence.json`.
+- `evaluate_readiness.py` properly reports `F2` as `GAP` (`latest_task_evidence_passed: false`) while that failed evidence sits on disk, causing `test_showcase_dashboard.py`'s unconditional `F2 == PASS` assertion to fail and prevent `aiflow verify` from ever writing `"conclusion": "passed"`.
+- Keep `examples/showcase/evaluate_readiness.py` `F2` strictly unweakened. Update `tests/integration/test_showcase_dashboard.py` (already within `TASK-0214`'s 11-file `allowed_scope`) to verify all 6 live repo checks in `F2.details`, strictly require `F2 == PASS` whenever `F1.details["zero_inflight_tasks"]` is `True`, and assert `F2 == ("PASS" if F2.details["latest_task_evidence_passed"] else "GAP")` whenever `F1.details["zero_inflight_tasks"]` is `False` (motivated by an in-flight `aiflow verify` retry, and covering incomplete task directories, logs-only task directories, or tasks the evaluator counts as active — excluding historical `TASK-0028` while `APPROVED_FOR_MERGE`).

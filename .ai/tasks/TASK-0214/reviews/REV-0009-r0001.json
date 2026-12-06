@@ -1,0 +1,75 @@
+{
+  "context_sha256": "2c1aa42b3145a0f54b2e9fe5358b8b5bd0c7f2dc14dfe5b74b7b1d4fcf0ba603",
+  "findings": [
+    {
+      "evidence_refs": [
+        ".ai/schemas/task.schema.json:25",
+        "src/aiflow/storage.py:153",
+        "tests/integration/test_list_command.py:213"
+      ],
+      "finding_id": "RF-001",
+      "location": {
+        "line": 542,
+        "path": "src/aiflow/status_service.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Listing TASK-9999 and TASK-10000 together shifts the state, branch, and goal columns by one cell"
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/status_service.py:536",
+        "src/aiflow/status_service.py:539",
+        "Reproduced with equal-width task IDs and branches main and cafe followed by U+0301. Both branches occupy four display cells, but their goals start one cell apart."
+      ],
+      "finding_id": "RF-002",
+      "location": {
+        "line": 528,
+        "path": "src/aiflow/status_service.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "List padding counts a combining accent as a visible cell, shifting the goal column for a decomposed branch name"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0214/logs/run-20261206T040045951009Z/coverage.xml:62",
+        ".ai/tasks/TASK-0214/logs/run-20261206T040045951009Z/diff_coverage-008.stdout.log:78",
+        ".ai/tasks/TASK-0214/review-package.md:83"
+      ],
+      "finding_id": "RF-003",
+      "location": {
+        "line": 52,
+        "path": ".ai/tasks/TASK-0214/review-package.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "The review package reports 92% core branch coverage. The XML records 85.18%, which passes the 85% threshold. The 92% figure is combined coverage."
+    },
+    {
+      "evidence_refs": [
+        "tests/unit/node_helpers.py:321",
+        ".github/workflows/ai-quality-gate.yml:16",
+        ".ai/tasks/TASK-0214/logs/run-20261206T040045951009Z/unit_tests-006.stdout.log:135",
+        ".ai/tasks/TASK-0214/logs/run-20261206T040045951009Z/unit_tests-006.stdout.log:136"
+      ],
+      "finding_id": "RF-004",
+      "location": {
+        "line": 63,
+        "path": ".ai/tasks/TASK-0214/review-package.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "The review package attributes six skipped Node tests to Ubuntu CI coverage, but their fixture explicitly skips every non-Windows host"
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-06T04:24:57Z",
+  "review_id": "REV-0009",
+  "review_stage": "implementation",
+  "reviewer": "codex-gpt-6-2-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "The pinned diff changes exactly the 11 allowed files. The spec, evidence, and context hashes match. All 10 V1 checks are recorded as passed, and an independent readiness run passed all six F7 checks. Two reproducible list-alignment defects remain, and the review package overstates branch coverage and Linux test coverage.",
+  "task_id": "TASK-0214"
+}

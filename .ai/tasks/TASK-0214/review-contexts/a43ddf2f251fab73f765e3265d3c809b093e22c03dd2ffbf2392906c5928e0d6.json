@@ -1,0 +1,200 @@
+{
+  "base_commit": "74b2e74d86ab6e73e3dfe7413fcc0ec70f0807c3",
+  "branch": "codex/v1-cli-polish",
+  "classification_input_sha256": "e172b518a1df9a293e8097ce4dc92e4d0a9933e98681d21d77c64fe39d1fd33b",
+  "content": {
+    "allowed_scope": [
+      "src/aiflow/cli.py",
+      "src/aiflow/advisory_service.py",
+      "src/aiflow/status_service.py",
+      "pyproject.toml",
+      "tests/unit/test_cli.py",
+      "tests/integration/test_advise_command.py",
+      "tests/integration/test_status_command.py",
+      "tests/integration/test_list_command.py",
+      "tests/integration/test_showcase_dashboard.py",
+      "tests/unit/test_task_list.py",
+      "tests/integration/test_showcase_demo.py"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Polish first-impression CLI help, terminal MERGED advise/status output, aligned list text, and pyproject.toml metadata (Wave 2A F7)",
+        "impact_scope": [
+          "src/aiflow/cli.py",
+          "src/aiflow/advisory_service.py",
+          "src/aiflow/status_service.py",
+          "pyproject.toml",
+          "tests/unit/test_cli.py",
+          "tests/integration/test_advise_command.py",
+          "tests/integration/test_status_command.py",
+          "tests/integration/test_list_command.py",
+          "tests/integration/test_showcase_dashboard.py",
+          "tests/unit/test_task_list.py",
+          "tests/integration/test_showcase_demo.py"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "diff_summary": {
+      "changed_paths": [
+        "pyproject.toml",
+        "src/aiflow/advisory_service.py",
+        "src/aiflow/cli.py",
+        "src/aiflow/status_service.py",
+        "tests/integration/test_advise_command.py",
+        "tests/integration/test_list_command.py",
+        "tests/integration/test_showcase_dashboard.py",
+        "tests/integration/test_showcase_demo.py",
+        "tests/integration/test_status_command.py",
+        "tests/unit/test_cli.py",
+        "tests/unit/test_task_list.py"
+      ],
+      "files": [
+        {
+          "additions": 15,
+          "binary": false,
+          "deletions": 1,
+          "path": "pyproject.toml"
+        },
+        {
+          "additions": 53,
+          "binary": false,
+          "deletions": 30,
+          "path": "src/aiflow/advisory_service.py"
+        },
+        {
+          "additions": 45,
+          "binary": false,
+          "deletions": 20,
+          "path": "src/aiflow/cli.py"
+        },
+        {
+          "additions": 51,
+          "binary": false,
+          "deletions": 10,
+          "path": "src/aiflow/status_service.py"
+        },
+        {
+          "additions": 133,
+          "binary": false,
+          "deletions": 0,
+          "path": "tests/integration/test_advise_command.py"
+        },
+        {
+          "additions": 31,
+          "binary": false,
+          "deletions": 0,
+          "path": "tests/integration/test_list_command.py"
+        },
+        {
+          "additions": 31,
+          "binary": false,
+          "deletions": 2,
+          "path": "tests/integration/test_showcase_dashboard.py"
+        },
+        {
+          "additions": 5,
+          "binary": false,
+          "deletions": 0,
+          "path": "tests/integration/test_showcase_demo.py"
+        },
+        {
+          "additions": 55,
+          "binary": false,
+          "deletions": 0,
+          "path": "tests/integration/test_status_command.py"
+        },
+        {
+          "additions": 30,
+          "binary": false,
+          "deletions": 0,
+          "path": "tests/unit/test_cli.py"
+        },
+        {
+          "additions": 39,
+          "binary": false,
+          "deletions": 1,
+          "path": "tests/unit/test_task_list.py"
+        }
+      ],
+      "totals": {
+        "additions": 488,
+        "deletions": 64,
+        "files": 11
+      }
+    },
+    "goal": "Polish first-impression CLI help, terminal MERGED advise/status output, aligned list text, and pyproject.toml metadata (Wave 2A F7)",
+    "route": "REVIEW",
+    "verification_level": "V1",
+    "verification_summary": {
+      "reproduce_command": [
+        "python",
+        "-m",
+        "aiflow",
+        "verify",
+        "TASK-0214",
+        "--actor",
+        "delivery-author"
+      ],
+      "required_checks": [
+        {
+          "check_id": "contract",
+          "status": "passed"
+        },
+        {
+          "check_id": "coverage_xml",
+          "status": "passed"
+        },
+        {
+          "check_id": "diff_coverage",
+          "status": "passed"
+        },
+        {
+          "check_id": "mypy",
+          "status": "passed"
+        },
+        {
+          "check_id": "regression_tests",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_format_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "scope",
+          "status": "passed"
+        },
+        {
+          "check_id": "smoke",
+          "status": "passed"
+        },
+        {
+          "check_id": "unit_tests",
+          "status": "passed"
+        }
+      ],
+      "unverified_scenarios": [],
+      "verification_level": "V1"
+    }
+  },
+  "context_sha256": "a43ddf2f251fab73f765e3265d3c809b093e22c03dd2ffbf2392906c5928e0d6",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "evidence_sha256": "08620822732790b39af805367db83eb8691ac3a7ff1df371aabcbb244530697f",
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "implementation",
+  "schema_version": "1.0",
+  "spec_sha256": "c0a145b2cfd706572dfa5d5546cb83c8d4818bdc40874b7a2729a07a57ead20e",
+  "subject_commit": "0b4b62ccfe3487fbd21f46512d4cefb82786dc7b",
+  "task_id": "TASK-0214"
+}

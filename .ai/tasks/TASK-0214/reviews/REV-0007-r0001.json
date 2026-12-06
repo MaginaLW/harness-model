@@ -1,0 +1,32 @@
+{
+  "context_sha256": "6fea6123aad2f83b5c46d848f853770d93c369ed551232b23be4b86dbf15165e",
+  "findings": [
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0214/spec.md:14",
+        ".ai/tasks/TASK-0214/spec.md:46",
+        "examples/showcase/evaluate_readiness.py:118",
+        "examples/showcase/evaluate_readiness.py:131",
+        ".ai/tasks/TASK-0028/task.yaml:12",
+        "tests/integration/test_showcase_dashboard.py:71"
+      ],
+      "finding_id": "RF-001",
+      "location": {
+        "line": 7,
+        "path": ".ai/tasks/TASK-0214/resolution-03.md"
+      },
+      "severity": "low",
+      "status": "open",
+      "title": "Qualify “any non-terminal” in the resolution and spec. The evaluator excludes TASK-0028 while it is APPROVED_FOR_MERGE, so that task alone leaves zero_inflight_tasks true and F2 PASS mandatory. Describe the false branch as covering incomplete directories, logs-only directories, or tasks the evaluator counts as active."
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-06T03:58:07Z",
+  "review_id": "REV-0007",
+  "review_stage": "design",
+  "reviewer": "codex-gpt-6-2-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "The recomputed spec and context hashes match, and all three artifacts agree on the 11 allowed files. The evaluator is unchanged. The test enforces all six static F2 checks, requires F2 PASS when zero_inflight_tasks is true, and checks F2 against the latest evidence when false. Both documents correctly identify an in-flight verify retry as the motivating case. RF-001 remains open because their description of which tasks trigger the false branch overlooks an explicit exception.",
+  "task_id": "TASK-0214"
+}

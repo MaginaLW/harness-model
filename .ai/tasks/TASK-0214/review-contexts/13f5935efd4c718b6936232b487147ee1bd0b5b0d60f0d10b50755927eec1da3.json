@@ -1,0 +1,51 @@
+{
+  "base_commit": "74b2e74d86ab6e73e3dfe7413fcc0ec70f0807c3",
+  "branch": "codex/v1-cli-polish",
+  "classification_input_sha256": "bb2447a30de9dc7e51967b145f72dee1a1e70e1274ea4ab8409d07cc37aba69c",
+  "content": {
+    "allowed_scope": [
+      "src/aiflow/cli.py",
+      "src/aiflow/advisory_service.py",
+      "src/aiflow/status_service.py",
+      "pyproject.toml",
+      "tests/unit/test_cli.py",
+      "tests/integration/test_advise_command.py",
+      "tests/integration/test_status_command.py",
+      "tests/integration/test_list_command.py",
+      "tests/integration/test_showcase_dashboard.py"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Polish first-impression CLI help, terminal MERGED advise/status output, aligned list text, and pyproject.toml metadata (Wave 2A F7)",
+        "impact_scope": [
+          "src/aiflow/cli.py",
+          "src/aiflow/advisory_service.py",
+          "src/aiflow/status_service.py",
+          "pyproject.toml",
+          "tests/unit/test_cli.py",
+          "tests/integration/test_advise_command.py",
+          "tests/integration/test_status_command.py",
+          "tests/integration/test_list_command.py",
+          "tests/integration/test_showcase_dashboard.py"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "goal": "Polish first-impression CLI help, terminal MERGED advise/status output, aligned list text, and pyproject.toml metadata (Wave 2A F7)",
+    "route": "REVIEW",
+    "verification_level": "V1"
+  },
+  "context_sha256": "13f5935efd4c718b6936232b487147ee1bd0b5b0d60f0d10b50755927eec1da3",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "design",
+  "schema_version": "1.0",
+  "spec_sha256": "f0e7902c6ced0f0dab67ef9c3715e385061be28a538310ec3e6e3d66c9037bca",
+  "task_id": "TASK-0214"
+}
