@@ -1,0 +1,106 @@
+{
+  "context_sha256": "ab66c7cfe31050f0d533cab583f4129decd04585382c778e6f9bdc6b2010942b",
+  "findings": [
+    {
+      "evidence_refs": [
+        "AGENTS.md:8",
+        ".ai/tasks/TASK-0214/task.yaml:11",
+        ".ai/tasks/TASK-0214/spec.md:20"
+      ],
+      "finding_id": "RF-001",
+      "location": {
+        "line": 16,
+        "path": ".ai/tasks/TASK-0214/task.yaml"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "The allowlist combines four regression-test files with governed source and pyproject.toml despite the repository rule requiring separate tasks and PRs."
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0214/spec.md:25",
+        "AGENTS.md:7"
+      ],
+      "finding_id": "RF-002",
+      "location": {
+        "line": 56,
+        "path": ".ai/tasks/TASK-0214/spec.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "Reverting the whole merge can remove TASK-0214’s append-only ledger. Limit rollback to the source, configuration, and test changes."
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0214/spec.md:37",
+        "src/aiflow/status_service.py:439",
+        "src/aiflow/status_service.py:451",
+        "src/aiflow/advisory_service.py:452"
+      ],
+      "finding_id": "RF-003",
+      "location": {
+        "line": 8,
+        "path": ".ai/tasks/TASK-0214/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "The unconditional HISTORICAL label can mask outstanding V2 finalization or a Gate evaluation error. Require both cases to remain visible."
+    },
+    {
+      "evidence_refs": [
+        "tests/integration/test_status_command.py:55",
+        "tests/integration/test_status_command.py:120",
+        "tests/integration/test_status_command.py:144",
+        "src/aiflow/status_service.py:80"
+      ],
+      "finding_id": "RF-004",
+      "location": {
+        "line": 9,
+        "path": ".ai/tasks/TASK-0214/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "An existing MERGED fixture has a merge_recorded event with an empty payload. Display a SHA only when present and test that the status JSON key set stays unchanged."
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0214/spec.md:32",
+        "src/aiflow/advisory_service.py:485",
+        "src/aiflow/advisory_service.py:493",
+        "tests/integration/test_advise_command.py:270"
+      ],
+      "finding_id": "RF-005",
+      "location": {
+        "line": 37,
+        "path": ".ai/tasks/TASK-0214/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Acceptance criterion 2 describes the entire advise JSON result as a list of pairs. Apply the singleton assertion to the category and condition fields of advice_items and retain native_constraints."
+    },
+    {
+      "evidence_refs": [
+        "tests/integration/test_status_command.py:55",
+        "tests/integration/test_status_command.py:92",
+        "tests/integration/test_status_command.py:99"
+      ],
+      "finding_id": "RF-006",
+      "location": {
+        "line": 8,
+        "path": ".ai/tasks/TASK-0214/spec.md"
+      },
+      "severity": "low",
+      "status": "open",
+      "title": "The prescribed text claims HEAD differs even when it equals the task subject. Use a neutral historical label or compare the commits before asserting divergence."
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-06T02:46:46Z",
+  "review_id": "REV-0001",
+  "review_stage": "design",
+  "reviewer": "codex-gpt-6-2-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "The frozen spec and context hashes match, and the route is REVIEW/V1. All eight paths are relevant and exclude owner-only files. The spec preserves pytest addopts=\"-ra\", retains the License-Expression and License-File test, and requires uv lock --check. The scope grouping, rollback instructions, and MERGED output criteria need revision.",
+  "task_id": "TASK-0214"
+}

@@ -1,0 +1,13 @@
+{
+  "context_sha256": "c4c88477b5607226bada81e32d739a7b7470fd4804b2e79a98305f356645592e",
+  "findings": [],
+  "outcome": "APPROVE",
+  "recorded_at": "2026-12-06T02:50:59Z",
+  "review_id": "REV-0003",
+  "review_stage": "design",
+  "reviewer": "codex-gpt-6-2-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "RF-007 is resolved. The post-merge rollback reverses only the merge diff on the eight scoped files, resolves conflicts against the current branch to preserve later edits, and retains the append-only task ledger at HEAD. The frozen spec and review context hashes match their recorded values. No further design defects were found.",
+  "task_id": "TASK-0214"
+}

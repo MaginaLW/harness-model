@@ -1,0 +1,73 @@
+[
+  {
+    "actor": "project-owner",
+    "approval_type": "spec",
+    "approved_at": "2026-12-06T02:51:26Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "74b2e74d86ab6e73e3dfe7413fcc0ec70f0807c3",
+    "decision_unit_id": "DU-001",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权: independent cross-family design review REV-0003 APPROVE with 0 open findings for Wave 2A Layer 4 CLI/metadata polish",
+    "schema_version": "1.0",
+    "spec_sha256": "d3926c3ca88747e67f1eef2d8b62993a191d4bd6b012df24dbde114e59ad1369",
+    "subject_commit": "74b2e74d86ab6e73e3dfe7413fcc0ec70f0807c3",
+    "task_id": "TASK-0214"
+  },
+  {
+    "actor": "project-owner",
+    "approval_type": "spec",
+    "approved_at": "2026-12-06T02:59:01Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "74b2e74d86ab6e73e3dfe7413fcc0ec70f0807c3",
+    "decision_unit_id": "DU-001",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权: independent cross-family design review REV-0004 APPROVE with 0 open findings for R4 scoped spec",
+    "schema_version": "1.0",
+    "spec_sha256": "f0e7902c6ced0f0dab67ef9c3715e385061be28a538310ec3e6e3d66c9037bca",
+    "subject_commit": "74b2e74d86ab6e73e3dfe7413fcc0ec70f0807c3",
+    "task_id": "TASK-0214"
+  },
+  {
+    "actor": "project-owner",
+    "approval_type": "spec",
+    "approved_at": "2026-12-06T03:31:02Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "74b2e74d86ab6e73e3dfe7413fcc0ec70f0807c3",
+    "decision_unit_id": "DU-001",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权: independent cross-family design review REV-0005 APPROVE with 0 open findings for R5 11-file scope",
+    "schema_version": "1.0",
+    "spec_sha256": "40f5264b5364ec05859a8318f520df4a9b9b561a25181bacb2e6e9e55d30ed18",
+    "subject_commit": "42c0f829e0643facff4798ccea04ad1cf1a1f5e1",
+    "task_id": "TASK-0214"
+  },
+  {
+    "actor": "project-owner",
+    "approval_type": "spec",
+    "approved_at": "2026-12-06T04:00:31Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "74b2e74d86ab6e73e3dfe7413fcc0ec70f0807c3",
+    "decision_unit_id": "DU-001",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权: independent cross-family design review REV-0008 APPROVE with 0 open findings for R8 spec",
+    "schema_version": "1.0",
+    "spec_sha256": "c0a145b2cfd706572dfa5d5546cb83c8d4818bdc40874b7a2729a07a57ead20e",
+    "subject_commit": "b4913dc92739152c5c709e75ba80a97f2f7be9c8",
+    "task_id": "TASK-0214"
+  },
+  {
+    "actor": "project-owner",
+    "approval_type": "code",
+    "approved_at": "2026-12-06T05:20:08Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "74b2e74d86ab6e73e3dfe7413fcc0ec70f0807c3",
+    "decision_unit_id": "DU-001",
+    "evidence_sha256": "472719e425c5f69731c9fce6d854343bf322204536c6f28d73a5ce74e03654c3",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权: independent cross-family implementation review REV-0011 APPROVE with 0 open findings and passing V1 10/10 verification",
+    "schema_version": "1.0",
+    "spec_sha256": "c0a145b2cfd706572dfa5d5546cb83c8d4818bdc40874b7a2729a07a57ead20e",
+    "subject_commit": "0e54e4e4fb1326d2c6857e37090239d84c1ff640",
+    "task_id": "TASK-0214"
+  }
+]
