@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import json
 import os
+import re
 import secrets
 import shutil
 import stat
@@ -531,7 +532,13 @@ def _map_open_error(
         return ContractError("Path must be a regular file", code=missing_code)
     if expect_regular_file:
         with suppress(OSError):
-            if stat.S_ISDIR(path.lstat().st_mode):
+            info = path.lstat()
+            if is_reparse_or_symlink(info):
+                return ContractError(
+                    "Path or ancestor cannot be a symlink or reparse point",
+                    code=symlink_code,
+                )
+            if not stat.S_ISREG(info.st_mode):
                 return ContractError("Path must be a regular file", code=missing_code)
     return ContractError("Could not open path", code=unreadable_code)
 
@@ -680,33 +687,52 @@ def check_codex_config_file(config_path: Path) -> dict[str, Any]:
     }
 
 
+def _has_forbidden_segment(path: Path) -> bool:
+    for part in path.parts:
+        if part.casefold() in _FORBIDDEN_EXPORT_SEGMENTS:
+            return True
+    for seg in re.split(r"[\\/]+", str(path)):
+        if seg and seg.casefold() in _FORBIDDEN_EXPORT_SEGMENTS:
+            return True
+    return False
+
+
+def _add_forbidden_root(roots: list[Path], path: Path) -> None:
+    raw_abs = path if path.is_absolute() else Path.cwd() / path
+    if raw_abs not in roots:
+        roots.append(raw_abs)
+    with suppress(OSError, RuntimeError):
+        resolved = raw_abs.resolve()
+        if resolved not in roots:
+            roots.append(resolved)
+
+
 def _check_forbidden_export_target(
     raw_path: Path, resolved_path: Path, repository_root: Path
 ) -> None:
-    for candidate in (raw_path, resolved_path):
-        for part in candidate.parts:
-            _need(
-                part.casefold() not in _FORBIDDEN_EXPORT_SEGMENTS,
-                "Exporting into .codex, .ai, or .git paths is forbidden",
-                "CODEX_EXPORT_TARGET_FORBIDDEN",
-            )
-    repo_resolved = repository_root.resolve()
-    forbidden_roots: list[Path] = [
-        repo_resolved / ".codex",
-        repo_resolved / ".ai",
-        repo_resolved / ".git",
-    ]
-    with suppress(RuntimeError):
-        forbidden_roots.append((Path.home() / ".codex").resolve())
-    env_codex_home = os.environ.get("CODEX_HOME", "").strip()
-    if env_codex_home:
-        forbidden_roots.append(Path(env_codex_home).expanduser().resolve())
-    for root in forbidden_roots:
+    raw_abs = raw_path if raw_path.is_absolute() else Path.cwd() / raw_path
+    for candidate in (raw_path, raw_abs, resolved_path):
         _need(
-            resolved_path != root and not resolved_path.is_relative_to(root),
-            "Exporting into protected Codex or repository control directory is forbidden",
+            not _has_forbidden_segment(candidate),
+            "Exporting into .codex, .ai, or .git paths is forbidden",
             "CODEX_EXPORT_TARGET_FORBIDDEN",
         )
+    forbidden_roots: list[Path] = []
+    for sub in (".codex", ".ai", ".git"):
+        _add_forbidden_root(forbidden_roots, repository_root / sub)
+    with suppress(RuntimeError):
+        _add_forbidden_root(forbidden_roots, Path.home() / ".codex")
+    env_codex_home = os.environ.get("CODEX_HOME", "").strip()
+    if env_codex_home:
+        _add_forbidden_root(forbidden_roots, Path(env_codex_home).expanduser())
+    prefixes = (raw_abs, *raw_abs.parents, resolved_path)
+    for prefix in prefixes:
+        for root in forbidden_roots:
+            _need(
+                prefix != root and not prefix.is_relative_to(root),
+                "Exporting into protected Codex or repository control directory is forbidden",
+                "CODEX_EXPORT_TARGET_FORBIDDEN",
+            )
 
 
 def _claim_output_dir(output_dir: Path) -> None:
@@ -964,7 +990,10 @@ def _raise_export_error(error: BaseException, cleanup_errors: list[str]) -> NoRe
             msg = f"{msg} (cleanup error: {detail})"
         raise ContractError(msg, code="CODEX_EXPORT_FAILED") from error
     if detail:
-        error.add_note(f"Export cleanup error: {detail}")
+        raise ContractError(
+            f"Failed to export Codex bundle (cleanup error: {detail})",
+            code="CODEX_EXPORT_FAILED",
+        ) from error
     raise error
 
 
@@ -1117,12 +1146,13 @@ def write_codex_bundle(
     resolved_dir = output_dir.resolve()
     _check_forbidden_export_target(output_dir, resolved_dir, repository_root)
     _need(
-        not output_dir.exists() and not output_dir.is_symlink(),
+        not output_dir.exists() and not output_dir.is_symlink() and not resolved_dir.exists(),
         "Export output directory already exists",
         "CODEX_EXPORT_EXISTS",
     )
 
-    parent = output_dir.parent
+    canonical_output = resolved_dir
+    parent = canonical_output.parent
     try:
         parent.mkdir(parents=True, exist_ok=True)
     except OSError as error:
@@ -1130,14 +1160,14 @@ def write_codex_bundle(
             "Could not prepare export parent directory", code="CODEX_EXPORT_FAILED"
         ) from error
     _check_no_symlink_components(
-        output_dir,
+        canonical_output,
         symlink_code="CODEX_EXPORT_SYMLINK_FORBIDDEN",
         inspect_code="CODEX_EXPORT_FAILED",
     )
-    _check_forbidden_export_target(output_dir, output_dir.resolve(), repository_root)
+    _check_forbidden_export_target(canonical_output, canonical_output.resolve(), repository_root)
 
     if claim_dir is None and publish_entry is None and _supports_dir_fd_ops():
-        _write_codex_bundle_fd(output_dir, config_toml, rules_text, manifest_text)
+        _write_codex_bundle_fd(canonical_output, config_toml, rules_text, manifest_text)
         return
 
     try:
@@ -1154,7 +1184,7 @@ def write_codex_bundle(
     try:
         _stage_bundle_files(staging_dir, config_toml, rules_text, manifest_text)
         try:
-            claimer(output_dir)
+            claimer(canonical_output)
             claim_returned = True
         except FileExistsError as error:
             raise ContractError(
@@ -1164,13 +1194,13 @@ def write_codex_bundle(
             raise ContractError(
                 "Could not claim export directory", code="CODEX_EXPORT_FAILED"
             ) from error
-        claimed_id = _dir_identity(output_dir)
+        claimed_id = _dir_identity(canonical_output)
         for rel in ("rules", "config.toml", "manifest.json"):
-            _verify_claimed_identity(output_dir, claimed_id)
-            publisher(staging_dir / rel, output_dir / rel)
+            _verify_claimed_identity(canonical_output, claimed_id)
+            publisher(staging_dir / rel, canonical_output / rel)
     except BaseException as error:
         cleanup_errors: list[str] = []
-        rb_err = _rollback_path_export(output_dir, claimed_id, remove_empty=claim_returned)
+        rb_err = _rollback_path_export(canonical_output, claimed_id, remove_empty=claim_returned)
         if rb_err:
             cleanup_errors.append(rb_err)
         try:

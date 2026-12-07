@@ -9,7 +9,7 @@ import json
 import os
 import stat
 import tomllib
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import SimpleNamespace
 
 import pytest
@@ -575,11 +575,13 @@ def test_render_and_write_codex_bundle_guards_and_rollback(
     assert not int_dir.exists()
     assert not list(tmp_path.glob(".aiflow-codex-stage-*"))
 
-    # _raise_export_error attaches note to KeyboardInterrupt when cleanup fails
+    # _raise_export_error returns coded ContractError chaining KeyboardInterrupt when cleanup fails
     ki = KeyboardInterrupt("stop")
-    with pytest.raises(KeyboardInterrupt) as ki_exc:
+    with pytest.raises(ContractError) as ki_exc:
         cp._raise_export_error(ki, ["cleanup failed"])
-    assert any("cleanup failed" in n for n in getattr(ki_exc.value, "__notes__", []))
+    assert ki_exc.value.code == "CODEX_EXPORT_FAILED"
+    assert "cleanup error: cleanup failed" in ki_exc.value.message
+    assert ki_exc.value.__cause__ is ki
 
     # Identity change after claim preserves foreign directory instead of deleting it
     id_dir = tmp_path / "identity-swap"
@@ -1254,3 +1256,108 @@ def test_posix_dir_fd_and_cleanup_error_paths(
             claim_dir=lambda _p: (_ for _ in ()).throw(OSError("mkdir")),
         )
     assert clm_err.value.code == "CODEX_EXPORT_FAILED"
+
+
+def test_codex_permissions_rf026_rf027_rf029_regressions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # RF-026: raw traversal prefix inside custom CODEX_HOME is rejected before any mkdir
+    custom_home = tmp_path / "custom_home_dir"
+    custom_home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(custom_home))
+    raw_escape = custom_home / "missing_nested" / ".." / "outside_export"
+    with pytest.raises(ContractError) as codex_home_esc:
+        cp.write_codex_bundle(
+            REPO_ROOT,
+            raw_escape,
+            config_toml="a = 1\n",
+            rules_text="r\n",
+            manifest_text="{}\n",
+        )
+    assert codex_home_esc.value.code == "CODEX_EXPORT_TARGET_FORBIDDEN"
+    assert not (custom_home / "missing_nested").exists()
+    assert not (custom_home.parent / "outside_export").exists()
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+
+    # RF-026: legitimate non-forbidden '..' uses canonical parent without creating skipped dir
+    safe_base = tmp_path / "safe_base"
+    safe_base.mkdir()
+    skipped_intermediate = safe_base / "skipped_dir"
+    canonical_out = safe_base / "canon_out"
+    cp.write_codex_bundle(
+        REPO_ROOT,
+        skipped_intermediate / ".." / "canon_out",
+        config_toml="a = 1\n",
+        rules_text="r\n",
+        manifest_text="{}\n",
+    )
+    assert canonical_out.is_dir()
+    assert not skipped_intermediate.exists()
+
+    # RF-027: Windows UNC share named .codex / .ai / .git is detected
+    for share in (".codex", ".ai", ".git"):
+        unc_path = PureWindowsPath(f"\\\\fileserver\\{share}\\bundle")
+        assert cp._has_forbidden_segment(unc_path) is True  # type: ignore[arg-type]
+        with pytest.raises(ContractError) as unc_err:
+            cp._check_forbidden_export_target(
+                unc_path,  # type: ignore[arg-type]
+                unc_path,  # type: ignore[arg-type]
+                REPO_ROOT,
+            )
+        assert unc_err.value.code == "CODEX_EXPORT_TARGET_FORBIDDEN"
+    assert cp._has_forbidden_segment(PureWindowsPath(r"\\fileserver\safe_share\bundle")) is False  # type: ignore[arg-type]
+
+    # RF-029: non-regular leaf (e.g. socket) opening error maps to CODEX_CONFIG_NOT_FOUND
+    sock_path = tmp_path / "sock.toml"
+    sock_path.write_text("", encoding="utf-8")
+    monkeypatch.setattr(cp, "_supports_dir_fd_ops", lambda: False)
+    monkeypatch.setattr(
+        cp.os,
+        "open",
+        lambda *_a, **_kw: (_ for _ in ()).throw(OSError(errno.ENXIO, "socket open failed")),
+    )
+    monkeypatch.setattr(
+        Path,
+        "lstat",
+        lambda self: (
+            SimpleNamespace(st_mode=stat.S_IFSOCK | 0o600, st_file_attributes=0)
+            if self == sock_path
+            else os.lstat(self)
+        ),
+    )
+    with pytest.raises(ContractError) as sock_err:
+        cp.check_codex_config_file(sock_path)
+    assert sock_err.value.code == "CODEX_CONFIG_NOT_FOUND"
+
+    # RF-029: symlink leaf still takes precedence over non-regular/unreadable
+    monkeypatch.setattr(
+        Path,
+        "lstat",
+        lambda self: (
+            SimpleNamespace(st_mode=stat.S_IFLNK | 0o777, st_file_attributes=0)
+            if self == sock_path
+            else os.lstat(self)
+        ),
+    )
+    with pytest.raises(ContractError) as sym_err:
+        cp.check_codex_config_file(sock_path)
+    assert sym_err.value.code == "CODEX_CONFIG_SYMLINK_FORBIDDEN"
+
+    # RF-029: unreadable regular file keeps CODEX_CONFIG_UNREADABLE
+    monkeypatch.setattr(
+        Path,
+        "lstat",
+        lambda self: (
+            SimpleNamespace(st_mode=stat.S_IFREG | 0o000, st_file_attributes=0)
+            if self == sock_path
+            else os.lstat(self)
+        ),
+    )
+    monkeypatch.setattr(
+        cp.os,
+        "open",
+        lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError(errno.EACCES, "denied")),
+    )
+    with pytest.raises(ContractError) as perm_err:
+        cp.check_codex_config_file(sock_path)
+    assert perm_err.value.code == "CODEX_CONFIG_UNREADABLE"
