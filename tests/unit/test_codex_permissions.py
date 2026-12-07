@@ -762,6 +762,33 @@ def test_posix_dir_fd_and_cleanup_error_paths(
     assert "rules" in rmdir_calls
     monkeypatch.setattr(cp.os, "write", lambda _fd, data: len(data))
 
+    # Ordinary OSError on staged file os.fstat unlinks unrecorded file before cleanup (RF-023)
+    fstat_calls = 0
+
+    def _fail_file_fstat(fd: int) -> object:
+        nonlocal fstat_calls
+        fstat_calls += 1
+        if fstat_calls == 3:  # 1=stage_fd, 2=rfd, 3=staged aiflow-permissions.rules fd
+            raise OSError("fstat-staged")
+        return dir_stat
+
+    unlinked.clear()
+    rmdir_calls.clear()
+    monkeypatch.setattr(cp.os, "fstat", _fail_file_fstat)
+    with pytest.raises(ContractError) as fstat_staged_err:
+        cp.write_codex_bundle(
+            REPO_ROOT,
+            tmp_path / "fd-fstat-staged-fail",
+            config_toml="a = 1\n",
+            rules_text="r\n",
+            manifest_text="{}\n",
+        )
+    assert fstat_staged_err.value.code == "CODEX_EXPORT_FAILED"
+    assert "aiflow-permissions.rules" in unlinked
+    assert "rules" in rmdir_calls
+    assert any(name.startswith(".aiflow-codex-stage-") for name in rmdir_calls)
+    monkeypatch.setattr(cp.os, "fstat", lambda _fd: dir_stat)
+
     # Inject error on 3rd rename (after rules + config.toml published) -> _rollback_fd_export
     rename_count = 0
 

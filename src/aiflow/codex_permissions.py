@@ -774,14 +774,21 @@ def _write_fd_text(
 ) -> None:
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(filename, flags, 0o600, dir_fd=dir_fd)
+    recorded = False
     try:
         st = os.fstat(fd)
         staged_files[key] = (st.st_dev, st.st_ino)
+        recorded = True
         data = content.encode("utf-8")
         view = memoryview(data)
         while view:
             written = os.write(fd, view)
             view = view[written:]
+    except BaseException:
+        if not recorded:
+            with suppress(OSError):
+                os.unlink(filename, dir_fd=dir_fd)
+        raise
     finally:
         os.close(fd)
 
