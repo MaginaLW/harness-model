@@ -1865,6 +1865,10 @@ def test_codex_permissions_rf043_through_rf046_regressions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # RF-043: CODEX_HOME="~/rel-codex" protects both literal cwd/~/rel-codex and ~/rel-codex
+    fake_tilde_home = tmp_path / "fake-tilde-home"
+    fake_tilde_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_tilde_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_tilde_home))
     monkeypatch.setenv("CODEX_HOME", "~/rel-codex")
     for rel_target in (
         Path.cwd() / "~" / "rel-codex" / "out",
