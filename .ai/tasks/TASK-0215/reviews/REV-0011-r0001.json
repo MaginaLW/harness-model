@@ -1,0 +1,82 @@
+{
+  "context_sha256": "aec075c7a481e660f8bcc451b09db8e7ddcc35232fb0aacb3355b8f94a92ce6a",
+  "findings": [
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0215/resolution.md:15",
+        ".ai/tasks/TASK-0215/reviews/REV-0010-r0001.json:68",
+        "src/aiflow/codex_permissions.py:751",
+        "src/aiflow/codex_permissions.py:861"
+      ],
+      "finding_id": "RF-022",
+      "location": {
+        "line": 34,
+        "path": ".ai/tasks/TASK-0215/spec.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "The same-UID exclusion leaves the cross-identity deletion guarantee unsupported. In a shared writable parent, another principal can have permission to replace directory entries. Mode 0700 protects the child’s contents, while rename and removal depend on permissions on its parent. The path fallback also checks only type and reparse status before pre-identity removal. State the trust requirement for every relevant parent and ancestor on both platforms, or enforce it before export."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/codex_permissions.py:776",
+        "src/aiflow/codex_permissions.py:779",
+        "src/aiflow/codex_permissions.py:858",
+        "src/aiflow/codex_permissions.py:1002",
+        "src/aiflow/codex_permissions.py:1003"
+      ],
+      "finding_id": "RF-023",
+      "location": {
+        "line": 34,
+        "path": ".ai/tasks/TASK-0215/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "The interrupt exclusion names claim_returned and stage_created but omits the new rules_dir_created flag. An interrupt after rules is created and before that flag is stored leaves rollback without its creation record. A staged file also exists before fstat records its identity, and fstat can raise an ordinary OSError. Specify the cleanup outcome at each boundary and cover the ordinary failure with a test."
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0215/spec.md:39",
+        ".ai/tasks/TASK-0215/spec.md:55",
+        ".ai/tasks/TASK-0215/spec.md:70",
+        ".ai/tasks/TASK-0215/resolution.md:11",
+        ".ai/tasks/TASK-0215/resolution.md:15"
+      ],
+      "finding_id": "RF-024",
+      "location": {
+        "line": 56,
+        "path": ".ai/tasks/TASK-0215/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Acceptance criteria 2 and 3 require complete rollback after a catchable interruption. RF-021 deliberately makes destination rmdir fail, so that directory can remain even when the caller receives the required diagnostic. Qualify both criteria and the error contract. Require absence of owned artifacts when cleanup succeeds, and require the destination diagnostic and an independent staging cleanup attempt when removal fails."
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0215/events.jsonl:46",
+        ".ai/tasks/TASK-0215/events.jsonl:52",
+        ".ai/tasks/TASK-0215/approvals.json:12",
+        "7fa68b56c130a39053360e9ea92ed5e25d539534",
+        "AGENTS.md:16",
+        "AGENTS.md:23"
+      ],
+      "finding_id": "RF-025",
+      "location": {
+        "line": 48,
+        "path": ".ai/tasks/TASK-0215/events.jsonl"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "The ledger bound implementation commit 7fa68b56, containing the RF-020 and RF-021 changes, while the task was ESCALATED and before the revised spec was frozen. The recorded spec approval binds the previous digest. Record the changes as pre-existing work in the append-only ledger and reassess them through current-spec approval, V1 verification and independent implementation review. A design verdict cannot retroactively authorize that commit."
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-07T02:49:26Z",
+  "review_id": "REV-0011",
+  "review_stage": "design",
+  "reviewer": "codex-gpt-6-2-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "The supplied context matches the frozen spec and current REVIEW/V1 classification. RF-020 specifies cleanup when opening the rules directory fails, and RF-021 isolates the destination cleanup diagnostic. Item 4 still overstates the guarantees for shared directories and interrupted bookkeeping. Acceptance criteria 2 and 3 also promise complete cleanup when RF-021 explicitly requires handling a failed removal.",
+  "task_id": "TASK-0215"
+}

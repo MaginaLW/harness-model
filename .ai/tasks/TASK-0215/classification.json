@@ -1,10 +1,10 @@
 {
   "base_commit": "97e19e2b0bdb63606fa16e1b3aea447a6a8ca6f1",
   "change_reason": "unchanged",
-  "classification_input_sha256": "c8429a2202fd0b0cce094c327a845d565ae08bb6376fe00133a0fa18cdd6035e",
+  "classification_input_sha256": "64fb77c6bda622cd779a63b72b4e7ad8c5a8a110a1944c8511b52c80ef0531b6",
   "classifications": [
     {
-      "classified_at": "2026-12-07T00:10:03Z",
+      "classified_at": "2026-12-07T02:45:45Z",
       "decision_unit_id": "DU-001",
       "explanation": "Changes that can touch the governance surface require independent review.",
       "explanations": [
@@ -43,12 +43,12 @@
       ]
     }
   ],
-  "classified_at": "2026-12-07T00:10:03Z",
+  "classified_at": "2026-12-07T02:45:45Z",
   "effective_route": "REVIEW",
   "effective_verification_level": "V1",
   "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
   "policy_version": "2.6.0",
   "schema_version": "1.0",
-  "subject_commit": "97e19e2b0bdb63606fa16e1b3aea447a6a8ca6f1",
+  "subject_commit": "7fa68b56c130a39053360e9ea92ed5e25d539534",
   "task_id": "TASK-0215"
 }

@@ -12,5 +12,19 @@
     "spec_sha256": "178133f96b2017277451b09a4398a8f6901e73b7f224a3b2d18cb12aede7472d",
     "subject_commit": "97e19e2b0bdb63606fa16e1b3aea447a6a8ca6f1",
     "task_id": "TASK-0215"
+  },
+  {
+    "actor": "project-owner",
+    "approval_type": "spec",
+    "approved_at": "2026-12-07T02:53:02Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "97e19e2b0bdb63606fa16e1b3aea447a6a8ca6f1",
+    "decision_unit_id": "DU-001",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权: independent cross-family design review REV-0012 APPROVE with 0 open findings for revised TASK-0215 spec (authorizes scoped RF-023 implementation and post-begin reassessment of pre-existing commit 7fa68b56 without retroactive merge authorization)",
+    "schema_version": "1.0",
+    "spec_sha256": "efaf749d5bd0aaa0af3bf24036765bc5261e50178bc8d40d3015872f9bde400c",
+    "subject_commit": "7fa68b56c130a39053360e9ea92ed5e25d539534",
+    "task_id": "TASK-0215"
   }
 ]

@@ -1,0 +1,74 @@
+{
+  "context_sha256": "3df39951d3fab24cf9ba7be1a12151eb62e06780615c19e0b29c340323acfd0e",
+  "findings": [
+    {
+      "evidence_refs": [
+        "src/aiflow/codex_permissions.py:478-495",
+        "src/aiflow/codex_permissions.py:1141-1167",
+        ".ai/tasks/TASK-0215/spec.md:31-34"
+      ],
+      "finding_id": "RF-030",
+      "location": {
+        "line": 1146,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "Validate effective path components before resolving symlinks. On POSIX, a missing component followed by `..` can make the raw lstat walk skip an existing symlink later in the path. resolve() then follows that link, and the second walk sees only its target. Publication can write through the link despite the frozen spec’s symlink-first rule."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/codex_permissions.py:725-736",
+        "tests/unit/test_codex_permissions.py:1264-1279",
+        ".ai/tasks/TASK-0215/reviews/REV-0013-r0001.json:11-18"
+      ],
+      "finding_id": "RF-026",
+      "location": {
+        "line": 728,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Check each effective prefix against CODEX_HOME before mkdir. Path.parents retains `..`, so an earlier parent traversal can obscure entry into a custom home when the final destination is outside it. The new regression test resolves inside custom_home and would pass with the old destination-only guard. Use a fixture whose canonical destination is demonstrably outside the home."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/codex_permissions.py:979-997",
+        "src/aiflow/codex_permissions.py:1203-1211",
+        "tests/unit/test_codex_permissions.py:578-584"
+      ],
+      "finding_id": "RF-028",
+      "location": {
+        "line": 992,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Use the presence of a cleanup failure to select CODEX_EXPORT_FAILED. With one empty diagnostic, as produced by str(OSError()), the filtered detail is empty and _raise_export_error re-raises KeyboardInterrupt. Confirmed by direct invocation. Supply a fallback diagnostic and assert that the coded error retains the interrupt as its cause."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/codex_permissions.py:690-697",
+        "tests/unit/test_codex_permissions.py:1297-1308",
+        ".ai/tasks/TASK-0215/spec.md:32"
+      ],
+      "finding_id": "RF-031",
+      "location": {
+        "line": 694,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Restrict UNC share parsing to Windows paths. Splitting every path on backslashes rejects valid POSIX filenames. A direct check rejected the single POSIX component `report\\.ai\\draft` even though none of its path components is a reserved name. Keep native component comparisons and inspect the UNC share separately."
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-07T03:42:57Z",
+  "review_id": "REV-0014",
+  "review_stage": "implementation",
+  "reviewer": "codex-gpt-6-2-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "Verified both digests and all 10 required V1 passes on 18590b8d5a1f10b459a031d07723b259394029ab. Pytest recorded 1,242 passed and 8 skipped, including the native Codex CLI check. RF-027 now catches all three reserved UNC shares. RF-029 correctly distinguishes symlinks, non-regular leaves and unreadable regular files. Directory creation and publication use the canonical destination. RF-026 and RF-028 remain partially open, and the revised path handling introduces two POSIX regressions.",
+  "task_id": "TASK-0215"
+}

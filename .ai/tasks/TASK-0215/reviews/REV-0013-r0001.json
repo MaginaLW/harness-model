@@ -1,0 +1,76 @@
+{
+  "context_sha256": "0b85631a1979443a559ed5e7ccde5ce37c62c4c6b1eb0bd402c5ede90b01446a",
+  "findings": [
+    {
+      "evidence_refs": [
+        "src/aiflow/codex_permissions.py:704-709",
+        "src/aiflow/codex_permissions.py:1117-1137",
+        ".ai/tasks/TASK-0215/spec.md:31-34",
+        ".ai/tasks/TASK-0215/spec.md:67"
+      ],
+      "finding_id": "RF-026",
+      "location": {
+        "line": 1127,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "Parent creation can write inside a custom CODEX_HOME. The guard checks the resolved destination against CODEX_HOME, then mkdir(parents=True) uses the original parent. On POSIX this can create a missing intermediate directory inside the protected home even when the final destination resolves outside it. Validate the raw prefixes before any write and use the validated canonical parent for publication."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/codex_permissions.py:683-709",
+        ".ai/tasks/TASK-0215/spec.md:32"
+      ],
+      "finding_id": "RF-027",
+      "location": {
+        "line": 687,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "The protected-segment check misses a Windows UNC share named .codex, .ai, or .git. Windows Path.parts combines the server and share into one anchor, so comparing each part with a bare reserved name misses the share in both the raw and canonical path. Validate the share component before staging."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/codex_permissions.py:953-968",
+        "src/aiflow/cli.py:325-332",
+        "tests/unit/test_codex_permissions.py:578-582",
+        ".ai/tasks/TASK-0215/spec.md:59-60"
+      ],
+      "finding_id": "RF-028",
+      "location": {
+        "line": 967,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "An interrupted publication whose rollback also fails bypasses the structured CLI error handler. _raise_export_error attaches the cleanup diagnostic to KeyboardInterrupt and re-raises it. Return a coded ContractError carrying the diagnostic when cleanup fails, chaining the interrupt. The current unit test expects the conflicting behavior."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/codex_permissions.py:530-536",
+        "src/aiflow/codex_permissions.py:589-598",
+        "tests/unit/test_codex_permissions.py:640-649",
+        ".ai/tasks/TASK-0215/spec.md:73"
+      ],
+      "finding_id": "RF-029",
+      "location": {
+        "line": 534,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "A non-regular config file can receive the wrong error code. Opening a Unix-domain socket on Linux fails before fstat. The open-error handler recognizes only directories in its file-type check and returns CODEX_CONFIG_UNREADABLE for the socket. Classify an identified non-regular leaf as CODEX_CONFIG_NOT_FOUND while preserving symlink precedence and unreadable regular-file handling."
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-07T03:21:53Z",
+  "review_id": "REV-0013",
+  "review_stage": "implementation",
+  "reviewer": "codex-gpt-6-2-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "Reassessed 7fa68b56 after begin and verified the RF-023 os.fstat cleanup and regression test at a256818e. RF-020 through RF-025 are accounted for. The dry run emitted all seven denies in each of three profiles, covered all six actions with prompt or forbidden rules, omitted the prohibited keys, and performed no activation. The full diff contains the five allowed implementation files plus 26 task-ledger files permitted by the frozen spec. All 10 V1 checks passed on the reviewed SHA, including F7 through pytest. Pytest recorded 1,241 passed and 8 skipped. The binary contract test was skipped because Codex was absent from the V1 PATH, so that run supplies no native execpolicy or strict-config result. Four defects remain.",
+  "task_id": "TASK-0215"
+}
