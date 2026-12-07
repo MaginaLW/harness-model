@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import json
 import os
+import secrets
 import shutil
 import stat
 import tempfile
@@ -510,6 +511,7 @@ def _map_open_error(
     symlink_code: str,
     missing_code: str,
     unreadable_code: str,
+    expect_regular_file: bool = False,
 ) -> ContractError:
     if isinstance(error, FileNotFoundError):
         return ContractError("Path does not exist", code=missing_code)
@@ -517,42 +519,55 @@ def _map_open_error(
         return ContractError(
             "Path or ancestor cannot be a symlink or reparse point", code=symlink_code
         )
-    if isinstance(error, (IsADirectoryError, NotADirectoryError)):
+    if error.errno == errno.ENOTDIR:
+        with suppress(OSError):
+            if is_reparse_or_symlink(path.lstat()):
+                return ContractError(
+                    "Path or ancestor cannot be a symlink or reparse point",
+                    code=symlink_code,
+                )
+        return ContractError("Path component is not a directory", code=missing_code)
+    if isinstance(error, IsADirectoryError):
         return ContractError("Path must be a regular file", code=missing_code)
-    with suppress(OSError):
-        if stat.S_ISDIR(path.lstat().st_mode):
-            return ContractError("Path must be a regular file", code=missing_code)
+    if expect_regular_file:
+        with suppress(OSError):
+            if stat.S_ISDIR(path.lstat().st_mode):
+                return ContractError("Path must be a regular file", code=missing_code)
     return ContractError("Could not open path", code=unreadable_code)
 
 
-def _open_dir_chain_fd(directory: Path, *, symlink_code: str, error_code: str) -> int:
+def _open_dir_chain_fd(
+    directory: Path, *, symlink_code: str, missing_code: str, unreadable_code: str
+) -> int:
     candidate = directory if directory.is_absolute() else Path.cwd() / directory
     parts = candidate.parts
     dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    cur_path = Path(parts[0])
     try:
         cur_fd = os.open(parts[0], dir_flags)
     except OSError as error:
         raise _map_open_error(
             error,
-            candidate,
+            cur_path,
             symlink_code=symlink_code,
-            missing_code=error_code,
-            unreadable_code=error_code,
+            missing_code=missing_code,
+            unreadable_code=unreadable_code,
         ) from error
-    try:
-        for part in parts[1:]:
+    for part in parts[1:]:
+        cur_path = cur_path / part
+        try:
             next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+        except OSError as error:
             os.close(cur_fd)
-            cur_fd = next_fd
-    except OSError as error:
+            raise _map_open_error(
+                error,
+                cur_path,
+                symlink_code=symlink_code,
+                missing_code=missing_code,
+                unreadable_code=unreadable_code,
+            ) from error
         os.close(cur_fd)
-        raise _map_open_error(
-            error,
-            candidate,
-            symlink_code=symlink_code,
-            missing_code=error_code,
-            unreadable_code=error_code,
-        ) from error
+        cur_fd = next_fd
     return cur_fd
 
 
@@ -567,7 +582,8 @@ def _open_config_fd(config_path: Path) -> int:
         parent_fd = _open_dir_chain_fd(
             config_path.parent,
             symlink_code="CODEX_CONFIG_SYMLINK_FORBIDDEN",
-            error_code="CODEX_CONFIG_NOT_FOUND",
+            missing_code="CODEX_CONFIG_NOT_FOUND",
+            unreadable_code="CODEX_CONFIG_UNREADABLE",
         )
         try:
             return os.open(config_path.name, file_flags, dir_fd=parent_fd)
@@ -578,6 +594,7 @@ def _open_config_fd(config_path: Path) -> int:
                 symlink_code="CODEX_CONFIG_SYMLINK_FORBIDDEN",
                 missing_code="CODEX_CONFIG_NOT_FOUND",
                 unreadable_code="CODEX_CONFIG_UNREADABLE",
+                expect_regular_file=True,
             ) from error
         finally:
             os.close(parent_fd)
@@ -596,6 +613,7 @@ def _open_config_fd(config_path: Path) -> int:
             symlink_code="CODEX_CONFIG_SYMLINK_FORBIDDEN",
             missing_code="CODEX_CONFIG_NOT_FOUND",
             unreadable_code="CODEX_CONFIG_UNREADABLE",
+            expect_regular_file=True,
         ) from error
 
 
@@ -724,7 +742,17 @@ def _verify_claimed_identity(path: Path, claimed_id: tuple[int, int]) -> None:
     )
 
 
-def _rollback_path_export(output_dir: Path, claimed_id: tuple[int, int]) -> str | None:
+def _rollback_path_export(
+    output_dir: Path, claimed_id: tuple[int, int] | None, *, remove_empty: bool
+) -> str | None:
+    if claimed_id is None:
+        if remove_empty:
+            try:
+                if output_dir.is_dir() and not is_reparse_or_symlink(output_dir.lstat()):
+                    output_dir.rmdir()
+            except OSError as error:
+                return str(error)
+        return None
     try:
         if _dir_identity(output_dir) != claimed_id:
             return "claimed directory identity mismatch; preserved foreign directory"
@@ -734,24 +762,90 @@ def _rollback_path_export(output_dir: Path, claimed_id: tuple[int, int]) -> str 
     return None
 
 
+def _write_fd_text(dir_fd: int, filename: str, content: str) -> tuple[int, int]:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(filename, flags, 0o600, dir_fd=dir_fd)
+    try:
+        data = content.encode("utf-8")
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+        st = os.fstat(fd)
+        return (st.st_dev, st.st_ino)
+    finally:
+        os.close(fd)
+
+
+def _cleanup_fd_staging(
+    parent_fd: int,
+    stage_fd: int,
+    stage_name: str,
+    stage_id: tuple[int, int],
+    staged_files: Mapping[str, tuple[int, int]],
+    rules_dir_id: tuple[int, int] | None,
+) -> str | None:
+    try:
+        st = os.fstat(stage_fd)
+        if (st.st_dev, st.st_ino) != stage_id:
+            return "staging directory identity mismatch"
+        for name in ("manifest.json", "config.toml"):
+            if name in staged_files:
+                with suppress(FileNotFoundError):
+                    os.unlink(name, dir_fd=stage_fd)
+        if rules_dir_id is not None:
+            dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+            with suppress(FileNotFoundError):
+                rfd = os.open("rules", dir_flags, dir_fd=stage_fd)
+                try:
+                    if "rules/aiflow-permissions.rules" in staged_files:
+                        with suppress(FileNotFoundError):
+                            os.unlink("aiflow-permissions.rules", dir_fd=rfd)
+                finally:
+                    os.close(rfd)
+                os.rmdir("rules", dir_fd=stage_fd)
+        parent_view = os.stat(stage_name, dir_fd=parent_fd, follow_symlinks=False)
+        if (parent_view.st_dev, parent_view.st_ino) == stage_id:
+            os.rmdir(stage_name, dir_fd=parent_fd)
+    except OSError as error:
+        return str(error)
+    return None
+
+
 def _rollback_fd_export(
-    parent_fd: int, dst_fd: int, name: str, claimed_id: tuple[int, int]
+    parent_fd: int,
+    dst_fd: int,
+    name: str,
+    claimed_id: tuple[int, int],
+    published: set[str],
+    staged_files: Mapping[str, tuple[int, int]],
+    rules_dir_id: tuple[int, int] | None,
 ) -> str | None:
     try:
         st = os.fstat(dst_fd)
         if (st.st_dev, st.st_ino) != claimed_id:
             return "claimed directory identity mismatch; preserved foreign directory"
         for rel in ("manifest.json", "config.toml"):
-            with suppress(FileNotFoundError):
-                os.unlink(rel, dir_fd=dst_fd)
-        with suppress(FileNotFoundError):
-            rules_fd = os.open("rules", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0), dir_fd=dst_fd)
+            if rel in published:
+                fst = os.stat(rel, dir_fd=dst_fd, follow_symlinks=False)
+                if (fst.st_dev, fst.st_ino) == staged_files[rel]:
+                    os.unlink(rel, dir_fd=dst_fd)
+        if "rules" in published and rules_dir_id is not None:
+            dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+            rules_fd = os.open("rules", dir_flags, dir_fd=dst_fd)
             try:
-                with suppress(FileNotFoundError):
+                rst = os.fstat(rules_fd)
+                if (rst.st_dev, rst.st_ino) != rules_dir_id:
+                    return "published rules directory identity mismatch"
+                rfst = os.stat("aiflow-permissions.rules", dir_fd=rules_fd, follow_symlinks=False)
+                if (rfst.st_dev, rfst.st_ino) == staged_files["rules/aiflow-permissions.rules"]:
                     os.unlink("aiflow-permissions.rules", dir_fd=rules_fd)
             finally:
                 os.close(rules_fd)
             os.rmdir("rules", dir_fd=dst_fd)
+        dst_view = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        if (dst_view.st_dev, dst_view.st_ino) != claimed_id:
+            return "destination directory name identity mismatch"
         os.rmdir(name, dir_fd=parent_fd)
     except OSError as error:
         return str(error)
@@ -834,37 +928,71 @@ def _stage_bundle_files(
         ) from error
 
 
-def _raise_export_error(error: BaseException, cleanup_err: str | None) -> NoReturn:
+def _raise_export_error(error: BaseException, cleanup_errors: list[str]) -> NoReturn:
+    detail = "; ".join(msg for msg in cleanup_errors if msg)
     if isinstance(error, ContractError):
-        if cleanup_err:
+        if detail:
             raise ContractError(
-                f"{error.message} (cleanup error: {cleanup_err})", code=error.code
+                f"{error.message} (cleanup error: {detail})", code=error.code
             ) from error
         raise error
     if isinstance(error, Exception):
         msg = "Failed to export Codex bundle"
-        if cleanup_err:
-            msg = f"{msg} (cleanup error: {cleanup_err})"
+        if detail:
+            msg = f"{msg} (cleanup error: {detail})"
         raise ContractError(msg, code="CODEX_EXPORT_FAILED") from error
+    if detail:
+        error.add_note(f"Export cleanup error: {detail}")
     raise error
 
 
 def _write_codex_bundle_fd(
-    output_dir: Path, staging_dir: Path, config_toml: str, rules_text: str, manifest_text: str
+    output_dir: Path, config_toml: str, rules_text: str, manifest_text: str
 ) -> None:
-    _stage_bundle_files(staging_dir, config_toml, rules_text, manifest_text)
     dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     parent_fd = _open_dir_chain_fd(
         output_dir.parent,
         symlink_code="CODEX_EXPORT_SYMLINK_FORBIDDEN",
-        error_code="CODEX_EXPORT_FAILED",
+        missing_code="CODEX_EXPORT_FAILED",
+        unreadable_code="CODEX_EXPORT_FAILED",
     )
-    stage_fd = os.open(staging_dir, dir_flags)
+    stage_name = f".aiflow-codex-stage-{os.getpid()}-{secrets.token_hex(6)}"
+    stage_created = False
+    stage_fd: int | None = None
     dst_fd: int | None = None
+    stage_id: tuple[int, int] | None = None
     claimed_id: tuple[int, int] | None = None
+    claim_returned = False
+    rules_dir_id: tuple[int, int] | None = None
+    staged_files: dict[str, tuple[int, int]] = {}
+    published: set[str] = set()
     try:
         try:
-            os.mkdir(output_dir.name, dir_fd=parent_fd)
+            os.mkdir(stage_name, 0o700, dir_fd=parent_fd)
+            stage_created = True
+            stage_fd = os.open(stage_name, dir_flags, dir_fd=parent_fd)
+            stage_st = os.fstat(stage_fd)
+            stage_id = (stage_st.st_dev, stage_st.st_ino)
+            os.mkdir("rules", 0o700, dir_fd=stage_fd)
+            rfd = os.open("rules", dir_flags, dir_fd=stage_fd)
+            try:
+                rst = os.fstat(rfd)
+                rules_dir_id = (rst.st_dev, rst.st_ino)
+                staged_files["rules/aiflow-permissions.rules"] = _write_fd_text(
+                    rfd, "aiflow-permissions.rules", rules_text
+                )
+            finally:
+                os.close(rfd)
+            staged_files["config.toml"] = _write_fd_text(stage_fd, "config.toml", config_toml)
+            staged_files["manifest.json"] = _write_fd_text(stage_fd, "manifest.json", manifest_text)
+        except OSError as error:
+            raise ContractError(
+                "Could not stage Codex bundle", code="CODEX_EXPORT_FAILED"
+            ) from error
+
+        try:
+            os.mkdir(output_dir.name, 0o700, dir_fd=parent_fd)
+            claim_returned = True
         except FileExistsError as error:
             raise ContractError(
                 "Export output directory already exists", code="CODEX_EXPORT_EXISTS"
@@ -873,22 +1001,57 @@ def _write_codex_bundle_fd(
             raise ContractError(
                 "Could not claim export directory", code="CODEX_EXPORT_FAILED"
             ) from error
+
         dst_fd = os.open(output_dir.name, dir_flags, dir_fd=parent_fd)
         st = os.fstat(dst_fd)
         claimed_id = (st.st_dev, st.st_ino)
         for rel in ("rules", "config.toml", "manifest.json"):
             os.rename(rel, rel, src_dir_fd=stage_fd, dst_dir_fd=dst_fd)
+            published.add(rel)
     except BaseException as error:
-        cleanup_err = (
-            _rollback_fd_export(parent_fd, dst_fd, output_dir.name, claimed_id)
-            if dst_fd is not None and claimed_id is not None
-            else None
+        cleanup_errors: list[str] = []
+        if dst_fd is not None and claimed_id is not None:
+            rb_err = _rollback_fd_export(
+                parent_fd,
+                dst_fd,
+                output_dir.name,
+                claimed_id,
+                published,
+                staged_files,
+                rules_dir_id,
+            )
+            if rb_err:
+                cleanup_errors.append(rb_err)
+        elif claim_returned:
+            with suppress(OSError):
+                os.rmdir(output_dir.name, dir_fd=parent_fd)
+        if stage_fd is not None and stage_id is not None:
+            stg_err = _cleanup_fd_staging(
+                parent_fd, stage_fd, stage_name, stage_id, staged_files, rules_dir_id
+            )
+            if stg_err:
+                cleanup_errors.append(stg_err)
+        elif stage_created:
+            try:
+                os.rmdir(stage_name, dir_fd=parent_fd)
+            except OSError as stg_err:
+                cleanup_errors.append(str(stg_err))
+        _raise_export_error(error, cleanup_errors)
+    else:
+        assert stage_fd is not None and stage_id is not None
+        post_stg_err = _cleanup_fd_staging(
+            parent_fd, stage_fd, stage_name, stage_id, staged_files, rules_dir_id
         )
-        _raise_export_error(error, cleanup_err)
+        if post_stg_err:
+            raise ContractError(
+                f"Exported Codex bundle, but staging cleanup failed: {post_stg_err}",
+                code="CODEX_EXPORT_CLEANUP_FAILED",
+            )
     finally:
         if dst_fd is not None:
             os.close(dst_fd)
-        os.close(stage_fd)
+        if stage_fd is not None:
+            os.close(stage_fd)
         os.close(parent_fd)
 
 
@@ -930,6 +1093,10 @@ def write_codex_bundle(
     )
     _check_forbidden_export_target(output_dir, output_dir.resolve(), repository_root)
 
+    if claim_dir is None and publish_entry is None and _supports_dir_fd_ops():
+        _write_codex_bundle_fd(output_dir, config_toml, rules_text, manifest_text)
+        return
+
     try:
         staging_dir = Path(tempfile.mkdtemp(prefix=".aiflow-codex-stage-", dir=parent))
     except OSError as error:
@@ -937,39 +1104,38 @@ def write_codex_bundle(
             "Could not create export staging directory", code="CODEX_EXPORT_FAILED"
         ) from error
 
+    claim_returned = False
+    claimed_id: tuple[int, int] | None = None
+    claimer = _claim_output_dir if claim_dir is None else claim_dir
+    publisher = _publish_staged_entry if publish_entry is None else publish_entry
     try:
-        if claim_dir is None and publish_entry is None and _supports_dir_fd_ops():
-            _write_codex_bundle_fd(output_dir, staging_dir, config_toml, rules_text, manifest_text)
-        else:
-            _stage_bundle_files(staging_dir, config_toml, rules_text, manifest_text)
-            claimed_id: tuple[int, int] | None = None
-            claimer = _claim_output_dir if claim_dir is None else claim_dir
-            publisher = _publish_staged_entry if publish_entry is None else publish_entry
-            try:
-                try:
-                    claimer(output_dir)
-                except FileExistsError as error:
-                    raise ContractError(
-                        "Export output directory already exists", code="CODEX_EXPORT_EXISTS"
-                    ) from error
-                except OSError as error:
-                    raise ContractError(
-                        "Could not claim export directory", code="CODEX_EXPORT_FAILED"
-                    ) from error
-                claimed_id = _dir_identity(output_dir)
-                for rel in ("rules", "config.toml", "manifest.json"):
-                    _verify_claimed_identity(output_dir, claimed_id)
-                    publisher(staging_dir / rel, output_dir / rel)
-            except BaseException as error:
-                cleanup_err = (
-                    _rollback_path_export(output_dir, claimed_id)
-                    if claimed_id is not None
-                    else None
-                )
-                _raise_export_error(error, cleanup_err)
-    except BaseException:
-        shutil.rmtree(staging_dir, ignore_errors=True)
-        raise
+        _stage_bundle_files(staging_dir, config_toml, rules_text, manifest_text)
+        try:
+            claimer(output_dir)
+            claim_returned = True
+        except FileExistsError as error:
+            raise ContractError(
+                "Export output directory already exists", code="CODEX_EXPORT_EXISTS"
+            ) from error
+        except OSError as error:
+            raise ContractError(
+                "Could not claim export directory", code="CODEX_EXPORT_FAILED"
+            ) from error
+        claimed_id = _dir_identity(output_dir)
+        for rel in ("rules", "config.toml", "manifest.json"):
+            _verify_claimed_identity(output_dir, claimed_id)
+            publisher(staging_dir / rel, output_dir / rel)
+    except BaseException as error:
+        cleanup_errors: list[str] = []
+        rb_err = _rollback_path_export(output_dir, claimed_id, remove_empty=claim_returned)
+        if rb_err:
+            cleanup_errors.append(rb_err)
+        try:
+            if staging_dir.exists():
+                shutil.rmtree(staging_dir)
+        except OSError as stg_err:
+            cleanup_errors.append(str(stg_err))
+        _raise_export_error(error, cleanup_errors)
 
     try:
         shutil.rmtree(staging_dir)

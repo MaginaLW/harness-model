@@ -319,13 +319,27 @@ def test_check_codex_config_file_error_contracts(
     assert big_read_err.value.code == "CODEX_CONFIG_TOO_LARGE"
     monkeypatch.undo()
 
-    # Simulated symlink / reparse point via lstat and ELOOP
+    # Real symlink test when supported by OS (always runs on Linux CI)
+    real_sym = tmp_path / "sym.toml"
+    try:
+        real_sym.symlink_to(cfg)
+    except OSError:
+        pass
+    else:
+        with pytest.raises(ContractError) as real_sym_err:
+            cp.check_codex_config_file(real_sym)
+        assert real_sym_err.value.code == "CODEX_CONFIG_SYMLINK_FORBIDDEN"
+
+    # Simulated symlink / reparse point on non-dir_fd path (Windows) and ELOOP on open
+    monkeypatch.setattr(cp, "_supports_dir_fd_ops", lambda: False)
     fake_lstat = SimpleNamespace(st_mode=stat.S_IFLNK | 0o777, st_file_attributes=0, st_size=10)
     monkeypatch.setattr(Path, "lstat", lambda self: fake_lstat if self == cfg else os.lstat(self))
     with pytest.raises(ContractError) as sym_err:
         cp.check_codex_config_file(cfg)
     assert sym_err.value.code == "CODEX_CONFIG_SYMLINK_FORBIDDEN"
     monkeypatch.undo()
+
+    monkeypatch.setattr(cp, "_supports_dir_fd_ops", lambda: False)
 
     def _eloop_open(path: Path, flags: int) -> int:
         raise OSError(errno.ELOOP, "Too many levels of symbolic links")
@@ -511,6 +525,28 @@ def test_render_and_write_codex_bundle_guards_and_rollback(
     assert concurrent_dir.is_dir()
     assert not list(tmp_path.glob(".aiflow-codex-stage-*"))
 
+    # Interrupt AFTER claimer returns BEFORE claimed_id is assigned removes empty dir + staging
+    pre_id_dir = tmp_path / "interrupt-before-id"
+    orig_dir_identity = cp._dir_identity
+
+    def _interrupt_on_identity(path: Path) -> tuple[int, int]:
+        if path == pre_id_dir:
+            raise KeyboardInterrupt("interrupted before claimed_id")
+        return orig_dir_identity(path)
+
+    monkeypatch.setattr(cp, "_dir_identity", _interrupt_on_identity)
+    with pytest.raises(KeyboardInterrupt):
+        cp.write_codex_bundle(
+            REPO_ROOT,
+            pre_id_dir,
+            config_toml="a = 1\n",
+            rules_text="",
+            manifest_text="{}\n",
+        )
+    assert not pre_id_dir.exists()
+    assert not list(tmp_path.glob(".aiflow-codex-stage-*"))
+    monkeypatch.undo()
+
     # Interrupt AFTER claim succeeds rolls back the newly claimed directory and staging
     int_dir = tmp_path / "interrupt-after-claim"
 
@@ -528,6 +564,12 @@ def test_render_and_write_codex_bundle_guards_and_rollback(
         )
     assert not int_dir.exists()
     assert not list(tmp_path.glob(".aiflow-codex-stage-*"))
+
+    # _raise_export_error attaches note to KeyboardInterrupt when cleanup fails
+    ki = KeyboardInterrupt("stop")
+    with pytest.raises(KeyboardInterrupt) as ki_exc:
+        cp._raise_export_error(ki, ["cleanup failed"])
+    assert any("cleanup failed" in n for n in getattr(ki_exc.value, "__notes__", []))
 
     # Identity change after claim preserves foreign directory instead of deleting it
     id_dir = tmp_path / "identity-swap"
@@ -626,15 +668,21 @@ def test_posix_dir_fd_and_cleanup_error_paths(
     assert any(fd is not None for _, fd in opened_calls)
     monkeypatch.undo()
 
-    # POSIX dir_fd publication & rollback helpers
+    # POSIX dir_fd publication & rollback helpers (FD-pinned staging, publish, and rollback)
     monkeypatch.setattr(cp, "_supports_dir_fd_ops", lambda: True)
     orig_mkdir = os.mkdir
+    orig_stat = os.stat
+    orig_unlink = os.unlink
+    orig_rmdir = os.rmdir
     fd_calls: list[str] = []
     renamed: list[str] = []
     unlinked: list[str] = []
     rmdir_calls: list[str] = []
+    closed_fds_export: list[int] = []
 
-    def _fake_export_open(path: object, flags: int, *, dir_fd: int | None = None) -> int:
+    def _fake_export_open(
+        path: object, flags: int, mode: int = 0o777, *, dir_fd: int | None = None
+    ) -> int:
         fd_calls.append(str(path))
         return 300 + len(fd_calls)
 
@@ -642,35 +690,10 @@ def test_posix_dir_fd_and_cleanup_error_paths(
         if dir_fd is None:
             orig_mkdir(name, mode)
 
-    monkeypatch.setattr(cp.os, "open", _fake_export_open)
-    monkeypatch.setattr(cp.os, "mkdir", _fake_export_mkdir)
-    monkeypatch.setattr(
-        cp.os,
-        "fstat",
-        lambda _fd: SimpleNamespace(st_dev=1, st_ino=99),
-    )
-    monkeypatch.setattr(
-        cp.os,
-        "rename",
-        lambda src, dst, *, src_dir_fd, dst_dir_fd: renamed.append(str(src)),
-    )
-    monkeypatch.setattr(cp.os, "close", lambda _fd: None)
-    out_fd = tmp_path / "fd-export"
-    cp.write_codex_bundle(
-        REPO_ROOT,
-        out_fd,
-        config_toml="a = 1\n",
-        rules_text="r\n",
-        manifest_text="{}\n",
-    )
-    assert renamed == ["rules", "config.toml", "manifest.json"]
-
-    # Inject error on rename to exercise _rollback_fd_export
-    orig_unlink = os.unlink
-    orig_rmdir = os.rmdir
-
-    def _fail_rename(src: object, dst: object, *, src_dir_fd: int, dst_dir_fd: int) -> None:
-        raise OSError("rename failed")
+    def _fake_stat(p: object, *, dir_fd: int | None = None, follow_symlinks: bool = True) -> object:
+        if dir_fd is not None:
+            return SimpleNamespace(st_dev=1, st_ino=99)
+        return orig_stat(p, follow_symlinks=follow_symlinks)  # type: ignore[arg-type]
 
     def _fake_unlink(p: object, *, dir_fd: int | None = None) -> None:
         if dir_fd is None:
@@ -684,9 +707,42 @@ def test_posix_dir_fd_and_cleanup_error_paths(
         else:
             rmdir_calls.append(str(p))
 
-    monkeypatch.setattr(cp.os, "rename", _fail_rename)
+    monkeypatch.setattr(cp.os, "open", _fake_export_open)
+    monkeypatch.setattr(cp.os, "mkdir", _fake_export_mkdir)
+    monkeypatch.setattr(cp.os, "write", lambda _fd, data: len(data))
+    monkeypatch.setattr(cp.os, "fstat", lambda _fd: SimpleNamespace(st_dev=1, st_ino=99))
+    monkeypatch.setattr(cp.os, "stat", _fake_stat)
+    monkeypatch.setattr(
+        cp.os,
+        "rename",
+        lambda src, dst, *, src_dir_fd, dst_dir_fd: renamed.append(str(src)),
+    )
     monkeypatch.setattr(cp.os, "unlink", _fake_unlink)
     monkeypatch.setattr(cp.os, "rmdir", _fake_rmdir)
+    monkeypatch.setattr(cp.os, "close", lambda fd: closed_fds_export.append(fd))
+    out_fd = tmp_path / "fd-export"
+    cp.write_codex_bundle(
+        REPO_ROOT,
+        out_fd,
+        config_toml="a = 1\n",
+        rules_text="r\n",
+        manifest_text="{}\n",
+    )
+    assert renamed == ["rules", "config.toml", "manifest.json"]
+
+    # Inject error on 3rd rename (after rules + config.toml published) -> _rollback_fd_export
+    rename_count = 0
+
+    def _fail_third_rename(src: object, dst: object, *, src_dir_fd: int, dst_dir_fd: int) -> None:
+        nonlocal rename_count
+        rename_count += 1
+        if rename_count <= 2:
+            return
+        raise OSError("rename failed")
+
+    unlinked.clear()
+    rmdir_calls.clear()
+    monkeypatch.setattr(cp.os, "rename", _fail_third_rename)
     with pytest.raises(ContractError) as fd_err:
         cp.write_codex_bundle(
             REPO_ROOT,
@@ -696,20 +752,72 @@ def test_posix_dir_fd_and_cleanup_error_paths(
             manifest_text="{}\n",
         )
     assert fd_err.value.code == "CODEX_EXPORT_FAILED"
+    assert "config.toml" in unlinked and "aiflow-permissions.rules" in unlinked
     assert "rules" in rmdir_calls and "fd-export-fail" in rmdir_calls
 
-    # _rollback_fd_export identity mismatch preserves foreign directory + OSError returns str
-    monkeypatch.setattr(cp.os, "fstat", lambda _fd: SimpleNamespace(st_dev=2, st_ino=2))
-    assert "mismatch" in (cp._rollback_fd_export(1, 2, "x", (1, 99)) or "")
-    monkeypatch.setattr(cp.os, "fstat", lambda _fd: (_ for _ in ()).throw(OSError("fstat")))
-    assert cp._rollback_fd_export(1, 2, "x", (1, 99)) is not None
+    # Stage open OSError after stage mkdir closes parent_fd and removes stage_name
+    def _fail_stage_open(
+        path: object, flags: int, mode: int = 0o777, *, dir_fd: int | None = None
+    ) -> int:
+        if dir_fd is not None and str(path).startswith(".aiflow-codex-stage-"):
+            raise OSError("cannot open stage")
+        return _fake_export_open(path, flags, mode, dir_fd=dir_fd)
 
-    # _write_codex_bundle_fd mkdir FileExistsError / OSError + _open_dir_chain_fd ELOOP
+    closed_fds_export.clear()
+    rmdir_calls.clear()
+    monkeypatch.setattr(cp.os, "open", _fail_stage_open)
+    with pytest.raises(ContractError) as stg_open_err:
+        cp.write_codex_bundle(
+            REPO_ROOT,
+            tmp_path / "fd-stage-open-fail",
+            config_toml="a = 1\n",
+            rules_text="r\n",
+            manifest_text="{}\n",
+        )
+    assert stg_open_err.value.code == "CODEX_EXPORT_FAILED"
+    assert any(name.startswith(".aiflow-codex-stage-") for name in rmdir_calls)
+    assert closed_fds_export  # parent_fd closed
+
+    # _rollback_fd_export & _cleanup_fd_staging mismatch / OSError paths
+    monkeypatch.setattr(cp.os, "open", _fake_export_open)
+    monkeypatch.setattr(cp.os, "fstat", lambda _fd: SimpleNamespace(st_dev=2, st_ino=2))
+    assert "mismatch" in (
+        cp._rollback_fd_export(1, 2, "x", (1, 99), {"config.toml"}, {}, None) or ""
+    )
+    assert "mismatch" in (cp._cleanup_fd_staging(1, 2, "s", (1, 99), {}, None) or "")
+    monkeypatch.setattr(
+        cp.os,
+        "fstat",
+        lambda fd: SimpleNamespace(st_dev=1, st_ino=99 if fd == 2 else 777),
+    )
+    assert "rules" in (cp._rollback_fd_export(1, 2, "x", (1, 99), {"rules"}, {}, (1, 99)) or "")
+    monkeypatch.setattr(cp.os, "fstat", lambda _fd: SimpleNamespace(st_dev=1, st_ino=99))
+    monkeypatch.setattr(
+        cp.os,
+        "stat",
+        lambda p, *, dir_fd=None, follow_symlinks=True: (
+            SimpleNamespace(st_dev=2, st_ino=2)
+            if dir_fd is not None
+            else orig_stat(p, follow_symlinks=follow_symlinks)  # type: ignore[arg-type]
+        ),
+    )
+    assert "name identity mismatch" in (
+        cp._rollback_fd_export(1, 2, "x", (1, 99), set(), {}, None) or ""
+    )
+    monkeypatch.setattr(cp.os, "fstat", lambda _fd: (_ for _ in ()).throw(OSError("fstat")))
+    assert cp._rollback_fd_export(1, 2, "x", (1, 99), set(), {}, None) is not None
+    assert cp._cleanup_fd_staging(1, 2, "s", (1, 99), {}, None) is not None
+
+    # _write_codex_bundle_fd mkdir FileExistsError / OSError + ancestor ENOTDIR/PermissionError
+    monkeypatch.setattr(cp.os, "fstat", lambda _fd: SimpleNamespace(st_dev=1, st_ino=99))
+    monkeypatch.setattr(cp.os, "stat", _fake_stat)
     monkeypatch.setattr(
         cp.os,
         "mkdir",
         lambda name, mode=0o777, *, dir_fd=None: (
-            orig_mkdir(name, mode) if dir_fd is None else (_ for _ in ()).throw(FileExistsError())
+            orig_mkdir(name, mode)
+            if dir_fd is None
+            else ((_ for _ in ()).throw(FileExistsError()) if str(name) == "fd-exists" else None)
         ),
     )
     with pytest.raises(ContractError) as fd_exists:
@@ -726,7 +834,9 @@ def test_posix_dir_fd_and_cleanup_error_paths(
         cp.os,
         "mkdir",
         lambda name, mode=0o777, *, dir_fd=None: (
-            orig_mkdir(name, mode) if dir_fd is None else (_ for _ in ()).throw(OSError("mkdir"))
+            orig_mkdir(name, mode)
+            if dir_fd is None
+            else ((_ for _ in ()).throw(OSError("mkdir")) if str(name) == "fd-mkerr" else None)
         ),
     )
     with pytest.raises(ContractError) as fd_mkerr:
@@ -750,6 +860,37 @@ def test_posix_dir_fd_and_cleanup_error_paths(
         cp.check_codex_config_file(cfg)
     assert eloop_fd.value.code == "CODEX_CONFIG_SYMLINK_FORBIDDEN"
 
+    # Ancestor ENOTDIR on symlink -> CODEX_CONFIG_SYMLINK_FORBIDDEN; non-symlink -> NOT_FOUND
+    monkeypatch.setattr(
+        cp.os,
+        "open",
+        lambda p, f, *, dir_fd=None: (
+            999 if dir_fd is None else (_ for _ in ()).throw(OSError(errno.ENOTDIR, "notdir"))
+        ),
+    )
+    with pytest.raises(ContractError) as enotdir_reg:
+        cp.check_codex_config_file(cfg)
+    assert enotdir_reg.value.code == "CODEX_CONFIG_NOT_FOUND"
+
+    fake_lnk = SimpleNamespace(st_mode=stat.S_IFLNK | 0o777, st_file_attributes=0, st_size=0)
+    orig_path_lstat = Path.lstat
+    monkeypatch.setattr(Path, "lstat", lambda _self: fake_lnk)
+    with pytest.raises(ContractError) as enotdir_sym:
+        cp.check_codex_config_file(cfg)
+    assert enotdir_sym.value.code == "CODEX_CONFIG_SYMLINK_FORBIDDEN"
+    monkeypatch.setattr(Path, "lstat", orig_path_lstat)
+
+    monkeypatch.setattr(
+        cp.os,
+        "open",
+        lambda p, f, *, dir_fd=None: (
+            999 if dir_fd is None else (_ for _ in ()).throw(PermissionError("denied"))
+        ),
+    )
+    with pytest.raises(ContractError) as perm_fd:
+        cp.check_codex_config_file(cfg)
+    assert perm_fd.value.code == "CODEX_CONFIG_UNREADABLE"
+
     # Staging cleanup failure raises CODEX_EXPORT_CLEANUP_FAILED
     monkeypatch.undo()
     monkeypatch.setattr(cp.shutil, "rmtree", lambda p, **kw: (_ for _ in ()).throw(OSError("rm")))
@@ -764,10 +905,99 @@ def test_posix_dir_fd_and_cleanup_error_paths(
     assert cln_err.value.code == "CODEX_EXPORT_CLEANUP_FAILED"
     monkeypatch.undo()
 
+    # Staging cleanup failure during export error attaches cleanup detail to CODEX_EXPORT_FAILED
+    monkeypatch.setattr(
+        cp.shutil,
+        "rmtree",
+        lambda p, **kw: (
+            (_ for _ in ()).throw(OSError("stg-rm")) if ".aiflow-codex-stage-" in str(p) else None
+        ),
+    )
+    with pytest.raises(ContractError) as err_stg:
+        cp.write_codex_bundle(
+            REPO_ROOT,
+            tmp_path / "err-plus-stg-fail",
+            config_toml="a = 1\n",
+            rules_text="r\n",
+            manifest_text="{}\n",
+            publish_entry=lambda _s, _d: (_ for _ in ()).throw(OSError("pub")),
+        )
+    assert err_stg.value.code == "CODEX_EXPORT_FAILED" and "stg-rm" in err_stg.value.message
+    monkeypatch.undo()
+
     # _raise_export_error with ContractError + cleanup_err & _verify_claimed_identity OSError
     with pytest.raises(ContractError) as ce_cln:
-        cp._raise_export_error(ContractError("base", code="CODEX_EXPORT_EXISTS"), "rm failed")
+        cp._raise_export_error(ContractError("base", code="CODEX_EXPORT_EXISTS"), ["rm failed"])
     assert ce_cln.value.code == "CODEX_EXPORT_EXISTS" and "rm failed" in ce_cln.value.message
+
+    # _rollback_path_export empty rmdir OSError + rmtree OSError + _open_dir_chain_fd root OSError
+    empty_rm_err = tmp_path / "empty-rm-err"
+    empty_rm_err.mkdir()
+    orig_path_rmdir = Path.rmdir
+    monkeypatch.setattr(Path, "rmdir", lambda _self: (_ for _ in ()).throw(OSError("rmdir")))
+    assert cp._rollback_path_export(empty_rm_err, None, remove_empty=True) is not None
+    monkeypatch.setattr(Path, "rmdir", orig_path_rmdir)
+
+    monkeypatch.setattr(cp.shutil, "rmtree", lambda _p: (_ for _ in ()).throw(OSError("rmtree")))
+    assert (
+        cp._rollback_path_export(empty_rm_err, cp._dir_identity(empty_rm_err), remove_empty=False)
+        is not None
+    )
+    monkeypatch.undo()
+
+    monkeypatch.setattr(
+        cp.os, "open", lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError("root"))
+    )
+    with pytest.raises(ContractError) as root_err:
+        cp._open_dir_chain_fd(
+            tmp_path, symlink_code="SYM", missing_code="MISS", unreadable_code="UNR"
+        )
+    assert root_err.value.code == "UNR"
+    monkeypatch.undo()
+
+    # _write_codex_bundle_fd when stage_fd open fails AND rmdir fails, and when rollback+stg fail
+    monkeypatch.setattr(cp, "_supports_dir_fd_ops", lambda: True)
+    monkeypatch.setattr(cp.os, "open", _fail_stage_open)
+    monkeypatch.setattr(cp.os, "mkdir", _fake_export_mkdir)
+    monkeypatch.setattr(
+        cp.os, "rmdir", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("rmdir-stg"))
+    )
+    monkeypatch.setattr(cp.os, "close", lambda _fd: None)
+    with pytest.raises(ContractError) as stg_both:
+        cp.write_codex_bundle(
+            REPO_ROOT,
+            tmp_path / "fd-stage-rmdir-fail",
+            config_toml="a = 1\n",
+            rules_text="r\n",
+            manifest_text="{}\n",
+        )
+    assert stg_both.value.code == "CODEX_EXPORT_FAILED" and "rmdir-stg" in stg_both.value.message
+    monkeypatch.undo()
+
+    # _write_codex_bundle_fd when rename fails AND both rollback & staging cleanup fail
+    monkeypatch.setattr(cp, "_supports_dir_fd_ops", lambda: True)
+    monkeypatch.setattr(cp.os, "open", _fake_export_open)
+    monkeypatch.setattr(cp.os, "mkdir", _fake_export_mkdir)
+    monkeypatch.setattr(cp.os, "write", lambda _fd, data: len(data))
+    monkeypatch.setattr(cp.os, "fstat", lambda _fd: SimpleNamespace(st_dev=1, st_ino=99))
+    monkeypatch.setattr(cp.os, "stat", _fake_stat)
+    monkeypatch.setattr(cp.os, "rename", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("ren")))
+    monkeypatch.setattr(cp.os, "unlink", _fake_unlink)
+    monkeypatch.setattr(
+        cp.os, "rmdir", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("rmdir-rb"))
+    )
+    monkeypatch.setattr(cp.os, "close", lambda _fd: None)
+    with pytest.raises(ContractError) as fd_both_err:
+        cp.write_codex_bundle(
+            REPO_ROOT,
+            tmp_path / "fd-both-fail",
+            config_toml="a = 1\n",
+            rules_text="r\n",
+            manifest_text="{}\n",
+        )
+    assert fd_both_err.value.code == "CODEX_EXPORT_FAILED"
+    assert "rmdir-rb" in fd_both_err.value.message
+    monkeypatch.undo()
 
     with pytest.raises(ContractError) as ver_err:
         cp._verify_claimed_identity(tmp_path / "nonexistent-id", (1, 1))
@@ -793,9 +1023,86 @@ def test_posix_dir_fd_and_cleanup_error_paths(
     foreign = tmp_path / "foreign"
     foreign.mkdir()
     fid = cp._dir_identity(foreign)
-    err_msg = cp._rollback_path_export(foreign, (fid[0] + 1, fid[1] + 1))
+    err_msg = cp._rollback_path_export(foreign, (fid[0] + 1, fid[1] + 1), remove_empty=False)
     assert err_msg is not None and "mismatch" in err_msg
     assert foreign.is_dir()
+
+    # Cover remaining branch-rate paths in fd cleanup/rollback and path rollback
+    assert cp._rollback_path_export(tmp_path / "does-not-exist", None, remove_empty=True) is None
+
+    monkeypatch.setattr(cp.os, "open", _fake_export_open)
+    monkeypatch.setattr(cp.os, "fstat", lambda _fd: SimpleNamespace(st_dev=1, st_ino=99))
+    monkeypatch.setattr(
+        cp.os,
+        "stat",
+        lambda p, *, dir_fd=None, follow_symlinks=True: (
+            SimpleNamespace(st_dev=2, st_ino=2)
+            if dir_fd is not None
+            else orig_stat(p, follow_symlinks=follow_symlinks)  # type: ignore[arg-type]
+        ),
+    )
+    monkeypatch.setattr(cp.os, "unlink", _fake_unlink)
+    monkeypatch.setattr(cp.os, "rmdir", _fake_rmdir)
+    monkeypatch.setattr(cp.os, "close", lambda _fd: None)
+    assert cp._cleanup_fd_staging(1, 2, "s", (1, 99), {}, (1, 99)) is None
+    assert (
+        cp._rollback_fd_export(
+            1,
+            2,
+            "x",
+            (1, 99),
+            {"config.toml", "rules"},
+            {"config.toml": (1, 99), "rules/aiflow-permissions.rules": (1, 99)},
+            (1, 99),
+        )
+        is not None
+    )
+    monkeypatch.undo()
+
+    # _write_codex_bundle_fd post-export staging cleanup failure -> CODEX_EXPORT_CLEANUP_FAILED
+    monkeypatch.setattr(cp, "_supports_dir_fd_ops", lambda: True)
+    monkeypatch.setattr(cp.os, "open", _fake_export_open)
+    monkeypatch.setattr(cp.os, "mkdir", _fake_export_mkdir)
+    monkeypatch.setattr(cp.os, "write", lambda _fd, data: len(data))
+    monkeypatch.setattr(cp.os, "fstat", lambda _fd: SimpleNamespace(st_dev=1, st_ino=99))
+    monkeypatch.setattr(cp.os, "stat", _fake_stat)
+    monkeypatch.setattr(cp.os, "rename", lambda *_a, **_kw: None)
+    monkeypatch.setattr(cp.os, "unlink", _fake_unlink)
+    monkeypatch.setattr(
+        cp.os,
+        "rmdir",
+        lambda p, *, dir_fd=None: (
+            orig_rmdir(p)  # type: ignore[arg-type]
+            if dir_fd is None
+            else (_ for _ in ()).throw(OSError("post-stg-rmdir"))
+        ),
+    )
+    monkeypatch.setattr(cp.os, "close", lambda _fd: None)
+    with pytest.raises(ContractError) as post_stg_err:
+        cp.write_codex_bundle(
+            REPO_ROOT,
+            tmp_path / "fd-post-stg-fail",
+            config_toml="a = 1\n",
+            rules_text="r\n",
+            manifest_text="{}\n",
+        )
+    assert post_stg_err.value.code == "CODEX_EXPORT_CLEANUP_FAILED"
+    monkeypatch.undo()
+
+    # Path error when staging_dir was already removed before exception handler runs
+    with pytest.raises(ContractError) as no_stg_err:
+        cp.write_codex_bundle(
+            REPO_ROOT,
+            tmp_path / "no-stg-on-err",
+            config_toml="a = 1\n",
+            rules_text="r\n",
+            manifest_text="{}\n",
+            publish_entry=lambda s, _d: (
+                cp.shutil.rmtree(s.parent),
+                (_ for _ in ()).throw(OSError("pub-fail")),
+            ),
+        )
+    assert no_stg_err.value.code == "CODEX_EXPORT_FAILED"
 
     # parent.mkdir / mkdtemp / stage write / claimer OSError -> CODEX_EXPORT_FAILED
     monkeypatch.setattr(cp.tempfile, "mkdtemp", lambda **_kw: (_ for _ in ()).throw(OSError("tmp")))

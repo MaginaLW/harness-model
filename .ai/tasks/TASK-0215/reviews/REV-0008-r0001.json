@@ -1,0 +1,151 @@
+{
+  "context_sha256": "edfbb7b86f53f3b12f1140a1f7557dc12a9c8adb3320ec3ad0b99972a6e9938e",
+  "findings": [
+    {
+      "evidence_refs": [
+        "src/aiflow/codex_permissions.py:867",
+        "src/aiflow/codex_permissions.py:878",
+        "src/aiflow/codex_permissions.py:880",
+        "src/aiflow/codex_permissions.py:741",
+        "src/aiflow/codex_permissions.py:755",
+        ".ai/tasks/TASK-0215/spec.md:34"
+      ],
+      "finding_id": "RF-002",
+      "location": {
+        "line": 876,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "The first fstat records whichever directory open finds after mkdir. It cannot establish ownership of the directory just created. Publication can therefore write into a replacement directory. Rollback compares dst_fd with its own saved identity, then removes the current parent-relative name, which can belong to a different empty directory."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/codex_permissions.py:751",
+        "src/aiflow/codex_permissions.py:880",
+        "src/aiflow/codex_permissions.py:883"
+      ],
+      "finding_id": "RF-013",
+      "location": {
+        "line": 748,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "Rollback opens the rules subdirectory without O_NOFOLLOW and unlinks its rule file without checking whether this export published it. A replacement symlink can redirect that deletion outside the claimed directory."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/codex_permissions.py:828",
+        "src/aiflow/codex_permissions.py:857",
+        "src/aiflow/codex_permissions.py:862",
+        "src/aiflow/codex_permissions.py:934",
+        "src/aiflow/codex_permissions.py:975",
+        ".ai/tasks/TASK-0215/spec.md:34"
+      ],
+      "finding_id": "RF-014",
+      "location": {
+        "line": 855,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "Staging writes use a pathname before the parent descriptor is acquired. Opening and recursively cleaning the staging directory also use its pathname. A changed ancestor can redirect writes or cleanup away from the staging directory this export created."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/codex_permissions.py:867",
+        "src/aiflow/codex_permissions.py:878",
+        "src/aiflow/codex_permissions.py:950",
+        "src/aiflow/codex_permissions.py:959",
+        "src/aiflow/codex_permissions.py:966",
+        "tests/unit/test_codex_permissions.py:517"
+      ],
+      "finding_id": "RF-005",
+      "location": {
+        "line": 884,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "An interrupt after mkdir or claimer returns but before claimed_id is assigned leaves the newly created output directory behind on both export paths. The post-claim test interrupts during publication, after identity capture, so it misses this interval."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/codex_permissions.py:837",
+        "src/aiflow/codex_permissions.py:849",
+        "src/aiflow/codex_permissions.py:970",
+        "src/aiflow/codex_permissions.py:975"
+      ],
+      "finding_id": "RF-004",
+      "location": {
+        "line": 971,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Success-path staging cleanup now reports CODEX_EXPORT_CLEANUP_FAILED, and ordinary exceptions retain destination rollback details. KeyboardInterrupt still discards those details, and ignore_errors=True still hides staging cleanup failures after any export error."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/codex_permissions.py:520",
+        "src/aiflow/codex_permissions.py:544",
+        "src/aiflow/codex_permissions.py:553",
+        "src/aiflow/codex_permissions.py:554",
+        ".ai/tasks/TASK-0215/spec.md:29"
+      ],
+      "finding_id": "RF-015",
+      "location": {
+        "line": 570,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "The POSIX reader returns CODEX_CONFIG_NOT_FOUND for distinct ancestor errors. Linux can return ENOTDIR for a symlink opened with O_DIRECTORY and O_NOFOLLOW, and the traversal also maps PermissionError to the missing-file code. The contract requires SYMLINK_FORBIDDEN and UNREADABLE respectively."
+    },
+    {
+      "evidence_refs": [
+        "tests/unit/test_codex_permissions.py:288",
+        "tests/unit/test_codex_permissions.py:324",
+        "src/aiflow/codex_permissions.py:566",
+        "src/aiflow/codex_permissions.py:573",
+        ".github/workflows/ai-quality-gate.yml:16",
+        ".ai/tasks/TASK-0215/logs/run-20261207T013451092919Z/unit_tests-006.stdout.log:2"
+      ],
+      "finding_id": "RF-016",
+      "location": {
+        "line": 325,
+        "path": "tests/unit/test_codex_permissions.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "The symlink test patches Path.lstat on a real regular file. The native Linux descriptor path opens that file without calling Path.lstat, so the expected exception is never raised. The pinned Windows run does not exercise this Ubuntu CI case."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/codex_permissions.py:857",
+        "src/aiflow/codex_permissions.py:865",
+        "src/aiflow/codex_permissions.py:892",
+        "src/aiflow/codex_permissions.py:972",
+        "src/aiflow/cli.py:325"
+      ],
+      "finding_id": "RF-017",
+      "location": {
+        "line": 862,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "If opening stage_fd fails, parent_fd leaks and the raw OSError escapes the CLI error contract. The descriptor cleanup and exception translation both start after that open."
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-07T01:52:17Z",
+  "review_id": "REV-0008",
+  "review_stage": "implementation",
+  "reviewer": "codex-gpt-6-2-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "RF-002, RF-004, and RF-005 remain open. Source review confirms the POSIX ancestor traversal fix for RF-003 and the nonblocking FIFO open for RF-011. RF-012 is resolved: the pinned report records 98.48% line coverage, 98.96% branch coverage, and 98% total diff coverage. All 19 focused tests passed independently on Windows. Linux behavior was reviewed statically.",
+  "task_id": "TASK-0215"
+}
