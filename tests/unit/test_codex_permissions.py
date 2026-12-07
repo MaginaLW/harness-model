@@ -810,6 +810,28 @@ def test_posix_dir_fd_and_cleanup_error_paths(
     assert any(name.startswith(".aiflow-codex-stage-") for name in rmdir_calls)
     assert closed_fds_export  # parent_fd closed
 
+    # Rules open OSError after rules mkdir cleans up rules/ before removing stage_name (RF-020)
+    def _fail_rules_open(
+        path: object, flags: int, mode: int = 0o777, *, dir_fd: int | None = None
+    ) -> int:
+        if dir_fd is not None and str(path) == "rules":
+            raise OSError("cannot open rules")
+        return _fake_export_open(path, flags, mode, dir_fd=dir_fd)
+
+    rmdir_calls.clear()
+    monkeypatch.setattr(cp.os, "open", _fail_rules_open)
+    with pytest.raises(ContractError) as rules_open_err:
+        cp.write_codex_bundle(
+            REPO_ROOT,
+            tmp_path / "fd-rules-open-fail",
+            config_toml="a = 1\n",
+            rules_text="r\n",
+            manifest_text="{}\n",
+        )
+    assert rules_open_err.value.code == "CODEX_EXPORT_FAILED"
+    assert "rules" in rmdir_calls
+    assert any(name.startswith(".aiflow-codex-stage-") for name in rmdir_calls)
+
     # _cleanup_fd_dir mismatch / OSError paths (replaces separate staging & rollback helpers)
     monkeypatch.setattr(cp.os, "open", _fake_export_open)
     monkeypatch.setattr(cp.os, "fstat", lambda _fd: SimpleNamespace(st_dev=2, st_ino=2))
@@ -1052,8 +1074,15 @@ def test_posix_dir_fd_and_cleanup_error_paths(
     monkeypatch.setattr(cp.os, "stat", _fake_stat)
     monkeypatch.setattr(cp.os, "listdir", lambda _fd: (_ for _ in ()).throw(OSError("list-fail")))
     monkeypatch.setattr(cp.os, "unlink", _fake_unlink)
+    rmdir_calls.clear()
     monkeypatch.setattr(
-        cp.os, "rmdir", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("pre-id-rmdir"))
+        cp.os,
+        "rmdir",
+        lambda p, **_kw: (
+            (_ for _ in ()).throw(OSError("pre-id-rmdir-dst"))
+            if str(p) == "fd-pre-id-fail"
+            else rmdir_calls.append(str(p))
+        ),
     )
     monkeypatch.setattr(cp.os, "close", lambda _fd: None)
     with pytest.raises(ContractError) as pre_id_fd_err:
@@ -1064,7 +1093,8 @@ def test_posix_dir_fd_and_cleanup_error_paths(
             rules_text="r\n",
             manifest_text="{}\n",
         )
-    assert "pre-id-rmdir" in pre_id_fd_err.value.message
+    assert "pre-id-rmdir-dst" in pre_id_fd_err.value.message
+    assert any(name.startswith(".aiflow-codex-stage-") for name in rmdir_calls)
     monkeypatch.undo()
 
     with pytest.raises(ContractError) as ver_err:

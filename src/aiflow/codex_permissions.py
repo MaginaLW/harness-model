@@ -833,6 +833,8 @@ def _cleanup_fd_dir(
     expected_dir_id: tuple[int, int],
     staged_files: Mapping[str, tuple[int, int]],
     rules_dir_id: tuple[int, int] | None,
+    *,
+    rules_dir_created: bool = False,
 ) -> str | None:
     try:
         st = os.fstat(target_fd)
@@ -853,6 +855,9 @@ def _cleanup_fd_dir(
             )
             if err:
                 return err
+        elif rules_dir_created:
+            with suppress(FileNotFoundError):
+                os.rmdir("rules", dir_fd=target_fd)
         view = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
         if (view.st_dev, view.st_ino) != expected_dir_id:
             return f"directory '{name}' name identity mismatch"
@@ -984,6 +989,7 @@ def _write_codex_bundle_fd(
     stage_id: tuple[int, int] | None = None
     claimed_id: tuple[int, int] | None = None
     claim_returned = False
+    rules_dir_created = False
     rules_dir_id: tuple[int, int] | None = None
     staged_files: dict[str, tuple[int, int]] = {}
     try:
@@ -994,6 +1000,7 @@ def _write_codex_bundle_fd(
             stage_st = os.fstat(stage_fd)
             stage_id = (stage_st.st_dev, stage_st.st_ino)
             os.mkdir("rules", 0o700, dir_fd=stage_fd)
+            rules_dir_created = True
             rfd = os.open("rules", dir_flags, dir_fd=stage_fd)
             try:
                 rst = os.fstat(rfd)
@@ -1050,7 +1057,13 @@ def _write_codex_bundle_fd(
                 cleanup_errors.append(str(rm_err))
         if stage_fd is not None and stage_id is not None:
             stg_err = _cleanup_fd_dir(
-                parent_fd, stage_fd, stage_name, stage_id, staged_files, rules_dir_id
+                parent_fd,
+                stage_fd,
+                stage_name,
+                stage_id,
+                staged_files,
+                rules_dir_id,
+                rules_dir_created=rules_dir_created,
             )
             if stg_err:
                 cleanup_errors.append(stg_err)
