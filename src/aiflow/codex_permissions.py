@@ -13,7 +13,7 @@ from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 from aiflow.errors import ContractError
 from aiflow.policy import PolicyBundle, load_policy_bundle
@@ -220,20 +220,19 @@ def _normalize_policy_path(raw: object) -> str:
 def extract_governed_readonly_paths(policy: PolicyBundle) -> tuple[str, ...]:
     """Extract normalized governed-surface paths from Policy hard rules."""
     hard_rules = policy.documents.get("hard-rules.yaml", {}).get("rules", [])
-    raw_paths: list[str] | None = None
-    if isinstance(hard_rules, list):
-        for rule in hard_rules:
-            if not isinstance(rule, Mapping) or rule.get("id") != "HARD-REVIEW-GOVERNANCE-SURFACE":
-                continue
-            for cond in rule.get("conditions", []):
-                if (
-                    isinstance(cond, Mapping)
-                    and cond.get("field") == "impact_scope"
-                    and cond.get("operator") == "overlaps_paths"
-                    and isinstance(cond.get("value"), list)
-                ):
-                    raw_paths = list(cond["value"])
-                    break
+    raw_paths = next(
+        (
+            list(cond["value"])
+            for rule in (hard_rules if isinstance(hard_rules, list) else ())
+            if isinstance(rule, Mapping) and rule.get("id") == "HARD-REVIEW-GOVERNANCE-SURFACE"
+            for cond in rule.get("conditions", ())
+            if isinstance(cond, Mapping)
+            and cond.get("field") == "impact_scope"
+            and cond.get("operator") == "overlaps_paths"
+            and isinstance(cond.get("value"), list)
+        ),
+        None,
+    )
     _need(
         raw_paths is not None,
         "HARD-REVIEW-GOVERNANCE-SURFACE overlaps_paths is missing from Policy",
@@ -412,22 +411,22 @@ def check_codex_config_conflicts(config_toml_text: str) -> tuple[dict[str, str],
         )
 
     permissions = data.get("permissions")
-    has_default_perm = "default_permissions" in data
     default_perm = data.get("default_permissions")
-    if has_default_perm:
+    if "default_permissions" in data:
         if not isinstance(default_perm, str) or not default_perm:
             _add(
                 "CODEX_DEFAULT_PROFILE_UNDEFINED",
                 "high",
                 "default_permissions must be a non-empty profile name string",
             )
-        elif default_perm not in _BUILTIN_CODEX_PROFILES:
-            if not isinstance(permissions, Mapping) or default_perm not in permissions:
-                _add(
-                    "CODEX_DEFAULT_PROFILE_UNDEFINED",
-                    "high",
-                    f"default_permissions '{default_perm}' is not built-in or under [permissions]",
-                )
+        elif default_perm not in _BUILTIN_CODEX_PROFILES and (
+            not isinstance(permissions, Mapping) or default_perm not in permissions
+        ):
+            _add(
+                "CODEX_DEFAULT_PROFILE_UNDEFINED",
+                "high",
+                f"default_permissions '{default_perm}' is not built-in or under [permissions]",
+            )
 
     if isinstance(permissions, Mapping):
         for prof_name, prof_cfg in permissions.items():
@@ -474,9 +473,7 @@ def check_codex_config_conflicts(config_toml_text: str) -> tuple[dict[str, str],
     return tuple(findings)
 
 
-def _check_no_symlink_components(
-    path: Path, *, symlink_code: str, inspect_code: str | None = None
-) -> None:
+def _check_no_symlink_components(path: Path, *, symlink_code: str, inspect_code: str) -> None:
     candidate = path if path.is_absolute() else Path.cwd() / path
     parts = candidate.parts
     cur = Path(parts[0])
@@ -488,14 +485,118 @@ def _check_no_symlink_components(
         except FileNotFoundError:
             continue
         except OSError as error:
-            raise ContractError(
-                "Could not inspect path component", code=inspect_code or symlink_code
-            ) from error
+            raise ContractError("Could not inspect path component", code=inspect_code) from error
         if is_reparse_or_symlink(info):
             raise ContractError(
                 "Path or ancestor cannot be a symlink or reparse point",
                 code=symlink_code,
             )
+
+
+def _supports_dir_fd_ops() -> bool:
+    return (
+        os.open in os.supports_dir_fd
+        and os.mkdir in os.supports_dir_fd
+        and os.rename in os.supports_dir_fd
+        and os.unlink in os.supports_dir_fd
+        and os.rmdir in os.supports_dir_fd
+    )
+
+
+def _map_open_error(
+    error: OSError,
+    path: Path,
+    *,
+    symlink_code: str,
+    missing_code: str,
+    unreadable_code: str,
+) -> ContractError:
+    if isinstance(error, FileNotFoundError):
+        return ContractError("Path does not exist", code=missing_code)
+    if error.errno == errno.ELOOP:
+        return ContractError(
+            "Path or ancestor cannot be a symlink or reparse point", code=symlink_code
+        )
+    if isinstance(error, (IsADirectoryError, NotADirectoryError)):
+        return ContractError("Path must be a regular file", code=missing_code)
+    with suppress(OSError):
+        if stat.S_ISDIR(path.lstat().st_mode):
+            return ContractError("Path must be a regular file", code=missing_code)
+    return ContractError("Could not open path", code=unreadable_code)
+
+
+def _open_dir_chain_fd(directory: Path, *, symlink_code: str, error_code: str) -> int:
+    candidate = directory if directory.is_absolute() else Path.cwd() / directory
+    parts = candidate.parts
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        cur_fd = os.open(parts[0], dir_flags)
+    except OSError as error:
+        raise _map_open_error(
+            error,
+            candidate,
+            symlink_code=symlink_code,
+            missing_code=error_code,
+            unreadable_code=error_code,
+        ) from error
+    try:
+        for part in parts[1:]:
+            next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = next_fd
+    except OSError as error:
+        os.close(cur_fd)
+        raise _map_open_error(
+            error,
+            candidate,
+            symlink_code=symlink_code,
+            missing_code=error_code,
+            unreadable_code=error_code,
+        ) from error
+    return cur_fd
+
+
+def _open_config_fd(config_path: Path) -> int:
+    file_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    if _supports_dir_fd_ops():
+        parent_fd = _open_dir_chain_fd(
+            config_path.parent,
+            symlink_code="CODEX_CONFIG_SYMLINK_FORBIDDEN",
+            error_code="CODEX_CONFIG_NOT_FOUND",
+        )
+        try:
+            return os.open(config_path.name, file_flags, dir_fd=parent_fd)
+        except OSError as error:
+            raise _map_open_error(
+                error,
+                config_path,
+                symlink_code="CODEX_CONFIG_SYMLINK_FORBIDDEN",
+                missing_code="CODEX_CONFIG_NOT_FOUND",
+                unreadable_code="CODEX_CONFIG_UNREADABLE",
+            ) from error
+        finally:
+            os.close(parent_fd)
+
+    _check_no_symlink_components(
+        config_path,
+        symlink_code="CODEX_CONFIG_SYMLINK_FORBIDDEN",
+        inspect_code="CODEX_CONFIG_UNREADABLE",
+    )
+    try:
+        return os.open(config_path, file_flags)
+    except OSError as error:
+        raise _map_open_error(
+            error,
+            config_path,
+            symlink_code="CODEX_CONFIG_SYMLINK_FORBIDDEN",
+            missing_code="CODEX_CONFIG_NOT_FOUND",
+            unreadable_code="CODEX_CONFIG_UNREADABLE",
+        ) from error
 
 
 def _read_bounded_fd(fd: int, max_bytes: int) -> bytes:
@@ -518,39 +619,7 @@ def _read_bounded_fd(fd: int, max_bytes: int) -> bytes:
 
 def check_codex_config_file(config_path: Path) -> dict[str, Any]:
     """Safely validate a Codex config TOML file via single-open descriptor checks."""
-    _check_no_symlink_components(
-        config_path,
-        symlink_code="CODEX_CONFIG_SYMLINK_FORBIDDEN",
-        inspect_code="CODEX_CONFIG_UNREADABLE",
-    )
-    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-    fd: int | None = None
-    try:
-        fd = os.open(config_path, open_flags)
-    except FileNotFoundError as error:
-        raise ContractError(
-            "Codex config file does not exist", code="CODEX_CONFIG_NOT_FOUND"
-        ) from error
-    except OSError as error:
-        if error.errno == errno.ELOOP:
-            raise ContractError(
-                "Path or ancestor cannot be a symlink or reparse point",
-                code="CODEX_CONFIG_SYMLINK_FORBIDDEN",
-            ) from error
-        if isinstance(error, IsADirectoryError):
-            raise ContractError(
-                "Codex config path must be a regular file", code="CODEX_CONFIG_NOT_FOUND"
-            ) from error
-        with suppress(OSError):
-            if stat.S_ISDIR(config_path.lstat().st_mode):
-                raise ContractError(
-                    "Codex config path must be a regular file",
-                    code="CODEX_CONFIG_NOT_FOUND",
-                ) from error
-        raise ContractError(
-            "Could not open Codex config file", code="CODEX_CONFIG_UNREADABLE"
-        ) from error
-
+    fd = _open_config_fd(config_path)
     try:
         try:
             info = os.fstat(fd)
@@ -655,17 +724,9 @@ def _verify_claimed_identity(path: Path, claimed_id: tuple[int, int]) -> None:
     )
 
 
-def _rollback_claimed_dir(output_dir: Path, claimed_id: tuple[int, int] | None) -> str | None:
-    if claimed_id is None:
-        try:
-            if output_dir.is_dir() and not is_reparse_or_symlink(output_dir.lstat()):
-                output_dir.rmdir()
-        except OSError as error:
-            return str(error)
-        return None
+def _rollback_path_export(output_dir: Path, claimed_id: tuple[int, int]) -> str | None:
     try:
-        cur_id = _dir_identity(output_dir)
-        if cur_id != claimed_id:
+        if _dir_identity(output_dir) != claimed_id:
             return "claimed directory identity mismatch; preserved foreign directory"
         shutil.rmtree(output_dir)
     except (OSError, ContractError) as error:
@@ -673,8 +734,28 @@ def _rollback_claimed_dir(output_dir: Path, claimed_id: tuple[int, int] | None) 
     return None
 
 
-def _supports_dir_fd_replace() -> bool:
-    return os.open in os.supports_dir_fd and os.replace in os.supports_dir_fd
+def _rollback_fd_export(
+    parent_fd: int, dst_fd: int, name: str, claimed_id: tuple[int, int]
+) -> str | None:
+    try:
+        st = os.fstat(dst_fd)
+        if (st.st_dev, st.st_ino) != claimed_id:
+            return "claimed directory identity mismatch; preserved foreign directory"
+        for rel in ("manifest.json", "config.toml"):
+            with suppress(FileNotFoundError):
+                os.unlink(rel, dir_fd=dst_fd)
+        with suppress(FileNotFoundError):
+            rules_fd = os.open("rules", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0), dir_fd=dst_fd)
+            try:
+                with suppress(FileNotFoundError):
+                    os.unlink("aiflow-permissions.rules", dir_fd=rules_fd)
+            finally:
+                os.close(rules_fd)
+            os.rmdir("rules", dir_fd=dst_fd)
+        os.rmdir(name, dir_fd=parent_fd)
+    except OSError as error:
+        return str(error)
+    return None
 
 
 def render_codex_bundle(
@@ -738,34 +819,77 @@ def _write_lf_text(path: Path, content: str) -> None:
         handle.write(content)
 
 
-def _publish_with_fds(
-    staging_dir: Path,
-    output_dir: Path,
-    claimed_id: tuple[int, int],
-    publisher: Callable[[Path, Path], None] | None,
+def _stage_bundle_files(
+    staging_dir: Path, config_toml: str, rules_text: str, manifest_text: str
 ) -> None:
-    if publisher is None and _supports_dir_fd_replace():
-        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-        stage_fd = os.open(staging_dir, dir_flags)
-        dst_fd = os.open(output_dir, dir_flags)
-        try:
-            dst_stat = os.fstat(dst_fd)
-            _need(
-                (dst_stat.st_dev, dst_stat.st_ino) == claimed_id,
-                "Export destination identity changed after claim",
-                "CODEX_EXPORT_FAILED",
-            )
-            for rel in ("rules", "config.toml", "manifest.json"):
-                os.replace(rel, rel, src_dir_fd=stage_fd, dst_dir_fd=dst_fd)
-        finally:
-            os.close(dst_fd)
-            os.close(stage_fd)
-        return
+    try:
+        rules_dir = staging_dir / "rules"
+        rules_dir.mkdir(exist_ok=True)
+        _write_lf_text(staging_dir / "config.toml", config_toml)
+        _write_lf_text(rules_dir / "aiflow-permissions.rules", rules_text)
+        _write_lf_text(staging_dir / "manifest.json", manifest_text)
+    except OSError as error:
+        raise ContractError(
+            "Could not write staged Codex bundle", code="CODEX_EXPORT_FAILED"
+        ) from error
 
-    pub = _publish_staged_entry if publisher is None else publisher
-    for rel in ("rules", "config.toml", "manifest.json"):
-        _verify_claimed_identity(output_dir, claimed_id)
-        pub(staging_dir / rel, output_dir / rel)
+
+def _raise_export_error(error: BaseException, cleanup_err: str | None) -> NoReturn:
+    if isinstance(error, ContractError):
+        if cleanup_err:
+            raise ContractError(
+                f"{error.message} (cleanup error: {cleanup_err})", code=error.code
+            ) from error
+        raise error
+    if isinstance(error, Exception):
+        msg = "Failed to export Codex bundle"
+        if cleanup_err:
+            msg = f"{msg} (cleanup error: {cleanup_err})"
+        raise ContractError(msg, code="CODEX_EXPORT_FAILED") from error
+    raise error
+
+
+def _write_codex_bundle_fd(
+    output_dir: Path, staging_dir: Path, config_toml: str, rules_text: str, manifest_text: str
+) -> None:
+    _stage_bundle_files(staging_dir, config_toml, rules_text, manifest_text)
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    parent_fd = _open_dir_chain_fd(
+        output_dir.parent,
+        symlink_code="CODEX_EXPORT_SYMLINK_FORBIDDEN",
+        error_code="CODEX_EXPORT_FAILED",
+    )
+    stage_fd = os.open(staging_dir, dir_flags)
+    dst_fd: int | None = None
+    claimed_id: tuple[int, int] | None = None
+    try:
+        try:
+            os.mkdir(output_dir.name, dir_fd=parent_fd)
+        except FileExistsError as error:
+            raise ContractError(
+                "Export output directory already exists", code="CODEX_EXPORT_EXISTS"
+            ) from error
+        except OSError as error:
+            raise ContractError(
+                "Could not claim export directory", code="CODEX_EXPORT_FAILED"
+            ) from error
+        dst_fd = os.open(output_dir.name, dir_flags, dir_fd=parent_fd)
+        st = os.fstat(dst_fd)
+        claimed_id = (st.st_dev, st.st_ino)
+        for rel in ("rules", "config.toml", "manifest.json"):
+            os.rename(rel, rel, src_dir_fd=stage_fd, dst_dir_fd=dst_fd)
+    except BaseException as error:
+        cleanup_err = (
+            _rollback_fd_export(parent_fd, dst_fd, output_dir.name, claimed_id)
+            if dst_fd is not None and claimed_id is not None
+            else None
+        )
+        _raise_export_error(error, cleanup_err)
+    finally:
+        if dst_fd is not None:
+            os.close(dst_fd)
+        os.close(stage_fd)
+        os.close(parent_fd)
 
 
 def write_codex_bundle(
@@ -813,53 +937,44 @@ def write_codex_bundle(
             "Could not create export staging directory", code="CODEX_EXPORT_FAILED"
         ) from error
 
-    claimed = False
-    claimed_id: tuple[int, int] | None = None
-    claimer = _claim_output_dir if claim_dir is None else claim_dir
     try:
-        try:
-            rules_dir = staging_dir / "rules"
-            rules_dir.mkdir(exist_ok=True)
-            _write_lf_text(staging_dir / "config.toml", config_toml)
-            _write_lf_text(rules_dir / "aiflow-permissions.rules", rules_text)
-            _write_lf_text(staging_dir / "manifest.json", manifest_text)
-        except OSError as error:
-            raise ContractError(
-                "Could not write staged Codex bundle", code="CODEX_EXPORT_FAILED"
-            ) from error
-
-        try:
-            claimer(output_dir)
-        except FileExistsError as error:
-            raise ContractError(
-                "Export output directory already exists",
-                code="CODEX_EXPORT_EXISTS",
-            ) from error
-        except OSError as error:
-            raise ContractError(
-                "Could not claim export directory", code="CODEX_EXPORT_FAILED"
-            ) from error
-        except BaseException:
-            # If interrupted right after os.mkdir created an empty directory, remove it safely.
-            _rollback_claimed_dir(output_dir, None)
-            raise
-
-        claimed = True
-        claimed_id = _dir_identity(output_dir)
-        _publish_with_fds(staging_dir, output_dir, claimed_id, publish_entry)
-    except ContractError:
-        if claimed:
-            _rollback_claimed_dir(output_dir, claimed_id)
-        raise
-    except Exception as error:
-        cleanup_err = _rollback_claimed_dir(output_dir, claimed_id) if claimed else None
-        msg = "Failed to export Codex bundle"
-        if cleanup_err is not None:
-            msg = f"{msg} (cleanup error: {cleanup_err})"
-        raise ContractError(msg, code="CODEX_EXPORT_FAILED") from error
+        if claim_dir is None and publish_entry is None and _supports_dir_fd_ops():
+            _write_codex_bundle_fd(output_dir, staging_dir, config_toml, rules_text, manifest_text)
+        else:
+            _stage_bundle_files(staging_dir, config_toml, rules_text, manifest_text)
+            claimed_id: tuple[int, int] | None = None
+            claimer = _claim_output_dir if claim_dir is None else claim_dir
+            publisher = _publish_staged_entry if publish_entry is None else publish_entry
+            try:
+                try:
+                    claimer(output_dir)
+                except FileExistsError as error:
+                    raise ContractError(
+                        "Export output directory already exists", code="CODEX_EXPORT_EXISTS"
+                    ) from error
+                except OSError as error:
+                    raise ContractError(
+                        "Could not claim export directory", code="CODEX_EXPORT_FAILED"
+                    ) from error
+                claimed_id = _dir_identity(output_dir)
+                for rel in ("rules", "config.toml", "manifest.json"):
+                    _verify_claimed_identity(output_dir, claimed_id)
+                    publisher(staging_dir / rel, output_dir / rel)
+            except BaseException as error:
+                cleanup_err = (
+                    _rollback_path_export(output_dir, claimed_id)
+                    if claimed_id is not None
+                    else None
+                )
+                _raise_export_error(error, cleanup_err)
     except BaseException:
-        if claimed:
-            _rollback_claimed_dir(output_dir, claimed_id)
-        raise
-    finally:
         shutil.rmtree(staging_dir, ignore_errors=True)
+        raise
+
+    try:
+        shutil.rmtree(staging_dir)
+    except OSError as error:
+        raise ContractError(
+            f"Exported Codex bundle, but staging cleanup failed: {error}",
+            code="CODEX_EXPORT_CLEANUP_FAILED",
+        ) from error

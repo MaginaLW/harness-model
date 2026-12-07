@@ -66,8 +66,8 @@ goal: Add deterministic Policy-to-Codex custom permission profile and Starlark e
 repository_id: b85e5a53-4935-4436-bdbc-c26a241bfae8
 schema_version: '1.0'
 spec_frozen_at: '2026-12-07T00:25:42Z'
-subject_commit: 87c82e5157030467641ac9956421da7e87183f02
+subject_commit: 678f9554be21a403188a430c0a21b7f0c3f06a37
 task_id: TASK-0215
-updated_at: '2026-12-07T01:08:18Z'
+updated_at: '2026-12-07T01:30:09Z'
 worktree_dirty: false
 worktree_dirty_paths: []
