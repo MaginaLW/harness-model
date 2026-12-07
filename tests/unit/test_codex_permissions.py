@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import errno
 import json
 import os
 import stat
@@ -40,7 +41,20 @@ def test_extract_governed_readonly_paths_normalizes_and_validates() -> None:
         cp.extract_governed_readonly_paths(bad_missing)
     assert exc.value.code == "CODEX_POLICY_PATH_INVALID"
 
-    for invalid in ("", " .ai", "/abs", "C:drive", r"a\b", "../escape", "foo/*", "*"):
+    invalid_samples = (
+        "",
+        " .ai",
+        "/abs",
+        "C:drive",
+        r"a\b",
+        "../escape",
+        "foo/*",
+        "*",
+        "?",
+        "??",
+        "[a]",
+    )
+    for invalid in invalid_samples:
         bad = copy.deepcopy(policy)
         for rule in bad.documents["hard-rules.yaml"]["rules"]:
             if rule.get("id") == "HARD-REVIEW-GOVERNANCE-SURFACE":
@@ -62,25 +76,56 @@ def test_render_codex_config_toml_profiles_and_secret_denies() -> None:
     assert "model" not in parsed
     assert "model_reasoning_effort" not in parsed
 
+    expected_secret_denies = (
+        ".env",
+        ".env.*",
+        "**/.env",
+        "**/.env.*",
+        "**/*.env",
+        "**/*.pem",
+        "**/*.key",
+    )
+    expected_governed_and_control = (
+        ".ai",
+        ".ai/policy",
+        ".ai/schemas",
+        ".codex",
+        ".git",
+        ".gitattributes",
+        ".github",
+        ".gitignore",
+        "AGENTS.md",
+        "CLAUDE.md",
+        "MANIFEST.in",
+        "pyproject.toml",
+        "setup.py",
+        "src/aiflow",
+        "tools/ci",
+        "tools/hooks",
+        "uv.lock",
+    )
+
     perms = parsed["permissions"]
     assert set(perms) == set(cp.CODEX_PROFILE_NAMES)
-    for prof_name in cp.CODEX_PROFILE_NAMES:
+    for prof_name in ("aiflow-workspace", "aiflow-safe-surface", "aiflow-readonly"):
         prof = perms[prof_name]
         assert prof["network"] == {"enabled": False}
         fs = prof["filesystem"]
         assert fs[":minimal"] == "read"
         assert ":project_roots" not in fs
         ws = fs[":workspace_roots"]
-        for secret_pat in cp._SECRET_DENY_PATTERNS:
+        for secret_pat in expected_secret_denies:
             assert ws[secret_pat] == "deny"
 
-    assert perms["aiflow-workspace"]["filesystem"][":workspace_roots"]["."] == "write"
-    assert perms["aiflow-workspace"]["filesystem"][":workspace_roots"][".ai/policy"] == "read"
-    assert perms["aiflow-safe-surface"]["filesystem"][":workspace_roots"]["."] == "write"
-    assert perms["aiflow-safe-surface"]["filesystem"][":workspace_roots"]["src/aiflow"] == "read"
+    for prof_name in ("aiflow-workspace", "aiflow-safe-surface"):
+        ws = perms[prof_name]["filesystem"][":workspace_roots"]
+        assert ws["."] == "write"
+        for governed_path in expected_governed_and_control:
+            assert ws[governed_path] == "read", (prof_name, governed_path)
+
     assert perms["aiflow-readonly"]["filesystem"][":workspace_roots"]["."] == "read"
 
-    # Representative secret path matches against _SECRET_DENY_PATTERNS
+    # Representative secret path matches against literal deny patterns
     sample_secrets = (
         ".env",
         ".env.local",
@@ -92,8 +137,8 @@ def test_render_codex_config_toml_profiles_and_secret_denies() -> None:
     )
     for secret in sample_secrets:
         p = PurePosixPath(secret)
-        assert any(p.match(pat) for pat in cp._SECRET_DENY_PATTERNS), secret
-    assert not any(PurePosixPath("README.md").match(pat) for pat in cp._SECRET_DENY_PATTERNS)
+        assert any(p.match(pat) for pat in expected_secret_denies), secret
+    assert not any(PurePosixPath("README.md").match(pat) for pat in expected_secret_denies)
 
     with pytest.raises(ContractError) as exc:
         cp.render_codex_config_toml(policy, default_profile="unknown")
@@ -163,6 +208,18 @@ def test_render_codex_execpolicy_rules_ast_and_actions() -> None:
             "CODEX_DEFAULT_PROFILE_UNDEFINED",
         ),
         (
+            "default_permissions = []\n",
+            "CODEX_DEFAULT_PROFILE_UNDEFINED",
+        ),
+        (
+            "default_permissions = 42\n",
+            "CODEX_DEFAULT_PROFILE_UNDEFINED",
+        ),
+        (
+            'default_permissions = ""\n',
+            "CODEX_DEFAULT_PROFILE_UNDEFINED",
+        ),
+        (
             'default_permissions = "p"\n[permissions.p.filesystem]\n":project_roots" = "read"\n',
             "CODEX_DEPRECATED_PROJECT_ROOTS_KEY",
         ),
@@ -192,6 +249,8 @@ def test_check_codex_config_conflicts_valid_and_non_mapping_sections() -> None:
         '":minimal" = "read"\n'
         '"~/safe" = "read"\n'
         '"/opt/tools" = "read"\n'
+        '"C:/tools" = "read"\n'
+        '"\\\\\\\\server\\\\share\\\\tools" = "read"\n'
         "[permissions.ignored]\n"
         'filesystem = "not-a-table"\n'
         "[permissions]\n"
@@ -235,21 +294,24 @@ def test_check_codex_config_file_error_contracts(
         cp.check_codex_config_file(big)
     assert big_err.value.code == "CODEX_CONFIG_TOO_LARGE"
 
-    # Simulated read_bytes oversize even if lstat reported smaller
-    orig_read_bytes = Path.read_bytes
+    # Simulated bounded fd read oversize even if fstat size was small
+    orig_os_read = os.read
+    read_calls = 0
 
-    def _big_read(self: Path) -> bytes:
-        if self == cfg:
-            return b"x" * (cp.MAX_CONFIG_FILE_BYTES + 1)
-        return orig_read_bytes(self)
+    def _big_fd_read(fd: int, n: int) -> bytes:
+        nonlocal read_calls
+        read_calls += 1
+        if read_calls <= 5:
+            return b"x" * 65_536
+        return orig_os_read(fd, n)
 
-    monkeypatch.setattr(Path, "read_bytes", _big_read)
+    monkeypatch.setattr(cp.os, "read", _big_fd_read)
     with pytest.raises(ContractError) as big_read_err:
         cp.check_codex_config_file(cfg)
     assert big_read_err.value.code == "CODEX_CONFIG_TOO_LARGE"
     monkeypatch.undo()
 
-    # Simulated symlink / reparse point
+    # Simulated symlink / reparse point via lstat and ELOOP
     fake_lstat = SimpleNamespace(st_mode=stat.S_IFLNK | 0o777, st_file_attributes=0, st_size=10)
     monkeypatch.setattr(Path, "lstat", lambda self: fake_lstat if self == cfg else os.lstat(self))
     with pytest.raises(ContractError) as sym_err:
@@ -257,14 +319,44 @@ def test_check_codex_config_file_error_contracts(
     assert sym_err.value.code == "CODEX_CONFIG_SYMLINK_FORBIDDEN"
     monkeypatch.undo()
 
-    # Simulated OSError on read_bytes and lstat
-    def _fail_read(self: Path) -> bytes:
-        raise OSError("denied")
+    def _eloop_open(path: Path, flags: int) -> int:
+        raise OSError(errno.ELOOP, "Too many levels of symbolic links")
 
-    monkeypatch.setattr(Path, "read_bytes", _fail_read)
+    monkeypatch.setattr(cp.os, "open", _eloop_open)
+    with pytest.raises(ContractError) as eloop_err:
+        cp.check_codex_config_file(cfg)
+    assert eloop_err.value.code == "CODEX_CONFIG_SYMLINK_FORBIDDEN"
+    monkeypatch.undo()
+
+    def _isdir_open(path: Path, flags: int) -> int:
+        raise IsADirectoryError("is a dir")
+
+    monkeypatch.setattr(cp.os, "open", _isdir_open)
+    with pytest.raises(ContractError) as isdir_err:
+        cp.check_codex_config_file(cfg)
+    assert isdir_err.value.code == "CODEX_CONFIG_NOT_FOUND"
+    monkeypatch.undo()
+
+    def _perm_open(path: Path, flags: int) -> int:
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(cp.os, "open", _perm_open)
+    with pytest.raises(ContractError) as open_err:
+        cp.check_codex_config_file(cfg)
+    assert open_err.value.code == "CODEX_CONFIG_UNREADABLE"
+    monkeypatch.undo()
+
+    # Simulated OSError on os.read and os.fstat
+    monkeypatch.setattr(cp.os, "read", lambda _fd, _n: (_ for _ in ()).throw(OSError("io")))
     with pytest.raises(ContractError) as unread_err:
         cp.check_codex_config_file(cfg)
     assert unread_err.value.code == "CODEX_CONFIG_UNREADABLE"
+    monkeypatch.undo()
+
+    monkeypatch.setattr(cp.os, "fstat", lambda _fd: (_ for _ in ()).throw(OSError("fstat")))
+    with pytest.raises(ContractError) as fstat_err:
+        cp.check_codex_config_file(cfg)
+    assert fstat_err.value.code == "CODEX_CONFIG_UNREADABLE"
     monkeypatch.undo()
 
     def _fail_lstat(self: Path) -> os.stat_result:
@@ -372,12 +464,12 @@ def test_render_and_write_codex_bundle_guards_and_rollback(
     assert anc_err.value.code == "CODEX_EXPORT_SYMLINK_FORBIDDEN"
     monkeypatch.undo()
 
-    # Concurrent race: real empty dir created before os.mkdir survives + CODEX_EXPORT_EXISTS
+    # Concurrent race: competing empty dir created before REAL _claim_output_dir survives
     race_dir = tmp_path / "race-empty"
 
     def _race_claim(target: Path) -> None:
-        os.mkdir(target)  # simulate concurrent creator making real empty dir
-        os.mkdir(target)  # actual claim fails with FileExistsError
+        os.mkdir(target)
+        cp._claim_output_dir(target)
 
     with pytest.raises(ContractError) as race_err:
         cp.write_codex_bundle(
@@ -392,7 +484,49 @@ def test_render_and_write_codex_bundle_guards_and_rollback(
     assert race_dir.is_dir() and list(race_dir.iterdir()) == []
     assert not list(tmp_path.glob(".aiflow-codex-stage-*"))
 
-    # Rollback test: inject error AFTER first successful move into claimed output_dir
+    # Interrupt immediately after mkdir succeeds before claimed is recorded
+    int_dir = tmp_path / "interrupt-after-mkdir"
+
+    def _interrupt_after_mkdir(target: Path) -> None:
+        cp._claim_output_dir(target)
+        raise KeyboardInterrupt("simulated interrupt")
+
+    with pytest.raises(KeyboardInterrupt):
+        cp.write_codex_bundle(
+            REPO_ROOT,
+            int_dir,
+            config_toml="a = 1\n",
+            rules_text="",
+            manifest_text="{}\n",
+            claim_dir=_interrupt_after_mkdir,
+        )
+    assert not int_dir.exists()
+    assert not list(tmp_path.glob(".aiflow-codex-stage-*"))
+
+    # Identity change after claim preserves foreign directory instead of deleting it
+    id_dir = tmp_path / "identity-swap"
+    moved_away = tmp_path / "identity-moved-away"
+    sentinel_file = id_dir / "foreign.txt"
+
+    def _first_move_then_swap(src: Path, dst: Path) -> None:
+        os.rename(id_dir, moved_away)
+        os.mkdir(id_dir)
+        sentinel_file.write_text("keep", encoding="utf-8")
+        raise OSError("foreign error")
+
+    with pytest.raises(ContractError) as id_err:
+        cp.write_codex_bundle(
+            REPO_ROOT,
+            id_dir,
+            config_toml="a = 1\n",
+            rules_text="",
+            manifest_text="{}\n",
+            publish_entry=_first_move_then_swap,
+        )
+    assert id_err.value.code == "CODEX_EXPORT_FAILED"
+    assert sentinel_file.read_text(encoding="utf-8") == "keep"
+
+    # Rollback test: inject error AFTER first successful move -> wraps as ContractError + cleans up
     rollback_dir = tmp_path / "rollback-target"
     moves = 0
 
@@ -405,7 +539,7 @@ def test_render_and_write_codex_bundle_guards_and_rollback(
             return
         raise OSError("simulated mid-publication failure")
 
-    with pytest.raises(OSError, match="simulated mid-publication failure"):
+    with pytest.raises(ContractError) as rb_err:
         cp.write_codex_bundle(
             REPO_ROOT,
             rollback_dir,
@@ -414,5 +548,60 @@ def test_render_and_write_codex_bundle_guards_and_rollback(
             manifest_text="{}\n",
             publish_entry=_fail_second_move,
         )
+    assert rb_err.value.code == "CODEX_EXPORT_FAILED"
     assert not rollback_dir.exists()
     assert not list(tmp_path.glob(".aiflow-codex-stage-*"))
+
+
+def test_publish_with_fds_and_rollback_helpers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stage = tmp_path / "stage"
+    (stage / "rules").mkdir(parents=True)
+    (stage / "config.toml").write_text("a = 1\n", encoding="utf-8")
+    (stage / "manifest.json").write_text("{}\n", encoding="utf-8")
+    dst = tmp_path / "dst"
+    dst.mkdir()
+    claimed_id = cp._dir_identity(dst)
+
+    monkeypatch.setattr(cp, "_supports_dir_fd_replace", lambda: True)
+    opened: list[int] = []
+    replaced: list[tuple[str, int, int]] = []
+    closed: list[int] = []
+
+    def _fake_open(path: Path, flags: int) -> int:
+        fd = 100 + len(opened)
+        opened.append(fd)
+        return fd
+
+    monkeypatch.setattr(cp.os, "open", _fake_open)
+    monkeypatch.setattr(
+        cp.os,
+        "fstat",
+        lambda _fd: SimpleNamespace(st_dev=claimed_id[0], st_ino=claimed_id[1]),
+    )
+    monkeypatch.setattr(
+        cp.os,
+        "replace",
+        lambda src, dst_name, *, src_dir_fd, dst_dir_fd: replaced.append(
+            (str(src), src_dir_fd, dst_dir_fd)
+        ),
+    )
+    monkeypatch.setattr(cp.os, "close", lambda fd: closed.append(fd))
+    cp._publish_with_fds(stage, dst, claimed_id, None)
+    assert [item[0] for item in replaced] == ["rules", "config.toml", "manifest.json"]
+    assert closed == [101, 100]
+    monkeypatch.undo()
+
+    # _rollback_claimed_dir preserves foreign directory when identity mismatches
+    foreign = tmp_path / "foreign"
+    foreign.mkdir()
+    err_msg = cp._rollback_claimed_dir(foreign, (claimed_id[0] + 1, claimed_id[1] + 1))
+    assert err_msg is not None and "mismatch" in err_msg
+    assert foreign.is_dir()
+
+    # _rollback_claimed_dir reports rmdir OSError when claimed_id is None
+    non_empty = tmp_path / "non-empty"
+    non_empty.mkdir()
+    (non_empty / "keep.txt").write_text("x", encoding="utf-8")
+    assert cp._rollback_claimed_dir(non_empty, None) is not None

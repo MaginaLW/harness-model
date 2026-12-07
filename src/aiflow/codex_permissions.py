@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shutil
@@ -9,6 +10,7 @@ import stat
 import tempfile
 import tomllib
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -41,6 +43,7 @@ _SECRET_DENY_PATTERNS = (
 )
 _BUILTIN_CODEX_PROFILES = frozenset({":read-only", ":workspace", ":danger-full-access"})
 _FORBIDDEN_EXPORT_SEGMENTS = frozenset({".codex", ".ai", ".git"})
+_WILDCARD_CHARS = frozenset({"*", "?", "["})
 
 
 @dataclass(frozen=True)
@@ -206,7 +209,7 @@ def _normalize_policy_path(raw: object) -> str:
         and ":" not in normalized
         and "\\" not in normalized
         and ".." not in Path(normalized).parts
-        and "*" not in normalized,
+        and not any(ch in _WILDCARD_CHARS for ch in normalized),
         "Policy path is invalid for Codex workspace_roots projection",
         "CODEX_POLICY_PATH_INVALID",
         path=raw,
@@ -273,8 +276,7 @@ def render_codex_config_toml(
         profile=default_profile,
     )
     governed = extract_governed_readonly_paths(policy)
-    safe_surface_readonly = tuple(sorted(set(governed) | set(_CONTROL_PLANE_READONLY_PATHS)))
-    workspace_readonly = tuple(sorted(_CONTROL_PLANE_READONLY_PATHS))
+    readonly_surface = tuple(sorted(set(governed) | set(_CONTROL_PLANE_READONLY_PATHS)))
 
     def _build_entries(base_access: str, readonly_paths: tuple[str, ...]) -> dict[str, str]:
         entries: dict[str, str] = {".": base_access}
@@ -285,8 +287,8 @@ def render_codex_config_toml(
         return entries
 
     profiles: dict[str, dict[str, str]] = {
-        "aiflow-workspace": _build_entries("write", workspace_readonly),
-        "aiflow-safe-surface": _build_entries("write", safe_surface_readonly),
+        "aiflow-workspace": _build_entries("write", readonly_surface),
+        "aiflow-safe-surface": _build_entries("write", readonly_surface),
         "aiflow-readonly": _build_entries("read", ()),
     }
     lines = [
@@ -360,8 +362,10 @@ def render_codex_execpolicy_rules(policy: PolicyBundle) -> str:
 
 
 def _is_absolute_toml_path(key: str) -> bool:
-    return key.startswith("/") or (
-        len(key) >= 3 and key[0].isalpha() and key[1] == ":" and key[2] in {"/", "\\"}
+    return (
+        key.startswith("/")
+        or key.startswith("\\\\")
+        or (len(key) >= 3 and key[0].isalpha() and key[1] == ":" and key[2] in {"/", "\\"})
     )
 
 
@@ -408,14 +412,22 @@ def check_codex_config_conflicts(config_toml_text: str) -> tuple[dict[str, str],
         )
 
     permissions = data.get("permissions")
+    has_default_perm = "default_permissions" in data
     default_perm = data.get("default_permissions")
-    if isinstance(default_perm, str) and default_perm not in _BUILTIN_CODEX_PROFILES:
-        if not isinstance(permissions, Mapping) or default_perm not in permissions:
+    if has_default_perm:
+        if not isinstance(default_perm, str) or not default_perm:
             _add(
                 "CODEX_DEFAULT_PROFILE_UNDEFINED",
                 "high",
-                f"default_permissions '{default_perm}' is not built-in or under [permissions]",
+                "default_permissions must be a non-empty profile name string",
             )
+        elif default_perm not in _BUILTIN_CODEX_PROFILES:
+            if not isinstance(permissions, Mapping) or default_perm not in permissions:
+                _add(
+                    "CODEX_DEFAULT_PROFILE_UNDEFINED",
+                    "high",
+                    f"default_permissions '{default_perm}' is not built-in or under [permissions]",
+                )
 
     if isinstance(permissions, Mapping):
         for prof_name, prof_cfg in permissions.items():
@@ -445,7 +457,10 @@ def check_codex_config_conflicts(config_toml_text: str) -> tuple[dict[str, str],
                     )
 
     if (
-        default_perm in {"danger-full-access", ":danger-full-access"}
+        (
+            isinstance(default_perm, str)
+            and default_perm in {"danger-full-access", ":danger-full-access"}
+        )
         or data.get("sandbox_mode") == "danger-full-access"
         or data.get("approval_policy") == "never"
     ):
@@ -483,45 +498,85 @@ def _check_no_symlink_components(
             )
 
 
+def _read_bounded_fd(fd: int, max_bytes: int) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        remaining = (max_bytes + 1) - total
+        chunk = os.read(fd, min(65_536, remaining))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+        _need(
+            total <= max_bytes,
+            f"Codex config file exceeds {max_bytes} bytes",
+            "CODEX_CONFIG_TOO_LARGE",
+        )
+    return b"".join(chunks)
+
+
 def check_codex_config_file(config_path: Path) -> dict[str, Any]:
-    """Safely validate a Codex config TOML file without executing or activating it."""
+    """Safely validate a Codex config TOML file via single-open descriptor checks."""
     _check_no_symlink_components(
         config_path,
         symlink_code="CODEX_CONFIG_SYMLINK_FORBIDDEN",
         inspect_code="CODEX_CONFIG_UNREADABLE",
     )
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd: int | None = None
     try:
-        info = config_path.lstat()
+        fd = os.open(config_path, open_flags)
     except FileNotFoundError as error:
         raise ContractError(
             "Codex config file does not exist", code="CODEX_CONFIG_NOT_FOUND"
         ) from error
     except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise ContractError(
+                "Path or ancestor cannot be a symlink or reparse point",
+                code="CODEX_CONFIG_SYMLINK_FORBIDDEN",
+            ) from error
+        if isinstance(error, IsADirectoryError):
+            raise ContractError(
+                "Codex config path must be a regular file", code="CODEX_CONFIG_NOT_FOUND"
+            ) from error
+        with suppress(OSError):
+            if stat.S_ISDIR(config_path.lstat().st_mode):
+                raise ContractError(
+                    "Codex config path must be a regular file",
+                    code="CODEX_CONFIG_NOT_FOUND",
+                ) from error
         raise ContractError(
-            "Could not inspect Codex config file", code="CODEX_CONFIG_UNREADABLE"
+            "Could not open Codex config file", code="CODEX_CONFIG_UNREADABLE"
         ) from error
 
-    _need(
-        stat.S_ISREG(info.st_mode),
-        "Codex config path must be a regular file",
-        "CODEX_CONFIG_NOT_FOUND",
-    )
-    _need(
-        info.st_size <= MAX_CONFIG_FILE_BYTES,
-        f"Codex config file exceeds {MAX_CONFIG_FILE_BYTES} bytes",
-        "CODEX_CONFIG_TOO_LARGE",
-    )
     try:
-        raw_bytes = config_path.read_bytes()
-    except OSError as error:
-        raise ContractError(
-            "Could not read Codex config file", code="CODEX_CONFIG_UNREADABLE"
-        ) from error
-    _need(
-        len(raw_bytes) <= MAX_CONFIG_FILE_BYTES,
-        f"Codex config file exceeds {MAX_CONFIG_FILE_BYTES} bytes",
-        "CODEX_CONFIG_TOO_LARGE",
-    )
+        try:
+            info = os.fstat(fd)
+        except OSError as error:
+            raise ContractError(
+                "Could not inspect Codex config file", code="CODEX_CONFIG_UNREADABLE"
+            ) from error
+        _need(
+            stat.S_ISREG(info.st_mode),
+            "Codex config path must be a regular file",
+            "CODEX_CONFIG_NOT_FOUND",
+        )
+        _need(
+            info.st_size <= MAX_CONFIG_FILE_BYTES,
+            f"Codex config file exceeds {MAX_CONFIG_FILE_BYTES} bytes",
+            "CODEX_CONFIG_TOO_LARGE",
+        )
+        try:
+            raw_bytes = _read_bounded_fd(fd, MAX_CONFIG_FILE_BYTES)
+        except OSError as error:
+            raise ContractError(
+                "Could not read Codex config file", code="CODEX_CONFIG_UNREADABLE"
+            ) from error
+    finally:
+        os.close(fd)
+
     try:
         text = raw_bytes.decode("utf-8")
     except UnicodeError as error:
@@ -554,10 +609,8 @@ def _check_forbidden_export_target(
         repo_resolved / ".ai",
         repo_resolved / ".git",
     ]
-    try:
+    with suppress(RuntimeError):
         forbidden_roots.append((Path.home() / ".codex").resolve())
-    except RuntimeError:
-        pass
     env_codex_home = os.environ.get("CODEX_HOME", "").strip()
     if env_codex_home:
         forbidden_roots.append(Path(env_codex_home).expanduser().resolve())
@@ -575,6 +628,53 @@ def _claim_output_dir(output_dir: Path) -> None:
 
 def _publish_staged_entry(src: Path, dst: Path) -> None:
     os.replace(src, dst)
+
+
+def _dir_identity(path: Path) -> tuple[int, int]:
+    info = path.lstat()
+    _need(
+        stat.S_ISDIR(info.st_mode) and not is_reparse_or_symlink(info),
+        "Export destination changed identity or became a symlink",
+        "CODEX_EXPORT_FAILED",
+    )
+    return (info.st_dev, info.st_ino)
+
+
+def _verify_claimed_identity(path: Path, claimed_id: tuple[int, int]) -> None:
+    try:
+        cur_id = _dir_identity(path)
+    except OSError as error:
+        raise ContractError(
+            "Could not verify claimed export directory",
+            code="CODEX_EXPORT_FAILED",
+        ) from error
+    _need(
+        cur_id == claimed_id,
+        "Export destination identity changed after claim",
+        "CODEX_EXPORT_FAILED",
+    )
+
+
+def _rollback_claimed_dir(output_dir: Path, claimed_id: tuple[int, int] | None) -> str | None:
+    if claimed_id is None:
+        try:
+            if output_dir.is_dir() and not is_reparse_or_symlink(output_dir.lstat()):
+                output_dir.rmdir()
+        except OSError as error:
+            return str(error)
+        return None
+    try:
+        cur_id = _dir_identity(output_dir)
+        if cur_id != claimed_id:
+            return "claimed directory identity mismatch; preserved foreign directory"
+        shutil.rmtree(output_dir)
+    except (OSError, ContractError) as error:
+        return str(error)
+    return None
+
+
+def _supports_dir_fd_replace() -> bool:
+    return os.open in os.supports_dir_fd and os.replace in os.supports_dir_fd
 
 
 def render_codex_bundle(
@@ -638,6 +738,36 @@ def _write_lf_text(path: Path, content: str) -> None:
         handle.write(content)
 
 
+def _publish_with_fds(
+    staging_dir: Path,
+    output_dir: Path,
+    claimed_id: tuple[int, int],
+    publisher: Callable[[Path, Path], None] | None,
+) -> None:
+    if publisher is None and _supports_dir_fd_replace():
+        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        stage_fd = os.open(staging_dir, dir_flags)
+        dst_fd = os.open(output_dir, dir_flags)
+        try:
+            dst_stat = os.fstat(dst_fd)
+            _need(
+                (dst_stat.st_dev, dst_stat.st_ino) == claimed_id,
+                "Export destination identity changed after claim",
+                "CODEX_EXPORT_FAILED",
+            )
+            for rel in ("rules", "config.toml", "manifest.json"):
+                os.replace(rel, rel, src_dir_fd=stage_fd, dst_dir_fd=dst_fd)
+        finally:
+            os.close(dst_fd)
+            os.close(stage_fd)
+        return
+
+    pub = _publish_staged_entry if publisher is None else publisher
+    for rel in ("rules", "config.toml", "manifest.json"):
+        _verify_claimed_identity(output_dir, claimed_id)
+        pub(staging_dir / rel, output_dir / rel)
+
+
 def write_codex_bundle(
     repository_root: Path,
     output_dir: Path,
@@ -649,7 +779,11 @@ def write_codex_bundle(
     publish_entry: Callable[[Path, Path], None] | None = None,
 ) -> None:
     """Export Codex bundle using symlink-first validation and no-clobber directory claim."""
-    _check_no_symlink_components(output_dir, symlink_code="CODEX_EXPORT_SYMLINK_FORBIDDEN")
+    _check_no_symlink_components(
+        output_dir,
+        symlink_code="CODEX_EXPORT_SYMLINK_FORBIDDEN",
+        inspect_code="CODEX_EXPORT_FAILED",
+    )
     resolved_dir = output_dir.resolve()
     _check_forbidden_export_target(output_dir, resolved_dir, repository_root)
     _need(
@@ -659,35 +793,73 @@ def write_codex_bundle(
     )
 
     parent = output_dir.parent
-    parent.mkdir(parents=True, exist_ok=True)
-    _check_no_symlink_components(output_dir, symlink_code="CODEX_EXPORT_SYMLINK_FORBIDDEN")
+    try:
+        parent.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        raise ContractError(
+            "Could not prepare export parent directory", code="CODEX_EXPORT_FAILED"
+        ) from error
+    _check_no_symlink_components(
+        output_dir,
+        symlink_code="CODEX_EXPORT_SYMLINK_FORBIDDEN",
+        inspect_code="CODEX_EXPORT_FAILED",
+    )
     _check_forbidden_export_target(output_dir, output_dir.resolve(), repository_root)
 
-    staging_dir = Path(tempfile.mkdtemp(prefix=".aiflow-codex-stage-", dir=parent))
-    claimed = False
-    claimer = _claim_output_dir if claim_dir is None else claim_dir
-    publisher = _publish_staged_entry if publish_entry is None else publish_entry
     try:
-        rules_dir = staging_dir / "rules"
-        rules_dir.mkdir(exist_ok=True)
-        _write_lf_text(staging_dir / "config.toml", config_toml)
-        _write_lf_text(rules_dir / "aiflow-permissions.rules", rules_text)
-        _write_lf_text(staging_dir / "manifest.json", manifest_text)
+        staging_dir = Path(tempfile.mkdtemp(prefix=".aiflow-codex-stage-", dir=parent))
+    except OSError as error:
+        raise ContractError(
+            "Could not create export staging directory", code="CODEX_EXPORT_FAILED"
+        ) from error
+
+    claimed = False
+    claimed_id: tuple[int, int] | None = None
+    claimer = _claim_output_dir if claim_dir is None else claim_dir
+    try:
+        try:
+            rules_dir = staging_dir / "rules"
+            rules_dir.mkdir(exist_ok=True)
+            _write_lf_text(staging_dir / "config.toml", config_toml)
+            _write_lf_text(rules_dir / "aiflow-permissions.rules", rules_text)
+            _write_lf_text(staging_dir / "manifest.json", manifest_text)
+        except OSError as error:
+            raise ContractError(
+                "Could not write staged Codex bundle", code="CODEX_EXPORT_FAILED"
+            ) from error
 
         try:
             claimer(output_dir)
-            claimed = True
         except FileExistsError as error:
             raise ContractError(
                 "Export output directory already exists",
                 code="CODEX_EXPORT_EXISTS",
             ) from error
+        except OSError as error:
+            raise ContractError(
+                "Could not claim export directory", code="CODEX_EXPORT_FAILED"
+            ) from error
+        except BaseException:
+            # If interrupted right after os.mkdir created an empty directory, remove it safely.
+            _rollback_claimed_dir(output_dir, None)
+            raise
 
-        for rel in ("rules", "config.toml", "manifest.json"):
-            publisher(staging_dir / rel, output_dir / rel)
+        claimed = True
+        claimed_id = _dir_identity(output_dir)
+        _publish_with_fds(staging_dir, output_dir, claimed_id, publish_entry)
+    except ContractError:
+        if claimed:
+            _rollback_claimed_dir(output_dir, claimed_id)
+        raise
+    except Exception as error:
+        cleanup_err = _rollback_claimed_dir(output_dir, claimed_id) if claimed else None
+        msg = "Failed to export Codex bundle"
+        if cleanup_err is not None:
+            msg = f"{msg} (cleanup error: {cleanup_err})"
+        raise ContractError(msg, code="CODEX_EXPORT_FAILED") from error
     except BaseException:
         if claimed:
-            shutil.rmtree(output_dir, ignore_errors=True)
+            _rollback_claimed_dir(output_dir, claimed_id)
         raise
     finally:
         shutil.rmtree(staging_dir, ignore_errors=True)
