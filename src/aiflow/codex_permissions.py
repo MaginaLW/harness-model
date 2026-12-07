@@ -14,11 +14,13 @@ from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path, PurePath, PureWindowsPath
-from typing import Any, NoReturn
+from typing import Any, NoReturn, TypeVar
 
 from aiflow.errors import ContractError
 from aiflow.policy import PolicyBundle, load_policy_bundle
 from aiflow.storage import is_reparse_or_symlink
+
+_PathT = TypeVar("_PathT", bound=PurePath)
 
 CODEX_PROFILE_NAMES = ("aiflow-workspace", "aiflow-safe-surface", "aiflow-readonly")
 DEFAULT_CODEX_PROFILE = "aiflow-workspace"
@@ -246,7 +248,7 @@ def extract_governed_readonly_paths(policy: PolicyBundle) -> tuple[str, ...]:
 
 
 def _toml_str(value: str) -> str:
-    return json.dumps(value, ensure_ascii=True)
+    return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
 
 
 def _render_profile_lines(name: str, workspace_entries: Mapping[str, str]) -> list[str]:
@@ -474,6 +476,33 @@ def check_codex_config_conflicts(config_toml_text: str) -> tuple[dict[str, str],
     return tuple(findings)
 
 
+def _anchor_path(path: _PathT) -> _PathT:
+    """Anchor a path against cwd or its Windows drive cwd without collapsing ``..``."""
+    if path.is_absolute():
+        return path
+    cwd = Path.cwd()
+    if isinstance(path, PureWindowsPath) != isinstance(cwd, PureWindowsPath):
+        return path
+    if path.drive and not path.root:
+        drive_cwd = os.path.abspath(path.drive)
+        return type(path)(drive_cwd).joinpath(*path.parts[1:])
+    return type(path)(cwd).joinpath(path)
+
+
+def _strip_windows_device_prefix(path: _PathT) -> _PathT:
+    """Convert ``\\\\?\\C:\\...`` or ``\\\\?\\UNC\\...`` paths to standard Windows form."""
+    if not isinstance(path, PureWindowsPath):
+        return path
+    raw = str(path)
+    if raw[:4] in {"\\\\?\\", "\\\\.\\"}:
+        rest = raw[4:]
+        if rest[:4].casefold() == "unc\\":
+            return type(path)("\\\\" + rest[4:])
+        if len(rest) >= 2 and rest[1] == ":" and rest[0].isalpha():
+            return type(path)(rest)
+    return path
+
+
 def _effective_path_prefixes(path: PurePath) -> tuple[PurePath, ...]:
     """Return deduplicated lexical prefixes before and after any ``..`` collapse."""
     parts = path.parts
@@ -504,7 +533,7 @@ def _effective_path_prefixes(path: PurePath) -> tuple[PurePath, ...]:
 
 
 def _check_no_symlink_components(path: Path, *, symlink_code: str, inspect_code: str) -> None:
-    candidate = path if path.is_absolute() else Path.cwd() / path
+    candidate = _anchor_path(path)
     for prefix in _effective_path_prefixes(candidate):
         cur = Path(prefix)
         try:
@@ -571,7 +600,7 @@ def _map_open_error(
 def _open_dir_chain_fd(
     directory: Path, *, symlink_code: str, missing_code: str, unreadable_code: str
 ) -> int:
-    candidate = directory if directory.is_absolute() else Path.cwd() / directory
+    candidate = _anchor_path(directory)
     parts = candidate.parts
     dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     cur_path = Path(parts[0])
@@ -732,25 +761,24 @@ def _has_forbidden_segment(path: PurePath) -> bool:
 
 
 def _add_forbidden_root(roots: list[Path], path: Path) -> None:
-    raw_abs = path if path.is_absolute() else Path.cwd() / path
-    candidates = [raw_abs, Path(os.path.normpath(str(raw_abs)))]
+    raw_abs = _anchor_path(path)
+    bases = [raw_abs]
     with suppress(OSError, RuntimeError):
-        candidates.append(raw_abs.resolve())
-    for candidate in candidates:
-        if candidate not in roots:
-            roots.append(candidate)
+        bases.append(raw_abs.resolve())
+    for base in bases:
+        for variant in (base, _strip_windows_device_prefix(base)):
+            for candidate in (variant, Path(os.path.normpath(str(variant)))):
+                if candidate not in roots:
+                    roots.append(candidate)
 
 
 def _check_forbidden_export_target(
     raw_path: PurePath, resolved_path: PurePath, repository_root: Path
 ) -> None:
-    if raw_path.is_absolute() or isinstance(raw_path, PureWindowsPath) != isinstance(
-        Path.cwd(), PureWindowsPath
-    ):
-        raw_abs: PurePath = raw_path
-    else:
-        raw_abs = Path.cwd() / raw_path
-    for candidate in (raw_path, raw_abs, resolved_path):
+    raw_abs = _anchor_path(raw_path)
+    stripped_raw = _strip_windows_device_prefix(raw_abs)
+    stripped_resolved = _strip_windows_device_prefix(resolved_path)
+    for candidate in (raw_path, raw_abs, stripped_raw, resolved_path, stripped_resolved):
         _need(
             not _has_forbidden_segment(candidate),
             "Exporting into .codex, .ai, or .git paths is forbidden",
@@ -761,26 +789,36 @@ def _check_forbidden_export_target(
         _add_forbidden_root(forbidden_roots, repository_root / sub)
     with suppress(RuntimeError):
         _add_forbidden_root(forbidden_roots, Path.home() / ".codex")
-    env_codex_home = os.environ.get("CODEX_HOME", "").strip()
-    if env_codex_home:
+    env_codex_home = os.environ.get("CODEX_HOME", "")
+    if env_codex_home and env_codex_home.strip():
         _add_forbidden_root(forbidden_roots, Path(env_codex_home).expanduser())
     prefixes = tuple(
         dict.fromkeys(
             (
                 *_effective_path_prefixes(raw_abs),
+                *_effective_path_prefixes(stripped_raw),
                 raw_abs,
                 *raw_abs.parents,
+                stripped_raw,
+                *stripped_raw.parents,
                 resolved_path,
                 *resolved_path.parents,
+                stripped_resolved,
+                *stripped_resolved.parents,
             )
         )
     )
+    cwd_is_win = isinstance(Path.cwd(), PureWindowsPath)
     for prefix in prefixes:
         for root in forbidden_roots:
             if isinstance(prefix, PureWindowsPath) != isinstance(root, PureWindowsPath):
                 continue
+            same = False
+            if isinstance(prefix, PureWindowsPath) == cwd_is_win:
+                with suppress(OSError, ValueError):
+                    same = os.path.samefile(prefix, root)
             _need(
-                prefix != root and not prefix.is_relative_to(root),
+                not same and prefix != root and not prefix.is_relative_to(root),
                 "Exporting into protected Codex or repository control directory is forbidden",
                 "CODEX_EXPORT_TARGET_FORBIDDEN",
             )

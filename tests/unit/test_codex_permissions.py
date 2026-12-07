@@ -1534,3 +1534,162 @@ def test_codex_permissions_rf026_rf027_rf029_regressions(
     with pytest.raises(ContractError) as perm_err:
         cp.check_codex_config_file(sock_path)
     assert perm_err.value.code == "CODEX_CONFIG_UNREADABLE"
+    monkeypatch.undo()
+
+
+def test_codex_permissions_rf032_rf033_rf034_rf035_regressions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # RF-035: non-BMP policy paths (e.g. U+20000) and DEL encode as valid TOML
+    policy = _policy()
+    for rule in policy.documents["hard-rules.yaml"]["rules"]:
+        if rule.get("id") == "HARD-REVIEW-GOVERNANCE-SURFACE":
+            rule["conditions"][0]["value"] = [*rule["conditions"][0]["value"], "src/\U00020000/**"]
+    rendered = cp.render_codex_config_toml(policy)
+    assert "src/\U00020000" in rendered
+    parsed_toml = tomllib.loads(rendered)
+    assert (
+        parsed_toml["permissions"]["aiflow-workspace"]["filesystem"][":workspace_roots"][
+            "src/\U00020000"
+        ]
+        == "read"
+    )
+    sample_non_bmp = "a\x7f\U00020000"
+    assert tomllib.loads(f"k = {cp._toml_str(sample_non_bmp)}") == {"k": sample_non_bmp}
+
+    # RF-034: significant leading/trailing whitespace in CODEX_HOME is preserved
+    spaced_home = tmp_path / " codex_home"
+    spaced_home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(spaced_home))
+    with pytest.raises(ContractError) as lead_space_err:
+        cp.write_codex_bundle(
+            REPO_ROOT,
+            spaced_home / "bundle",
+            config_toml="a = 1\n",
+            rules_text="r\n",
+            manifest_text="{}\n",
+        )
+    assert lead_space_err.value.code == "CODEX_EXPORT_TARGET_FORBIDDEN"
+
+    trailing_home = tmp_path / "codex_home "
+    monkeypatch.setenv("CODEX_HOME", str(trailing_home))
+    with pytest.raises(ContractError) as trail_space_err:
+        cp._check_forbidden_export_target(
+            trailing_home / "bundle",
+            trailing_home / "bundle",
+            REPO_ROOT,
+        )
+    assert trail_space_err.value.code == "CODEX_EXPORT_TARGET_FORBIDDEN"
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+
+    # RF-032: Windows extended-length device prefix normalization & samefile equivalence
+    assert cp._strip_windows_device_prefix(PureWindowsPath(r"\\?\C:\Users\a")) == PureWindowsPath(
+        r"C:\Users\a"
+    )
+    assert cp._strip_windows_device_prefix(PureWindowsPath(r"\\.\C:\Users\a")) == PureWindowsPath(
+        r"C:\Users\a"
+    )
+    assert cp._strip_windows_device_prefix(
+        PureWindowsPath(r"\\?\UNC\fileserver\share\a")
+    ) == PureWindowsPath(r"\\fileserver\share\a")
+    assert cp._strip_windows_device_prefix(
+        PureWindowsPath(r"\\?\unc\fileserver\share\a")
+    ) == PureWindowsPath(r"\\fileserver\share\a")
+    assert cp._strip_windows_device_prefix(PureWindowsPath(r"\\.\pipe\foo")) == PureWindowsPath(
+        r"\\.\pipe\foo"
+    )
+    assert cp._strip_windows_device_prefix(PurePosixPath("/tmp/a")) == PurePosixPath("/tmp/a")
+
+    real_home = tmp_path / "samefile_home"
+    real_home.mkdir()
+    alias_parent = tmp_path / "alias_parent"
+    alias_parent.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(real_home))
+    orig_samefile = cp.os.path.samefile
+    monkeypatch.setattr(
+        cp.os.path,
+        "samefile",
+        lambda a, b: (
+            True if Path(a) == alias_parent and Path(b) == real_home else orig_samefile(a, b)
+        ),
+    )
+    with pytest.raises(ContractError) as samefile_err:
+        cp.write_codex_bundle(
+            REPO_ROOT,
+            alias_parent / "bundle",
+            config_toml="a = 1\n",
+            rules_text="r\n",
+            manifest_text="{}\n",
+        )
+    assert samefile_err.value.code == "CODEX_EXPORT_TARGET_FORBIDDEN"
+    monkeypatch.undo()
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+
+    if os.name == "nt":
+        win_home = tmp_path / "win_ext_home"
+        win_home.mkdir()
+        monkeypatch.setenv("CODEX_HOME", str(win_home))
+        ext_target = Path(f"\\\\?\\{win_home / 'bundle'}")
+        with pytest.raises(ContractError) as ext_err:
+            cp.write_codex_bundle(
+                REPO_ROOT,
+                ext_target,
+                config_toml="a = 1\n",
+                rules_text="r\n",
+                manifest_text="{}\n",
+            )
+        assert ext_err.value.code == "CODEX_EXPORT_TARGET_FORBIDDEN"
+
+        monkeypatch.setenv("CODEX_HOME", f"\\\\?\\{win_home}")
+        with pytest.raises(ContractError) as rev_ext_err:
+            cp.write_codex_bundle(
+                REPO_ROOT,
+                win_home / "bundle",
+                config_toml="a = 1\n",
+                rules_text="r\n",
+                manifest_text="{}\n",
+            )
+        assert rev_ext_err.value.code == "CODEX_EXPORT_TARGET_FORBIDDEN"
+        monkeypatch.delenv("CODEX_HOME", raising=False)
+
+    # RF-033: anchor Windows drive-relative inputs before walking prefixes (portable + Windows)
+    monkeypatch.setattr(Path, "cwd", lambda: PureWindowsPath(r"C:\work"))
+    monkeypatch.setattr(cp.os.path, "abspath", lambda _d: r"D:\drive_dir")
+    anchored = cp._anchor_path(PureWindowsPath(r"D:..\link\out"))
+    assert anchored == PureWindowsPath(r"D:\drive_dir\..\link\out")
+    assert cp._effective_path_prefixes(anchored) == (
+        PureWindowsPath("D:\\"),
+        PureWindowsPath(r"D:\drive_dir"),
+        PureWindowsPath(r"D:\link"),
+        PureWindowsPath(r"D:\link\out"),
+    )
+    assert cp._anchor_path(PureWindowsPath(r"\root_rel")) == PureWindowsPath(r"C:\root_rel")
+    monkeypatch.undo()
+
+    if os.name == "nt":
+        drive_base = tmp_path / "drive_sub"
+        drive_base.mkdir()
+        drive_sym = tmp_path / "drive_sym"
+        drive_sym.mkdir()
+        fake_lnk = SimpleNamespace(st_mode=stat.S_IFLNK | 0o777, st_file_attributes=0, st_size=0)
+        drive_letter = tmp_path.drive
+        monkeypatch.setattr(
+            cp.os.path,
+            "abspath",
+            lambda d: str(drive_base) if str(d).casefold() == drive_letter.casefold() else d,
+        )
+        monkeypatch.setattr(
+            Path,
+            "lstat",
+            lambda self: fake_lnk if self == drive_sym else os.lstat(self),
+        )
+        with pytest.raises(ContractError) as drive_rel_err:
+            cp.write_codex_bundle(
+                REPO_ROOT,
+                Path(f"{drive_letter}..\\drive_sym\\out"),
+                config_toml="a = 1\n",
+                rules_text="r\n",
+                manifest_text="{}\n",
+            )
+        assert drive_rel_err.value.code == "CODEX_EXPORT_SYMLINK_FORBIDDEN"
+        monkeypatch.undo()
