@@ -10,7 +10,7 @@ import shutil
 import stat
 import tempfile
 import tomllib
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path, PurePath, PureWindowsPath
@@ -247,6 +247,13 @@ def extract_governed_readonly_paths(policy: PolicyBundle) -> tuple[str, ...]:
     return tuple(sorted(paths))
 
 
+def _sanitize_comment_metadata(value: str) -> str:
+    return "".join(
+        " " if (ord(ch) < 0x20 or ord(ch) == 0x7F or ch in "\u0085\u2028\u2029") else ch
+        for ch in value
+    )
+
+
 def _toml_str(value: str) -> str:
     return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
 
@@ -295,7 +302,8 @@ def render_codex_config_toml(
     }
     lines = [
         "# Generated offline by `aiflow codex render` — prepared only, not activated.",
-        f"# Policy version: {policy.policy_version} ({policy.sha256[:12]})",
+        f"# Policy version: {_sanitize_comment_metadata(policy.policy_version)} "
+        f"({_sanitize_comment_metadata(policy.sha256[:12])})",
         'approval_policy = "on-request"',
         f"default_permissions = {_toml_str(default_profile)}",
         "",
@@ -329,7 +337,8 @@ def render_codex_execpolicy_rules(policy: PolicyBundle) -> str:
 
     lines = [
         "# Generated offline by `aiflow codex render` — defense-in-depth execpolicy.",
-        f"# Policy version: {policy.policy_version} ({policy.sha256[:12]})",
+        f"# Policy version: {_sanitize_comment_metadata(policy.policy_version)} "
+        f"({_sanitize_comment_metadata(policy.sha256[:12])})",
         "# Enforces prompt or forbidden decisions only; never emits automatic allow.",
         "",
     ]
@@ -381,7 +390,7 @@ def check_codex_config_conflicts(config_toml_text: str) -> tuple[dict[str, str],
     """Detect conflicts and unsafe settings in Codex config TOML text."""
     try:
         data = tomllib.loads(config_toml_text)
-    except tomllib.TOMLDecodeError as error:
+    except (tomllib.TOMLDecodeError, ValueError) as error:
         raise ContractError(
             "Codex configuration is not valid TOML",
             code="CODEX_CONFIG_INVALID_TOML",
@@ -423,7 +432,8 @@ def check_codex_config_conflicts(config_toml_text: str) -> tuple[dict[str, str],
                 "default_permissions must be a non-empty profile name string",
             )
         elif default_perm not in _BUILTIN_CODEX_PROFILES and (
-            not isinstance(permissions, Mapping) or default_perm not in permissions
+            not isinstance(permissions, Mapping)
+            or not isinstance(permissions.get(default_perm), Mapping)
         ):
             _add(
                 "CODEX_DEFAULT_PROFILE_UNDEFINED",
@@ -503,6 +513,49 @@ def _strip_windows_device_prefix(path: _PathT) -> _PathT:
     return path
 
 
+def _win32_effective_component(part: str) -> str:
+    if part in {".", ".."}:
+        return part
+    return part.rstrip(". ") or part
+
+
+def _win32_normalized_path(path: _PathT) -> _PathT:
+    """Apply Win32 trailing dot/space stripping on non-verbatim Windows paths."""
+    if not isinstance(path, PureWindowsPath):
+        return path
+    raw = str(path)
+    if raw[:4] in {"\\\\?\\", "\\\\.\\"}:
+        return path
+    parts = path.parts
+    if not parts:
+        return path
+    if path.anchor:
+        if path.drive.startswith("\\\\"):
+            drive_parts = [p for p in path.drive[2:].split("\\") if p]
+            if len(drive_parts) >= 2:
+                seg1 = _win32_effective_component(drive_parts[1])
+                anchor = f"\\\\{drive_parts[0]}\\{seg1}{path.root}"
+            else:
+                anchor = path.anchor
+        else:
+            anchor = path.anchor
+        rest = [_win32_effective_component(part) for part in parts[1:]]
+        return type(path)(anchor).joinpath(*rest)
+    rest = [_win32_effective_component(part) for part in parts]
+    return type(path)(*rest)
+
+
+def _dedup_paths(paths: Iterable[_PathT]) -> tuple[_PathT, ...]:
+    seen: set[tuple[type[_PathT], str]] = set()
+    unique: list[_PathT] = []
+    for item in paths:
+        key = (type(item), str(item))
+        if key not in seen:
+            seen.add(key)
+            unique.append(item)
+    return tuple(unique)
+
+
 def _effective_path_prefixes(path: PurePath) -> tuple[PurePath, ...]:
     """Return deduplicated lexical prefixes before and after any ``..`` collapse."""
     parts = path.parts
@@ -516,7 +569,7 @@ def _effective_path_prefixes(path: PurePath) -> tuple[PurePath, ...]:
         rest = parts
     stack: list[str] = []
     seen: list[PurePath] = [anchor]
-    seen_set: set[PurePath] = {anchor}
+    seen_keys: set[str] = {str(anchor)}
     for part in rest:
         if part == ".":
             continue
@@ -526,8 +579,9 @@ def _effective_path_prefixes(path: PurePath) -> tuple[PurePath, ...]:
         else:
             stack.append(part)
         candidate = anchor.joinpath(*stack) if stack else anchor
-        if candidate not in seen_set:
-            seen_set.add(candidate)
+        key = str(candidate)
+        if key not in seen_keys:
+            seen_keys.add(key)
             seen.append(candidate)
     return tuple(seen)
 
@@ -753,22 +807,63 @@ def _windows_unc_share(path: PurePath) -> str | None:
 
 
 def _has_forbidden_segment(path: PurePath) -> bool:
+    win_non_verbatim = isinstance(path, PureWindowsPath) and not str(path).startswith(
+        ("\\\\?\\", "\\\\.\\")
+    )
     for part in path.parts:
         if part.casefold() in _FORBIDDEN_EXPORT_SEGMENTS:
             return True
+        if (
+            win_non_verbatim
+            and _win32_effective_component(part).casefold() in _FORBIDDEN_EXPORT_SEGMENTS
+        ):
+            return True
     share = _windows_unc_share(path)
-    return share is not None and share.casefold() in _FORBIDDEN_EXPORT_SEGMENTS
+    if share is None:
+        return False
+    if share.casefold() in _FORBIDDEN_EXPORT_SEGMENTS:
+        return True
+    return (
+        win_non_verbatim
+        and _win32_effective_component(share).casefold() in _FORBIDDEN_EXPORT_SEGMENTS
+    )
+
+
+def _expand_windows_variants(path: _PathT, *, include_abspath: bool = True) -> tuple[_PathT, ...]:
+    stripped = _strip_windows_device_prefix(path)
+    items: list[_PathT] = [
+        path,
+        stripped,
+        _win32_normalized_path(path),
+        _win32_normalized_path(stripped),
+    ]
+    if include_abspath:
+        for item in list(items):
+            if (
+                isinstance(item, Path)
+                and isinstance(item, PureWindowsPath)
+                and not str(item).startswith(("\\\\?\\", "\\\\.\\"))
+            ):
+                items.append(type(item)(os.path.abspath(str(item))))
+    return _dedup_paths(items)
 
 
 def _add_forbidden_root(roots: list[Path], path: Path) -> None:
     raw_abs = _anchor_path(path)
+    has_blank_win32_part = isinstance(raw_abs, PureWindowsPath) and any(
+        part not in {".", ".."} and not part.rstrip(". ") for part in raw_abs.parts[1:]
+    )
     bases = [raw_abs]
-    with suppress(OSError, RuntimeError):
-        bases.append(raw_abs.resolve())
+    if not has_blank_win32_part:
+        with suppress(OSError, RuntimeError):
+            bases.append(raw_abs.resolve())
+    seen_keys = {(type(root), str(root)) for root in roots}
     for base in bases:
-        for variant in (base, _strip_windows_device_prefix(base)):
+        for variant in _expand_windows_variants(base, include_abspath=not has_blank_win32_part):
             for candidate in (variant, Path(os.path.normpath(str(variant)))):
-                if candidate not in roots:
+                key = (type(candidate), str(candidate))
+                if key not in seen_keys:
+                    seen_keys.add(key)
                     roots.append(candidate)
 
 
@@ -776,9 +871,13 @@ def _check_forbidden_export_target(
     raw_path: PurePath, resolved_path: PurePath, repository_root: Path
 ) -> None:
     raw_abs = _anchor_path(raw_path)
-    stripped_raw = _strip_windows_device_prefix(raw_abs)
-    stripped_resolved = _strip_windows_device_prefix(resolved_path)
-    for candidate in (raw_path, raw_abs, stripped_raw, resolved_path, stripped_resolved):
+    variants = _dedup_paths(
+        (
+            *_expand_windows_variants(raw_abs),
+            *_expand_windows_variants(resolved_path),
+        )
+    )
+    for candidate in (raw_path, *variants):
         _need(
             not _has_forbidden_segment(candidate),
             "Exporting into .codex, .ai, or .git paths is forbidden",
@@ -790,31 +889,20 @@ def _check_forbidden_export_target(
     with suppress(RuntimeError):
         _add_forbidden_root(forbidden_roots, Path.home() / ".codex")
     env_codex_home = os.environ.get("CODEX_HOME", "")
-    if env_codex_home and env_codex_home.strip():
+    if env_codex_home:
         _add_forbidden_root(forbidden_roots, Path(env_codex_home).expanduser())
-    prefixes = tuple(
-        dict.fromkeys(
-            (
-                *_effective_path_prefixes(raw_abs),
-                *_effective_path_prefixes(stripped_raw),
-                raw_abs,
-                *raw_abs.parents,
-                stripped_raw,
-                *stripped_raw.parents,
-                resolved_path,
-                *resolved_path.parents,
-                stripped_resolved,
-                *stripped_resolved.parents,
-            )
-        )
-    )
-    cwd_is_win = isinstance(Path.cwd(), PureWindowsPath)
+    prefix_candidates: list[PurePath] = []
+    for variant in variants:
+        prefix_candidates.extend(_effective_path_prefixes(variant))
+        prefix_candidates.append(variant)
+        prefix_candidates.extend(variant.parents)
+    prefixes = _dedup_paths(prefix_candidates)
     for prefix in prefixes:
         for root in forbidden_roots:
             if isinstance(prefix, PureWindowsPath) != isinstance(root, PureWindowsPath):
                 continue
             same = False
-            if isinstance(prefix, PureWindowsPath) == cwd_is_win:
+            if isinstance(prefix, Path) and isinstance(root, Path):
                 with suppress(OSError, ValueError):
                     same = os.path.samefile(prefix, root)
             _need(

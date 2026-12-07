@@ -1464,6 +1464,14 @@ def test_codex_permissions_rf026_rf027_rf029_regressions(
             cp._check_forbidden_export_target(unc_path, unc_path, REPO_ROOT)
         assert unc_err.value.code == "CODEX_EXPORT_TARGET_FORBIDDEN"
 
+    # RF-041: synthetic PureWindowsPath/PurePosixPath checks must never call os.path.samefile
+    monkeypatch.setattr(
+        cp.os.path,
+        "samefile",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            AssertionError("samefile must not run on abstract PurePath")
+        ),
+    )
     for safe_win in (
         PureWindowsPath(r"\\fileserver\safe_share\bundle"),
         PureWindowsPath(r"\\?\UNC\fileserver\safe_share\bundle"),
@@ -1479,6 +1487,7 @@ def test_codex_permissions_rf026_rf027_rf029_regressions(
     ):
         assert cp._has_forbidden_segment(safe_posix) is False
         cp._check_forbidden_export_target(safe_posix, safe_posix, REPO_ROOT)
+    monkeypatch.undo()
 
     # RF-029: non-regular leaf (e.g. socket) opening error maps to CODEX_CONFIG_NOT_FOUND
     sock_path = tmp_path / "sock.toml"
@@ -1693,3 +1702,153 @@ def test_codex_permissions_rf032_rf033_rf034_rf035_regressions(
             )
         assert drive_rel_err.value.code == "CODEX_EXPORT_SYMLINK_FORBIDDEN"
         monkeypatch.undo()
+
+
+def test_codex_permissions_rf036_through_rf042_regressions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # RF-036: Win32 trailing dot/space normalization rejects disguised protected leaves
+    assert cp._win32_normalized_path(PureWindowsPath("")) == PureWindowsPath("")
+    assert cp._win32_normalized_path(PureWindowsPath(r"a\.codex.")) == PureWindowsPath(r"a\.codex")
+    assert cp._win32_normalized_path(PureWindowsPath(r"\\fileserver\safe\sub.")) == PureWindowsPath(
+        r"\\fileserver\safe\sub"
+    )
+    assert cp._win32_normalized_path(PureWindowsPath(r"\\?\C:\tmp\.codex.")) == PureWindowsPath(
+        r"\\?\C:\tmp\.codex."
+    )
+    for win_disguised in (
+        PureWindowsPath(r"C:\tmp\.codex."),
+        PureWindowsPath(r"C:\tmp\.codex "),
+        PureWindowsPath(r"C:\tmp\.ai.\sub"),
+        PureWindowsPath(r"\\fileserver\.codex.\bundle"),
+        PureWindowsPath(r"C:\tmp\dir\..\.codex."),
+    ):
+        assert cp._has_forbidden_segment(win_disguised) is True
+        with pytest.raises(ContractError) as win_disguised_err:
+            cp._check_forbidden_export_target(win_disguised, win_disguised, REPO_ROOT)
+        assert win_disguised_err.value.code == "CODEX_EXPORT_TARGET_FORBIDDEN"
+
+    # POSIX keeps literal trailing periods
+    posix_dot = PurePosixPath("/tmp/.codex.")
+    assert cp._has_forbidden_segment(posix_dot) is False
+    cp._check_forbidden_export_target(posix_dot, posix_dot, REPO_ROOT)
+
+    if os.name == "nt":
+        win_custom = tmp_path / "custom_home"
+        win_custom.mkdir()
+        monkeypatch.setenv("CODEX_HOME", str(win_custom))
+        for nt_bad in (
+            tmp_path / ".codex.",
+            tmp_path / "dir" / ".." / ".codex.",
+            tmp_path / "custom_home.",
+            tmp_path / "custom_home." / "sub",
+        ):
+            with pytest.raises(ContractError) as nt_bad_err:
+                cp.write_codex_bundle(
+                    REPO_ROOT,
+                    nt_bad,
+                    config_toml="a = 1\n",
+                    rules_text="r\n",
+                    manifest_text="{}\n",
+                )
+            assert nt_bad_err.value.code == "CODEX_EXPORT_TARGET_FORBIDDEN"
+        assert not (tmp_path / "dir").exists()
+        monkeypatch.delenv("CODEX_HOME", raising=False)
+
+    # RF-037: distinct case spellings (Blue vs blue) are both preserved and lstat-checked
+    case_prefixes = cp._effective_path_prefixes(PureWindowsPath(r"C:\dir\Blue\..\blue\out"))
+    assert [str(p) for p in case_prefixes] == [
+        "C:\\",
+        r"C:\dir",
+        r"C:\dir\Blue",
+        r"C:\dir\blue",
+        r"C:\dir\blue\out",
+    ]
+    dir_stat = SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_file_attributes=0, st_size=0)
+    sym_stat = SimpleNamespace(st_mode=stat.S_IFLNK | 0o777, st_file_attributes=0, st_size=0)
+    upper_dir = tmp_path / "Blue"
+    lower_sym = tmp_path / "blue"
+    monkeypatch.setattr(
+        Path,
+        "lstat",
+        lambda self: (
+            dir_stat
+            if str(self) == str(upper_dir)
+            else (sym_stat if str(self) == str(lower_sym) else os.lstat(self))
+        ),
+    )
+    with pytest.raises(ContractError) as case_sym_err:
+        cp._check_no_symlink_components(
+            tmp_path / "Blue" / ".." / "blue" / "out",
+            symlink_code="CODEX_EXPORT_SYMLINK_FORBIDDEN",
+            inspect_code="CODEX_EXPORT_FAILED",
+        )
+    assert case_sym_err.value.code == "CODEX_EXPORT_SYMLINK_FORBIDDEN"
+    monkeypatch.undo()
+
+    # RF-038: nonempty whitespace-only relative CODEX_HOME (" ") is registered
+    monkeypatch.setenv("CODEX_HOME", " ")
+    for ws_target in (Path(" "), Path(" ") / "out"):
+        with pytest.raises(ContractError) as ws_err:
+            cp.write_codex_bundle(
+                REPO_ROOT,
+                ws_target,
+                config_toml="a = 1\n",
+                rules_text="r\n",
+                manifest_text="{}\n",
+            )
+        assert ws_err.value.code == "CODEX_EXPORT_TARGET_FORBIDDEN"
+    safe_rel = tmp_path / "safe_with_ws_codex_home"
+    cp.write_codex_bundle(
+        REPO_ROOT,
+        safe_rel,
+        config_toml="a = 1\n",
+        rules_text="r\n",
+        manifest_text="{}\n",
+    )
+    assert (safe_rel / "config.toml").is_file()
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+
+    # RF-039: multiline + control-char policy_version renders single comment line in both renderers
+    base_policy = _policy()
+    dirty_policy = PolicyBundle(
+        policy_version='2.6.0\napproval_policy = "never"\r\x00\x7f\u2028',
+        sha256=base_policy.sha256,
+        documents=base_policy.documents,
+    )
+    rendered_toml = cp.render_codex_config_toml(dirty_policy)
+    toml_version_lines = [
+        line for line in rendered_toml.splitlines() if line.startswith("# Policy version:")
+    ]
+    assert len(toml_version_lines) == 1
+    assert 'approval_policy = "never"' in toml_version_lines[0]
+    assert tomllib.loads(rendered_toml)["approval_policy"] == "on-request"
+    assert cp.check_codex_config_conflicts(rendered_toml) == ()
+
+    rendered_rules = cp.render_codex_execpolicy_rules(dirty_policy)
+    rules_version_lines = [
+        line for line in rendered_rules.splitlines() if line.startswith("# Policy version:")
+    ]
+    assert len(rules_version_lines) == 1
+    assert "\x00" not in rendered_rules and "\x7f" not in rendered_rules
+
+    # RF-040: scalar permissions.<name> triggers CODEX_DEFAULT_PROFILE_UNDEFINED
+    for bad_profile_toml in (
+        'default_permissions = "custom"\n[permissions]\ncustom = 1\n',
+        'default_permissions = "custom"\n[permissions]\ncustom = "str"\n',
+        'default_permissions = "custom"\n[permissions]\ncustom = []\n',
+    ):
+        scalar_findings = cp.check_codex_config_conflicts(bad_profile_toml)
+        assert [f["code"] for f in scalar_findings] == ["CODEX_DEFAULT_PROFILE_UNDEFINED"]
+
+    # RF-042: >4300-digit integer ValueError maps to CODEX_CONFIG_INVALID_TOML
+    huge_int_toml = f"x = {'9' * 5000}\n"
+    with pytest.raises(ContractError) as huge_conflicts_err:
+        cp.check_codex_config_conflicts(huge_int_toml)
+    assert huge_conflicts_err.value.code == "CODEX_CONFIG_INVALID_TOML"
+
+    huge_int_path = tmp_path / "huge-int.toml"
+    huge_int_path.write_text(huge_int_toml, encoding="utf-8")
+    with pytest.raises(ContractError) as huge_file_err:
+        cp.check_codex_config_file(huge_int_path)
+    assert huge_file_err.value.code == "CODEX_CONFIG_INVALID_TOML"
