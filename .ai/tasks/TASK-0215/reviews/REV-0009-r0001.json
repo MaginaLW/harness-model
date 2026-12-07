@@ -1,0 +1,151 @@
+{
+  "context_sha256": "184f6e0cf2babce19775fbcbfd0141a58788496b72f776c99ddc5648305d5bbe",
+  "findings": [
+    {
+      "evidence_refs": [
+        "src/aiflow/codex_permissions.py:994",
+        "src/aiflow/codex_permissions.py:1007",
+        "src/aiflow/codex_permissions.py:1009",
+        ".ai/tasks/TASK-0215/spec.md:34"
+      ],
+      "finding_id": "RF-002",
+      "location": {
+        "line": 1005,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "Publication can write into a replacement directory. The first destination identity comes from opening the name after mkdir. O_NOFOLLOW rejects a symlink but accepts a different real directory, which then receives all three entries."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/codex_permissions.py:835",
+        "src/aiflow/codex_permissions.py:838",
+        "src/aiflow/codex_permissions.py:844",
+        "src/aiflow/codex_permissions.py:845"
+      ],
+      "finding_id": "RF-013",
+      "location": {
+        "line": 845,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "Rollback now opens rules with O_NOFOLLOW and verifies the opened directory and its file. The final rmdir still acts on the current rules name after closing that descriptor. It can remove a replacement empty directory."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/codex_permissions.py:793",
+        "src/aiflow/codex_permissions.py:799",
+        "src/aiflow/codex_permissions.py:803",
+        "src/aiflow/codex_permissions.py:808",
+        "src/aiflow/codex_permissions.py:812"
+      ],
+      "finding_id": "RF-014",
+      "location": {
+        "line": 795,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "Staging cleanup uses descriptors but ignores the recorded identities of its children. It unlinks files by name and opens rules without comparing its identity to rules_dir_id. Replacement entries can be deleted. A mismatched staging name also returns cleanup success."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/codex_permissions.py:752",
+        "src/aiflow/codex_permissions.py:994",
+        "src/aiflow/codex_permissions.py:995",
+        "src/aiflow/codex_permissions.py:1027",
+        "src/aiflow/codex_permissions.py:1115",
+        "tests/unit/test_codex_permissions.py:537"
+      ],
+      "finding_id": "RF-005",
+      "location": {
+        "line": 1027,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "claim_returned records that the call returned, but cannot identify the directory. Before claimed_id is available, both rollback paths can remove a replacement empty directory. An interrupt between successful creation and storing the flag can still leave the original directory behind."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/codex_permissions.py:1025",
+        "src/aiflow/codex_permissions.py:1027",
+        "src/aiflow/codex_permissions.py:1039"
+      ],
+      "finding_id": "RF-004",
+      "location": {
+        "line": 1026,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Destination rollback still discards rmdir errors when the claim returned but identity capture failed. The caller can receive a ContractError or KeyboardInterrupt with no indication that the output directory remains."
+    },
+    {
+      "evidence_refs": [
+        "tests/unit/test_codex_permissions.py:389",
+        "tests/unit/test_codex_permissions.py:537",
+        "tests/unit/test_codex_permissions.py:896",
+        "tests/unit/test_codex_permissions.py:1108",
+        "src/aiflow/codex_permissions.py:581",
+        "src/aiflow/codex_permissions.py:1096",
+        ".github/workflows/ai-quality-gate.yml:16"
+      ],
+      "finding_id": "RF-016",
+      "location": {
+        "line": 538,
+        "path": "tests/unit/test_codex_permissions.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "The real symlink case is present, but the Ubuntu tests still patch helpers the native descriptor path bypasses. The lstat, pre-identity interrupt, rmtree, and mkdtemp cases expect exceptions that their selected implementation never raises. Select the fallback explicitly for those cases and exercise the descriptor path separately."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/codex_permissions.py:767",
+        "src/aiflow/codex_permissions.py:793",
+        "src/aiflow/codex_permissions.py:801",
+        "src/aiflow/codex_permissions.py:981",
+        "src/aiflow/codex_permissions.py:986",
+        ".ai/tasks/TASK-0215/spec.md:34"
+      ],
+      "finding_id": "RF-018",
+      "location": {
+        "line": 772,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "A staging write failure can leave a partial file behind. _write_fd_text creates the file before writing, but the caller records it only after the helper returns. On a disk-full error, cleanup skips the unrecorded file and cannot remove the nonempty staging directory."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/codex_permissions.py:829",
+        "src/aiflow/codex_permissions.py:833",
+        "src/aiflow/codex_permissions.py:849",
+        "src/aiflow/codex_permissions.py:1009",
+        "src/aiflow/codex_permissions.py:1010",
+        ".ai/tasks/TASK-0215/spec.md:34"
+      ],
+      "finding_id": "RF-019",
+      "location": {
+        "line": 1010,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "An interrupt after rename succeeds but before published.add leaves a moved entry outside rollback bookkeeping. Rollback skips that entry and cannot remove the nonempty output directory. It should reconcile publication against the recorded staged identities."
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-07T02:17:51Z",
+  "review_id": "REV-0009",
+  "review_stage": "implementation",
+  "reviewer": "codex-gpt-6-2-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "RF-015 and RF-017 are resolved at a877e537. Six prior findings remain open, and two additional failure paths can leave partial exports. I verified the context and evidence hashes and independently passed all 19 focused unit tests and the CLI export/check round trip on Windows. The pinned report confirms 99% diff coverage, 100% diff coverage for cli.py, and 99.22% line and 97.44% branch coverage for codex_permissions.py. Linux behavior was reviewed statically.",
+  "task_id": "TASK-0215"
+}

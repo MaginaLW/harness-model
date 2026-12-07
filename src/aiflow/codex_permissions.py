@@ -748,8 +748,11 @@ def _rollback_path_export(
     if claimed_id is None:
         if remove_empty:
             try:
-                if output_dir.is_dir() and not is_reparse_or_symlink(output_dir.lstat()):
+                info = output_dir.lstat()
+                if stat.S_ISDIR(info.st_mode) and not is_reparse_or_symlink(info):
                     output_dir.rmdir()
+            except FileNotFoundError:
+                return None
             except OSError as error:
                 return str(error)
         return None
@@ -762,90 +765,97 @@ def _rollback_path_export(
     return None
 
 
-def _write_fd_text(dir_fd: int, filename: str, content: str) -> tuple[int, int]:
+def _write_fd_text(
+    dir_fd: int,
+    filename: str,
+    content: str,
+    staged_files: dict[str, tuple[int, int]],
+    key: str,
+) -> None:
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(filename, flags, 0o600, dir_fd=dir_fd)
     try:
+        st = os.fstat(fd)
+        staged_files[key] = (st.st_dev, st.st_ino)
         data = content.encode("utf-8")
         view = memoryview(data)
         while view:
             written = os.write(fd, view)
             view = view[written:]
-        st = os.fstat(fd)
-        return (st.st_dev, st.st_ino)
     finally:
         os.close(fd)
 
 
-def _cleanup_fd_staging(
-    parent_fd: int,
-    stage_fd: int,
-    stage_name: str,
-    stage_id: tuple[int, int],
-    staged_files: Mapping[str, tuple[int, int]],
-    rules_dir_id: tuple[int, int] | None,
-) -> str | None:
+def _unlink_if_matches(dir_fd: int, name: str, expected_id: tuple[int, int]) -> str | None:
     try:
-        st = os.fstat(stage_fd)
-        if (st.st_dev, st.st_ino) != stage_id:
-            return "staging directory identity mismatch"
-        for name in ("manifest.json", "config.toml"):
-            if name in staged_files:
-                with suppress(FileNotFoundError):
-                    os.unlink(name, dir_fd=stage_fd)
-        if rules_dir_id is not None:
-            dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-            with suppress(FileNotFoundError):
-                rfd = os.open("rules", dir_flags, dir_fd=stage_fd)
-                try:
-                    if "rules/aiflow-permissions.rules" in staged_files:
-                        with suppress(FileNotFoundError):
-                            os.unlink("aiflow-permissions.rules", dir_fd=rfd)
-                finally:
-                    os.close(rfd)
-                os.rmdir("rules", dir_fd=stage_fd)
-        parent_view = os.stat(stage_name, dir_fd=parent_fd, follow_symlinks=False)
-        if (parent_view.st_dev, parent_view.st_ino) == stage_id:
-            os.rmdir(stage_name, dir_fd=parent_fd)
-    except OSError as error:
-        return str(error)
+        fst = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    if (fst.st_dev, fst.st_ino) != expected_id:
+        return f"file '{name}' identity mismatch; preserved foreign entry"
+    os.unlink(name, dir_fd=dir_fd)
     return None
 
 
-def _rollback_fd_export(
+def _remove_verified_subdir(
+    dir_fd: int,
+    subdir_name: str,
+    expected_dir_id: tuple[int, int],
+    child_name: str,
+    expected_child_id: tuple[int, int] | None,
+) -> str | None:
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        rfd = os.open(subdir_name, dir_flags, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return None
+    try:
+        rst = os.fstat(rfd)
+        if (rst.st_dev, rst.st_ino) != expected_dir_id:
+            return f"directory '{subdir_name}' identity mismatch"
+        if expected_child_id is not None:
+            err = _unlink_if_matches(rfd, child_name, expected_child_id)
+            if err:
+                return err
+        view = os.stat(subdir_name, dir_fd=dir_fd, follow_symlinks=False)
+        if (view.st_dev, view.st_ino) != expected_dir_id:
+            return f"directory '{subdir_name}' name identity mismatch"
+        os.rmdir(subdir_name, dir_fd=dir_fd)
+    finally:
+        os.close(rfd)
+    return None
+
+
+def _cleanup_fd_dir(
     parent_fd: int,
-    dst_fd: int,
+    target_fd: int,
     name: str,
-    claimed_id: tuple[int, int],
-    published: set[str],
+    expected_dir_id: tuple[int, int],
     staged_files: Mapping[str, tuple[int, int]],
     rules_dir_id: tuple[int, int] | None,
 ) -> str | None:
     try:
-        st = os.fstat(dst_fd)
-        if (st.st_dev, st.st_ino) != claimed_id:
-            return "claimed directory identity mismatch; preserved foreign directory"
+        st = os.fstat(target_fd)
+        if (st.st_dev, st.st_ino) != expected_dir_id:
+            return f"directory '{name}' identity mismatch; preserved foreign directory"
         for rel in ("manifest.json", "config.toml"):
-            if rel in published:
-                fst = os.stat(rel, dir_fd=dst_fd, follow_symlinks=False)
-                if (fst.st_dev, fst.st_ino) == staged_files[rel]:
-                    os.unlink(rel, dir_fd=dst_fd)
-        if "rules" in published and rules_dir_id is not None:
-            dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-            rules_fd = os.open("rules", dir_flags, dir_fd=dst_fd)
-            try:
-                rst = os.fstat(rules_fd)
-                if (rst.st_dev, rst.st_ino) != rules_dir_id:
-                    return "published rules directory identity mismatch"
-                rfst = os.stat("aiflow-permissions.rules", dir_fd=rules_fd, follow_symlinks=False)
-                if (rfst.st_dev, rfst.st_ino) == staged_files["rules/aiflow-permissions.rules"]:
-                    os.unlink("aiflow-permissions.rules", dir_fd=rules_fd)
-            finally:
-                os.close(rules_fd)
-            os.rmdir("rules", dir_fd=dst_fd)
-        dst_view = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-        if (dst_view.st_dev, dst_view.st_ino) != claimed_id:
-            return "destination directory name identity mismatch"
+            if rel in staged_files:
+                err = _unlink_if_matches(target_fd, rel, staged_files[rel])
+                if err:
+                    return err
+        if rules_dir_id is not None:
+            err = _remove_verified_subdir(
+                target_fd,
+                "rules",
+                rules_dir_id,
+                "aiflow-permissions.rules",
+                staged_files.get("rules/aiflow-permissions.rules"),
+            )
+            if err:
+                return err
+        view = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        if (view.st_dev, view.st_ino) != expected_dir_id:
+            return f"directory '{name}' name identity mismatch"
         os.rmdir(name, dir_fd=parent_fd)
     except OSError as error:
         return str(error)
@@ -946,6 +956,17 @@ def _raise_export_error(error: BaseException, cleanup_errors: list[str]) -> NoRe
     raise error
 
 
+def _verify_fresh_claimed_dir(dst_fd: int) -> tuple[int, int]:
+    st = os.fstat(dst_fd)
+    uid_ok = not hasattr(os, "geteuid") or st.st_uid == os.geteuid()
+    _need(
+        stat.S_ISDIR(st.st_mode) and uid_ok and os.listdir(dst_fd) == [],
+        "Claimed export directory failed ownership or emptiness check",
+        "CODEX_EXPORT_FAILED",
+    )
+    return (st.st_dev, st.st_ino)
+
+
 def _write_codex_bundle_fd(
     output_dir: Path, config_toml: str, rules_text: str, manifest_text: str
 ) -> None:
@@ -965,7 +986,6 @@ def _write_codex_bundle_fd(
     claim_returned = False
     rules_dir_id: tuple[int, int] | None = None
     staged_files: dict[str, tuple[int, int]] = {}
-    published: set[str] = set()
     try:
         try:
             os.mkdir(stage_name, 0o700, dir_fd=parent_fd)
@@ -978,13 +998,17 @@ def _write_codex_bundle_fd(
             try:
                 rst = os.fstat(rfd)
                 rules_dir_id = (rst.st_dev, rst.st_ino)
-                staged_files["rules/aiflow-permissions.rules"] = _write_fd_text(
-                    rfd, "aiflow-permissions.rules", rules_text
+                _write_fd_text(
+                    rfd,
+                    "aiflow-permissions.rules",
+                    rules_text,
+                    staged_files,
+                    "rules/aiflow-permissions.rules",
                 )
             finally:
                 os.close(rfd)
-            staged_files["config.toml"] = _write_fd_text(stage_fd, "config.toml", config_toml)
-            staged_files["manifest.json"] = _write_fd_text(stage_fd, "manifest.json", manifest_text)
+            _write_fd_text(stage_fd, "config.toml", config_toml, staged_files, "config.toml")
+            _write_fd_text(stage_fd, "manifest.json", manifest_text, staged_files, "manifest.json")
         except OSError as error:
             raise ContractError(
                 "Could not stage Codex bundle", code="CODEX_EXPORT_FAILED"
@@ -1003,30 +1027,29 @@ def _write_codex_bundle_fd(
             ) from error
 
         dst_fd = os.open(output_dir.name, dir_flags, dir_fd=parent_fd)
-        st = os.fstat(dst_fd)
-        claimed_id = (st.st_dev, st.st_ino)
+        claimed_id = _verify_fresh_claimed_dir(dst_fd)
         for rel in ("rules", "config.toml", "manifest.json"):
             os.rename(rel, rel, src_dir_fd=stage_fd, dst_dir_fd=dst_fd)
-            published.add(rel)
     except BaseException as error:
         cleanup_errors: list[str] = []
         if dst_fd is not None and claimed_id is not None:
-            rb_err = _rollback_fd_export(
-                parent_fd,
-                dst_fd,
-                output_dir.name,
-                claimed_id,
-                published,
-                staged_files,
-                rules_dir_id,
+            rb_err = _cleanup_fd_dir(
+                parent_fd, dst_fd, output_dir.name, claimed_id, staged_files, rules_dir_id
             )
             if rb_err:
                 cleanup_errors.append(rb_err)
         elif claim_returned:
-            with suppress(OSError):
-                os.rmdir(output_dir.name, dir_fd=parent_fd)
+            try:
+                view = os.stat(output_dir.name, dir_fd=parent_fd, follow_symlinks=False)
+                uid_ok = not hasattr(os, "geteuid") or view.st_uid == os.geteuid()
+                if stat.S_ISDIR(view.st_mode) and uid_ok:
+                    os.rmdir(output_dir.name, dir_fd=parent_fd)
+            except FileNotFoundError:
+                pass
+            except OSError as rm_err:
+                cleanup_errors.append(str(rm_err))
         if stage_fd is not None and stage_id is not None:
-            stg_err = _cleanup_fd_staging(
+            stg_err = _cleanup_fd_dir(
                 parent_fd, stage_fd, stage_name, stage_id, staged_files, rules_dir_id
             )
             if stg_err:
@@ -1039,7 +1062,7 @@ def _write_codex_bundle_fd(
         _raise_export_error(error, cleanup_errors)
     else:
         assert stage_fd is not None and stage_id is not None
-        post_stg_err = _cleanup_fd_staging(
+        post_stg_err = _cleanup_fd_dir(
             parent_fd, stage_fd, stage_name, stage_id, staged_files, rules_dir_id
         )
         if post_stg_err:
