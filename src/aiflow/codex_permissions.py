@@ -381,16 +381,22 @@ def _is_absolute_toml_path(key: str) -> bool:
 
 
 def _has_model_pin(mapping: Mapping[str, Any]) -> bool:
-    if "model" in mapping or "model_reasoning_effort" in mapping:
-        return True
-    return any(isinstance(v, Mapping) and _has_model_pin(v) for v in mapping.values())
+    stack: list[Mapping[str, Any]] = [mapping]
+    while stack:
+        current = stack.pop()
+        if "model" in current or "model_reasoning_effort" in current:
+            return True
+        for value in current.values():
+            if isinstance(value, Mapping):
+                stack.append(value)
+    return False
 
 
 def check_codex_config_conflicts(config_toml_text: str) -> tuple[dict[str, str], ...]:
     """Detect conflicts and unsafe settings in Codex config TOML text."""
     try:
         data = tomllib.loads(config_toml_text)
-    except (tomllib.TOMLDecodeError, ValueError) as error:
+    except (tomllib.TOMLDecodeError, ValueError, RecursionError) as error:
         raise ContractError(
             "Codex configuration is not valid TOML",
             code="CODEX_CONFIG_INVALID_TOML",
@@ -830,20 +836,17 @@ def _has_forbidden_segment(path: PurePath) -> bool:
 
 
 def _expand_windows_variants(path: _PathT, *, include_abspath: bool = True) -> tuple[_PathT, ...]:
-    stripped = _strip_windows_device_prefix(path)
-    items: list[_PathT] = [
-        path,
-        stripped,
-        _win32_normalized_path(path),
-        _win32_normalized_path(stripped),
-    ]
+    is_verbatim = isinstance(path, PureWindowsPath) and str(path)[:4] in {"\\\\?\\", "\\\\.\\"}
+    if is_verbatim:
+        items: list[_PathT] = [path]
+        stripped = _strip_windows_device_prefix(path)
+        if stripped != path and _win32_normalized_path(stripped) == stripped:
+            items.append(stripped)
+        return _dedup_paths(items)
+    items = [path, _win32_normalized_path(path)]
     if include_abspath:
         for item in list(items):
-            if (
-                isinstance(item, Path)
-                and isinstance(item, PureWindowsPath)
-                and not str(item).startswith(("\\\\?\\", "\\\\.\\"))
-            ):
+            if isinstance(item, Path) and isinstance(item, PureWindowsPath):
                 items.append(type(item)(os.path.abspath(str(item))))
     return _dedup_paths(items)
 
@@ -860,7 +863,10 @@ def _add_forbidden_root(roots: list[Path], path: Path) -> None:
     seen_keys = {(type(root), str(root)) for root in roots}
     for base in bases:
         for variant in _expand_windows_variants(base, include_abspath=not has_blank_win32_part):
-            for candidate in (variant, Path(os.path.normpath(str(variant)))):
+            candidates = [variant]
+            if not str(variant).startswith(("\\\\?\\", "\\\\.\\")):
+                candidates.append(Path(os.path.normpath(str(variant))))
+            for candidate in candidates:
                 key = (type(candidate), str(candidate))
                 if key not in seen_keys:
                     seen_keys.add(key)
@@ -890,7 +896,12 @@ def _check_forbidden_export_target(
         _add_forbidden_root(forbidden_roots, Path.home() / ".codex")
     env_codex_home = os.environ.get("CODEX_HOME", "")
     if env_codex_home:
-        _add_forbidden_root(forbidden_roots, Path(env_codex_home).expanduser())
+        literal_home = Path(env_codex_home)
+        _add_forbidden_root(forbidden_roots, literal_home)
+        with suppress(RuntimeError):
+            expanded_home = literal_home.expanduser()
+            if str(expanded_home) != str(literal_home):
+                _add_forbidden_root(forbidden_roots, expanded_home)
     prefix_candidates: list[PurePath] = []
     for variant in variants:
         prefix_candidates.extend(_effective_path_prefixes(variant))
@@ -1326,14 +1337,20 @@ def write_codex_bundle(
         inspect_code="CODEX_EXPORT_FAILED",
     )
     resolved_dir = output_dir.resolve()
-    _check_forbidden_export_target(output_dir, resolved_dir, repository_root)
+    canonical_output = _win32_normalized_path(resolved_dir)
+    _check_forbidden_export_target(output_dir, canonical_output, repository_root)
+    if resolved_dir != canonical_output:
+        _check_forbidden_export_target(output_dir, resolved_dir, repository_root)
     _need(
-        not output_dir.exists() and not output_dir.is_symlink() and not resolved_dir.exists(),
+        not output_dir.exists()
+        and not output_dir.is_symlink()
+        and not resolved_dir.exists()
+        and not canonical_output.exists()
+        and not canonical_output.is_symlink(),
         "Export output directory already exists",
         "CODEX_EXPORT_EXISTS",
     )
 
-    canonical_output = resolved_dir
     parent = canonical_output.parent
     try:
         parent.mkdir(parents=True, exist_ok=True)

@@ -8,6 +8,7 @@ import errno
 import json
 import os
 import stat
+import sys
 import tomllib
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import SimpleNamespace
@@ -1841,14 +1842,154 @@ def test_codex_permissions_rf036_through_rf042_regressions(
         scalar_findings = cp.check_codex_config_conflicts(bad_profile_toml)
         assert [f["code"] for f in scalar_findings] == ["CODEX_DEFAULT_PROFILE_UNDEFINED"]
 
-    # RF-042: >4300-digit integer ValueError maps to CODEX_CONFIG_INVALID_TOML
-    huge_int_toml = f"x = {'9' * 5000}\n"
-    with pytest.raises(ContractError) as huge_conflicts_err:
-        cp.check_codex_config_conflicts(huge_int_toml)
-    assert huge_conflicts_err.value.code == "CODEX_CONFIG_INVALID_TOML"
+    # RF-042 & RF-047: >4300-digit integer ValueError maps to CODEX_CONFIG_INVALID_TOML
+    # regardless of interpreter -X int_max_str_digits setting
+    prev_int_limit = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(4300)
+    try:
+        huge_int_toml = f"x = {'9' * 5000}\n"
+        with pytest.raises(ContractError) as huge_conflicts_err:
+            cp.check_codex_config_conflicts(huge_int_toml)
+        assert huge_conflicts_err.value.code == "CODEX_CONFIG_INVALID_TOML"
 
-    huge_int_path = tmp_path / "huge-int.toml"
-    huge_int_path.write_text(huge_int_toml, encoding="utf-8")
-    with pytest.raises(ContractError) as huge_file_err:
-        cp.check_codex_config_file(huge_int_path)
-    assert huge_file_err.value.code == "CODEX_CONFIG_INVALID_TOML"
+        huge_int_path = tmp_path / "huge-int.toml"
+        huge_int_path.write_text(huge_int_toml, encoding="utf-8")
+        with pytest.raises(ContractError) as huge_file_err:
+            cp.check_codex_config_file(huge_int_path)
+        assert huge_file_err.value.code == "CODEX_CONFIG_INVALID_TOML"
+    finally:
+        sys.set_int_max_str_digits(prev_int_limit)
+
+
+def test_codex_permissions_rf043_through_rf046_regressions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # RF-043: CODEX_HOME="~/rel-codex" protects both literal cwd/~/rel-codex and ~/rel-codex
+    monkeypatch.setenv("CODEX_HOME", "~/rel-codex")
+    for rel_target in (
+        Path.cwd() / "~" / "rel-codex" / "out",
+        Path.home() / "rel-codex" / "out",
+    ):
+        with pytest.raises(ContractError) as tilde_err:
+            cp.write_codex_bundle(
+                REPO_ROOT,
+                rel_target,
+                config_toml="a = 1\n",
+                rules_text="r\n",
+                manifest_text="{}\n",
+            )
+        assert tilde_err.value.code == "CODEX_EXPORT_TARGET_FORBIDDEN"
+
+    # RF-043: literal ~/rel-codex remains protected even when HOME/USERPROFILE are unset
+    monkeypatch.delenv("HOME", raising=False)
+    monkeypatch.delenv("USERPROFILE", raising=False)
+    with pytest.raises(ContractError) as unset_home_err:
+        cp._check_forbidden_export_target(
+            Path("~/rel-codex/out"),
+            Path.cwd() / "~" / "rel-codex" / "out",
+            REPO_ROOT,
+        )
+    assert unset_home_err.value.code == "CODEX_EXPORT_TARGET_FORBIDDEN"
+    monkeypatch.undo()
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+
+    # RF-044: portable canonical-output normalization for trailing-space / trailing-dot leaves
+    assert cp._win32_normalized_path(PureWindowsPath(r"C:\tmp\report ")) == PureWindowsPath(
+        r"C:\tmp\report"
+    )
+    assert cp._win32_normalized_path(PureWindowsPath(r"C:\tmp\report..")) == PureWindowsPath(
+        r"C:\tmp\report"
+    )
+    if os.name == "nt":
+        space_leaf = tmp_path / "report "
+        cp.write_codex_bundle(
+            REPO_ROOT,
+            space_leaf,
+            config_toml="a = 1\n",
+            rules_text="r\n",
+            manifest_text="{}\n",
+        )
+        assert (tmp_path / "report" / "config.toml").is_file()
+        with pytest.raises(ContractError) as retry_space_err:
+            cp.write_codex_bundle(
+                REPO_ROOT,
+                space_leaf,
+                config_toml="a = 1\n",
+                rules_text="r\n",
+                manifest_text="{}\n",
+            )
+        assert retry_space_err.value.code == "CODEX_EXPORT_EXISTS"
+
+        dot_leaf = tmp_path / "report_dot.."
+        cp.write_codex_bundle(
+            REPO_ROOT,
+            dot_leaf,
+            config_toml="a = 1\n",
+            rules_text="r\n",
+            manifest_text="{}\n",
+        )
+        assert (tmp_path / "report_dot" / "config.toml").is_file()
+        with pytest.raises(ContractError) as retry_dot_err:
+            cp.write_codex_bundle(
+                REPO_ROOT,
+                dot_leaf,
+                config_toml="a = 1\n",
+                rules_text="r\n",
+                manifest_text="{}\n",
+            )
+        assert retry_dot_err.value.code == "CODEX_EXPORT_EXISTS"
+
+        rb_space_leaf = tmp_path / "report_rb "
+        with pytest.raises(ContractError) as rb_space_err:
+            cp.write_codex_bundle(
+                REPO_ROOT,
+                rb_space_leaf,
+                config_toml="a = 1\n",
+                rules_text="r\n",
+                manifest_text="{}\n",
+                publish_entry=lambda _s, _d: (_ for _ in ()).throw(OSError("boom")),
+            )
+        assert rb_space_err.value.code == "CODEX_EXPORT_FAILED"
+        assert not (tmp_path / "report_rb").exists()
+        assert not list(tmp_path.glob(".aiflow-codex-stage-*"))
+
+    # RF-045: verbatim Windows paths preserve trailing dot semantics
+    assert cp._expand_windows_variants(PureWindowsPath(r"\\?\C:\tmp\fixture-home")) == (
+        PureWindowsPath(r"\\?\C:\tmp\fixture-home"),
+        PureWindowsPath(r"C:\tmp\fixture-home"),
+    )
+    assert cp._expand_windows_variants(PureWindowsPath(r"\\?\C:\tmp\fixture-home.")) == (
+        PureWindowsPath(r"\\?\C:\tmp\fixture-home."),
+    )
+    if os.name == "nt":
+        monkeypatch.setenv("CODEX_HOME", r"C:\tmp\fixture-home")
+        for blocked in (
+            PureWindowsPath(r"\\?\C:\tmp\fixture-home"),
+            PureWindowsPath(r"C:\tmp\fixture-home."),
+        ):
+            with pytest.raises(ContractError) as verbatim_blk_err:
+                cp._check_forbidden_export_target(blocked, blocked, REPO_ROOT)
+            assert verbatim_blk_err.value.code == "CODEX_EXPORT_TARGET_FORBIDDEN"
+        verbatim_sibling = PureWindowsPath(r"\\?\C:\tmp\fixture-home.")
+        cp._check_forbidden_export_target(verbatim_sibling, verbatim_sibling, REPO_ROOT)
+        monkeypatch.delenv("CODEX_HOME", raising=False)
+
+    # RF-046: deeply nested TOML and deeply nested [agents] dicts never raise RecursionError
+    deep_toml = "a = " + "[" * 2000 + "]" * 2000 + "\n"
+    with pytest.raises(ContractError) as deep_conflicts_err:
+        cp.check_codex_config_conflicts(deep_toml)
+    assert deep_conflicts_err.value.code == "CODEX_CONFIG_INVALID_TOML"
+
+    deep_toml_path = tmp_path / "deep-nested.toml"
+    deep_toml_path.write_text(deep_toml, encoding="utf-8")
+    with pytest.raises(ContractError) as deep_file_err:
+        cp.check_codex_config_file(deep_toml_path)
+    assert deep_file_err.value.code == "CODEX_CONFIG_INVALID_TOML"
+
+    deep_no_pin: dict[str, object] = {"leaf": "ok"}
+    deep_with_pin: dict[str, object] = {"model": "gpt-5"}
+    for _ in range(2000):
+        deep_no_pin = {"sub": deep_no_pin}
+        deep_with_pin = {"sub": deep_with_pin}
+    assert cp._has_model_pin(deep_no_pin) is False
+    assert cp._has_model_pin(deep_with_pin) is True
