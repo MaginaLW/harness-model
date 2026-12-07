@@ -304,7 +304,10 @@ def test_render_and_write_codex_bundle_guards_and_rollback(
         cp.render_codex_bundle(REPO_ROOT, dry_run=False, output_dir=out)
     assert exists_err.value.code == "CODEX_EXPORT_EXISTS"
 
-    # Forbidden targets across projects and CODEX_HOME
+    # Forbidden targets across projects and CODEX_HOME (works even if HOME is unset)
+    fake_home = tmp_path / "fake-home"
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
     for bad_dir in (
         REPO_ROOT / ".codex" / "sub",
         tmp_path / "other-project" / ".codex",
@@ -315,6 +318,13 @@ def test_render_and_write_codex_bundle_guards_and_rollback(
         with pytest.raises(ContractError) as forb_err:
             cp.render_codex_bundle(REPO_ROOT, dry_run=False, output_dir=bad_dir)
         assert forb_err.value.code == "CODEX_EXPORT_TARGET_FORBIDDEN"
+
+    # Also verify export succeeds cleanly when HOME/USERPROFILE are unset (sanitized env)
+    monkeypatch.delenv("HOME", raising=False)
+    monkeypatch.delenv("USERPROFILE", raising=False)
+    no_home_out = tmp_path / "exported-no-home"
+    cp.render_codex_bundle(REPO_ROOT, dry_run=False, output_dir=no_home_out)
+    assert (no_home_out / "config.toml").is_file()
 
     codex_home_dir = tmp_path / "custom-codex-home"
     monkeypatch.setenv("CODEX_HOME", str(codex_home_dir))

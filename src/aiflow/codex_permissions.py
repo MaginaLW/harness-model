@@ -550,11 +550,14 @@ def _check_forbidden_export_target(
             )
     repo_resolved = repository_root.resolve()
     forbidden_roots: list[Path] = [
-        (Path.home() / ".codex").resolve(),
         repo_resolved / ".codex",
         repo_resolved / ".ai",
         repo_resolved / ".git",
     ]
+    try:
+        forbidden_roots.append((Path.home() / ".codex").resolve())
+    except RuntimeError:
+        pass
     env_codex_home = os.environ.get("CODEX_HOME", "").strip()
     if env_codex_home:
         forbidden_roots.append(Path(env_codex_home).expanduser().resolve())
