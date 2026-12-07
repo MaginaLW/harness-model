@@ -5,7 +5,6 @@ from __future__ import annotations
 import errno
 import json
 import os
-import re
 import secrets
 import shutil
 import stat
@@ -14,7 +13,7 @@ import tomllib
 from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePath, PureWindowsPath
 from typing import Any, NoReturn
 
 from aiflow.errors import ContractError
@@ -475,13 +474,39 @@ def check_codex_config_conflicts(config_toml_text: str) -> tuple[dict[str, str],
     return tuple(findings)
 
 
+def _effective_path_prefixes(path: PurePath) -> tuple[PurePath, ...]:
+    """Return deduplicated lexical prefixes before and after any ``..`` collapse."""
+    parts = path.parts
+    if not parts:
+        return ()
+    if path.anchor:
+        anchor = type(path)(parts[0])
+        rest = parts[1:]
+    else:
+        anchor = type(path)(".")
+        rest = parts
+    stack: list[str] = []
+    seen: list[PurePath] = [anchor]
+    seen_set: set[PurePath] = {anchor}
+    for part in rest:
+        if part == ".":
+            continue
+        if part == "..":
+            if stack:
+                stack.pop()
+        else:
+            stack.append(part)
+        candidate = anchor.joinpath(*stack) if stack else anchor
+        if candidate not in seen_set:
+            seen_set.add(candidate)
+            seen.append(candidate)
+    return tuple(seen)
+
+
 def _check_no_symlink_components(path: Path, *, symlink_code: str, inspect_code: str) -> None:
     candidate = path if path.is_absolute() else Path.cwd() / path
-    parts = candidate.parts
-    cur = Path(parts[0])
-    for index, part in enumerate(parts):
-        if index > 0:
-            cur = cur / part
+    for prefix in _effective_path_prefixes(candidate):
+        cur = Path(prefix)
         try:
             info = cur.lstat()
         except FileNotFoundError:
@@ -687,30 +712,44 @@ def check_codex_config_file(config_path: Path) -> dict[str, Any]:
     }
 
 
-def _has_forbidden_segment(path: Path) -> bool:
+def _windows_unc_share(path: PurePath) -> str | None:
+    if not isinstance(path, PureWindowsPath) or not path.drive.startswith("\\\\"):
+        return None
+    parts = [part for part in path.drive[2:].split("\\") if part]
+    if len(parts) >= 4 and parts[0] in {"?", "."} and parts[1].casefold() == "unc":
+        return parts[3]
+    if len(parts) >= 2 and parts[0] not in {"?", "."}:
+        return parts[1]
+    return None
+
+
+def _has_forbidden_segment(path: PurePath) -> bool:
     for part in path.parts:
         if part.casefold() in _FORBIDDEN_EXPORT_SEGMENTS:
             return True
-    for seg in re.split(r"[\\/]+", str(path)):
-        if seg and seg.casefold() in _FORBIDDEN_EXPORT_SEGMENTS:
-            return True
-    return False
+    share = _windows_unc_share(path)
+    return share is not None and share.casefold() in _FORBIDDEN_EXPORT_SEGMENTS
 
 
 def _add_forbidden_root(roots: list[Path], path: Path) -> None:
     raw_abs = path if path.is_absolute() else Path.cwd() / path
-    if raw_abs not in roots:
-        roots.append(raw_abs)
+    candidates = [raw_abs, Path(os.path.normpath(str(raw_abs)))]
     with suppress(OSError, RuntimeError):
-        resolved = raw_abs.resolve()
-        if resolved not in roots:
-            roots.append(resolved)
+        candidates.append(raw_abs.resolve())
+    for candidate in candidates:
+        if candidate not in roots:
+            roots.append(candidate)
 
 
 def _check_forbidden_export_target(
-    raw_path: Path, resolved_path: Path, repository_root: Path
+    raw_path: PurePath, resolved_path: PurePath, repository_root: Path
 ) -> None:
-    raw_abs = raw_path if raw_path.is_absolute() else Path.cwd() / raw_path
+    if raw_path.is_absolute() or isinstance(raw_path, PureWindowsPath) != isinstance(
+        Path.cwd(), PureWindowsPath
+    ):
+        raw_abs: PurePath = raw_path
+    else:
+        raw_abs = Path.cwd() / raw_path
     for candidate in (raw_path, raw_abs, resolved_path):
         _need(
             not _has_forbidden_segment(candidate),
@@ -725,9 +764,21 @@ def _check_forbidden_export_target(
     env_codex_home = os.environ.get("CODEX_HOME", "").strip()
     if env_codex_home:
         _add_forbidden_root(forbidden_roots, Path(env_codex_home).expanduser())
-    prefixes = (raw_abs, *raw_abs.parents, resolved_path)
+    prefixes = tuple(
+        dict.fromkeys(
+            (
+                *_effective_path_prefixes(raw_abs),
+                raw_abs,
+                *raw_abs.parents,
+                resolved_path,
+                *resolved_path.parents,
+            )
+        )
+    )
     for prefix in prefixes:
         for root in forbidden_roots:
+            if isinstance(prefix, PureWindowsPath) != isinstance(root, PureWindowsPath):
+                continue
             _need(
                 prefix != root and not prefix.is_relative_to(root),
                 "Exporting into protected Codex or repository control directory is forbidden",
@@ -768,6 +819,10 @@ def _verify_claimed_identity(path: Path, claimed_id: tuple[int, int]) -> None:
     )
 
 
+def _format_cleanup_error(error: BaseException) -> str:
+    return str(error).strip() or type(error).__name__
+
+
 def _rollback_path_export(
     output_dir: Path, claimed_id: tuple[int, int] | None, *, remove_empty: bool
 ) -> str | None:
@@ -780,14 +835,14 @@ def _rollback_path_export(
             except FileNotFoundError:
                 return None
             except OSError as error:
-                return str(error)
+                return _format_cleanup_error(error)
         return None
     try:
         if _dir_identity(output_dir) != claimed_id:
             return "claimed directory identity mismatch; preserved foreign directory"
         shutil.rmtree(output_dir)
     except (OSError, ContractError) as error:
-        return str(error)
+        return _format_cleanup_error(error)
     return None
 
 
@@ -896,7 +951,7 @@ def _cleanup_fd_dir(
             return f"directory '{name}' name identity mismatch"
         os.rmdir(name, dir_fd=parent_fd)
     except OSError as error:
-        return str(error)
+        return _format_cleanup_error(error)
     return None
 
 
@@ -977,19 +1032,20 @@ def _stage_bundle_files(
 
 
 def _raise_export_error(error: BaseException, cleanup_errors: list[str]) -> NoReturn:
-    detail = "; ".join(msg for msg in cleanup_errors if msg)
+    has_cleanup_error = bool(cleanup_errors)
+    detail = "; ".join(msg.strip() or "cleanup failed" for msg in cleanup_errors)
     if isinstance(error, ContractError):
-        if detail:
+        if has_cleanup_error:
             raise ContractError(
                 f"{error.message} (cleanup error: {detail})", code=error.code
             ) from error
         raise error
     if isinstance(error, Exception):
         msg = "Failed to export Codex bundle"
-        if detail:
+        if has_cleanup_error:
             msg = f"{msg} (cleanup error: {detail})"
         raise ContractError(msg, code="CODEX_EXPORT_FAILED") from error
-    if detail:
+    if has_cleanup_error:
         raise ContractError(
             f"Failed to export Codex bundle (cleanup error: {detail})",
             code="CODEX_EXPORT_FAILED",
@@ -1090,7 +1146,7 @@ def _write_codex_bundle_fd(
             except FileNotFoundError:
                 pass
             except OSError as rm_err:
-                cleanup_errors.append(str(rm_err))
+                cleanup_errors.append(_format_cleanup_error(rm_err))
         if stage_fd is not None and stage_id is not None:
             stg_err = _cleanup_fd_dir(
                 parent_fd,
@@ -1107,7 +1163,7 @@ def _write_codex_bundle_fd(
             try:
                 os.rmdir(stage_name, dir_fd=parent_fd)
             except OSError as stg_err:
-                cleanup_errors.append(str(stg_err))
+                cleanup_errors.append(_format_cleanup_error(stg_err))
         _raise_export_error(error, cleanup_errors)
     else:
         assert stage_fd is not None and stage_id is not None
@@ -1207,13 +1263,13 @@ def write_codex_bundle(
             if staging_dir.exists():
                 shutil.rmtree(staging_dir)
         except OSError as stg_err:
-            cleanup_errors.append(str(stg_err))
+            cleanup_errors.append(_format_cleanup_error(stg_err))
         _raise_export_error(error, cleanup_errors)
 
     try:
         shutil.rmtree(staging_dir)
     except OSError as error:
         raise ContractError(
-            f"Exported Codex bundle, but staging cleanup failed: {error}",
+            f"Exported Codex bundle, but staging cleanup failed: {_format_cleanup_error(error)}",
             code="CODEX_EXPORT_CLEANUP_FAILED",
         ) from error

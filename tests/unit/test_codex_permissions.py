@@ -583,6 +583,42 @@ def test_render_and_write_codex_bundle_guards_and_rollback(
     assert "cleanup error: cleanup failed" in ki_exc.value.message
     assert ki_exc.value.__cause__ is ki
 
+    # RF-028: empty cleanup diagnostic still selects CODEX_EXPORT_FAILED and retains __cause__
+    ki_empty = KeyboardInterrupt("stop-empty")
+    with pytest.raises(ContractError) as ki_empty_exc:
+        cp._raise_export_error(ki_empty, [""])
+    assert ki_empty_exc.value.code == "CODEX_EXPORT_FAILED"
+    assert "cleanup error: cleanup failed" in ki_empty_exc.value.message
+    assert ki_empty_exc.value.__cause__ is ki_empty
+
+    # RF-028: end-to-end interrupted write_codex_bundle where cleanup raises OSError()
+    monkeypatch.setattr(cp, "_supports_dir_fd_ops", lambda: False)
+    ki_e2e = KeyboardInterrupt("interrupt-e2e")
+    ki_e2e_dir = tmp_path / "interrupt-empty-oserror"
+    orig_rmtree = cp.shutil.rmtree
+    monkeypatch.setattr(
+        cp.shutil,
+        "rmtree",
+        lambda *_a, **_kw: (_ for _ in ()).throw(OSError()),
+    )
+    with pytest.raises(ContractError) as ki_e2e_exc:
+        cp.write_codex_bundle(
+            REPO_ROOT,
+            ki_e2e_dir,
+            config_toml="a = 1\n",
+            rules_text="",
+            manifest_text="{}\n",
+            publish_entry=lambda _s, _d: (_ for _ in ()).throw(ki_e2e),
+        )
+    assert ki_e2e_exc.value.code == "CODEX_EXPORT_FAILED"
+    assert "cleanup error: OSError" in ki_e2e_exc.value.message
+    assert ki_e2e_exc.value.__cause__ is ki_e2e
+    monkeypatch.undo()
+    if ki_e2e_dir.exists():
+        orig_rmtree(ki_e2e_dir)
+    for leftover in tmp_path.glob(".aiflow-codex-stage-*"):
+        orig_rmtree(leftover)
+
     # Identity change after claim preserves foreign directory instead of deleting it
     id_dir = tmp_path / "identity-swap"
     moved_away = tmp_path / "identity-moved-away"
@@ -1261,11 +1297,94 @@ def test_posix_dir_fd_and_cleanup_error_paths(
 def test_codex_permissions_rf026_rf027_rf029_regressions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # RF-026: raw traversal prefix inside custom CODEX_HOME is rejected before any mkdir
+    # RF-030: lexical prefix computation preserves prefixes before and after '..' collapse
+    assert cp._effective_path_prefixes(PurePosixPath("")) == ()
+    assert cp._effective_path_prefixes(PurePosixPath("a/b/../c")) == (
+        PurePosixPath("."),
+        PurePosixPath("a"),
+        PurePosixPath("a/b"),
+        PurePosixPath("a/c"),
+    )
+    assert cp._effective_path_prefixes(PurePosixPath("/../a")) == (
+        PurePosixPath("/"),
+        PurePosixPath("/a"),
+    )
+    assert cp._effective_path_prefixes(PurePosixPath("/a/missing/../link/out")) == (
+        PurePosixPath("/"),
+        PurePosixPath("/a"),
+        PurePosixPath("/a/missing"),
+        PurePosixPath("/a/link"),
+        PurePosixPath("/a/link/out"),
+    )
+
+    # RF-030: portable monkeypatched lstat catches symlink after missing/.. and before ..
+    fake_lnk = SimpleNamespace(st_mode=stat.S_IFLNK | 0o777, st_file_attributes=0, st_size=0)
+    portable_link = tmp_path / "portable_link_dir"
+    portable_link.mkdir()
+    missing_then_link = tmp_path / "missing_dir" / ".." / "portable_link_dir" / "out"
+    link_then_parent = portable_link / ".." / "out"
+    orig_resolve = Path.resolve
+    resolved_calls: list[Path] = []
+
+    def _spy_resolve(self: Path, strict: bool = False) -> Path:
+        resolved_calls.append(self)
+        return orig_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", _spy_resolve)
+    monkeypatch.setattr(
+        Path,
+        "lstat",
+        lambda self: fake_lnk if self == portable_link else os.lstat(self),
+    )
+    for bad_target in (missing_then_link, link_then_parent):
+        resolved_calls.clear()
+        with pytest.raises(ContractError) as sym_trav_err:
+            cp.write_codex_bundle(
+                REPO_ROOT,
+                bad_target,
+                config_toml="a = 1\n",
+                rules_text="r\n",
+                manifest_text="{}\n",
+            )
+        assert sym_trav_err.value.code == "CODEX_EXPORT_SYMLINK_FORBIDDEN"
+        assert bad_target not in resolved_calls
+        assert list(portable_link.iterdir()) == []
+    monkeypatch.undo()
+
+    # RF-030: real symlink traversal when supported by OS (always runs on Linux CI)
+    real_target = tmp_path / "real_link_target"
+    real_target.mkdir()
+    real_link = tmp_path / "real_link_dir"
+    try:
+        real_link.symlink_to(real_target, target_is_directory=True)
+    except OSError:
+        pass
+    else:
+        monkeypatch.setattr(Path, "resolve", _spy_resolve)
+        for bad_real in (
+            tmp_path / "missing_dir" / ".." / "real_link_dir" / "out",
+            real_link / ".." / "out",
+        ):
+            resolved_calls.clear()
+            with pytest.raises(ContractError) as real_trav_err:
+                cp.write_codex_bundle(
+                    REPO_ROOT,
+                    bad_real,
+                    config_toml="a = 1\n",
+                    rules_text="r\n",
+                    manifest_text="{}\n",
+                )
+            assert real_trav_err.value.code == "CODEX_EXPORT_SYMLINK_FORBIDDEN"
+            assert bad_real not in resolved_calls
+            assert list(real_target.iterdir()) == []
+        monkeypatch.undo()
+
+    # RF-026: raw traversal prefix inside custom CODEX_HOME is rejected even if outside target
     custom_home = tmp_path / "custom_home_dir"
     custom_home.mkdir()
     monkeypatch.setenv("CODEX_HOME", str(custom_home))
-    raw_escape = custom_home / "missing_nested" / ".." / "outside_export"
+    raw_escape = custom_home / "missing_nested" / ".." / ".." / "outside_export"
+    assert not raw_escape.resolve().is_relative_to(custom_home.resolve())
     with pytest.raises(ContractError) as codex_home_esc:
         cp.write_codex_bundle(
             REPO_ROOT,
@@ -1277,6 +1396,42 @@ def test_codex_permissions_rf026_rf027_rf029_regressions(
     assert codex_home_esc.value.code == "CODEX_EXPORT_TARGET_FORBIDDEN"
     assert not (custom_home / "missing_nested").exists()
     assert not (custom_home.parent / "outside_export").exists()
+
+    preceding_dotdot = (
+        tmp_path
+        / "other"
+        / ".."
+        / "custom_home_dir"
+        / "missing_nested"
+        / ".."
+        / ".."
+        / "outside_export"
+    )
+    assert not preceding_dotdot.resolve().is_relative_to(custom_home.resolve())
+    with pytest.raises(ContractError) as preceding_esc:
+        cp.write_codex_bundle(
+            REPO_ROOT,
+            preceding_dotdot,
+            config_toml="a = 1\n",
+            rules_text="r\n",
+            manifest_text="{}\n",
+        )
+    assert preceding_esc.value.code == "CODEX_EXPORT_TARGET_FORBIDDEN"
+    assert not (tmp_path / "other").exists()
+    assert not (custom_home / "missing_nested").exists()
+    assert not (tmp_path / "outside_export").exists()
+
+    # RF-026: $CODEX_HOME itself containing '..' still blocks effective traversal prefix
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "alias" / ".." / "custom_home_dir"))
+    with pytest.raises(ContractError) as dotdot_home_esc:
+        cp.write_codex_bundle(
+            REPO_ROOT,
+            preceding_dotdot,
+            config_toml="a = 1\n",
+            rules_text="r\n",
+            manifest_text="{}\n",
+        )
+    assert dotdot_home_esc.value.code == "CODEX_EXPORT_TARGET_FORBIDDEN"
     monkeypatch.delenv("CODEX_HOME", raising=False)
 
     # RF-026: legitimate non-forbidden '..' uses canonical parent without creating skipped dir
@@ -1294,18 +1449,36 @@ def test_codex_permissions_rf026_rf027_rf029_regressions(
     assert canonical_out.is_dir()
     assert not skipped_intermediate.exists()
 
-    # RF-027: Windows UNC share named .codex / .ai / .git is detected
-    for share in (".codex", ".ai", ".git"):
-        unc_path = PureWindowsPath(f"\\\\fileserver\\{share}\\bundle")
-        assert cp._has_forbidden_segment(unc_path) is True  # type: ignore[arg-type]
+    # RF-027 & RF-031: Windows UNC share named .codex/.ai/.git (including \\?\UNC\ and \\.\UNC\)
+    unc_forbidden = [
+        *(
+            PureWindowsPath(f"\\\\fileserver\\{share}\\bundle")
+            for share in (".codex", ".ai", ".git")
+        ),
+        PureWindowsPath(r"\\?\UNC\fileserver\.codex\bundle"),
+        PureWindowsPath(r"\\.\UNC\fileserver\.codex\bundle"),
+    ]
+    for unc_path in unc_forbidden:
+        assert cp._has_forbidden_segment(unc_path) is True
         with pytest.raises(ContractError) as unc_err:
-            cp._check_forbidden_export_target(
-                unc_path,  # type: ignore[arg-type]
-                unc_path,  # type: ignore[arg-type]
-                REPO_ROOT,
-            )
+            cp._check_forbidden_export_target(unc_path, unc_path, REPO_ROOT)
         assert unc_err.value.code == "CODEX_EXPORT_TARGET_FORBIDDEN"
-    assert cp._has_forbidden_segment(PureWindowsPath(r"\\fileserver\safe_share\bundle")) is False  # type: ignore[arg-type]
+
+    for safe_win in (
+        PureWindowsPath(r"\\fileserver\safe_share\bundle"),
+        PureWindowsPath(r"\\?\UNC\fileserver\safe_share\bundle"),
+        PureWindowsPath(r"\\?\C:\safe\bundle"),
+    ):
+        assert cp._has_forbidden_segment(safe_win) is False
+        cp._check_forbidden_export_target(safe_win, safe_win, REPO_ROOT)
+
+    # RF-031: POSIX filenames containing backslashes are accepted when native components are safe
+    for safe_posix in (
+        PurePosixPath(r"report\.ai\draft"),
+        PurePosixPath(r"/tmp/report\.ai\draft/out"),
+    ):
+        assert cp._has_forbidden_segment(safe_posix) is False
+        cp._check_forbidden_export_target(safe_posix, safe_posix, REPO_ROOT)
 
     # RF-029: non-regular leaf (e.g. socket) opening error maps to CODEX_CONFIG_NOT_FOUND
     sock_path = tmp_path / "sock.toml"
