@@ -1,0 +1,32 @@
+{
+  "context_sha256": "991d1765875f900ff709d09feb4249d0e1f737361fe45499f4abaa251139e59f",
+  "findings": [
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0215/spec.md:31",
+        ".ai/tasks/TASK-0215/spec.md:32",
+        ".ai/tasks/TASK-0215/spec.md:33",
+        ".ai/tasks/TASK-0215/spec.md:38",
+        ".ai/tasks/TASK-0215/spec.md:55",
+        ".github/workflows/ai-quality-gate.yml:16"
+      ],
+      "finding_id": "RF-004",
+      "location": {
+        "line": 33,
+        "path": ".ai/tasks/TASK-0215/spec.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "On Linux, os.rename(staging_dir, output_dir) can replace an empty directory created after preflight. Require an atomic rename that fails when the destination exists. Test with a real empty directory created immediately before publication and verify that it survives and the CLI reports CODEX_EXPORT_EXISTS. Also specify which error wins for an existing leaf symlink, since lines 31 and 32 assign different codes."
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-07T00:22:12Z",
+  "review_id": "REV-0003",
+  "review_stage": "design",
+  "reviewer": "codex-gpt-6-2-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "RF-003, RF-005, and RF-008 are resolved. The spec checks original path components before resolution and applies the protected-segment rules to both paths. It requires git status --short to yield matchedRules == [] and limits rollback to verified task hunks with a reverse-apply check and a stop on overlap. RF-004 remains open on Linux.",
+  "task_id": "TASK-0215"
+}

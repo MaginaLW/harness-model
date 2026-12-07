@@ -1,0 +1,16 @@
+[
+  {
+    "actor": "project-owner",
+    "approval_type": "spec",
+    "approved_at": "2026-12-07T00:27:26Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "97e19e2b0bdb63606fa16e1b3aea447a6a8ca6f1",
+    "decision_unit_id": "DU-001",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权: independent cross-family design review REV-0005 APPROVE with 0 open findings for TASK-0215 Codex permissions projection",
+    "schema_version": "1.0",
+    "spec_sha256": "178133f96b2017277451b09a4398a8f6901e73b7f224a3b2d18cb12aede7472d",
+    "subject_commit": "97e19e2b0bdb63606fa16e1b3aea447a6a8ca6f1",
+    "task_id": "TASK-0215"
+  }
+]

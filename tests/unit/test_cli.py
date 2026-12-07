@@ -70,3 +70,14 @@ def test_help_grouping_lifecycle_order_and_init_subcommand_descriptions(
                 subcmd,
                 init.stdout,
             )
+
+
+def test_codex_help_lists_render_and_check_and_epilog(
+    run_aiflow: Callable[..., subprocess.CompletedProcess[str]],
+) -> None:
+    root = run_aiflow("--help")
+    codex_help = run_aiflow("codex", "--help")
+    assert root.returncode == codex_help.returncode == 0
+    assert "Codex Prep" in root.stdout
+    assert "render" in codex_help.stdout
+    assert "check" in codex_help.stdout

@@ -1,0 +1,136 @@
+{
+  "context_sha256": "288e1efa2557dfc19caeb5592a16efb1fb3c9c4d5dbb58c47d15288dc4a42706",
+  "findings": [
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0215/spec.md:30",
+        ".ai/tasks/TASK-0215/spec.md:50",
+        ".ai/tasks/TASK-0215/task.yaml:40",
+        "codex-cli 0.171.0: codex exec --help"
+      ],
+      "finding_id": "RF-001",
+      "location": {
+        "line": 45,
+        "path": ".ai/tasks/TASK-0215/spec.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "Replace the live exec acceptance test with an offline check that accepts the exported config and rejects an invalid control. A temporary CODEX_HOME does not prevent codex exec from reading stdin or contacting a model provider."
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0215/spec.md:30",
+        ".ai/tasks/TASK-0215/spec.md:45",
+        ".ai/tasks/TASK-0215/spec.md:59",
+        "src/aiflow/verification_level.py:20",
+        "src/aiflow/verification_level.py:187"
+      ],
+      "finding_id": "RF-002",
+      "location": {
+        "line": 65,
+        "path": ".ai/tasks/TASK-0215/task.yaml"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "The frozen spec requires a real CLI integration test while the decision unit declares integration_required false. Reconcile the requirement and reclassify before freezing the verification level. A required integration selects V2."
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0215/spec.md:5",
+        ".ai/tasks/TASK-0215/spec.md:35",
+        ".ai/tasks/TASK-0215/spec.md:44"
+      ],
+      "finding_id": "RF-003",
+      "location": {
+        "line": 23,
+        "path": ".ai/tasks/TASK-0215/spec.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "The export guard names only the current repository's .codex and checks links inside the target tree. Require checks on resolved destinations and their ancestors, including another project's .codex, so a preparation command cannot install active files."
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0215/spec.md:43",
+        ".ai/tasks/TASK-0215/spec.md:44",
+        "src/aiflow/storage.py:182"
+      ],
+      "finding_id": "RF-004",
+      "location": {
+        "line": 23,
+        "path": ".ai/tasks/TASK-0215/spec.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "Define all-or-nothing publication for the three export files. A conflict or write failure on a later file can leave a partial bundle that the overwrite guard prevents retrying. Test that failure preserves existing files and publishes none of the new ones."
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0215/spec.md:11",
+        ".ai/policy/permissions.yaml:13",
+        "codex-cli 0.171.0: codex execpolicy check --help"
+      ],
+      "finding_id": "RF-005",
+      "location": {
+        "line": 45,
+        "path": ".ai/tasks/TASK-0215/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Specify command arguments and expected decisions for all six action mappings. The execpolicy check requires command tokens, and successful evaluation alone does not establish that the intended rule matched or returned prompt or forbidden."
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0215/spec.md:11",
+        ".ai/tasks/TASK-0215/spec.md:42",
+        ".ai/tasks/TASK-0215/spec.md:43"
+      ],
+      "finding_id": "RF-006",
+      "location": {
+        "line": 13,
+        "path": ".ai/tasks/TASK-0215/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Define the secret paths or patterns that each profile must deny and verify representative matches. The spec names a constant but gives no required entries, so a self-consistent render can pass while leaving the intended secrets readable."
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0215/spec.md:57",
+        "src/aiflow/cli.py:310"
+      ],
+      "finding_id": "RF-007",
+      "location": {
+        "line": 22,
+        "path": ".ai/tasks/TASK-0215/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Define stable errors for unreadable, oversized, linked and invalid-UTF-8 config files. The spec promises exit 1 but leaves these cases without a complete error contract, and the CLI catches only AiflowError."
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0215/spec.md:63",
+        ".ai/tasks/TASK-0215/spec.md:65",
+        ".ai/tasks/TASK-0215/task.yaml:7"
+      ],
+      "finding_id": "RF-008",
+      "location": {
+        "line": 64,
+        "path": ".ai/tasks/TASK-0215/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Reverse only this task's changes before merge. Restoring both shared files wholesale from the moving origin/main ref can discard unrelated edits in the index and worktree."
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-07T00:14:24Z",
+  "review_id": "REV-0001",
+  "review_stage": "design",
+  "reviewer": "codex-gpt-6-2-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "The frozen context matches the checkout. No Owner-only files changed, .codex/config.toml is unchanged, and neither .codex/hooks.json nor .codex/rules/ exists. F7 passes all six baseline checks, and the proposed CLI addition preserves its help requirements. The design reuses the safe YAML loader and forbids shell=True, allow decisions, legacy sandbox settings and model pins. The offline test, export safeguards and rollback need revision before implementation.",
+  "task_id": "TASK-0215"
+}

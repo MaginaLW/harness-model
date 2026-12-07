@@ -1,0 +1,13 @@
+{
+  "context_sha256": "cd7385d24d6018bc475f3ed021595539d467e496c2f8fb2ea8ac731cdfef4166",
+  "findings": [],
+  "outcome": "APPROVE",
+  "recorded_at": "2026-12-07T00:26:22Z",
+  "review_id": "REV-0005",
+  "review_stage": "design",
+  "reviewer": "codex-gpt-6-2-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "RF-004 is resolved. The design limits atomicity to the no-clobber os.mkdir(output_dir) claim. Acceptance criterion 2 describes staged moves and rollback. The design moves manifest.json last, requires cleanup of the claimed output_dir and staging_dir on Exception or KeyboardInterrupt, and excludes SIGKILL from process-level cleanup. The race test creates a real empty directory immediately before the claim and requires that it survive empty and that the same invocation raise CODEX_EXPORT_EXISTS. The rollback test injects an error after the first successful move into output_dir and requires both output_dir and the .aiflow-codex-stage-* directory to be gone.",
+  "task_id": "TASK-0215"
+}
