@@ -1,0 +1,79 @@
+{
+  "context_sha256": "8c2312aac2830b9a3f1bb4756ade7d687e5f03a3a5c3e4ccfec61f24a908f34b",
+  "findings": [
+    {
+      "evidence_refs": [
+        "src/aiflow/codex_permissions.py:734-741",
+        "src/aiflow/codex_permissions.py:767-786",
+        ".ai/tasks/TASK-0215/spec.md:32",
+        "Read-only Windows check on the existing workspace directory: samefile returned true for the two spellings, while resolved is_relative_to returned false."
+      ],
+      "finding_id": "RF-032",
+      "location": {
+        "line": 783,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "Recognize equivalent Windows paths when protecting CODEX_HOME. An ordinary drive path and its extended-length spelling can identify the same directory while failing the resolved is_relative_to check. Native Windows metadata confirmed this mismatch. An export using the alternate spelling can therefore publish inside the protected home."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/codex_permissions.py:482-508",
+        "src/aiflow/codex_permissions.py:747-752",
+        "src/aiflow/codex_permissions.py:1197-1203",
+        ".ai/tasks/TASK-0215/spec.md:31-32",
+        "An in-memory Windows path check confirmed that the cross-drive join remained relative and that the prefix list omitted the leading parent traversal."
+      ],
+      "finding_id": "RF-033",
+      "location": {
+        "line": 507,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "Anchor Windows drive-relative inputs before walking their prefixes. When the input names a different drive, joining it to Path.cwd() leaves it drive-relative. The prefix walker then drops leading parent traversals, so it can inspect the wrong directory for reparse points before resolve() and miss a protected prefix when the final destination is outside it."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/codex_permissions.py:764-766",
+        "tests/unit/test_codex_permissions.py:1381-1396",
+        ".ai/tasks/TASK-0215/spec.md:32"
+      ],
+      "finding_id": "RF-034",
+      "location": {
+        "line": 764,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Preserve significant whitespace in CODEX_HOME. Calling strip() changes a valid POSIX directory name ending in a space. The guard registers a different directory and can permit publication inside the configured home."
+    },
+    {
+      "evidence_refs": [
+        ".ai/schemas/policy.schema.json:466-469",
+        "src/aiflow/codex_permissions.py:248-249",
+        "src/aiflow/codex_permissions.py:262-263",
+        "src/aiflow/codex_permissions.py:304-305",
+        "Read-only renderer check with an in-memory policy path containing U+20000 returned TOMLDecodeError: Escaped character is not a Unicode scalar value."
+      ],
+      "finding_id": "RF-035",
+      "location": {
+        "line": 249,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Encode non-BMP policy paths as valid TOML. The JSON string encoder emits UTF-16 surrogate-pair escapes that TOML rejects. Rendering a schema-permitted governed path containing U+20000 raised an uncaught TOMLDecodeError before the bundle could be returned."
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-07T16:03:09Z",
+  "review_id": "REV-0015",
+  "review_stage": "implementation",
+  "reviewer": "codex-gpt-6-2-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "Reviewed b63fc9f544c9a1c849b131054b820f1ebecbf064. The spec, context, and evidence hashes match. All 10 V1 checks recorded a pass with 1,242 tests passed and 8 skipped, including the native Codex CLI check. Independent F7 and git diff --check runs passed. RF-028 and RF-031 are resolved. The original RF-030 and RF-026 fixtures are fixed, but Windows path handling still leaves gaps in both guards. Two additional defects affect POSIX CODEX_HOME values and Unicode policy paths.",
+  "task_id": "TASK-0215"
+}

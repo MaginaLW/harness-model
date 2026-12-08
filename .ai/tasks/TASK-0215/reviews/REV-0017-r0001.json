@@ -1,0 +1,90 @@
+{
+  "context_sha256": "fad9e44b222c5186154700a79a6decf271e4c90e4e161accc82e75ee6b6188db",
+  "findings": [
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0215/spec.md:32",
+        ".ai/tasks/TASK-0215/reviews/REV-0016-r0001.json:48",
+        "A read-only check captured the root passed to _add_forbidden_root for a relative CODEX_HOME beginning with ~/. Only the expanded user-home path was registered. The literal directory under the working directory was absent."
+      ],
+      "finding_id": "RF-043",
+      "location": {
+        "line": 893,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "Register the literal CODEX_HOME before expanding a leading tilde. Expansion alone can leave the configured directory unprotected."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/codex_permissions.py:1369-1385",
+        ".ai/tasks/TASK-0215/spec.md:34",
+        "In disposable native Windows storage, an ordinary export succeeded. A non-protected leaf named 'report ' returned CODEX_EXPORT_FAILED with a cleanup diagnostic and left an empty 'report' directory. A leaf ending in two periods showed the same failure. Retrying against the effective name now encounters an existing target."
+      ],
+      "finding_id": "RF-044",
+      "location": {
+        "line": 1336,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Use one effective Windows destination for claim, publication and rollback. A trailing-space output name fails after mkdir and leaves the claimed directory behind."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/codex_permissions.py:522-528",
+        "src/aiflow/codex_permissions.py:874-882",
+        "tests/unit/test_codex_permissions.py:1716-1718",
+        "With a synthetic protected home named 'fixture-home', the guard returned CODEX_EXPORT_TARGET_FORBIDDEN for its verbatim Windows sibling named 'fixture-home.'. The verbatim namespace preserves the final period. The helper test checks this distinction before _expand_windows_variants discards it."
+      ],
+      "finding_id": "RF-045",
+      "location": {
+        "line": 838,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Preserve Windows verbatim-name semantics when comparing protected roots. Normalizing the stripped spelling rejects distinct export destinations."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/codex_permissions.py:383-396",
+        "src/aiflow/cli.py:325-332",
+        ".ai/tasks/TASK-0215/spec.md:73",
+        "The review interpreter's TOML parser recursively parses nested arrays. An in-memory parser-boundary check confirmed that RecursionError escapes unchanged. The recursive model-pin scan under [agents] has the same depth dependency after parsing. The file-size limit does not bound either nesting depth."
+      ],
+      "finding_id": "RF-046",
+      "location": {
+        "line": 393,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Handle nesting limits in the config checker so a small, deeply nested document cannot escape the CLI's structured error contract."
+    },
+    {
+      "evidence_refs": [
+        "tests/unit/test_codex_permissions.py:1844-1854",
+        "With Python's supported -X int_max_str_digits=0 setting, tomllib successfully parsed the test's 5,000-digit integer. Both assertions assume a conversion failure. Set and restore a known limit for this test, or inject ValueError at the parser boundary."
+      ],
+      "finding_id": "RF-047",
+      "location": {
+        "line": 1845,
+        "path": "tests/unit/test_codex_permissions.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Make the RF-042 regression test independent of Python's configurable integer conversion limit."
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-07T17:05:47Z",
+  "review_id": "REV-0017",
+  "review_stage": "implementation",
+  "reviewer": "codex-gpt-6-2-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "Reviewed b0567b942030fc365fad84a9928361658e85cf7d. The spec, context and evidence hashes matched. V1 recorded 10/10 checks passed. All 32 focused tests passed independently on Windows, including native Codex validation. F7 and git diff --check passed. The REV-0014 and REV-0015 regression cases remain fixed. RF-037 and RF-039 through RF-042 address their reported implementation defects. RF-036 blocks the reported reserved names, but Windows publication and verbatim-path handling remain incorrect. RF-038 handles whitespace-only values, but still transforms some literal CODEX_HOME values. Two additional findings cover parser depth and test portability. Native POSIX publication was reviewed in source only.",
+  "task_id": "TASK-0215"
+}
