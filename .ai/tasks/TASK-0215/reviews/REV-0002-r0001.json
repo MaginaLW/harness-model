@@ -1,0 +1,77 @@
+{
+  "context_sha256": "c692cc875dae5cb30928f18324bfb08ff74cfea40cf5855dae9c67c881420770",
+  "findings": [
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0215/spec.md:31",
+        ".ai/tasks/TASK-0215/spec.md:38",
+        ".ai/tasks/TASK-0215/spec.md:55",
+        "src/aiflow/storage.py:26"
+      ],
+      "finding_id": "RF-003",
+      "location": {
+        "line": 31,
+        "path": ".ai/tasks/TASK-0215/spec.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "Resolving the destination before inspecting its ancestors can hide a symlink or junction. Require lstat checks on the original path components before resolution, then check the canonical destination. Apply the .ai and .git restrictions across projects consistently with acceptance criterion 3."
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0215/spec.md:32",
+        ".ai/tasks/TASK-0215/spec.md:33",
+        ".ai/tasks/TASK-0215/spec.md:38",
+        ".ai/tasks/TASK-0215/spec.md:55"
+      ],
+      "finding_id": "RF-004",
+      "location": {
+        "line": 33,
+        "path": ".ai/tasks/TASK-0215/spec.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "Publishing three files by successive atomic replacements leaves a partial bundle if the process stops between replacements. A file created after preflight can also be overwritten. Specify a single no-clobber publication step for the staged bundle, with explicit behavior for existing output directories, and test interruption and destination conflicts."
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0215/spec.md:12",
+        ".ai/tasks/TASK-0215/spec.md:17",
+        ".ai/tasks/TASK-0215/spec.md:40",
+        ".ai/tasks/TASK-0215/spec.md:56",
+        ".ai/policy/permissions.yaml:5"
+      ],
+      "finding_id": "RF-005",
+      "location": {
+        "line": 56,
+        "path": ".ai/tasks/TASK-0215/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "All six actions have command tokens and expected decisions. The unmatched control still has no concrete tokens. Specify git status --short and require the evaluator to return an empty matchedRules array for the generated rules."
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0215/spec.md:76",
+        ".ai/tasks/TASK-0215/task.yaml:7"
+      ],
+      "finding_id": "RF-008",
+      "location": {
+        "line": 76,
+        "path": ".ai/tasks/TASK-0215/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "The base_commit..HEAD patch includes unrelated committed changes to either shared file, including changes brought in by merging main. Reversing that patch can silently undo those edits and misses uncommitted task hunks. Build the reverse patch from verified TASK-0215 hunks and stop on overlap."
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-07T00:19:30Z",
+  "review_id": "REV-0002",
+  "review_stage": "design",
+  "reviewer": "codex-gpt-6-2-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "The regenerated context matches the supplied digest. RF-001, RF-002, RF-006 and RF-007 are resolved in the design. Primary acceptance runs offline under V1. With empty stdin and an isolated CODEX_HOME, Codex 0.171.0 exited at the missing-prompt diagnostic for valid TOML and reported config errors for malformed TOML and an invalid field type. All three probes exited 1, so the diagnostics distinguish the cases. The spec requires all seven deny patterns in each of three profiles and defines all six config error codes.",
+  "task_id": "TASK-0215"
+}

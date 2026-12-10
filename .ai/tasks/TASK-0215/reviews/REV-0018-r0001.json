@@ -1,0 +1,103 @@
+{
+  "context_sha256": "a63183960e889aee6697b89afe06190595f33120b8026c7f5a6ef3026b545c76",
+  "findings": [
+    {
+      "evidence_refs": [
+        "src/aiflow/codex_permissions.py:838-845",
+        "src/aiflow/codex_permissions.py:905-923",
+        "src/aiflow/codex_permissions.py:1354-1366",
+        ".ai/tasks/TASK-0215/spec.md:32"
+      ],
+      "finding_id": "RF-048",
+      "location": {
+        "line": 843,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "Check equivalent Windows ancestor spellings before creating parents. A significant trailing character in a verbatim descendant suppresses the ordinary spelling of the entire path. If CODEX_HOME does not yet exist, samefile cannot identify the shared ancestor, so parent.mkdir can create the protected home before the second check rejects the export."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/codex_permissions.py:548-549",
+        "src/aiflow/codex_permissions.py:1339-1356",
+        "Native Windows metadata check: the existing quickstart file was absent through intermediate components 'docs ' and 'docs..'. Path.resolve() preserved both spellings, while the export normalizer selected the existing file under 'docs'."
+      ],
+      "finding_id": "RF-049",
+      "location": {
+        "line": 1340,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "Preserve intermediate Windows directory names when choosing the publication destination. Applying trailing-dot and space trimming to every component can redirect a bundle into a different sibling directory. The RF-044 tests cover trimming the output leaf only."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/codex_permissions.py:911-923",
+        "The read-only comparison confirmed WindowsPath treats 'Reports' and 'reports' as equal. The RF-037 regression covers preserving both spellings during lstat, but does not exercise this protected-root comparison."
+      ],
+      "finding_id": "RF-050",
+      "location": {
+        "line": 920,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Respect distinct directory identities on case-sensitive Windows volumes. Even when samefile identifies two existing directories as different, the subsequent case-insensitive WindowsPath comparison rejects a sibling whose name differs from CODEX_HOME only in case."
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0215/spec.md:24",
+        "src/aiflow/codex_permissions.py:383-392",
+        "An in-memory check of valid TOML with model=\"fixture\" under [[agents.entries]] returned an empty findings tuple."
+      ],
+      "finding_id": "RF-051",
+      "location": {
+        "line": 390,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Scan arrays of tables for model pins under [agents]. The iterative scan visits mappings only, so codex check can report a clean configuration when an array entry contains a model pin."
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0215/spec.md:74",
+        "src/aiflow/cli.py:325-332",
+        "tests/unit/test_codex_permissions.py:564-577"
+      ],
+      "finding_id": "RF-052",
+      "location": {
+        "line": 1190,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Return the required coded error when an interrupted publication rolls back successfully. The final raise propagates KeyboardInterrupt past the CLI’s AiflowError handler. The existing rollback test explicitly expects that raw interrupt."
+    },
+    {
+      "evidence_refs": [
+        "tests/unit/test_codex_permissions.py:1982-1991",
+        "The review interpreter, CPython 3.11.9, successfully parsed the exact fixture with its recursion limit set to 10,000."
+      ],
+      "finding_id": "RF-053",
+      "location": {
+        "line": 1983,
+        "path": "tests/unit/test_codex_permissions.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Make the RF-046 parser-error test independent of Python’s recursion limit. Its 2,000-level array is valid TOML. A parser that accepts it makes both expected-error assertions fail. Injecting RecursionError at the parser boundary would test the error mapping deterministically."
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-07T17:53:45Z",
+  "review_id": "REV-0018",
+  "review_stage": "implementation",
+  "reviewer": "codex-gpt-6-2-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "REV-0018 reviewed d4123e0456f27f37d09a17b76178b5afdbcf616e. The spec, context and evidence digests matched. V1 recorded 10/10 passes. All 33 focused tests passed independently on Windows, including native Codex validation with the interpreter’s integer digit limit initially disabled. F7 and git diff --check passed. Two dry runs produced identical output, only prompt/forbidden decisions, no prohibited TOML keys and a manifest with relative file paths. RF-043 and RF-047 are resolved. RF-044 and RF-045 pass their original cases but leave Windows destination and protected-root defects. RF-046 handles parser recursion and deep mappings, with a remaining model-detection gap and a recursion-limit-dependent test. The earlier regression fixtures still pass. Native POSIX publication was reviewed in source only. No repository files were modified.",
+  "task_id": "TASK-0215"
+}

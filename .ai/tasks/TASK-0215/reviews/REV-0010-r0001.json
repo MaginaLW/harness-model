@@ -1,0 +1,113 @@
+{
+  "context_sha256": "0c235e13b3b9e37637802de649f2512ac5aef5f0d1d4fce3e612e01eca2e5d86",
+  "findings": [
+    {
+      "evidence_refs": [
+        "src/aiflow/codex_permissions.py:959",
+        "src/aiflow/codex_permissions.py:1018",
+        "src/aiflow/codex_permissions.py:1029",
+        "src/aiflow/codex_permissions.py:1032",
+        ".ai/tasks/TASK-0215/spec.md:34"
+      ],
+      "finding_id": "RF-002",
+      "location": {
+        "line": 1030,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "Publication still accepts a replacement directory. The descriptor check confirms directory type, effective UID and emptiness, but an empty replacement owned by the same UID satisfies all three. Its inode becomes claimed_id and it receives the bundle."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/codex_permissions.py:813",
+        "src/aiflow/codex_permissions.py:820",
+        "src/aiflow/codex_permissions.py:823",
+        "src/aiflow/codex_permissions.py:825"
+      ],
+      "finding_id": "RF-013",
+      "location": {
+        "line": 823,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "Rollback keeps the rules descriptor open through rmdir, but rmdir still resolves the rules name separately from the preceding stat. A concurrent replacement between those calls can cause rollback to remove a different empty directory."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/codex_permissions.py:791",
+        "src/aiflow/codex_permissions.py:796",
+        "src/aiflow/codex_permissions.py:856",
+        "src/aiflow/codex_permissions.py:859"
+      ],
+      "finding_id": "RF-014",
+      "location": {
+        "line": 796,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "Cleanup reports observed identity mismatches, but a file name can change between stat and unlink. The same gap exists between the parent-relative stat and rmdir. Either operation can remove a replacement entry and return success."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/codex_permissions.py:751",
+        "src/aiflow/codex_permissions.py:1018",
+        "src/aiflow/codex_permissions.py:1019",
+        "src/aiflow/codex_permissions.py:1043",
+        "src/aiflow/codex_permissions.py:1059"
+      ],
+      "finding_id": "RF-005",
+      "location": {
+        "line": 1046,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Pre-identity rollback can remove an unrelated empty directory. The descriptor path accepts any directory owned by the same UID, the path fallback checks only directory type and reparse status, and the pre-identity staging branch calls rmdir without an ownership check. An interrupt after mkdir succeeds but before claim_returned is stored can also leave the claim behind."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/codex_permissions.py:996",
+        "src/aiflow/codex_permissions.py:1000",
+        "src/aiflow/codex_permissions.py:846",
+        "src/aiflow/codex_permissions.py:859",
+        ".ai/tasks/TASK-0215/spec.md:34"
+      ],
+      "finding_id": "RF-020",
+      "location": {
+        "line": 997,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "A failure opening or inspecting the newly created rules directory leaves staging behind. Until rules_dir_id is assigned, rollback skips the rules directory and attempts to remove its nonempty parent."
+    },
+    {
+      "evidence_refs": [
+        "tests/unit/test_codex_permissions.py:1055",
+        "tests/unit/test_codex_permissions.py:1067",
+        "src/aiflow/codex_permissions.py:1049",
+        "src/aiflow/codex_permissions.py:1055"
+      ],
+      "finding_id": "RF-021",
+      "location": {
+        "line": 1067,
+        "path": "tests/unit/test_codex_permissions.py"
+      },
+      "severity": "low",
+      "status": "open",
+      "title": "The fd-pre-id-fail test can pass if destination rmdir errors are discarded again. Its mock raises the same message for destination and staging cleanup, and either message satisfies the assertion. Make only destination rmdir fail and assert its diagnostic reaches the caller."
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-07T02:39:47Z",
+  "review_id": "REV-0010",
+  "review_stage": "implementation",
+  "reviewer": "codex-gpt-6-2-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "Four prior findings remain open at 47c2fcb0. The implementation fixes RF-004, RF-018 and RF-019, and the tests select the intended paths for RF-016. I verified the context and evidence hashes and independently ran 20 focused Windows tests, including the CLI export/check round trip. The recorded Windows run confirms 1,241 passed, 8 skipped, all 10 V1 checks passed, 98% overall diff coverage, 100% diff coverage for cli.py, and 98.47% line and 96.75% branch coverage for codex_permissions.py. Ubuntu execution remains unverified.",
+  "task_id": "TASK-0215"
+}

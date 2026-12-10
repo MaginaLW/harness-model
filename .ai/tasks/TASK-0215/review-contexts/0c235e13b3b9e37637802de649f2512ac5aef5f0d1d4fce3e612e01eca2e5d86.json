@@ -1,0 +1,314 @@
+{
+  "base_commit": "97e19e2b0bdb63606fa16e1b3aea447a6a8ca6f1",
+  "branch": "codex/codex-permissions-projection",
+  "classification_input_sha256": "c8429a2202fd0b0cce094c327a845d565ae08bb6376fe00133a0fa18cdd6035e",
+  "content": {
+    "allowed_scope": [
+      "src/aiflow/codex_permissions.py",
+      "src/aiflow/cli.py",
+      "tests/unit/test_codex_permissions.py",
+      "tests/unit/test_cli.py",
+      "tests/integration/test_codex_permissions_cli.py"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Add deterministic Policy-to-Codex custom permission profile and Starlark execpolicy renderer plus offline config conflict checker",
+        "impact_scope": [
+          "src/aiflow/codex_permissions.py",
+          "src/aiflow/cli.py",
+          "tests/unit/test_codex_permissions.py",
+          "tests/unit/test_cli.py",
+          "tests/integration/test_codex_permissions_cli.py"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "diff_summary": {
+      "changed_paths": [
+        ".ai/tasks/TASK-0215/approvals.json",
+        ".ai/tasks/TASK-0215/classification.json",
+        ".ai/tasks/TASK-0215/events.jsonl",
+        ".ai/tasks/TASK-0215/evidence.json",
+        ".ai/tasks/TASK-0215/review-contexts/184f6e0cf2babce19775fbcbfd0141a58788496b72f776c99ddc5648305d5bbe.json",
+        ".ai/tasks/TASK-0215/review-contexts/288e1efa2557dfc19caeb5592a16efb1fb3c9c4d5dbb58c47d15288dc4a42706.json",
+        ".ai/tasks/TASK-0215/review-contexts/445e92396541ef2e845333f7a38fc89be767f555b6f1e15852a462c8d8350c89.json",
+        ".ai/tasks/TASK-0215/review-contexts/659cbb0a8b392a832fd9c71c57176391b9c82dc1a09b4f4187fcc2d1083f7127.json",
+        ".ai/tasks/TASK-0215/review-contexts/991d1765875f900ff709d09feb4249d0e1f737361fe45499f4abaa251139e59f.json",
+        ".ai/tasks/TASK-0215/review-contexts/9b7cc71852e5b2a725d99480ac637efc1af9d01153605eff78dae4eda59121f1.json",
+        ".ai/tasks/TASK-0215/review-contexts/c692cc875dae5cb30928f18324bfb08ff74cfea40cf5855dae9c67c881420770.json",
+        ".ai/tasks/TASK-0215/review-contexts/cd7385d24d6018bc475f3ed021595539d467e496c2f8fb2ea8ac731cdfef4166.json",
+        ".ai/tasks/TASK-0215/review-contexts/edfbb7b86f53f3b12f1140a1f7557dc12a9c8adb3320ec3ad0b99972a6e9938e.json",
+        ".ai/tasks/TASK-0215/reviews/REV-0001-r0001.json",
+        ".ai/tasks/TASK-0215/reviews/REV-0002-r0001.json",
+        ".ai/tasks/TASK-0215/reviews/REV-0003-r0001.json",
+        ".ai/tasks/TASK-0215/reviews/REV-0004-r0001.json",
+        ".ai/tasks/TASK-0215/reviews/REV-0005-r0001.json",
+        ".ai/tasks/TASK-0215/reviews/REV-0006-r0001.json",
+        ".ai/tasks/TASK-0215/reviews/REV-0007-r0001.json",
+        ".ai/tasks/TASK-0215/reviews/REV-0008-r0001.json",
+        ".ai/tasks/TASK-0215/reviews/REV-0009-r0001.json",
+        ".ai/tasks/TASK-0215/spec.md",
+        ".ai/tasks/TASK-0215/task.yaml",
+        "src/aiflow/cli.py",
+        "src/aiflow/codex_permissions.py",
+        "tests/integration/test_codex_permissions_cli.py",
+        "tests/unit/test_cli.py",
+        "tests/unit/test_codex_permissions.py"
+      ],
+      "files": [
+        {
+          "additions": 16,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0215/approvals.json"
+        },
+        {
+          "additions": 54,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0215/classification.json"
+        },
+        {
+          "additions": 40,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0215/events.jsonl"
+        },
+        {
+          "additions": 170,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0215/evidence.json"
+        },
+        {
+          "additions": 300,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0215/review-contexts/184f6e0cf2babce19775fbcbfd0141a58788496b72f776c99ddc5648305d5bbe.json"
+        },
+        {
+          "additions": 43,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0215/review-contexts/288e1efa2557dfc19caeb5592a16efb1fb3c9c4d5dbb58c47d15288dc4a42706.json"
+        },
+        {
+          "additions": 258,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0215/review-contexts/445e92396541ef2e845333f7a38fc89be767f555b6f1e15852a462c8d8350c89.json"
+        },
+        {
+          "additions": 43,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0215/review-contexts/659cbb0a8b392a832fd9c71c57176391b9c82dc1a09b4f4187fcc2d1083f7127.json"
+        },
+        {
+          "additions": 43,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0215/review-contexts/991d1765875f900ff709d09feb4249d0e1f737361fe45499f4abaa251139e59f.json"
+        },
+        {
+          "additions": 272,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0215/review-contexts/9b7cc71852e5b2a725d99480ac637efc1af9d01153605eff78dae4eda59121f1.json"
+        },
+        {
+          "additions": 43,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0215/review-contexts/c692cc875dae5cb30928f18324bfb08ff74cfea40cf5855dae9c67c881420770.json"
+        },
+        {
+          "additions": 43,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0215/review-contexts/cd7385d24d6018bc475f3ed021595539d467e496c2f8fb2ea8ac731cdfef4166.json"
+        },
+        {
+          "additions": 286,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0215/review-contexts/edfbb7b86f53f3b12f1140a1f7557dc12a9c8adb3320ec3ad0b99972a6e9938e.json"
+        },
+        {
+          "additions": 136,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0215/reviews/REV-0001-r0001.json"
+        },
+        {
+          "additions": 77,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0215/reviews/REV-0002-r0001.json"
+        },
+        {
+          "additions": 32,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0215/reviews/REV-0003-r0001.json"
+        },
+        {
+          "additions": 30,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0215/reviews/REV-0004-r0001.json"
+        },
+        {
+          "additions": 13,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0215/reviews/REV-0005-r0001.json"
+        },
+        {
+          "additions": 163,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0215/reviews/REV-0006-r0001.json"
+        },
+        {
+          "additions": 112,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0215/reviews/REV-0007-r0001.json"
+        },
+        {
+          "additions": 151,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0215/reviews/REV-0008-r0001.json"
+        },
+        {
+          "additions": 151,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0215/reviews/REV-0009-r0001.json"
+        },
+        {
+          "additions": 78,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0215/spec.md"
+        },
+        {
+          "additions": 73,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0215/task.yaml"
+        },
+        {
+          "additions": 45,
+          "binary": false,
+          "deletions": 1,
+          "path": "src/aiflow/cli.py"
+        },
+        {
+          "additions": 1169,
+          "binary": false,
+          "deletions": 0,
+          "path": "src/aiflow/codex_permissions.py"
+        },
+        {
+          "additions": 181,
+          "binary": false,
+          "deletions": 0,
+          "path": "tests/integration/test_codex_permissions_cli.py"
+        },
+        {
+          "additions": 48,
+          "binary": false,
+          "deletions": 0,
+          "path": "tests/unit/test_cli.py"
+        },
+        {
+          "additions": 1199,
+          "binary": false,
+          "deletions": 0,
+          "path": "tests/unit/test_codex_permissions.py"
+        }
+      ],
+      "totals": {
+        "additions": 5269,
+        "deletions": 1,
+        "files": 29
+      }
+    },
+    "goal": "Add deterministic Policy-to-Codex custom permission profile and Starlark execpolicy renderer plus offline config conflict checker",
+    "route": "REVIEW",
+    "verification_level": "V1",
+    "verification_summary": {
+      "reproduce_command": [
+        "python",
+        "-m",
+        "aiflow",
+        "verify",
+        "TASK-0215",
+        "--actor",
+        "delivery-author"
+      ],
+      "required_checks": [
+        {
+          "check_id": "contract",
+          "status": "passed"
+        },
+        {
+          "check_id": "coverage_xml",
+          "status": "passed"
+        },
+        {
+          "check_id": "diff_coverage",
+          "status": "passed"
+        },
+        {
+          "check_id": "mypy",
+          "status": "passed"
+        },
+        {
+          "check_id": "regression_tests",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_format_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "scope",
+          "status": "passed"
+        },
+        {
+          "check_id": "smoke",
+          "status": "passed"
+        },
+        {
+          "check_id": "unit_tests",
+          "status": "passed"
+        }
+      ],
+      "unverified_scenarios": [],
+      "verification_level": "V1"
+    }
+  },
+  "context_sha256": "0c235e13b3b9e37637802de649f2512ac5aef5f0d1d4fce3e612e01eca2e5d86",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "evidence_sha256": "1ab2dd8f7d011c571f643b81f6f109a9cb3916f3c447953dd98438407fd5f69c",
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "implementation",
+  "schema_version": "1.0",
+  "spec_sha256": "178133f96b2017277451b09a4398a8f6901e73b7f224a3b2d18cb12aede7472d",
+  "subject_commit": "47c2fcb01c00fd964d1df607ce01c6d028fc6438",
+  "task_id": "TASK-0215"
+}

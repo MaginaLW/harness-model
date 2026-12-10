@@ -1,0 +1,30 @@
+{
+  "context_sha256": "659cbb0a8b392a832fd9c71c57176391b9c82dc1a09b4f4187fcc2d1083f7127",
+  "findings": [
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0215/spec.md:34",
+        ".ai/tasks/TASK-0215/spec.md:39",
+        ".ai/tasks/TASK-0215/spec.md:55",
+        ".ai/tasks/TASK-0215/spec.md:56"
+      ],
+      "finding_id": "RF-004",
+      "location": {
+        "line": 34,
+        "path": ".ai/tasks/TASK-0215/spec.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "Acceptance criterion 2 promises atomic publication of all three files. After the first move, a reader can see a partial bundle. Forced process termination at that point can leave both output and staging behind because cleanup cannot run. Specify atomic directory claim and rollback on catchable errors, or revise the design to meet the stronger guarantee. Require the race test to assert both empty-directory survival and CODEX_EXPORT_EXISTS in the same invocation. Inject the rollback failure after the first successful move and assert that both output and staging are gone."
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-07T00:24:57Z",
+  "review_id": "REV-0004",
+  "review_stage": "design",
+  "reviewer": "codex-gpt-6-2-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "The spec checks every existing ancestor and the leaf with lstat before resolution. An existing leaf symlink or junction yields CODEX_EXPORT_SYMLINK_FORBIDDEN. The protected-target guard runs next, followed by the existence check. After sibling staging, os.mkdir atomically claims the destination on Linux and Windows. A concurrent directory, file, or symlink survives, and the exporter maps FileExistsError to CODEX_EXPORT_EXISTS. RF-004 remains open on publication and its regression tests.",
+  "task_id": "TASK-0215"
+}

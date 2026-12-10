@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 from collections.abc import Callable
 from importlib.metadata import metadata, version
+from pathlib import Path
 
 import pytest
 
 import aiflow
+from aiflow import cli
 
 
 def test_help_version_metadata_and_retired_args(
@@ -70,3 +73,48 @@ def test_help_grouping_lifecycle_order_and_init_subcommand_descriptions(
                 subcmd,
                 init.stdout,
             )
+
+
+def test_codex_help_lists_render_and_check_and_epilog(
+    run_aiflow: Callable[..., subprocess.CompletedProcess[str]],
+) -> None:
+    root = run_aiflow("--help")
+    codex_help = run_aiflow("codex", "--help")
+    assert root.returncode == codex_help.returncode == 0
+    assert "Codex Prep" in root.stdout
+    assert "render" in codex_help.stdout
+    assert "check" in codex_help.stdout
+
+
+def test_codex_cli_dispatch_in_process(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    monkeypatch.chdir(repo_root)
+
+    assert cli.main(["codex", "render", "--dry-run", "--format", "json"]) == 0
+    dry_json = json.loads(capsys.readouterr().out)
+    assert dry_json["activation_status"] == "prepared_only_not_activated"
+
+    assert cli.main(["codex", "render", "--dry-run", "--format", "text"]) == 0
+    assert "prepared_only_not_activated" in capsys.readouterr().out
+
+    out_dir = tmp_path / "inproc-bundle"
+    assert cli.main(["codex", "render", "--output-dir", str(out_dir)]) == 0
+    capsys.readouterr()
+
+    assert cli.main(["codex", "check", "--config", str(out_dir / "config.toml")]) == 0
+    assert json.loads(capsys.readouterr().out)["passed"] is True
+
+    assert (
+        cli.main(["codex", "check", "--config", str(out_dir / "config.toml"), "--format", "text"])
+        == 0
+    )
+    assert "PASS" in capsys.readouterr().out
+
+    bad_cfg = tmp_path / "bad.toml"
+    bad_cfg.write_text('sandbox_mode = "workspace-write"\ndefault_permissions = ":workspace"\n')
+    assert cli.main(["codex", "check", "--config", str(bad_cfg), "--format", "text"]) == 2
+    assert "FAIL" in capsys.readouterr().out

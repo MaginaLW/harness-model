@@ -1,0 +1,163 @@
+{
+  "context_sha256": "445e92396541ef2e845333f7a38fc89be767f555b6f1e15852a462c8d8350c89",
+  "findings": [
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0215/spec.md:20",
+        ".ai/policy/hard-rules.yaml:111",
+        "tests/unit/test_codex_permissions.py:77"
+      ],
+      "finding_id": "RF-001",
+      "location": {
+        "line": 277,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "The default aiflow-workspace profile omits 10 governed read-only paths, including .ai, src/aiflow, tools/ci, and pyproject.toml. They inherit write access from the workspace root."
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0215/spec.md:34",
+        "src/aiflow/codex_permissions.py:664",
+        "src/aiflow/codex_permissions.py:690"
+      ],
+      "finding_id": "RF-002",
+      "location": {
+        "line": 687,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "Publication and rollback look up the output directory by name after the atomic claim. If the directory or an ancestor changes identity, writes can reach a different directory and rollback can recursively delete a directory this export never claimed."
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0215/spec.md:29",
+        "src/aiflow/codex_permissions.py:488",
+        "src/aiflow/codex_permissions.py:520"
+      ],
+      "finding_id": "RF-003",
+      "location": {
+        "line": 515,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "The config reader reopens the pathname after validating its components, file type, and size. A concurrent replacement can make it read a different file. The second size check runs after the entire file has been allocated."
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0215/spec.md:70",
+        "src/aiflow/cli.py:325",
+        "tests/unit/test_codex_permissions.py:408",
+        "src/aiflow/codex_permissions.py:693"
+      ],
+      "finding_id": "RF-004",
+      "location": {
+        "line": 691,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "A catchable publication failure escapes as a raw OSError, so the CLI emits a traceback instead of the required structured ContractError. The rollback test explicitly expects the raw exception, and cleanup errors are silently discarded."
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0215/spec.md:34",
+        "src/aiflow/codex_permissions.py:689",
+        "tests/unit/test_codex_permissions.py:395"
+      ],
+      "finding_id": "RF-005",
+      "location": {
+        "line": 679,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "An interrupt after mkdir succeeds but before claimed is set leaves the new output directory behind. The rollback test injects failure only after the first move."
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0215/spec.md:25",
+        "src/aiflow/codex_permissions.py:412",
+        "src/aiflow/cli.py:325"
+      ],
+      "finding_id": "RF-006",
+      "location": {
+        "line": 448,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "The config checker raises TypeError for default_permissions = [] and reports a clean result for default_permissions = 42. Validate the value before profile lookup so both inputs produce a structured diagnostic."
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0215/spec.md:27",
+        "src/aiflow/codex_permissions.py:438"
+      ],
+      "finding_id": "RF-007",
+      "location": {
+        "line": 363,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "The absolute-path check misclassifies Windows UNC paths as relative. A valid absolute share path in a filesystem table therefore makes codex check return exit code 2."
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0215/spec.md:19",
+        "tests/unit/test_codex_permissions.py:43"
+      ],
+      "finding_id": "RF-008",
+      "location": {
+        "line": 209,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Policy path validation accepts the pure wildcard '?' because it checks only for '*'. The extractor must reject wildcard-only paths with CODEX_POLICY_PATH_INVALID."
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0215/spec.md:39",
+        "tests/unit/test_codex_permissions.py:389",
+        "src/aiflow/codex_permissions.py:573"
+      ],
+      "finding_id": "RF-009",
+      "location": {
+        "line": 378,
+        "path": "tests/unit/test_codex_permissions.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "The no-clobber race test replaces the production claim with two test-owned mkdir calls. It would still pass if the production claim started accepting an existing empty directory. Inject the competing creation and invoke the real claim."
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0215/spec.md:39",
+        "tests/unit/test_codex_permissions.py:93",
+        "src/aiflow/codex_permissions.py:33"
+      ],
+      "finding_id": "RF-010",
+      "location": {
+        "line": 74,
+        "path": "tests/unit/test_codex_permissions.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "The secret-deny test derives its expected keys from the renderer's own constant. Its sample paths still match if both recursive .env patterns are removed. Assert the seven literal deny keys independently in each profile."
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-07T01:07:24Z",
+  "review_id": "REV-0006",
+  "review_stage": "implementation",
+  "reviewer": "codex-gpt-6-2-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "The default profile leaves governed paths writable, and export and config-read guarantees fail under concurrent changes. All 10 required V1 checks passed. Diff coverage was 99% overall, 100% for cli.py and 99.2% for codex_permissions.py. All three offline CLI tests passed independently with Codex 0.171.0. All three profiles emit seven secret denies. The pinned diff contains no live activation, Owner-only file changes, shell=True, automatic allow decision, generated legacy sandbox setting, or model pin.",
+  "task_id": "TASK-0215"
+}

@@ -1,0 +1,43 @@
+{
+  "base_commit": "97e19e2b0bdb63606fa16e1b3aea447a6a8ca6f1",
+  "branch": "codex/codex-permissions-projection",
+  "classification_input_sha256": "c8429a2202fd0b0cce094c327a845d565ae08bb6376fe00133a0fa18cdd6035e",
+  "content": {
+    "allowed_scope": [
+      "src/aiflow/codex_permissions.py",
+      "src/aiflow/cli.py",
+      "tests/unit/test_codex_permissions.py",
+      "tests/unit/test_cli.py",
+      "tests/integration/test_codex_permissions_cli.py"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Add deterministic Policy-to-Codex custom permission profile and Starlark execpolicy renderer plus offline config conflict checker",
+        "impact_scope": [
+          "src/aiflow/codex_permissions.py",
+          "src/aiflow/cli.py",
+          "tests/unit/test_codex_permissions.py",
+          "tests/unit/test_cli.py",
+          "tests/integration/test_codex_permissions_cli.py"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "goal": "Add deterministic Policy-to-Codex custom permission profile and Starlark execpolicy renderer plus offline config conflict checker",
+    "route": "REVIEW",
+    "verification_level": "V1"
+  },
+  "context_sha256": "cd7385d24d6018bc475f3ed021595539d467e496c2f8fb2ea8ac731cdfef4166",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "design",
+  "schema_version": "1.0",
+  "spec_sha256": "178133f96b2017277451b09a4398a8f6901e73b7f224a3b2d18cb12aede7472d",
+  "task_id": "TASK-0215"
+}

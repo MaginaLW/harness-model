@@ -14,6 +14,7 @@ from aiflow.advisory_service import advise_task, format_advisory_text
 from aiflow.approval import approve_task
 from aiflow.ask_service import answer_task
 from aiflow.classification_service import classify_task
+from aiflow.codex_permissions import check_codex_config_file, render_codex_bundle
 from aiflow.contracts import SCHEMA_RELATIVE_DIRECTORY, schema_directory_context
 from aiflow.errors import AiflowError
 from aiflow.escalation import ESCALATION_REASON_CODES, escalate_task, record_resolution
@@ -55,7 +56,8 @@ _EPILOG = (
     "  Review & Governance: review, approve, escalate, resolve, observe\n"
     "  Read-Only Inspect  : list, status, advise, validate, scope\n"
     "  Cross-Repo Init    : init (install, upgrade, uninstall, inspect, preview, "
-    "migration-plan, apply, render-python-policy)\n\n"
+    "migration-plan, apply, render-python-policy)\n"
+    "  Codex Prep         : codex (render, check)\n\n"
     "Quick start:\n"
     "  python examples/showcase/run_demo.py\n"
     "  python -m aiflow init install --target <DIR> --with-agents --with-ci --dry-run"
@@ -130,6 +132,13 @@ upgrade|non-destructively upgrade .ai/ files (recommended)|--target:!:p|\
 --profile|--reviewer:=self-upgrade|--force:*
 uninstall|cleanly remove managed aiflow setup (recommended)|--target:!:p|--dry-run:*|\
 --force:*
+""".strip()
+
+_CODEX_TABLE = """
+render|render offline Codex permission profiles and execpolicy rules|--output-dir:p|\
+--profile:=aiflow-workspace|--dry-run:*|--format:c=fmt:=json
+check|check a Codex config.toml for conflicts without activating|--config:!:p|\
+--format:c=fmt:=json
 """.strip()
 
 
@@ -238,6 +247,12 @@ def build_parser() -> ArgumentParser:
         init_cmds["uninstall"].add_mutually_exclusive_group(),
         ("--keep-history:*", "--purge-history:*"),
     )
+    codex = _cmd(
+        sub, "codex", "prepare offline Codex permission profiles and checks", ()
+    ).add_subparsers(dest="codex_command", required=True)
+    for row in _CODEX_TABLE.splitlines():
+        name, hlp, *args = row.split("|")
+        _cmd(codex, name, hlp, args)
     return parser
 
 
@@ -450,6 +465,33 @@ def _dispatch_review(args: Namespace, root: Path) -> int:
     return 0
 
 
+def _dispatch_codex(args: Namespace, root: Path) -> int:
+    if args.codex_command == "render":
+        res = render_codex_bundle(
+            root,
+            default_profile=args.profile,
+            dry_run=args.dry_run,
+            output_dir=args.output_dir,
+        )
+        if args.format == "json":
+            _write_line(_jdump(res))
+        else:
+            _write_line(
+                f"codex render {res['activation_status']} profile={res['default_profile']} "
+                f"dry_run={res['dry_run']}"
+            )
+        return 0
+    chk = check_codex_config_file(args.config)
+    if args.format == "json":
+        _write_line(_jdump(chk))
+    else:
+        status = "PASS" if chk["passed"] else f"FAIL ({len(chk['findings'])} findings)"
+        _write_line(f"codex check {status}")
+        for item in chk["findings"]:
+            _write_line(f"- [{item['severity']}] {item['code']}: {item['message']}")
+    return 0 if chk["passed"] else 2
+
+
 _STATE_CMDS: dict[str, tuple[Callable[[], Callable[..., Any]], str]] = {
     "approve": (
         lambda: approve_task,
@@ -501,6 +543,8 @@ def _dispatch(args: Namespace, root: Path) -> int:
         _write_line(f"{args.task_id} {route}")
     elif cmd == "review":
         return _dispatch_review(args, root)
+    elif cmd == "codex":
+        return _dispatch_codex(args, root)
     elif cmd in {"status", "list", "gate"}:
         obj: Any = (
             summarize_task(root, args.task_id)

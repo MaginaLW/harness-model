@@ -1,0 +1,112 @@
+{
+  "context_sha256": "9b7cc71852e5b2a725d99480ac637efc1af9d01153605eff78dae4eda59121f1",
+  "findings": [
+    {
+      "evidence_refs": [
+        "src/aiflow/codex_permissions.py:670",
+        "src/aiflow/codex_permissions.py:767",
+        "src/aiflow/codex_permissions.py:768",
+        "src/aiflow/codex_permissions.py:848",
+        "tests/unit/test_codex_permissions.py:567",
+        ".ai/tasks/TASK-0215/spec.md:34"
+      ],
+      "finding_id": "RF-002",
+      "location": {
+        "line": 677,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "On POSIX CPython, os.supports_dir_fd registers os.rename. The os.replace membership check selects pathname publication. The initial identity lookup can already observe a replacement after mkdir, and later publication and recursive rollback each re-resolve the name after checking it. A foreign directory can receive bundle files or be deleted."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/codex_permissions.py:487",
+        "src/aiflow/codex_permissions.py:526",
+        "src/aiflow/codex_permissions.py:556",
+        "src/aiflow/codex_permissions.py:572",
+        ".ai/tasks/TASK-0215/spec.md:29"
+      ],
+      "finding_id": "RF-003",
+      "location": {
+        "line": 529,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "The reader now opens once, uses fstat, and reads at most 262145 bytes in chunks of at most 65536. The ancestor symlink check still uses earlier pathname lookups. O_NOFOLLOW protects only the final component on POSIX, so a changed ancestor can redirect the open to a different regular file that passes both descriptor checks."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/codex_permissions.py:661",
+        "src/aiflow/codex_permissions.py:847",
+        "src/aiflow/codex_permissions.py:861",
+        "tests/unit/test_codex_permissions.py:490",
+        ".ai/tasks/TASK-0215/spec.md:34"
+      ],
+      "finding_id": "RF-005",
+      "location": {
+        "line": 844,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "An interrupt inside claim_dir calls rollback with no recorded identity. That branch removes any empty directory at the target, including a concurrent creator's directory. An interrupt after claim_dir returns but before claimed is set can also leave the actual claim behind. The test covers only an interrupt inside the callback after successful creation."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/codex_permissions.py:844",
+        "src/aiflow/codex_permissions.py:852",
+        "src/aiflow/codex_permissions.py:858",
+        "src/aiflow/codex_permissions.py:862",
+        ".ai/tasks/TASK-0215/spec.md:34"
+      ],
+      "finding_id": "RF-004",
+      "location": {
+        "line": 865,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Ordinary publication OSError is wrapped as CODEX_EXPORT_FAILED. The ContractError and interrupt handlers discard rollback errors, and staging cleanup uses ignore_errors=True even on success. The CLI can therefore report a successful export while leaving staging files behind, or omit a cleanup failure from its error report."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/codex_permissions.py:526",
+        "src/aiflow/codex_permissions.py:562",
+        "tests/unit/test_codex_permissions.py:274",
+        ".ai/tasks/TASK-0215/spec.md:29"
+      ],
+      "finding_id": "RF-011",
+      "location": {
+        "line": 529,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Opening a POSIX FIFO read-only can block indefinitely before fstat can reject it. The checker must return CODEX_CONFIG_NOT_FOUND for a nonregular file even when no writer is present."
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0215/logs/run-20261207T011131598975Z/coverage.xml:1464"
+      ],
+      "finding_id": "RF-012",
+      "location": {
+        "line": 39,
+        "path": ".ai/tasks/TASK-0215/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "The pinned coverage report records 92.86% branch coverage for codex_permissions.py. Statement coverage reaches 96.26%, but the specification requires at least 95% for both."
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-07T01:29:14Z",
+  "review_id": "REV-0007",
+  "review_stage": "implementation",
+  "reviewer": "codex-gpt-6-2-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "RF-001 and RF-006 through RF-010 are resolved. RF-002 through RF-005 remain open. All 18 focused unit tests passed independently on Windows, and the pinned evidence records all 10 V1 checks as passed. The POSIX publication test forces the capability check to succeed. Review also found a blocking FIFO read and branch coverage below the frozen specification.",
+  "task_id": "TASK-0215"
+}
