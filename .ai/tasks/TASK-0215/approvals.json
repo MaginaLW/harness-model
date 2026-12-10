@@ -26,5 +26,20 @@
     "spec_sha256": "efaf749d5bd0aaa0af3bf24036765bc5261e50178bc8d40d3015872f9bde400c",
     "subject_commit": "7fa68b56c130a39053360e9ea92ed5e25d539534",
     "task_id": "TASK-0215"
+  },
+  {
+    "actor": "project-owner",
+    "approval_type": "code",
+    "approved_at": "2026-12-10T22:16:51Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "97e19e2b0bdb63606fa16e1b3aea447a6a8ca6f1",
+    "decision_unit_id": "DU-001",
+    "evidence_sha256": "52aac15480cb319ad8e3f6e8296065a4c0ad81959e881f854b62621db93af6ce",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权: independent implementation review REV-0019 APPROVE with 0 open findings and passing V1 10/10 verification on c962d8e9",
+    "schema_version": "1.0",
+    "spec_sha256": "efaf749d5bd0aaa0af3bf24036765bc5261e50178bc8d40d3015872f9bde400c",
+    "subject_commit": "c962d8e936bae46f14d1fb74e074763efe9edf5d",
+    "task_id": "TASK-0215"
   }
 ]
