@@ -380,15 +380,20 @@ def _is_absolute_toml_path(key: str) -> bool:
     )
 
 
-def _has_model_pin(mapping: Mapping[str, Any]) -> bool:
-    stack: list[Mapping[str, Any]] = [mapping]
+def _has_model_pin(value: Any) -> bool:
+    stack: list[Any] = [value]
     while stack:
         current = stack.pop()
-        if "model" in current or "model_reasoning_effort" in current:
-            return True
-        for value in current.values():
-            if isinstance(value, Mapping):
-                stack.append(value)
+        if isinstance(current, Mapping):
+            if "model" in current or "model_reasoning_effort" in current:
+                return True
+            for item in current.values():
+                if isinstance(item, (Mapping, list, tuple)):
+                    stack.append(item)
+        elif isinstance(current, (list, tuple)):
+            for item in current:
+                if isinstance(item, (Mapping, list, tuple)):
+                    stack.append(item)
     return False
 
 
@@ -420,7 +425,7 @@ def check_codex_config_conflicts(config_toml_text: str) -> tuple[dict[str, str],
     if (
         "model" in data
         or "model_reasoning_effort" in data
-        or (isinstance(agents, Mapping) and _has_model_pin(agents))
+        or (isinstance(agents, (Mapping, list, tuple)) and _has_model_pin(agents))
     ):
         _add(
             "CODEX_MODEL_PINNED",
@@ -549,6 +554,22 @@ def _win32_normalized_path(path: _PathT) -> _PathT:
         return type(path)(anchor).joinpath(*rest)
     rest = [_win32_effective_component(part) for part in parts]
     return type(path)(*rest)
+
+
+def _win32_normalized_leaf(path: _PathT) -> _PathT:
+    """Strip Win32 trailing dots/spaces from only the leaf component of a non-verbatim path."""
+    if not isinstance(path, PureWindowsPath):
+        return path
+    raw = str(path)
+    if raw[:4] in {"\\\\?\\", "\\\\.\\"}:
+        return path
+    name = path.name
+    if not name:
+        return path
+    leaf = _win32_effective_component(name)
+    if leaf == name:
+        return path
+    return path.with_name(leaf)
 
 
 def _dedup_paths(paths: Iterable[_PathT]) -> tuple[_PathT, ...]:
@@ -904,23 +925,48 @@ def _check_forbidden_export_target(
                 _add_forbidden_root(forbidden_roots, expanded_home)
     prefix_candidates: list[PurePath] = []
     for variant in variants:
-        prefix_candidates.extend(_effective_path_prefixes(variant))
-        prefix_candidates.append(variant)
-        prefix_candidates.extend(variant.parents)
+        raw_prefixes = (
+            *_effective_path_prefixes(variant),
+            variant,
+            *variant.parents,
+        )
+        for anc in raw_prefixes:
+            prefix_candidates.append(anc)
+            stripped_anc = _strip_windows_device_prefix(anc)
+            if stripped_anc != anc and _win32_normalized_path(stripped_anc) == stripped_anc:
+                prefix_candidates.append(stripped_anc)
+                prefix_candidates.extend(stripped_anc.parents)
     prefixes = _dedup_paths(prefix_candidates)
     for prefix in prefixes:
         for root in forbidden_roots:
             if isinstance(prefix, PureWindowsPath) != isinstance(root, PureWindowsPath):
                 continue
-            same = False
+            same: bool | None = None
             if isinstance(prefix, Path) and isinstance(root, Path):
                 with suppress(OSError, ValueError):
                     same = os.path.samefile(prefix, root)
-            _need(
-                not same and prefix != root and not prefix.is_relative_to(root),
-                "Exporting into protected Codex or repository control directory is forbidden",
-                "CODEX_EXPORT_TARGET_FORBIDDEN",
-            )
+            if same is True:
+                _need(
+                    False,
+                    "Exporting into protected Codex or repository control directory is forbidden",
+                    "CODEX_EXPORT_TARGET_FORBIDDEN",
+                )
+            if prefix == root or prefix.is_relative_to(root):
+                distinct_ancestor = same is False and prefix == root
+                if (
+                    prefix != root
+                    and isinstance(prefix, Path)
+                    and isinstance(root, Path)
+                    and len(prefix.parts) >= len(root.parts)
+                ):
+                    matching_ancestor = type(prefix)(*prefix.parts[: len(root.parts)])
+                    with suppress(OSError, ValueError):
+                        distinct_ancestor = not os.path.samefile(matching_ancestor, root)
+                _need(
+                    distinct_ancestor,
+                    "Exporting into protected Codex or repository control directory is forbidden",
+                    "CODEX_EXPORT_TARGET_FORBIDDEN",
+                )
 
 
 def _claim_output_dir(output_dir: Path) -> None:
@@ -1177,17 +1223,10 @@ def _raise_export_error(error: BaseException, cleanup_errors: list[str]) -> NoRe
                 f"{error.message} (cleanup error: {detail})", code=error.code
             ) from error
         raise error
-    if isinstance(error, Exception):
-        msg = "Failed to export Codex bundle"
-        if has_cleanup_error:
-            msg = f"{msg} (cleanup error: {detail})"
-        raise ContractError(msg, code="CODEX_EXPORT_FAILED") from error
+    msg = "Failed to export Codex bundle"
     if has_cleanup_error:
-        raise ContractError(
-            f"Failed to export Codex bundle (cleanup error: {detail})",
-            code="CODEX_EXPORT_FAILED",
-        ) from error
-    raise error
+        msg = f"{msg} (cleanup error: {detail})"
+    raise ContractError(msg, code="CODEX_EXPORT_FAILED") from error
 
 
 def _verify_fresh_claimed_dir(dst_fd: int) -> tuple[int, int]:
@@ -1337,7 +1376,7 @@ def write_codex_bundle(
         inspect_code="CODEX_EXPORT_FAILED",
     )
     resolved_dir = output_dir.resolve()
-    canonical_output = _win32_normalized_path(resolved_dir)
+    canonical_output = _win32_normalized_leaf(resolved_dir)
     _check_forbidden_export_target(output_dir, canonical_output, repository_root)
     if resolved_dir != canonical_output:
         _check_forbidden_export_target(output_dir, resolved_dir, repository_root)

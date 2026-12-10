@@ -523,7 +523,7 @@ def test_render_and_write_codex_bundle_guards_and_rollback(
         os.mkdir(target)
         raise KeyboardInterrupt("interrupted during claim")
 
-    with pytest.raises(KeyboardInterrupt):
+    with pytest.raises(ContractError) as concurrent_err:
         cp.write_codex_bundle(
             REPO_ROOT,
             concurrent_dir,
@@ -532,6 +532,8 @@ def test_render_and_write_codex_bundle_guards_and_rollback(
             manifest_text="{}\n",
             claim_dir=_interrupt_inside_claim,
         )
+    assert concurrent_err.value.code == "CODEX_EXPORT_FAILED"
+    assert isinstance(concurrent_err.value.__cause__, KeyboardInterrupt)
     assert concurrent_dir.is_dir()
     assert not list(tmp_path.glob(".aiflow-codex-stage-*"))
 
@@ -546,7 +548,7 @@ def test_render_and_write_codex_bundle_guards_and_rollback(
         return orig_dir_identity(path)
 
     monkeypatch.setattr(cp, "_dir_identity", _interrupt_on_identity)
-    with pytest.raises(KeyboardInterrupt):
+    with pytest.raises(ContractError) as pre_id_err:
         cp.write_codex_bundle(
             REPO_ROOT,
             pre_id_dir,
@@ -554,6 +556,8 @@ def test_render_and_write_codex_bundle_guards_and_rollback(
             rules_text="",
             manifest_text="{}\n",
         )
+    assert pre_id_err.value.code == "CODEX_EXPORT_FAILED"
+    assert isinstance(pre_id_err.value.__cause__, KeyboardInterrupt)
     assert not pre_id_dir.exists()
     assert not list(tmp_path.glob(".aiflow-codex-stage-*"))
     monkeypatch.undo()
@@ -564,7 +568,7 @@ def test_render_and_write_codex_bundle_guards_and_rollback(
     def _interrupt_during_publish(src: Path, dst: Path) -> None:
         raise KeyboardInterrupt("simulated interrupt during publish")
 
-    with pytest.raises(KeyboardInterrupt):
+    with pytest.raises(ContractError) as int_err:
         cp.write_codex_bundle(
             REPO_ROOT,
             int_dir,
@@ -573,6 +577,8 @@ def test_render_and_write_codex_bundle_guards_and_rollback(
             manifest_text="{}\n",
             publish_entry=_interrupt_during_publish,
         )
+    assert int_err.value.code == "CODEX_EXPORT_FAILED"
+    assert isinstance(int_err.value.__cause__, KeyboardInterrupt)
     assert not int_dir.exists()
     assert not list(tmp_path.glob(".aiflow-codex-stage-*"))
 
@@ -1978,17 +1984,21 @@ def test_codex_permissions_rf043_through_rf046_regressions(
         cp._check_forbidden_export_target(verbatim_sibling, verbatim_sibling, REPO_ROOT)
         monkeypatch.delenv("CODEX_HOME", raising=False)
 
-    # RF-046: deeply nested TOML and deeply nested [agents] dicts never raise RecursionError
-    deep_toml = "a = " + "[" * 2000 + "]" * 2000 + "\n"
+    # RF-046 / RF-053: parser RecursionError deterministically maps to CODEX_CONFIG_INVALID_TOML
+    def _raise_parser_recursion(_text: str) -> dict[str, object]:
+        raise RecursionError("simulated parser recursion limit")
+
+    monkeypatch.setattr(cp.tomllib, "loads", _raise_parser_recursion)
     with pytest.raises(ContractError) as deep_conflicts_err:
-        cp.check_codex_config_conflicts(deep_toml)
+        cp.check_codex_config_conflicts("a = 1\n")
     assert deep_conflicts_err.value.code == "CODEX_CONFIG_INVALID_TOML"
 
     deep_toml_path = tmp_path / "deep-nested.toml"
-    deep_toml_path.write_text(deep_toml, encoding="utf-8")
+    deep_toml_path.write_text("a = 1\n", encoding="utf-8")
     with pytest.raises(ContractError) as deep_file_err:
         cp.check_codex_config_file(deep_toml_path)
     assert deep_file_err.value.code == "CODEX_CONFIG_INVALID_TOML"
+    monkeypatch.undo()
 
     deep_no_pin: dict[str, object] = {"leaf": "ok"}
     deep_with_pin: dict[str, object] = {"model": "gpt-5"}
@@ -1997,3 +2007,132 @@ def test_codex_permissions_rf043_through_rf046_regressions(
         deep_with_pin = {"sub": deep_with_pin}
     assert cp._has_model_pin(deep_no_pin) is False
     assert cp._has_model_pin(deep_with_pin) is True
+
+    # RF-048: verbatim descendant with trailing dot/space under non-existent CODEX_HOME
+    if os.name == "nt":
+        nonexistent_home = tmp_path / "rf048_codex_home"
+        monkeypatch.setenv("CODEX_HOME", str(nonexistent_home))
+        verbatim_descendant = Path(rf"\\?\{nonexistent_home}\sub.")
+        with pytest.raises(ContractError) as rf048_err:
+            cp.write_codex_bundle(
+                REPO_ROOT,
+                verbatim_descendant,
+                config_toml="a = 1\n",
+                rules_text="r\n",
+                manifest_text="{}\n",
+            )
+        assert rf048_err.value.code == "CODEX_EXPORT_TARGET_FORBIDDEN"
+        assert not nonexistent_home.exists()
+        verbatim_sibling_rf048 = PureWindowsPath(rf"\\?\{nonexistent_home}.")
+        cp._check_forbidden_export_target(verbatim_sibling_rf048, verbatim_sibling_rf048, REPO_ROOT)
+        monkeypatch.delenv("CODEX_HOME", raising=False)
+
+    # RF-049: _win32_normalized_leaf preserves intermediate directory names
+    assert cp._win32_normalized_leaf(PureWindowsPath(r"C:\tmp\docs \report ")) == PureWindowsPath(
+        r"C:\tmp\docs \report"
+    )
+    assert cp._win32_normalized_leaf(PureWindowsPath(r"C:\tmp\docs..\report..")) == PureWindowsPath(
+        r"C:\tmp\docs..\report"
+    )
+    assert cp._win32_normalized_leaf(
+        PureWindowsPath(r"\\?\C:\tmp\docs \report ")
+    ) == PureWindowsPath(r"\\?\C:\tmp\docs \report ")
+    assert cp._win32_normalized_leaf(PureWindowsPath("C:\\")) == PureWindowsPath("C:\\")
+    assert cp._win32_normalized_leaf(PureWindowsPath(r"C:\tmp\report")) == PureWindowsPath(
+        r"C:\tmp\report"
+    )
+    assert cp._win32_normalized_leaf(PurePosixPath("/tmp/docs /report ")) == PurePosixPath(
+        "/tmp/docs /report "
+    )
+
+    if os.name == "nt":
+        for parent_name, stripped_parent, leaf_name in (
+            ("docs_rf049 ", "docs_rf049", "report "),
+            ("docs_rf049_dot..", "docs_rf049_dot", "report.."),
+        ):
+            with pytest.raises(ContractError) as rf049_err:
+                cp.write_codex_bundle(
+                    REPO_ROOT,
+                    tmp_path / parent_name / leaf_name,
+                    config_toml="a = 1\n",
+                    rules_text="r\n",
+                    manifest_text="{}\n",
+                )
+            assert rf049_err.value.code == "CODEX_EXPORT_FAILED"
+            assert not (tmp_path / stripped_parent / "report").exists()
+    else:
+        sibling_docs = tmp_path / "docs"
+        sibling_docs.mkdir()
+        cp.write_codex_bundle(
+            REPO_ROOT,
+            tmp_path / "docs " / "report ",
+            config_toml="a = 1\n",
+            rules_text="r\n",
+            manifest_text="{}\n",
+        )
+        assert (tmp_path / "docs " / "report " / "config.toml").is_file()
+        assert not (sibling_docs / "report").exists()
+        assert not (sibling_docs / "report ").exists()
+
+    # RF-050: case-sensitive volume sibling of CODEX_HOME is not falsely rejected
+    rf050_home = tmp_path / "reports"
+    rf050_home.mkdir()
+    rf050_upper = tmp_path / "Reports"
+    monkeypatch.setenv("CODEX_HOME", str(rf050_home))
+
+    def _case_sensitive_samefile(left: object, right: object) -> bool:
+        left_s = os.path.normpath(str(left))
+        right_s = os.path.normpath(str(right))
+        existing = {os.path.normpath(str(rf050_home)), os.path.normpath(str(rf050_upper))}
+        if left_s not in existing or right_s not in existing:
+            raise FileNotFoundError(left_s)
+        return left_s == right_s
+
+    monkeypatch.setattr(cp.os.path, "samefile", _case_sensitive_samefile)
+    cp._check_forbidden_export_target(rf050_upper, rf050_upper, REPO_ROOT)
+    cp._check_forbidden_export_target(
+        rf050_upper / "new_bundle", rf050_upper / "new_bundle", REPO_ROOT
+    )
+
+    def _always_samefile(_left: object, _right: object) -> bool:
+        return True
+
+    monkeypatch.setattr(cp.os.path, "samefile", _always_samefile)
+    with pytest.raises(ContractError) as rf050_same_err:
+        cp._check_forbidden_export_target(rf050_upper, rf050_upper, REPO_ROOT)
+    assert rf050_same_err.value.code == "CODEX_EXPORT_TARGET_FORBIDDEN"
+
+    def _missing_samefile(left: object, _right: object) -> bool:
+        raise FileNotFoundError(str(left))
+
+    monkeypatch.setattr(cp.os.path, "samefile", _missing_samefile)
+    if os.name == "nt":
+        with pytest.raises(ContractError) as rf050_missing_err:
+            cp._check_forbidden_export_target(
+                rf050_upper / "new_bundle", rf050_upper / "new_bundle", REPO_ROOT
+            )
+        assert rf050_missing_err.value.code == "CODEX_EXPORT_TARGET_FORBIDDEN"
+    with pytest.raises(ContractError) as rf050_exact_missing_err:
+        cp._check_forbidden_export_target(
+            rf050_home / "new_bundle", rf050_home / "new_bundle", REPO_ROOT
+        )
+    assert rf050_exact_missing_err.value.code == "CODEX_EXPORT_TARGET_FORBIDDEN"
+    monkeypatch.undo()
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+
+    # RF-051: arrays of tables under [agents] and [[agents]] detect model pins iteratively
+    entries_findings = cp.check_codex_config_conflicts('[[agents.entries]]\nmodel = "fixture"\n')
+    assert any(f["code"] == "CODEX_MODEL_PINNED" for f in entries_findings)
+
+    array_agents_findings = cp.check_codex_config_conflicts(
+        '[[agents]]\nmodel_reasoning_effort = "high"\n'
+    )
+    assert any(f["code"] == "CODEX_MODEL_PINNED" for f in array_agents_findings)
+
+    deep_list_no_pin: object = {"leaf": "ok"}
+    deep_list_with_pin: object = {"model": "fixture"}
+    for _ in range(2000):
+        deep_list_no_pin = [deep_list_no_pin]
+        deep_list_with_pin = [deep_list_with_pin]
+    assert cp._has_model_pin({"entries": deep_list_no_pin}) is False
+    assert cp._has_model_pin({"entries": deep_list_with_pin}) is True
