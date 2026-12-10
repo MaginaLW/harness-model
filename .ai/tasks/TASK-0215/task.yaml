@@ -7,7 +7,7 @@ allowed_scope:
 base_commit: 97e19e2b0bdb63606fa16e1b3aea447a6a8ca6f1
 branch: codex/codex-permissions-projection
 created_at: '2026-12-07T00:09:53Z'
-current_state: APPROVED_FOR_MERGE
+current_state: MERGED
 decision_units:
 - business_direction_count: 1
   change_characteristics:
@@ -68,6 +68,6 @@ schema_version: '1.0'
 spec_frozen_at: '2026-12-07T02:51:14Z'
 subject_commit: c962d8e936bae46f14d1fb74e074763efe9edf5d
 task_id: TASK-0215
-updated_at: '2026-12-10T22:16:51Z'
+updated_at: '2026-12-10T22:23:42Z'
 worktree_dirty: false
 worktree_dirty_paths: []
