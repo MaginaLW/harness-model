@@ -6,9 +6,9 @@ Prompts ask AI agents to follow engineering discipline; `aiflow` enforces it wit
 
 | Version / Policy | Core Footprint | Automated Tests | Core Branch Coverage | Static & AST Safety | Self-Hosted Track Record |
 |---|---|---|---|---|---|
-| `v0.5.1` · Policy `2.6.0` | `60` modules · `27.9K` non-blank SLOC (`-80.54%` slimmed) | `1,216+` tests (`0` failed; bounded Windows symlink skips) | **`92%`** (`src/aiflow`; gate `>= 85%` total / `>= 90%` diff) | `mypy --strict` `0` err · Ruff clean · `0` code TODOs | `213` tasks · `291+` PRs · `5/5` safeguard mutants killed |
+| `v0.5.1` · Policy `2.6.0` | `61` modules · `29.4K` non-blank SLOC (`-80.54%` slimmed) | `1,245+` tests (`0` failed; bounded Windows symlink skips) | **`92%`** (`src/aiflow` combined; gate `>=85%` total/branch · `>=90%` diff) | `mypy --strict` `0` err · Ruff clean · `0` code TODOs | `215` tasks · `297+` PRs · `5/5` safeguard mutants killed |
 
-*Primary receipts: [`TASK-0213` V1 evidence](.ai/tasks/TASK-0213/evidence.json) · [`TASK-0209` V2 evidence](.ai/tasks/TASK-0209/evidence.json) · [CI quality gate](.github/workflows/ai-quality-gate.yml) · [executable hygiene suite](tests/integration/test_doc_hygiene.py).*
+*Primary receipts: [`TASK-0215` V1 evidence](.ai/tasks/TASK-0215/evidence.json) · [`TASK-0213` V1 evidence](.ai/tasks/TASK-0213/evidence.json) · [`TASK-0209` V2 evidence](.ai/tasks/TASK-0209/evidence.json) · [CI quality gate](.github/workflows/ai-quality-gate.yml) · [executable hygiene suite](tests/integration/test_doc_hygiene.py).*
 
 ## Why `aiflow` Exists
 
@@ -109,6 +109,21 @@ python -m aiflow init uninstall --target /path/to/your-python-repo --keep-histor
 
 Reference portable CI workflow: [external-python-ci.yml](examples/adoption/external-python-ci.yml).
 
+### Offline Codex Permissions Preview & Conflict Check (`prepared_only_not_activated`)
+
+Deterministically project AI Flow Policy into Codex permission profiles and Starlark `execpolicy` rules, or audit an existing Codex TOML config for conflicts without modifying repo `.codex/config.toml` or `~/.codex`:
+
+```bash
+# 1. Inspect deterministic policy projection as JSON (writes nothing)
+python -m aiflow codex render --dry-run --format json
+
+# 2. Export preview artifacts atomically to an explicit directory (never auto-activates)
+python -m aiflow codex render --output-dir <DIR> --profile aiflow-workspace
+
+# 3. Check an existing Codex config TOML for conflicting agent/permission entries
+python -m aiflow codex check --config <PATH-TO-CONFIG.TOML>
+```
+
 ## v1.0 Scope Firewall: Shipped vs. Explicitly Deferred
 
 `aiflow` draws an explicit boundary between its shipped v1.0 product and intentionally deferred research tracks so completed capabilities remain verifiable without scope creep:
@@ -118,7 +133,7 @@ Reference portable CI workflow: [external-python-ci.yml](examples/adoption/exter
 | 14-state event-sourced ledger, 4 deterministic routes (`AUTO`/`ASK`/`REVIEW`/`BLOCK`), dynamic escalation & evidence-backed resolution | **Phase 3 / Phase 4 research**: `V3` verification, confidence auto-scoring, automatic model routing, and human-cost telemetry (`not_started`) |
 | V0 (`5` checks), V1 (`10` checks, `85%` core branch / `90%` diff coverage), and V2 (`14` checks, independent verifier + `5/5` targeted safeguard mutants) | **External Node Stage B** & **Dedicated Private Replay GitHub App (`TASK-0188`)**: explicitly paused / `HOLD` |
 | Staged structured reviews (`design` + `implementation`), version-bound approvals, and 19-code local/CI parity Gate | **OS-level sandboxing & authenticated external `push`/`merge` enforcement**: documented runtime gap (`pre_command.py` logs and denies only; `actor` is a task-local audit label; only `targeted_mutation_v2` is single-use code-enforced) |
-| Turnkey Python cross-repo `init install / upgrade / uninstall`, portable `aiflow.coverage_check` / `aiflow.closeout_check`, showcase demo & HTML Control Plane | **Removing Maintenance Mode (`.ai/bootstrap-mode.yaml`)**: strictly project-owner-only decision |
+| Turnkey Python cross-repo `init install / upgrade / uninstall`, offline `aiflow codex render\|check` (Codex permission profile & Starlark `execpolicy` renderer + conflict checker, `prepared_only_not_activated`), portable `aiflow.coverage_check` / `aiflow.closeout_check`, showcase demo & HTML Control Plane | **Removing Maintenance Mode (`.ai/bootstrap-mode.yaml`)**: strictly project-owner-only decision |
 
 ## Navigation & Governance
 

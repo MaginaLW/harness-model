@@ -104,6 +104,23 @@ python -m aiflow init uninstall --target /path/to/your-python-repo --keep-histor
 
 参考便携 CI 配置：[external-python-ci.yml](../../examples/adoption/external-python-ci.yml)；完整子命令见 `python -m aiflow init --help`。
 
+## 4. 离线准备 Codex 权限配置与冲突检查（不自动激活）
+
+将当前 AI Flow Policy 确定性投影为 Codex 自定义权限 profile 与 Starlark `execpolicy` 规则，或对已有 Codex TOML 配置执行离线冲突检查：
+
+```sh
+# 1. 只读 JSON 预览（不写入任何文件）
+python -m aiflow codex render --dry-run --format json
+
+# 2. 原子导出预览产物到显式目录（不自动激活）
+python -m aiflow codex render --output-dir <DIR> --profile aiflow-workspace
+
+# 3. 离线检查已有 Codex TOML 配置冲突
+python -m aiflow codex check --config <PATH-TO-CONFIG.TOML>
+```
+
+> 说明：所有导出产物均处于 `prepared_only_not_activated` 状态，绝不会自动激活或改写仓库 `.codex/config.toml`、用户 `~/.codex` 或 `$CODEX_HOME`。
+
 ## 环境自检与常见问题
 
 ```powershell
