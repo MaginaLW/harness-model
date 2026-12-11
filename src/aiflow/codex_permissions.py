@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import difflib
 import errno
+import hashlib
 import json
 import os
 import secrets
@@ -13,6 +15,7 @@ import tomllib
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path, PurePath, PureWindowsPath
 from typing import Any, NoReturn, TypeVar
 
@@ -47,6 +50,22 @@ _SECRET_DENY_PATTERNS = (
 _BUILTIN_CODEX_PROFILES = frozenset({":read-only", ":workspace", ":danger-full-access"})
 _FORBIDDEN_EXPORT_SEGMENTS = frozenset({".codex", ".ai", ".git"})
 _WILDCARD_CHARS = frozenset({"*", "?", "["})
+
+_ROOT_BLOCK_BEGIN = "# BEGIN AIFLOW-MANAGED CODEX ROOT"
+_ROOT_BLOCK_END = "# END AIFLOW-MANAGED CODEX ROOT"
+_PERMISSIONS_BLOCK_BEGIN = "# BEGIN AIFLOW-MANAGED CODEX PERMISSIONS"
+_PERMISSIONS_BLOCK_END = "# END AIFLOW-MANAGED CODEX PERMISSIONS"
+_ALL_MANAGED_MARKERS = (
+    _ROOT_BLOCK_BEGIN,
+    _ROOT_BLOCK_END,
+    _PERMISSIONS_BLOCK_BEGIN,
+    _PERMISSIONS_BLOCK_END,
+)
+_ACTIVATION_RECEIPT_NAME = ".aiflow-activation-receipt.json"
+_ACTIVATION_BACKUPS_DIR = ".aiflow-backups"
+_MANAGED_CONFIG_REL = "config.toml"
+_MANAGED_RULES_REL = "rules/aiflow-permissions.rules"
+_MANAGED_ACTIVATION_FILES = (_MANAGED_CONFIG_REL, _MANAGED_RULES_REL)
 
 
 @dataclass(frozen=True)
@@ -274,10 +293,9 @@ def _render_profile_lines(name: str, workspace_entries: Mapping[str, str]) -> li
     return lines
 
 
-def render_codex_config_toml(
-    policy: PolicyBundle, *, default_profile: str = DEFAULT_CODEX_PROFILE
-) -> str:
-    """Render deterministic Codex Custom Permissions TOML from Policy."""
+def _build_codex_profiles(
+    policy: PolicyBundle, *, default_profile: str
+) -> dict[str, dict[str, str]]:
     _need(
         default_profile in CODEX_PROFILE_NAMES,
         f"Unsupported Codex permission profile: {default_profile}",
@@ -295,11 +313,18 @@ def render_codex_config_toml(
             entries[secret] = "deny"
         return entries
 
-    profiles: dict[str, dict[str, str]] = {
+    return {
         "aiflow-workspace": _build_entries("write", readonly_surface),
         "aiflow-safe-surface": _build_entries("write", readonly_surface),
         "aiflow-readonly": _build_entries("read", ()),
     }
+
+
+def render_codex_config_toml(
+    policy: PolicyBundle, *, default_profile: str = DEFAULT_CODEX_PROFILE
+) -> str:
+    """Render deterministic Codex Custom Permissions TOML from Policy."""
+    profiles = _build_codex_profiles(policy, default_profile=default_profile)
     lines = [
         "# Generated offline by `aiflow codex render` — prepared only, not activated.",
         f"# Policy version: {_sanitize_comment_metadata(policy.policy_version)} "
@@ -1455,3 +1480,797 @@ def write_codex_bundle(
             f"Exported Codex bundle, but staging cleanup failed: {_format_cleanup_error(error)}",
             code="CODEX_EXPORT_CLEANUP_FAILED",
         ) from error
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _new_activation_id() -> str:
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return f"act-{stamp}-{secrets.token_hex(4)}"
+
+
+def _resolve_activation_target(repository_root: Path, target_dir: Path | None) -> Path:
+    """Validate and resolve the repo-local `.codex/` activation directory."""
+    _check_no_symlink_components(
+        repository_root,
+        symlink_code="CODEX_ACTIVATION_TARGET_FORBIDDEN",
+        inspect_code="CODEX_ACTIVATION_TARGET_FORBIDDEN",
+    )
+    resolved_repo = repository_root.resolve()
+    expected_codex = resolved_repo / ".codex"
+    raw_target = (repository_root / ".codex") if target_dir is None else target_dir
+
+    _check_no_symlink_components(
+        raw_target,
+        symlink_code="CODEX_ACTIVATION_TARGET_FORBIDDEN",
+        inspect_code="CODEX_ACTIVATION_TARGET_FORBIDDEN",
+    )
+    raw_abs = _anchor_path(raw_target)
+    _need(
+        not (isinstance(raw_abs, PureWindowsPath) and str(raw_abs)[:4] in {"\\\\?\\", "\\\\.\\"}),
+        "Windows verbatim paths are forbidden for Codex activation",
+        "CODEX_ACTIVATION_TARGET_FORBIDDEN",
+    )
+    _need(
+        _win32_normalized_path(raw_abs) == raw_abs,
+        "Normalized path mismatch is forbidden for Codex activation",
+        "CODEX_ACTIVATION_TARGET_FORBIDDEN",
+    )
+    resolved_target = raw_abs.resolve()
+    _check_no_symlink_components(
+        resolved_target,
+        symlink_code="CODEX_ACTIVATION_TARGET_FORBIDDEN",
+        inspect_code="CODEX_ACTIVATION_TARGET_FORBIDDEN",
+    )
+
+    forbidden_roots: list[Path] = []
+    for sub in (".ai", ".git"):
+        _add_forbidden_root(forbidden_roots, resolved_repo / sub)
+    with suppress(RuntimeError):
+        _add_forbidden_root(forbidden_roots, Path.home() / ".codex")
+    env_codex_home = os.environ.get("CODEX_HOME", "")
+    if env_codex_home:
+        literal_home = Path(env_codex_home)
+        _add_forbidden_root(forbidden_roots, literal_home)
+        with suppress(RuntimeError):
+            expanded_home = literal_home.expanduser()
+            if str(expanded_home) != str(literal_home):
+                _add_forbidden_root(forbidden_roots, expanded_home)
+
+    variants = _dedup_paths(
+        (
+            *_expand_windows_variants(raw_abs),
+            *_expand_windows_variants(resolved_target),
+        )
+    )
+    prefix_candidates: list[PurePath] = []
+    for variant in variants:
+        prefix_candidates.extend((*_effective_path_prefixes(variant), variant, *variant.parents))
+    for prefix in _dedup_paths(prefix_candidates):
+        for root in forbidden_roots:
+            if isinstance(prefix, PureWindowsPath) != isinstance(root, PureWindowsPath):
+                continue
+            same: bool | None = None
+            if isinstance(prefix, Path) and isinstance(root, Path):
+                with suppress(OSError, ValueError):
+                    same = os.path.samefile(prefix, root)
+            _need(
+                same is not True,
+                "Activating into forbidden Codex or repository control directory is forbidden",
+                "CODEX_ACTIVATION_TARGET_FORBIDDEN",
+            )
+            if prefix == root or prefix.is_relative_to(root):
+                distinct = same is False and prefix == root
+                if (
+                    prefix != root
+                    and isinstance(prefix, Path)
+                    and isinstance(root, Path)
+                    and len(prefix.parts) >= len(root.parts)
+                ):
+                    anc = type(prefix)(*prefix.parts[: len(root.parts)])
+                    with suppress(OSError, ValueError):
+                        distinct = not os.path.samefile(anc, root)
+                _need(
+                    distinct,
+                    "Activating into forbidden Codex or repository control directory is forbidden",
+                    "CODEX_ACTIVATION_TARGET_FORBIDDEN",
+                )
+
+    norm_raw = Path(os.path.normpath(str(raw_abs)))
+    _need(
+        norm_raw.name == ".codex" and resolved_target == expected_codex,
+        "Codex activation is only permitted at <repo_root>/.codex",
+        "CODEX_ACTIVATION_TARGET_FORBIDDEN",
+    )
+
+    if expected_codex.exists():
+        try:
+            info = expected_codex.lstat()
+        except OSError as error:
+            raise ContractError(
+                "Could not inspect Codex activation directory",
+                code="CODEX_ACTIVATION_TARGET_FORBIDDEN",
+            ) from error
+        _need(
+            stat.S_ISDIR(info.st_mode) and not is_reparse_or_symlink(info),
+            "Codex activation target must be a real directory",
+            "CODEX_ACTIVATION_TARGET_FORBIDDEN",
+        )
+        if _supports_dir_fd_ops():
+            fd = _open_dir_chain_fd(
+                expected_codex,
+                symlink_code="CODEX_ACTIVATION_TARGET_FORBIDDEN",
+                missing_code="CODEX_ACTIVATION_TARGET_FORBIDDEN",
+                unreadable_code="CODEX_ACTIVATION_TARGET_FORBIDDEN",
+            )
+            os.close(fd)
+
+    return expected_codex
+
+
+def _check_activation_subpaths(codex_dir: Path) -> None:
+    managed_paths = (
+        codex_dir / _MANAGED_CONFIG_REL,
+        codex_dir / "rules",
+        codex_dir / _MANAGED_RULES_REL,
+        codex_dir / _ACTIVATION_RECEIPT_NAME,
+        codex_dir / _ACTIVATION_BACKUPS_DIR,
+    )
+    for subpath in managed_paths:
+        _check_no_symlink_components(
+            subpath,
+            symlink_code="CODEX_ACTIVATION_TARGET_FORBIDDEN",
+            inspect_code="CODEX_ACTIVATION_TARGET_FORBIDDEN",
+        )
+
+
+def _render_managed_config_blocks(
+    policy: PolicyBundle, *, default_profile: str = DEFAULT_CODEX_PROFILE
+) -> tuple[str, str]:
+    profiles = _build_codex_profiles(policy, default_profile=default_profile)
+    version_meta = (
+        f"# Policy version: {_sanitize_comment_metadata(policy.policy_version)} "
+        f"({_sanitize_comment_metadata(policy.sha256[:12])})"
+    )
+    root_lines = [
+        _ROOT_BLOCK_BEGIN,
+        "# Managed by `aiflow codex activate` — do not edit between markers.",
+        version_meta,
+        'approval_policy = "on-request"',
+        f"default_permissions = {_toml_str(default_profile)}",
+        _ROOT_BLOCK_END,
+    ]
+    perm_lines = [
+        _PERMISSIONS_BLOCK_BEGIN,
+        "# Managed by `aiflow codex activate` — do not edit between markers.",
+        version_meta,
+        "",
+    ]
+    for name in CODEX_PROFILE_NAMES:
+        perm_lines.extend(_render_profile_lines(name, profiles[name]))
+    if perm_lines and perm_lines[-1] == "":
+        perm_lines.pop()
+    perm_lines.append(_PERMISSIONS_BLOCK_END)
+    return "\n".join(root_lines), "\n".join(perm_lines)
+
+
+def _advance_multiline_quote_state(line: str, quote_delim: str | None) -> str | None:
+    idx = 0
+    length = len(line)
+    while idx < length:
+        if quote_delim is None:
+            ch = line[idx]
+            if ch == "#":
+                break
+            if line[idx : idx + 3] in {'"""', "'''"}:
+                quote_delim = line[idx : idx + 3]
+                idx += 3
+                continue
+            if ch in {'"', "'"}:
+                end_ch = ch
+                idx += 1
+                while idx < length:
+                    if end_ch == '"' and line[idx] == "\\":
+                        idx += 2
+                        continue
+                    if line[idx] == end_ch:
+                        idx += 1
+                        break
+                    idx += 1
+                continue
+            idx += 1
+        else:
+            if quote_delim == '"""' and line[idx] == "\\":
+                idx += 2
+                continue
+            if line[idx : idx + 3] == quote_delim:
+                quote_delim = None
+                idx += 3
+                continue
+            idx += 1
+    return quote_delim
+
+
+def _find_first_toml_table_line(lines: list[str]) -> int | None:
+    quote_delim: str | None = None
+    for idx, line in enumerate(lines):
+        if quote_delim is None:
+            stripped = line.lstrip()
+            if stripped.startswith("["):
+                return idx
+        quote_delim = _advance_multiline_quote_state(line, quote_delim)
+    return None
+
+
+def _locate_managed_markers(
+    lines: list[str],
+) -> tuple[tuple[int, int] | None, tuple[int, int] | None]:
+    positions: dict[str, list[int]] = {marker: [] for marker in _ALL_MANAGED_MARKERS}
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        for marker in _ALL_MANAGED_MARKERS:
+            if stripped == marker:
+                positions[marker].append(idx)
+            elif marker in line:
+                raise ContractError(
+                    "Corrupted managed block marker in Codex config.toml",
+                    code="CODEX_MANAGED_BLOCK_CORRUPTED",
+                )
+
+    for marker, hits in positions.items():
+        _need(
+            len(hits) <= 1,
+            f"Duplicate managed block marker: {marker}",
+            "CODEX_MANAGED_BLOCK_CORRUPTED",
+        )
+
+    def _pair(begin_m: str, end_m: str) -> tuple[int, int] | None:
+        b_hits = positions[begin_m]
+        e_hits = positions[end_m]
+        _need(
+            len(b_hits) == len(e_hits),
+            "Incomplete managed block marker pair in Codex config.toml",
+            "CODEX_MANAGED_BLOCK_CORRUPTED",
+        )
+        if not b_hits:
+            return None
+        _need(
+            b_hits[0] < e_hits[0],
+            "Out-of-order managed block markers in Codex config.toml",
+            "CODEX_MANAGED_BLOCK_CORRUPTED",
+        )
+        return (b_hits[0], e_hits[0])
+
+    root_span = _pair(_ROOT_BLOCK_BEGIN, _ROOT_BLOCK_END)
+    perm_span = _pair(_PERMISSIONS_BLOCK_BEGIN, _PERMISSIONS_BLOCK_END)
+    if root_span is not None and perm_span is not None:
+        _need(
+            root_span[1] < perm_span[0],
+            "Nested or out-of-order managed blocks in Codex config.toml",
+            "CODEX_MANAGED_BLOCK_CORRUPTED",
+        )
+    if root_span is not None:
+        first_table = _find_first_toml_table_line(lines[: root_span[0]])
+        _need(
+            first_table is None,
+            "Managed root block cannot appear after a TOML table header",
+            "CODEX_MANAGED_BLOCK_CORRUPTED",
+        )
+    return root_span, perm_span
+
+
+def _merge_managed_codex_config(
+    existing_text: str | None, root_block: str, permissions_block: str
+) -> str:
+    root_lines = root_block.splitlines()
+    perm_lines = permissions_block.splitlines()
+    if existing_text is None or existing_text.strip() == "":
+        return "\n".join([*root_lines, "", *perm_lines]) + "\n"
+
+    lines = existing_text.splitlines()
+    root_span, perm_span = _locate_managed_markers(lines)
+
+    if perm_span is not None:
+        lines[perm_span[0] : perm_span[1] + 1] = perm_lines
+
+    if root_span is not None:
+        lines[root_span[0] : root_span[1] + 1] = root_lines
+    else:
+        first_table = _find_first_toml_table_line(lines)
+        if first_table is None:
+            while lines and lines[-1] == "":
+                lines.pop()
+            if lines:
+                lines.append("")
+            lines.extend(root_lines)
+        else:
+            before = lines[:first_table]
+            after = lines[first_table:]
+            while before and before[-1] == "":
+                before.pop()
+            merged_prefix: list[str] = list(before)
+            if merged_prefix:
+                merged_prefix.append("")
+            merged_prefix.extend(root_lines)
+            merged_prefix.append("")
+            lines = [*merged_prefix, *after]
+
+    if perm_span is None:
+        while lines and lines[-1] == "":
+            lines.pop()
+        if lines:
+            lines.append("")
+        lines.extend(perm_lines)
+
+    return "\n".join(lines) + "\n"
+
+
+def _compute_activation_plan(
+    repository_root: Path,
+    *,
+    default_profile: str = DEFAULT_CODEX_PROFILE,
+    target_dir: Path | None = None,
+) -> tuple[dict[str, Any], Path, dict[str, bytes | None], dict[str, bytes]]:
+    codex_dir = _resolve_activation_target(repository_root, target_dir)
+    _check_activation_subpaths(codex_dir)
+
+    policy = load_policy_bundle(repository_root)
+    root_block, permissions_block = _render_managed_config_blocks(
+        policy, default_profile=default_profile
+    )
+    rules_text = render_codex_execpolicy_rules(policy)
+
+    config_path = codex_dir / _MANAGED_CONFIG_REL
+    rules_path = codex_dir / _MANAGED_RULES_REL
+
+    existing_config_bytes: bytes | None = None
+    existing_config_text: str | None = None
+    if config_path.exists():
+        preflight = check_codex_config_file(config_path)
+        _need(
+            bool(preflight["passed"]),
+            "Existing Codex config.toml has policy/config conflicts",
+            "CODEX_CONFIG_CONFLICT",
+            findings=preflight["findings"],
+        )
+        existing_config_bytes = config_path.read_bytes()
+        existing_config_text = existing_config_bytes.decode("utf-8")
+
+    existing_rules_bytes: bytes | None = None
+    existing_rules_text: str | None = None
+    if rules_path.exists():
+        _need(
+            rules_path.is_file(),
+            "Existing Codex rules target must be a regular file",
+            "CODEX_ACTIVATION_TARGET_FORBIDDEN",
+        )
+        existing_rules_bytes = rules_path.read_bytes()
+        existing_rules_text = existing_rules_bytes.decode("utf-8", errors="replace")
+
+    candidate_config_text = _merge_managed_codex_config(
+        existing_config_text, root_block, permissions_block
+    )
+    try:
+        tomllib.loads(candidate_config_text)
+        post_conflicts = check_codex_config_conflicts(candidate_config_text)
+    except (tomllib.TOMLDecodeError, ValueError, RecursionError, ContractError) as error:
+        raise ContractError(
+            f"Merged Codex config failed post-merge validation: {error}",
+            code="CODEX_CONFIG_CONFLICT",
+        ) from error
+    _need(
+        not post_conflicts,
+        "Merged Codex config has policy/config conflicts",
+        "CODEX_CONFIG_CONFLICT",
+        findings=list(post_conflicts),
+    )
+
+    candidate_config_bytes = candidate_config_text.encode("utf-8")
+    candidate_rules_bytes = rules_text.encode("utf-8")
+
+    config_changed = existing_config_bytes != candidate_config_bytes
+    rules_changed = existing_rules_bytes != candidate_rules_bytes
+    changed = config_changed or rules_changed
+
+    config_diff = "".join(
+        difflib.unified_diff(
+            (existing_config_text or "").splitlines(keepends=True),
+            candidate_config_text.splitlines(keepends=True),
+            fromfile="a/.codex/config.toml",
+            tofile="b/.codex/config.toml",
+        )
+    )
+    rules_diff = "".join(
+        difflib.unified_diff(
+            (existing_rules_text or "").splitlines(keepends=True),
+            rules_text.splitlines(keepends=True),
+            fromfile="a/.codex/rules/aiflow-permissions.rules",
+            tofile="b/.codex/rules/aiflow-permissions.rules",
+        )
+    )
+
+    target_digests: dict[str, dict[str, Any]] = {
+        _MANAGED_CONFIG_REL: {
+            "before_sha256": (
+                _sha256_bytes(existing_config_bytes) if existing_config_bytes is not None else None
+            ),
+            "after_sha256": _sha256_bytes(candidate_config_bytes),
+            "changed": config_changed,
+        },
+        _MANAGED_RULES_REL: {
+            "before_sha256": (
+                _sha256_bytes(existing_rules_bytes) if existing_rules_bytes is not None else None
+            ),
+            "after_sha256": _sha256_bytes(candidate_rules_bytes),
+            "changed": rules_changed,
+        },
+    }
+
+    plan: dict[str, Any] = {
+        "schema_version": "1.0",
+        "kind": "aiflow-codex-activation",
+        "dry_run": True,
+        "activation_status": "activation_planned" if changed else "already_activated",
+        "changed": changed,
+        "default_profile": default_profile,
+        "policy_version": policy.policy_version,
+        "policy_sha256": policy.sha256,
+        "target_dir": str(codex_dir),
+        "target_digests": target_digests,
+        "unified_diff": {
+            _MANAGED_CONFIG_REL: config_diff,
+            _MANAGED_RULES_REL: rules_diff,
+        },
+    }
+    pre_images: dict[str, bytes | None] = {
+        _MANAGED_CONFIG_REL: existing_config_bytes,
+        _MANAGED_RULES_REL: existing_rules_bytes,
+    }
+    post_images: dict[str, bytes] = {
+        _MANAGED_CONFIG_REL: candidate_config_bytes,
+        _MANAGED_RULES_REL: candidate_rules_bytes,
+    }
+    return plan, codex_dir, pre_images, post_images
+
+
+def _atomic_write_bytes(target_path: Path, data: bytes, staging_paths: list[Path]) -> None:
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".aiflow-stage-{target_path.name}-",
+        dir=target_path.parent,
+    )
+    stage_path = Path(tmp_name)
+    staging_paths.append(stage_path)
+    try:
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    _publish_staged_entry(stage_path, target_path)
+    if stage_path in staging_paths:
+        staging_paths.remove(stage_path)
+
+
+def _restore_pre_images(
+    codex_dir: Path, pre_images: Mapping[str, bytes | None], staging_paths: list[Path]
+) -> None:
+    for rel in _MANAGED_ACTIVATION_FILES:
+        target_path = codex_dir / rel
+        pre_data = pre_images[rel]
+        if pre_data is None:
+            with suppress(FileNotFoundError):
+                target_path.unlink()
+        else:
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            _atomic_write_bytes(target_path, pre_data, staging_paths)
+
+
+def plan_codex_activation(
+    repository_root: Path,
+    *,
+    default_profile: str = DEFAULT_CODEX_PROFILE,
+    target_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Compute a zero-write dry-run plan for repo-local Codex permission activation."""
+    plan, _, _, _ = _compute_activation_plan(
+        repository_root,
+        default_profile=default_profile,
+        target_dir=target_dir,
+    )
+    return plan
+
+
+def apply_codex_activation(
+    repository_root: Path,
+    *,
+    default_profile: str = DEFAULT_CODEX_PROFILE,
+    target_dir: Path | None = None,
+    dry_run: bool = True,
+) -> dict[str, Any]:
+    """Plan or atomically apply repo-local Codex permission activation."""
+    plan, codex_dir, pre_images, post_images = _compute_activation_plan(
+        repository_root,
+        default_profile=default_profile,
+        target_dir=target_dir,
+    )
+    if dry_run:
+        return plan
+    if not plan["changed"]:
+        return {
+            **plan,
+            "dry_run": False,
+            "activation_status": "already_activated",
+        }
+
+    activation_id = _new_activation_id()
+    activated_at = _utc_now_iso()
+    backup_rel = f"{_ACTIVATION_BACKUPS_DIR}/{activation_id}"
+    backup_dir = codex_dir / backup_rel
+    receipt_path = codex_dir / _ACTIVATION_RECEIPT_NAME
+    staging_paths: list[Path] = []
+    try:
+        (codex_dir / "rules").mkdir(parents=True, exist_ok=True)
+        backup_dir.mkdir(parents=True, exist_ok=False)
+        for rel in _MANAGED_ACTIVATION_FILES:
+            pre_data = pre_images[rel]
+            if pre_data is not None:
+                bpath = backup_dir / rel
+                bpath.parent.mkdir(parents=True, exist_ok=True)
+                _atomic_write_bytes(bpath, pre_data, staging_paths)
+
+        backup_meta = {
+            "schema_version": "1.0",
+            "activation_id": activation_id,
+            "pre_image_sha256": {
+                rel: plan["target_digests"][rel]["before_sha256"]
+                for rel in _MANAGED_ACTIVATION_FILES
+            },
+        }
+        _atomic_write_bytes(
+            backup_dir / "backup-meta.json",
+            (json.dumps(backup_meta, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+            staging_paths,
+        )
+
+        for rel in _MANAGED_ACTIVATION_FILES:
+            _atomic_write_bytes(codex_dir / rel, post_images[rel], staging_paths)
+
+        receipt = {
+            "schema_version": "1.0",
+            "kind": "aiflow-codex-activation-receipt",
+            "activation_id": activation_id,
+            "policy_version": plan["policy_version"],
+            "policy_sha256": plan["policy_sha256"],
+            "default_profile": default_profile,
+            "pre_image_sha256": {
+                rel: plan["target_digests"][rel]["before_sha256"]
+                for rel in _MANAGED_ACTIVATION_FILES
+            },
+            "post_image_sha256": {
+                rel: plan["target_digests"][rel]["after_sha256"]
+                for rel in _MANAGED_ACTIVATION_FILES
+            },
+            "backup_dir": backup_rel,
+            "activated_at": activated_at,
+            "activation_status": "activated_repo_local",
+        }
+        _atomic_write_bytes(
+            receipt_path,
+            (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+            staging_paths,
+        )
+    except BaseException as error:
+        for stage_path in list(staging_paths):
+            with suppress(OSError):
+                stage_path.unlink()
+        staging_paths.clear()
+        with suppress(BaseException):
+            _restore_pre_images(codex_dir, pre_images, staging_paths)
+        for stage_path in list(staging_paths):
+            with suppress(OSError):
+                stage_path.unlink()
+        raise ContractError(
+            "Failed to apply repo-local Codex activation",
+            code="CODEX_ACTIVATION_FAILED",
+        ) from error
+
+    return {
+        **plan,
+        "dry_run": False,
+        "activation_status": "activated_repo_local",
+        "activation_id": activation_id,
+        "activated_at": activated_at,
+        "backup_dir": backup_rel,
+        "receipt_path": str(receipt_path),
+    }
+
+
+def _load_activation_receipt(receipt_path: Path) -> dict[str, Any]:
+    _need(
+        receipt_path.exists(),
+        "Codex activation receipt not found",
+        "CODEX_ACTIVATION_RECEIPT_NOT_FOUND",
+    )
+    _need(
+        receipt_path.is_file(),
+        "Codex activation receipt must be a regular file",
+        "CODEX_ROLLBACK_BACKUP_CORRUPTED",
+    )
+    try:
+        data = json.loads(receipt_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise ContractError(
+            "Codex activation receipt is unreadable or malformed",
+            code="CODEX_ROLLBACK_BACKUP_CORRUPTED",
+        ) from error
+    _need(
+        isinstance(data, dict)
+        and isinstance(data.get("activation_id"), str)
+        and isinstance(data.get("activation_status"), str)
+        and isinstance(data.get("pre_image_sha256"), dict)
+        and isinstance(data.get("post_image_sha256"), dict)
+        and isinstance(data.get("backup_dir"), str),
+        "Codex activation receipt is missing required fields",
+        "CODEX_ROLLBACK_BACKUP_CORRUPTED",
+    )
+    assert isinstance(data, dict)
+    return data
+
+
+def rollback_codex_activation(
+    repository_root: Path,
+    *,
+    target_dir: Path | None = None,
+    dry_run: bool = True,
+) -> dict[str, Any]:
+    """Plan or atomically roll back the latest repo-local Codex activation."""
+    codex_dir = _resolve_activation_target(repository_root, target_dir)
+    _check_activation_subpaths(codex_dir)
+
+    receipt_path = codex_dir / _ACTIVATION_RECEIPT_NAME
+    receipt = _load_activation_receipt(receipt_path)
+    activation_id = str(receipt["activation_id"])
+    status = str(receipt["activation_status"])
+
+    if status == "rolled_back":
+        return {
+            "schema_version": "1.0",
+            "kind": "aiflow-codex-rollback",
+            "dry_run": dry_run,
+            "activation_status": "rolled_back",
+            "changed": False,
+            "activation_id": activation_id,
+            "target_dir": str(codex_dir),
+            "receipt_path": str(receipt_path),
+        }
+
+    _need(
+        status == "activated_repo_local",
+        f"Unexpected activation receipt status: {status}",
+        "CODEX_ROLLBACK_BACKUP_CORRUPTED",
+    )
+
+    post_hashes = receipt["post_image_sha256"]
+    for rel in _MANAGED_ACTIVATION_FILES:
+        expected_post = post_hashes.get(rel)
+        disk_path = codex_dir / rel
+        if not isinstance(expected_post, str) or not disk_path.is_file():
+            raise ContractError(
+                f"Drift detected: managed file '{rel}' is missing or modified",
+                code="CODEX_ROLLBACK_DRIFT_DETECTED",
+                details={"file": rel},
+            )
+        if _sha256_bytes(disk_path.read_bytes()) != expected_post:
+            raise ContractError(
+                f"Drift detected: managed file '{rel}' was modified after activation",
+                code="CODEX_ROLLBACK_DRIFT_DETECTED",
+                details={"file": rel},
+            )
+
+    backup_rel = str(receipt["backup_dir"])
+    backups_root = (codex_dir / _ACTIVATION_BACKUPS_DIR).resolve()
+    raw_backup_dir = codex_dir / backup_rel
+    _check_no_symlink_components(
+        raw_backup_dir,
+        symlink_code="CODEX_ACTIVATION_TARGET_FORBIDDEN",
+        inspect_code="CODEX_ROLLBACK_BACKUP_CORRUPTED",
+    )
+    backup_dir = raw_backup_dir.resolve()
+    _need(
+        backup_dir.is_relative_to(backups_root)
+        and backup_dir != backups_root
+        and backup_dir.is_dir(),
+        "Codex activation backup directory is missing or invalid",
+        "CODEX_ROLLBACK_BACKUP_CORRUPTED",
+    )
+
+    pre_hashes = receipt["pre_image_sha256"]
+    restore_data: dict[str, bytes | None] = {}
+    for rel in _MANAGED_ACTIVATION_FILES:
+        expected_pre = pre_hashes.get(rel)
+        if expected_pre is None:
+            restore_data[rel] = None
+            continue
+        _need(
+            isinstance(expected_pre, str),
+            f"Invalid pre-image checksum entry for '{rel}'",
+            "CODEX_ROLLBACK_BACKUP_CORRUPTED",
+        )
+        bpath = backup_dir / rel
+        _check_no_symlink_components(
+            bpath,
+            symlink_code="CODEX_ACTIVATION_TARGET_FORBIDDEN",
+            inspect_code="CODEX_ROLLBACK_BACKUP_CORRUPTED",
+        )
+        _need(
+            bpath.is_file(),
+            f"Backup file missing for '{rel}'",
+            "CODEX_ROLLBACK_BACKUP_CORRUPTED",
+            file=rel,
+        )
+        bdata = bpath.read_bytes()
+        _need(
+            _sha256_bytes(bdata) == expected_pre,
+            f"Backup checksum mismatch for '{rel}'",
+            "CODEX_ROLLBACK_BACKUP_CORRUPTED",
+            file=rel,
+        )
+        restore_data[rel] = bdata
+
+    restored_actions = {
+        rel: ("restore" if data is not None else "remove") for rel, data in restore_data.items()
+    }
+    if dry_run:
+        return {
+            "schema_version": "1.0",
+            "kind": "aiflow-codex-rollback",
+            "dry_run": True,
+            "activation_status": "rollback_planned",
+            "changed": True,
+            "activation_id": activation_id,
+            "target_dir": str(codex_dir),
+            "backup_dir": backup_rel,
+            "receipt_path": str(receipt_path),
+            "restored_files": restored_actions,
+        }
+
+    staging_paths: list[Path] = []
+    try:
+        _restore_pre_images(codex_dir, restore_data, staging_paths)
+        updated_receipt = dict(receipt)
+        updated_receipt["activation_status"] = "rolled_back"
+        updated_receipt["rolled_back_at"] = _utc_now_iso()
+        _atomic_write_bytes(
+            receipt_path,
+            (json.dumps(updated_receipt, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+            staging_paths,
+        )
+    except BaseException as error:
+        for stage_path in list(staging_paths):
+            with suppress(OSError):
+                stage_path.unlink()
+        raise ContractError(
+            "Failed to roll back repo-local Codex activation",
+            code="CODEX_ACTIVATION_FAILED",
+        ) from error
+
+    return {
+        "schema_version": "1.0",
+        "kind": "aiflow-codex-rollback",
+        "dry_run": False,
+        "activation_status": "rolled_back",
+        "changed": True,
+        "activation_id": activation_id,
+        "target_dir": str(codex_dir),
+        "backup_dir": backup_rel,
+        "receipt_path": str(receipt_path),
+        "restored_files": restored_actions,
+    }

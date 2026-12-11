@@ -2136,3 +2136,385 @@ def test_codex_permissions_rf043_through_rf046_regressions(
         deep_list_with_pin = [deep_list_with_pin]
     assert cp._has_model_pin({"entries": deep_list_no_pin}) is False
     assert cp._has_model_pin({"entries": deep_list_with_pin}) is True
+
+
+def _make_temp_policy_repo(tmp_path: Path, name: str = "repo") -> Path:
+    repo = tmp_path / name
+    (repo / ".ai").mkdir(parents=True)
+    cp.shutil.copytree(REPO_ROOT / ".ai" / "policy", repo / ".ai" / "policy")
+    return repo
+
+
+def test_codex_activation_target_boundary_rejections(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _make_temp_policy_repo(tmp_path, "boundary-repo")
+    fake_home = tmp_path / "fake-home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    codex_home = tmp_path / "env-codex-home"
+    codex_home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+
+    for bad_target in (
+        fake_home / ".codex",
+        codex_home,
+        codex_home / "sub",
+        repo / ".ai",
+        repo / ".git",
+        tmp_path / "outside" / ".codex",
+        repo / ".codex-sibling",
+        repo / ".codex" / "nested",
+    ):
+        with pytest.raises(ContractError) as err:
+            cp.plan_codex_activation(repo, target_dir=bad_target)
+        assert err.value.code == "CODEX_ACTIVATION_TARGET_FORBIDDEN", bad_target
+
+    # CODEX_HOME pointing directly at repo/.codex is also rejected
+    monkeypatch.setenv("CODEX_HOME", str(repo / ".codex"))
+    with pytest.raises(ContractError) as same_env_err:
+        cp.plan_codex_activation(repo)
+    assert same_env_err.value.code == "CODEX_ACTIVATION_TARGET_FORBIDDEN"
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+
+    # Non-directory .codex file is rejected
+    codex_file = repo / ".codex"
+    codex_file.write_text("not a dir", encoding="utf-8")
+    with pytest.raises(ContractError) as file_err:
+        cp.plan_codex_activation(repo)
+    assert file_err.value.code == "CODEX_ACTIVATION_TARGET_FORBIDDEN"
+    codex_file.unlink()
+
+    # Symlink / reparse point on .codex or managed config.toml is rejected
+    codex_dir = repo / ".codex"
+    codex_dir.mkdir()
+    fake_lnk = SimpleNamespace(st_mode=stat.S_IFLNK | 0o777, st_file_attributes=0, st_size=0)
+    monkeypatch.setattr(
+        Path,
+        "lstat",
+        lambda self: fake_lnk if self == codex_dir else os.lstat(self),
+    )
+    with pytest.raises(ContractError) as sym_dir_err:
+        cp.plan_codex_activation(repo)
+    assert sym_dir_err.value.code == "CODEX_ACTIVATION_TARGET_FORBIDDEN"
+    monkeypatch.undo()
+
+    cfg_path = codex_dir / "config.toml"
+    cfg_path.write_text('web_search = "cached"\n', encoding="utf-8")
+    monkeypatch.setattr(
+        Path,
+        "lstat",
+        lambda self: fake_lnk if self == cfg_path else os.lstat(self),
+    )
+    with pytest.raises(ContractError) as sym_cfg_err:
+        cp.plan_codex_activation(repo)
+    assert sym_cfg_err.value.code == "CODEX_ACTIVATION_TARGET_FORBIDDEN"
+    monkeypatch.undo()
+    cfg_path.unlink()
+
+    # Windows verbatim path and trailing dot are rejected
+    if os.name == "nt":
+        for win_bad in (Path(rf"\\?\{codex_dir}"), Path(f"{codex_dir}.")):
+            with pytest.raises(ContractError) as win_err:
+                cp.plan_codex_activation(repo, target_dir=win_bad)
+            assert win_err.value.code == "CODEX_ACTIVATION_TARGET_FORBIDDEN"
+
+    # Simulated POSIX dir_fd verification path
+    monkeypatch.setattr(cp, "_supports_dir_fd_ops", lambda: True)
+    closed: list[int] = []
+    monkeypatch.setattr(cp, "_open_dir_chain_fd", lambda *_a, **_kw: 444)
+    monkeypatch.setattr(cp.os, "close", lambda fd: closed.append(fd))
+    assert cp._resolve_activation_target(repo, None) == codex_dir.resolve()
+    assert closed == [444]
+    monkeypatch.undo()
+
+    # render_codex_bundle remains prepared_only_not_activated and forbids .codex
+    dry_bundle = cp.render_codex_bundle(repo, dry_run=True)
+    assert dry_bundle["activation_status"] == "prepared_only_not_activated"
+    with pytest.raises(ContractError) as exp_err:
+        cp.render_codex_bundle(repo, dry_run=False, output_dir=repo / ".codex" / "sub")
+    assert exp_err.value.code == "CODEX_EXPORT_TARGET_FORBIDDEN"
+
+
+def test_codex_activation_toml_safe_split_blocks_and_conflicts(tmp_path: Path) -> None:
+    repo = _make_temp_policy_repo(tmp_path, "merge-repo")
+    codex_dir = repo / ".codex"
+    codex_dir.mkdir()
+    cfg = codex_dir / "config.toml"
+
+    # 1. User root keys + multiline string with bracket + user tables keep exact scope
+    user_cfg = (
+        "# User header comment\n"
+        'web_search = "cached"\n'
+        'note = """\n'
+        "[not_a_table]\n"
+        '"""\n'
+        'escaped = "quote \\" [also_not_table]"\n'
+        "\n"
+        "[features]\n"
+        "shell_snapshot = true\n"
+        "\n"
+        "[[custom_entries]]\n"
+        'name = "keep-me"\n'
+    )
+    cfg.write_text(user_cfg, encoding="utf-8")
+
+    applied = cp.apply_codex_activation(repo, dry_run=False)
+    assert applied["activation_status"] == "activated_repo_local"
+    merged_text = cfg.read_text(encoding="utf-8")
+    parsed = tomllib.loads(merged_text)
+    assert parsed["web_search"] == "cached"
+    assert "[not_a_table]" in parsed["note"]
+    assert parsed["approval_policy"] == "on-request"
+    assert parsed["default_permissions"] == "aiflow-workspace"
+    assert parsed["features"] == {"shell_snapshot": True}
+    assert parsed["custom_entries"] == [{"name": "keep-me"}]
+    assert "aiflow-workspace" in parsed["permissions"]
+    assert merged_text.index(cp._ROOT_BLOCK_END) < merged_text.index("[features]")
+    assert merged_text.index("[features]") < merged_text.index(cp._PERMISSIONS_BLOCK_BEGIN)
+
+    # Updating existing managed blocks in place switches default_profile cleanly
+    updated = cp.apply_codex_activation(repo, default_profile="aiflow-readonly", dry_run=False)
+    assert updated["changed"] is True
+    assert (
+        tomllib.loads(cfg.read_text(encoding="utf-8"))["default_permissions"] == "aiflow-readonly"
+    )
+
+    # 2. Only user root keys (no tables)
+    cfg.write_text('web_search = "cached"\n', encoding="utf-8")
+    plan_root_only = cp.plan_codex_activation(repo)
+    assert plan_root_only["changed"] is True
+    cp.apply_codex_activation(repo, dry_run=False)
+    assert tomllib.loads(cfg.read_text(encoding="utf-8"))["web_search"] == "cached"
+
+    # 3. Only user tables (no root keys)
+    cfg.write_text("[features]\nshell_snapshot = true\n", encoding="utf-8")
+    cp.apply_codex_activation(repo, dry_run=False)
+    tbl_only = tomllib.loads(cfg.read_text(encoding="utf-8"))
+    assert tbl_only["features"] == {"shell_snapshot": True}
+    assert tbl_only["default_permissions"] == "aiflow-workspace"
+
+    # 4. Corrupted managed markers -> CODEX_MANAGED_BLOCK_CORRUPTED (zero writes)
+    corrupted_samples = (
+        f'{cp._ROOT_BLOCK_BEGIN}\nweb_search = "cached"\n',
+        f"{cp._ROOT_BLOCK_END}\n",
+        f"{cp._ROOT_BLOCK_BEGIN}\n{cp._ROOT_BLOCK_BEGIN}\n{cp._ROOT_BLOCK_END}\n",
+        f"{cp._ROOT_BLOCK_END}\n{cp._ROOT_BLOCK_BEGIN}\n",
+        f"{cp._PERMISSIONS_BLOCK_BEGIN}\n{cp._PERMISSIONS_BLOCK_END}\n"
+        f"{cp._ROOT_BLOCK_BEGIN}\n{cp._ROOT_BLOCK_END}\n",
+        f"x = 1 {cp._ROOT_BLOCK_BEGIN}\n",
+        f"[features]\na = 1\n{cp._ROOT_BLOCK_BEGIN}\n{cp._ROOT_BLOCK_END}\n",
+    )
+    for bad_markers in corrupted_samples:
+        cfg.write_text(bad_markers, encoding="utf-8")
+        before_bytes = cfg.read_bytes()
+        with pytest.raises(ContractError) as m_err:
+            cp.apply_codex_activation(repo, dry_run=False)
+        assert m_err.value.code == "CODEX_MANAGED_BLOCK_CORRUPTED"
+        assert cfg.read_bytes() == before_bytes
+
+    # 5. Preflight conflict (model pin) & post-merge conflicts (duplicate key, legacy sandbox)
+    conflict_samples = (
+        'model = "gpt-5"\n',
+        'approval_policy = "on-request"\n',
+        'sandbox_mode = "workspace-write"\n',
+    )
+    for bad_cfg in conflict_samples:
+        cfg.write_text(bad_cfg, encoding="utf-8")
+        before_bytes = cfg.read_bytes()
+        with pytest.raises(ContractError) as c_err:
+            cp.apply_codex_activation(repo, dry_run=False)
+        assert c_err.value.code == "CODEX_CONFIG_CONFLICT"
+        assert cfg.read_bytes() == before_bytes
+
+
+def test_codex_activation_plan_apply_idempotent_and_interrupt_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _make_temp_policy_repo(tmp_path, "apply-repo")
+    codex_dir = repo / ".codex"
+
+    # Dry-run plan performs zero writes
+    plan = cp.plan_codex_activation(repo)
+    assert plan["dry_run"] is True
+    assert plan["activation_status"] == "activation_planned"
+    assert plan["changed"] is True
+    assert plan["policy_sha256"]
+    assert plan["unified_diff"]["config.toml"]
+    assert plan["unified_diff"]["rules/aiflow-permissions.rules"]
+    assert not codex_dir.exists()
+
+    # apply_codex_activation defaults to dry_run=True (zero writes)
+    dry_apply = cp.apply_codex_activation(repo)
+    assert dry_apply["activation_status"] == "activation_planned"
+    assert not codex_dir.exists()
+
+    # Apply writes managed files, backup, and receipt; no leftover staging files
+    applied = cp.apply_codex_activation(repo, dry_run=False)
+    assert applied["dry_run"] is False
+    assert applied["activation_status"] == "activated_repo_local"
+    assert (codex_dir / "config.toml").is_file()
+    rules_path = codex_dir / "rules" / "aiflow-permissions.rules"
+    assert rules_path.is_file()
+    assert 'decision = "allow"' not in rules_path.read_text(encoding="utf-8")
+    receipt_path = codex_dir / ".aiflow-activation-receipt.json"
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    assert receipt["activation_status"] == "activated_repo_local"
+    assert receipt["pre_image_sha256"]["config.toml"] is None
+    assert receipt["post_image_sha256"]["config.toml"] is not None
+    assert not list(codex_dir.glob(".aiflow-stage-*"))
+    assert not list((codex_dir / "rules").glob(".aiflow-stage-*"))
+
+    # Second plan and second apply are strictly idempotent (zero writes)
+    plan2 = cp.plan_codex_activation(repo)
+    assert plan2["activation_status"] == "already_activated"
+    assert plan2["changed"] is False
+
+    receipt_bytes_before = receipt_path.read_bytes()
+    backups_before = sorted((codex_dir / ".aiflow-backups").iterdir())
+    applied2 = cp.apply_codex_activation(repo, dry_run=False)
+    assert applied2["activation_status"] == "already_activated"
+    assert applied2["changed"] is False
+    assert receipt_path.read_bytes() == receipt_bytes_before
+    assert sorted((codex_dir / ".aiflow-backups").iterdir()) == backups_before
+
+    # Simulated mid-apply KeyboardInterrupt restores pre-existing config.toml and cleans staging
+    repo2 = _make_temp_policy_repo(tmp_path, "interrupt-repo")
+    codex2 = repo2 / ".codex"
+    codex2.mkdir()
+    orig_cfg = 'web_search = "cached"\n'
+    (codex2 / "config.toml").write_text(orig_cfg, encoding="utf-8")
+
+    orig_publish = cp._publish_staged_entry
+    publish_calls = 0
+
+    def _interrupt_on_rules(src: Path, dst: Path) -> None:
+        nonlocal publish_calls
+        publish_calls += 1
+        if dst.name == "aiflow-permissions.rules" and ".aiflow-backups" not in str(dst):
+            raise KeyboardInterrupt("simulated ctrl-c mid-apply")
+        orig_publish(src, dst)
+
+    monkeypatch.setattr(cp, "_publish_staged_entry", _interrupt_on_rules)
+    with pytest.raises(ContractError) as int_err:
+        cp.apply_codex_activation(repo2, dry_run=False)
+    assert int_err.value.code == "CODEX_ACTIVATION_FAILED"
+    assert isinstance(int_err.value.__cause__, KeyboardInterrupt)
+    assert (codex2 / "config.toml").read_text(encoding="utf-8") == orig_cfg
+    assert not (codex2 / "rules" / "aiflow-permissions.rules").exists()
+    assert not (codex2 / ".aiflow-activation-receipt.json").exists()
+    assert not list(codex2.glob(".aiflow-stage-*"))
+    assert not list((codex2 / "rules").glob(".aiflow-stage-*"))
+    monkeypatch.undo()
+
+
+def test_codex_activation_rollback_lifecycle_and_safety_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _make_temp_policy_repo(tmp_path, "rollback-repo")
+    codex_dir = repo / ".codex"
+
+    # Missing receipt -> CODEX_ACTIVATION_RECEIPT_NOT_FOUND
+    with pytest.raises(ContractError) as missing_err:
+        cp.rollback_codex_activation(repo, dry_run=False)
+    assert missing_err.value.code == "CODEX_ACTIVATION_RECEIPT_NOT_FOUND"
+
+    # Activate over existing user config.toml
+    codex_dir.mkdir()
+    orig_user_cfg = 'web_search = "cached"\n\n[features]\nshell_snapshot = true\n'
+    (codex_dir / "config.toml").write_text(orig_user_cfg, encoding="utf-8")
+    applied = cp.apply_codex_activation(repo, dry_run=False)
+    assert applied["activation_status"] == "activated_repo_local"
+
+    # Rollback dry-run performs zero writes
+    rb_plan = cp.rollback_codex_activation(repo, dry_run=True)
+    assert rb_plan["activation_status"] == "rollback_planned"
+    assert rb_plan["changed"] is True
+    assert rb_plan["restored_files"] == {
+        "config.toml": "restore",
+        "rules/aiflow-permissions.rules": "remove",
+    }
+    assert (codex_dir / "rules" / "aiflow-permissions.rules").is_file()
+
+    # Rollback apply restores exact pre-image and marks receipt rolled_back
+    rb_done = cp.rollback_codex_activation(repo, dry_run=False)
+    assert rb_done["activation_status"] == "rolled_back"
+    assert rb_done["changed"] is True
+    assert (codex_dir / "config.toml").read_text(encoding="utf-8") == orig_user_cfg
+    assert not (codex_dir / "rules" / "aiflow-permissions.rules").exists()
+    receipt_path = codex_dir / ".aiflow-activation-receipt.json"
+    receipt_before_noop = receipt_path.read_bytes()
+    assert json.loads(receipt_before_noop)["activation_status"] == "rolled_back"
+
+    # Second rollback is an idempotent zero-write no-op
+    rb_noop = cp.rollback_codex_activation(repo, dry_run=False)
+    assert rb_noop["activation_status"] == "rolled_back"
+    assert rb_noop["changed"] is False
+    assert receipt_path.read_bytes() == receipt_before_noop
+
+    # Rollback when no pre-existing files existed removes both managed files
+    repo_fresh = _make_temp_policy_repo(tmp_path, "rollback-fresh")
+    cp.apply_codex_activation(repo_fresh, dry_run=False)
+    rb_fresh = cp.rollback_codex_activation(repo_fresh, dry_run=False)
+    assert rb_fresh["activation_status"] == "rolled_back"
+    assert not (repo_fresh / ".codex" / "config.toml").exists()
+    assert not (repo_fresh / ".codex" / "rules" / "aiflow-permissions.rules").exists()
+
+    # Drift detection: editing config.toml or deleting rules file -> CODEX_ROLLBACK_DRIFT_DETECTED
+    cp.apply_codex_activation(repo, dry_run=False)
+    drifted_text = (codex_dir / "config.toml").read_text(encoding="utf-8") + "\n# manual edit\n"
+    (codex_dir / "config.toml").write_text(drifted_text, encoding="utf-8")
+    with pytest.raises(ContractError) as drift_err:
+        cp.rollback_codex_activation(repo, dry_run=False)
+    assert drift_err.value.code == "CODEX_ROLLBACK_DRIFT_DETECTED"
+    assert (codex_dir / "config.toml").read_text(encoding="utf-8") == drifted_text
+
+    # Re-activate clean repo to test missing managed file drift and backup tampering
+    repo_b = _make_temp_policy_repo(tmp_path, "rollback-backup")
+    codex_b = repo_b / ".codex"
+    codex_b.mkdir()
+    (codex_b / "config.toml").write_text('web_search = "cached"\n', encoding="utf-8")
+    act_b = cp.apply_codex_activation(repo_b, dry_run=False)
+    backup_cfg = codex_b / act_b["backup_dir"] / "config.toml"
+    saved_backup = backup_cfg.read_bytes()
+
+    # Tampered backup -> CODEX_ROLLBACK_BACKUP_CORRUPTED (zero overwrite)
+    backup_cfg.write_text('web_search = "tampered"\n', encoding="utf-8")
+    with pytest.raises(ContractError) as corrupt_err:
+        cp.rollback_codex_activation(repo_b, dry_run=False)
+    assert corrupt_err.value.code == "CODEX_ROLLBACK_BACKUP_CORRUPTED"
+
+    # Missing backup file -> CODEX_ROLLBACK_BACKUP_CORRUPTED
+    backup_cfg.unlink()
+    with pytest.raises(ContractError) as missing_bak_err:
+        cp.rollback_codex_activation(repo_b, dry_run=False)
+    assert missing_bak_err.value.code == "CODEX_ROLLBACK_BACKUP_CORRUPTED"
+    backup_cfg.write_bytes(saved_backup)
+
+    # Missing managed file on disk -> CODEX_ROLLBACK_DRIFT_DETECTED
+    rules_b = codex_b / "rules" / "aiflow-permissions.rules"
+    saved_rules = rules_b.read_bytes()
+    rules_b.unlink()
+    with pytest.raises(ContractError) as missing_file_drift:
+        cp.rollback_codex_activation(repo_b, dry_run=False)
+    assert missing_file_drift.value.code == "CODEX_ROLLBACK_DRIFT_DETECTED"
+    rules_b.write_bytes(saved_rules)
+
+    # Mid-rollback failure cleans up staging and raises CODEX_ACTIVATION_FAILED
+    monkeypatch.setattr(
+        cp,
+        "_publish_staged_entry",
+        lambda *_a, **_kw: (_ for _ in ()).throw(OSError("replace-fail")),
+    )
+    with pytest.raises(ContractError) as rb_fail_err:
+        cp.rollback_codex_activation(repo_b, dry_run=False)
+    assert rb_fail_err.value.code == "CODEX_ACTIVATION_FAILED"
+    assert not list(codex_b.glob(".aiflow-stage-*"))
+    monkeypatch.undo()
+
+    # Malformed receipt JSON -> CODEX_ROLLBACK_BACKUP_CORRUPTED
+    (codex_b / ".aiflow-activation-receipt.json").write_text("{bad json", encoding="utf-8")
+    with pytest.raises(ContractError) as bad_json_err:
+        cp.rollback_codex_activation(repo_b, dry_run=False)
+    assert bad_json_err.value.code == "CODEX_ROLLBACK_BACKUP_CORRUPTED"

@@ -179,3 +179,92 @@ def test_codex_binary_offline_execpolicy_and_strict_config_contracts(
     )
     assert bad_exec.returncode != 0
     assert "No prompt provided via stdin." not in bad_exec.stderr
+
+
+def test_codex_activate_and_rollback_cli_end_to_end(
+    tmp_path: Path,
+) -> None:
+    import sys
+
+    repo = tmp_path / "cli-activate-repo"
+    (repo / ".ai").mkdir(parents=True)
+    shutil.copytree(REPO_ROOT / ".ai" / "policy", repo / ".ai" / "policy")
+    shutil.copytree(REPO_ROOT / ".ai" / "schemas", repo / ".ai" / "schemas")
+    subprocess.run(["git", "init", str(repo)], check=True, capture_output=True, text=True)
+
+    def _run(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-m", "aiflow", *args],
+            cwd=repo,
+            env=dict(os.environ, PYTHONUTF8="1"),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+
+    # 1. Default dry-run activate (JSON & text) performs zero writes
+    dry = _run("codex", "activate", "--format", "json")
+    assert dry.returncode == 0, dry.stderr
+    dry_payload = json.loads(dry.stdout)
+    assert dry_payload["activation_status"] == "activation_planned"
+    assert dry_payload["changed"] is True
+    assert dry_payload["dry_run"] is True
+    assert not (repo / ".codex").exists()
+
+    dry_txt = _run("codex", "activate", "--format", "text")
+    assert dry_txt.returncode == 0, dry_txt.stderr
+    assert "activation_planned" in dry_txt.stdout
+    assert not (repo / ".codex").exists()
+
+    # 2. Apply creates repo-local .codex managed files and receipt
+    applied = _run("codex", "activate", "--apply", "--format", "json")
+    assert applied.returncode == 0, applied.stderr
+    applied_payload = json.loads(applied.stdout)
+    assert applied_payload["activation_status"] == "activated_repo_local"
+    assert (repo / ".codex" / "config.toml").is_file()
+    assert (repo / ".codex" / "rules" / "aiflow-permissions.rules").is_file()
+    assert (repo / ".codex" / ".aiflow-activation-receipt.json").is_file()
+
+    # 3. Idempotent second apply is zero-write no-op
+    applied2 = _run("codex", "activate", "--apply", "--format", "json")
+    assert applied2.returncode == 0, applied2.stderr
+    applied2_payload = json.loads(applied2.stdout)
+    assert applied2_payload["activation_status"] == "already_activated"
+    assert applied2_payload["changed"] is False
+
+    # 4. Forbidden target rejected with CODEX_ACTIVATION_TARGET_FORBIDDEN
+    forb = _run(
+        "codex",
+        "activate",
+        "--target-dir",
+        str(tmp_path / "outside" / ".codex"),
+    )
+    assert forb.returncode == 1
+    assert json.loads(forb.stderr)["code"] == "CODEX_ACTIVATION_TARGET_FORBIDDEN"
+
+    # 5. Rollback dry-run & apply
+    rb_dry = _run("codex", "rollback", "--format", "text")
+    assert rb_dry.returncode == 0, rb_dry.stderr
+    assert "rollback_planned" in rb_dry.stdout
+    assert (repo / ".codex" / "config.toml").is_file()
+
+    rb_apply = _run("codex", "rollback", "--apply", "--format", "json")
+    assert rb_apply.returncode == 0, rb_apply.stderr
+    assert json.loads(rb_apply.stdout)["activation_status"] == "rolled_back"
+    assert not (repo / ".codex" / "config.toml").exists()
+
+    # 6. Idempotent second rollback
+    rb_noop = _run("codex", "rollback", "--apply", "--format", "json")
+    assert rb_noop.returncode == 0, rb_noop.stderr
+    rb_noop_payload = json.loads(rb_noop.stdout)
+    assert rb_noop_payload["activation_status"] == "rolled_back"
+    assert rb_noop_payload["changed"] is False
+
+    # 7. Drift detection rejects rollback
+    assert _run("codex", "activate", "--apply").returncode == 0
+    cfg = repo / ".codex" / "config.toml"
+    cfg.write_text(cfg.read_text(encoding="utf-8") + "\n# drift\n", encoding="utf-8")
+    drifted = _run("codex", "rollback", "--apply")
+    assert drifted.returncode == 1
+    assert json.loads(drifted.stderr)["code"] == "CODEX_ROLLBACK_DRIFT_DETECTED"

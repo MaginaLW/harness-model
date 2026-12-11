@@ -14,7 +14,12 @@ from aiflow.advisory_service import advise_task, format_advisory_text
 from aiflow.approval import approve_task
 from aiflow.ask_service import answer_task
 from aiflow.classification_service import classify_task
-from aiflow.codex_permissions import check_codex_config_file, render_codex_bundle
+from aiflow.codex_permissions import (
+    apply_codex_activation,
+    check_codex_config_file,
+    render_codex_bundle,
+    rollback_codex_activation,
+)
 from aiflow.contracts import SCHEMA_RELATIVE_DIRECTORY, schema_directory_context
 from aiflow.errors import AiflowError
 from aiflow.escalation import ESCALATION_REASON_CODES, escalate_task, record_resolution
@@ -57,7 +62,7 @@ _EPILOG = (
     "  Read-Only Inspect  : list, status, advise, validate, scope\n"
     "  Cross-Repo Init    : init (install, upgrade, uninstall, inspect, preview, "
     "migration-plan, apply, render-python-policy)\n"
-    "  Codex Prep         : codex (render, check)\n\n"
+    "  Codex Prep         : codex (render, check, activate, rollback)\n\n"
     "Quick start:\n"
     "  python examples/showcase/run_demo.py\n"
     "  python -m aiflow init install --target <DIR> --with-agents --with-ci --dry-run"
@@ -139,6 +144,10 @@ render|render offline Codex permission profiles and execpolicy rules|--output-di
 --profile:=aiflow-workspace|--dry-run:*|--format:c=fmt:=json
 check|check a Codex config.toml for conflicts without activating|--config:!:p|\
 --format:c=fmt:=json
+activate|plan or apply repo-local Codex permission activation|--profile:=aiflow-workspace|\
+--target-dir:p|--apply:*|--format:c=fmt:=json
+rollback|plan or apply atomic rollback of repo-local Codex activation|--target-dir:p|\
+--apply:*|--format:c=fmt:=json
 """.strip()
 
 
@@ -478,6 +487,38 @@ def _dispatch_codex(args: Namespace, root: Path) -> int:
         else:
             _write_line(
                 f"codex render {res['activation_status']} profile={res['default_profile']} "
+                f"dry_run={res['dry_run']}"
+            )
+        return 0
+    if args.codex_command == "activate":
+        res = apply_codex_activation(
+            root,
+            default_profile=args.profile,
+            target_dir=args.target_dir,
+            dry_run=not args.apply,
+        )
+        if args.format == "json":
+            _write_line(_jdump(res))
+        else:
+            _write_line(
+                f"codex activate {res['activation_status']} profile={res['default_profile']} "
+                f"changed={res['changed']} dry_run={res['dry_run']}"
+            )
+            for diff_text in res["unified_diff"].values():
+                if diff_text:
+                    _write_line(diff_text.rstrip("\n"))
+        return 0
+    if args.codex_command == "rollback":
+        res = rollback_codex_activation(
+            root,
+            target_dir=args.target_dir,
+            dry_run=not args.apply,
+        )
+        if args.format == "json":
+            _write_line(_jdump(res))
+        else:
+            _write_line(
+                f"codex rollback {res['activation_status']} changed={res['changed']} "
                 f"dry_run={res['dry_run']}"
             )
         return 0

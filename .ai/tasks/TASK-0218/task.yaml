@@ -7,7 +7,7 @@ allowed_scope:
 base_commit: 64907a82e7f096b7ad91bd823ede444e6e381496
 branch: codex/codex-permissions-activation-design
 created_at: '2026-12-11T14:50:49Z'
-current_state: READY_TO_IMPLEMENT
+current_state: IMPLEMENTING
 decision_units:
 - business_direction_count: 1
   change_characteristics:
@@ -66,6 +66,6 @@ schema_version: '1.0'
 spec_frozen_at: '2026-12-11T14:53:53Z'
 subject_commit: 64907a82e7f096b7ad91bd823ede444e6e381496
 task_id: TASK-0218
-updated_at: '2026-12-11T14:55:38Z'
+updated_at: '2026-12-11T16:13:45Z'
 worktree_dirty: false
 worktree_dirty_paths: []
