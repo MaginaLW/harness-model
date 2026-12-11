@@ -1,0 +1,43 @@
+{
+  "base_commit": "64907a82e7f096b7ad91bd823ede444e6e381496",
+  "branch": "codex/codex-permissions-activation-design",
+  "classification_input_sha256": "de3015cfc53b75425c764ac74a10def1489b9e85f6f4a8f3b671e8178cecdb17",
+  "content": {
+    "allowed_scope": [
+      "src/aiflow/codex_permissions.py",
+      "src/aiflow/cli.py",
+      "tests/unit/test_codex_permissions.py",
+      "tests/integration/test_codex_permissions_cli.py",
+      "tests/unit/test_cli.py"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Design controlled repo-local activation and atomic rollback for Codex permissions (T-3)",
+        "impact_scope": [
+          "src/aiflow/codex_permissions.py",
+          "src/aiflow/cli.py",
+          "tests/unit/test_codex_permissions.py",
+          "tests/integration/test_codex_permissions_cli.py",
+          "tests/unit/test_cli.py"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "goal": "Design controlled repo-local activation and atomic rollback for Codex permissions (T-3)",
+    "route": "REVIEW",
+    "verification_level": "V1"
+  },
+  "context_sha256": "617120b921f79f1e322c0e1e87f283fb27b57c418fb1f3809c4585af2bcb90ce",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "design",
+  "schema_version": "1.0",
+  "spec_sha256": "6227014bc435b483f2b13df296e71e392b0c611fc5916c4fef27cfbb1ff4201c",
+  "task_id": "TASK-0218"
+}

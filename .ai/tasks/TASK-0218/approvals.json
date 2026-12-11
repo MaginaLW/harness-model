@@ -1,0 +1,16 @@
+[
+  {
+    "actor": "project-owner",
+    "approval_type": "spec",
+    "approved_at": "2026-12-11T14:55:38Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "64907a82e7f096b7ad91bd823ede444e6e381496",
+    "decision_unit_id": "DU-001",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权: independent design re-review REV-0001 APPROVE with 0 open findings for frozen spec 6227014bc435b483f2b13df296e71e392b0c611fc5916c4fef27cfbb1ff4201c (resolving all 3 prior design findings); authorizes scoped repo-local implementation only.",
+    "schema_version": "1.0",
+    "spec_sha256": "6227014bc435b483f2b13df296e71e392b0c611fc5916c4fef27cfbb1ff4201c",
+    "subject_commit": "64907a82e7f096b7ad91bd823ede444e6e381496",
+    "task_id": "TASK-0218"
+  }
+]
