@@ -12,7 +12,7 @@ allowed_scope:
 base_commit: 86c17aad195e6c5e5a62f1b05c1cc5b055df1843
 branch: codex/fail-closed-hardening
 created_at: '2026-12-11T10:59:42Z'
-current_state: APPROVED_FOR_MERGE
+current_state: MERGED
 decision_units:
 - business_direction_count: 1
   change_characteristics:
@@ -76,6 +76,6 @@ schema_version: '1.0'
 spec_frozen_at: '2026-12-11T11:00:58Z'
 subject_commit: 650aaa191b2dfa06decf74ec832986b7cfa24334
 task_id: TASK-0216
-updated_at: '2026-12-11T11:54:13Z'
+updated_at: '2026-12-11T12:02:10Z'
 worktree_dirty: false
 worktree_dirty_paths: []
