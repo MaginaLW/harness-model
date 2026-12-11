@@ -175,10 +175,115 @@ def test_merge_readiness_projection(
 ) -> None:
     assert (
         status_service._merge_readiness(
-            state=st, route=route, classification=cls, approvals=app, evidence=ev
+            state=st,
+            route=route,
+            classification=cls,
+            approvals=app,
+            evidence=ev,
+            policy_ready=True,
+            repository_ready=True,
+            scope_ready=True,
         )
         == exp
     )
+
+
+def test_status_fail_closed_defaults_and_missing_or_unavailable_facts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # _merge_readiness defaults fail closed in APPROVED_FOR_MERGE
+    for route, approvals in (("REVIEW", "current"), ("AUTO", "not_available")):
+        assert (
+            status_service._merge_readiness(
+                state="APPROVED_FOR_MERGE",
+                route=route,
+                classification="fresh",
+                approvals=approvals,
+                evidence="passed",
+            )
+            == "reverification_required"
+        )
+    for flag in ("policy_ready", "repository_ready", "scope_ready"):
+        flags = {"policy_ready": True, "repository_ready": True, "scope_ready": True, flag: False}
+        assert (
+            status_service._merge_readiness(
+                state="APPROVED_FOR_MERGE",
+                route="AUTO",
+                classification="fresh",
+                approvals="not_available",
+                evidence="passed",
+                **flags,
+            )
+            == "reverification_required"
+        )
+
+    # _evidence_status fails closed when V2 facts are missing or non-True
+    bind = {
+        "base_commit": "1" * 40,
+        "subject_commit": "2" * 40,
+        "policy_sha256": "b" * 64,
+        "spec_sha256": "a" * 64,
+    }
+    ev = {"schema_version": "1.0", "conclusion": "passed", "verification_level": "V2", **bind}
+    base_cur: dict[str, object] = {
+        "task_id": TID,
+        **bind,
+        "governance_only": True,
+        "verification_level": "V2",
+    }
+    all_v2_true = dict.fromkeys(status_service.V2_CODE_APPROVAL_FACTS, True)
+    assert status_service._evidence_status(ev, {**base_cur, **all_v2_true}) == "passed"
+    assert status_service._evidence_status(ev, base_cur) == "stale"
+    for key in status_service.V2_CODE_APPROVAL_FACTS:
+        missing_key = {**base_cur, **all_v2_true}
+        missing_key.pop(key)
+        assert status_service._evidence_status(ev, missing_key) == "stale"
+        assert (
+            status_service._evidence_status(ev, {**base_cur, **all_v2_true, key: None}) == "stale"
+        )
+        assert (
+            status_service._evidence_status(ev, {**base_cur, **all_v2_true, key: "unavailable"})
+            == "stale"
+        )
+
+    # summarize_task fails closed on missing/"unavailable" readiness keys, detached HEAD, no policy
+    repo = _prepare_gate(tmp_path / "fail_closed", monkeypatch, review=True)
+    _approve_current_review_implementation(repo, tmp_path / "fail_closed")
+    assert status_service.summarize_task(repo, TID).merge_readiness == "gate_required"
+
+    real_current_facts = status_service._current_facts
+    for key in ("classification_policy_current", "merge_repository_current", "merge_scope_current"):
+        for mode in ("missing", None, "unavailable"):
+
+            def _patched_facts(
+                *args: Any,
+                _key: str = key,
+                _mode: object = mode,
+                **kwargs: Any,
+            ) -> dict[str, object]:
+                facts = real_current_facts(*args, **kwargs)
+                if _mode == "missing":
+                    facts.pop(_key, None)
+                else:
+                    facts[_key] = _mode
+                return facts
+
+            monkeypatch.setattr(status_service, "_current_facts", _patched_facts)
+            assert (
+                status_service.summarize_task(repo, TID).merge_readiness
+                == "reverification_required"
+            )
+    monkeypatch.setattr(status_service, "_current_facts", real_current_facts)
+    assert status_service.summarize_task(repo, TID).merge_readiness == "gate_required"
+
+    branch = run_git(repo, "rev-parse", "--abbrev-ref", "HEAD")
+    run_git(repo, "checkout", "--detach", "HEAD")
+    assert status_service.summarize_task(repo, TID).merge_readiness == "reverification_required"
+    run_git(repo, "checkout", branch)
+    assert status_service.summarize_task(repo, TID).merge_readiness == "gate_required"
+
+    shutil.rmtree(repo / ".ai/policy")
+    assert status_service.summarize_task(repo, TID).merge_readiness == "reverification_required"
 
 
 def test_text_status_and_basic_classifications_and_errors(

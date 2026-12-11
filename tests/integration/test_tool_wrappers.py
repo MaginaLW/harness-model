@@ -150,6 +150,35 @@ def test_pre_command_denies_arbitrary_unknown_action(
     assert cap.out == "" and "ACTION_PERMISSION_DENIED" in cap.err
 
 
+def test_pre_command_default_deny_skips_task_resolution_and_ledger_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    no_tasks_repo = create_test_repo(tmp_path / "no_tasks")
+    assert not (no_tasks_repo / ".ai/tasks").exists()
+    monkeypatch.chdir(no_tasks_repo)
+    assert pre_command.main(["--action", "unknown_op", "--target", "opaque target"]) == 2
+    cap = capsys.readouterr()
+    assert cap.out == "" and "ACTION_PERMISSION_DENIED" in cap.err
+    assert not (no_tasks_repo / ".ai/tasks").exists()
+
+    ambig_repo = create_test_repo(tmp_path / "ambig_tasks")
+    start_task_cli(ambig_repo, monkeypatch)
+    start_task_cli(ambig_repo, monkeypatch)
+    commit_git(ambig_repo, "start two")
+    run_git(ambig_repo, "switch", "-c", "feature")
+    with pytest.raises(ContractError, match="Exactly one active task"):
+        pre_command.resolve_hook_task_id(ambig_repo, None)
+    ev1 = ambig_repo / ".ai/tasks/TASK-0001/events.jsonl"
+    ev2 = ambig_repo / ".ai/tasks/TASK-0002/events.jsonl"
+    before = (ev1.read_bytes(), ev2.read_bytes())
+    monkeypatch.chdir(ambig_repo)
+    capsys.readouterr()
+    assert pre_command.main(["--action", "unknown_op", "--target", "opaque target"]) == 2
+    cap2 = capsys.readouterr()
+    assert cap2.out == "" and "ACTION_PERMISSION_DENIED" in cap2.err
+    assert (ev1.read_bytes(), ev2.read_bytes()) == before
+
+
 def test_hook_resolver_uses_branch_and_worktree_tasks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -145,6 +145,22 @@ def test_v2_gate_requires_all_current_final_review_and_approval_facts() -> None:
         route="REVIEW",
         verification_level="V2",
         review_required=True,
+        repository_current=True,
+        scope_current=True,
+        classification_current=True,
+        specification_current=True,
+        ask_answered=True,
+        spec_approval_current=True,
+        evidence_current=True,
+        evidence_passed=True,
+        code_approval_current=True,
+        v2_final_evidence=True,
+        v2_snapshot_current=True,
+        v2_verifier_independent=True,
+        v2_context_current=True,
+        v2_reviews_current=True,
+        v2_checks_current=True,
+        v2_mutation_killed=True,
     )
     assert evaluate_gate_facts(baseline).passed is True
     for field, reason in (

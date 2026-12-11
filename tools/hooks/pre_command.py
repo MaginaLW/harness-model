@@ -32,6 +32,11 @@ def check_pre_command(
     with schema_directory_context(root / SCHEMA_RELATIVE_DIRECTORY):
         policy = load_policy_bundle(root)
         perm = evaluate_action_permission(policy, action)
+        # Fail-closed fast-deny: unknown/non-canonical actions (PERMISSION-DEFAULT-DENY)
+        # intentionally skip task resolution and ledger observation so they cannot exit 1
+        # on missing/ambiguous tasks or spam task ledgers, and instead always route
+        # through evaluate_preconditions(..., action_allowed=False) to exit 2 with
+        # ACTION_PERMISSION_DENIED.
         if not perm.allowed_automatically and perm.rule_id != "PERMISSION-DEFAULT-DENY":
             resolved = resolve_hook_task_id(root, task_id)
             rec = read_task_record_strict(root, resolved)

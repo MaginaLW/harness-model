@@ -1,0 +1,233 @@
+{
+  "base_commit": "86c17aad195e6c5e5a62f1b05c1cc5b055df1843",
+  "branch": "codex/fail-closed-hardening",
+  "classification_input_sha256": "2698649bbcc597e05cf0efa26bb01b158b346769ea03b21e32fa04352a0f5191",
+  "content": {
+    "allowed_scope": [
+      "src/aiflow/gate.py",
+      "src/aiflow/status_service.py",
+      "tools/hooks/pre_command.py",
+      "tests/unit/test_gate.py",
+      "tests/integration/test_gate_parity.py",
+      "tests/integration/test_github_workflow.py",
+      "tests/integration/test_phase_02_self_hosting.py",
+      "tests/integration/test_status_command.py",
+      "tests/integration/test_tool_wrappers.py",
+      "tests/e2e/test_phase_02_self_hosting_scenario.py"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Track 1 fail-closed hardening for GateFacts defaults (R-1), pre_command default-deny contract (R-2), and status_service readiness checks (R-3)",
+        "impact_scope": [
+          "src/aiflow/gate.py",
+          "src/aiflow/status_service.py",
+          "tools/hooks/pre_command.py",
+          "tests/unit/test_gate.py",
+          "tests/integration/test_gate_parity.py",
+          "tests/integration/test_github_workflow.py",
+          "tests/integration/test_phase_02_self_hosting.py",
+          "tests/integration/test_status_command.py",
+          "tests/integration/test_tool_wrappers.py",
+          "tests/e2e/test_phase_02_self_hosting_scenario.py"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "diff_summary": {
+      "changed_paths": [
+        ".ai/tasks/TASK-0216/approvals.json",
+        ".ai/tasks/TASK-0216/classification.json",
+        ".ai/tasks/TASK-0216/events.jsonl",
+        ".ai/tasks/TASK-0216/review-contexts/b56af2a24d0f3c280abe63e47975a55346da6ec41157448b0087b0130cae1b29.json",
+        ".ai/tasks/TASK-0216/reviews/REV-0001-r0001.json",
+        ".ai/tasks/TASK-0216/spec.md",
+        ".ai/tasks/TASK-0216/task.yaml",
+        "src/aiflow/gate.py",
+        "src/aiflow/status_service.py",
+        "tests/integration/test_gate_parity.py",
+        "tests/integration/test_github_workflow.py",
+        "tests/integration/test_phase_02_self_hosting.py",
+        "tests/integration/test_status_command.py",
+        "tests/integration/test_tool_wrappers.py",
+        "tests/unit/test_gate.py",
+        "tools/hooks/pre_command.py"
+      ],
+      "files": [
+        {
+          "additions": 16,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0216/approvals.json"
+        },
+        {
+          "additions": 54,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0216/classification.json"
+        },
+        {
+          "additions": 8,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0216/events.jsonl"
+        },
+        {
+          "additions": 53,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0216/review-contexts/b56af2a24d0f3c280abe63e47975a55346da6ec41157448b0087b0130cae1b29.json"
+        },
+        {
+          "additions": 13,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0216/reviews/REV-0001-r0001.json"
+        },
+        {
+          "additions": 55,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0216/spec.md"
+        },
+        {
+          "additions": 81,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0216/task.yaml"
+        },
+        {
+          "additions": 16,
+          "binary": false,
+          "deletions": 16,
+          "path": "src/aiflow/gate.py"
+        },
+        {
+          "additions": 7,
+          "binary": false,
+          "deletions": 7,
+          "path": "src/aiflow/status_service.py"
+        },
+        {
+          "additions": 19,
+          "binary": false,
+          "deletions": 1,
+          "path": "tests/integration/test_gate_parity.py"
+        },
+        {
+          "additions": 9,
+          "binary": false,
+          "deletions": 1,
+          "path": "tests/integration/test_github_workflow.py"
+        },
+        {
+          "additions": 16,
+          "binary": false,
+          "deletions": 0,
+          "path": "tests/integration/test_phase_02_self_hosting.py"
+        },
+        {
+          "additions": 106,
+          "binary": false,
+          "deletions": 1,
+          "path": "tests/integration/test_status_command.py"
+        },
+        {
+          "additions": 29,
+          "binary": false,
+          "deletions": 0,
+          "path": "tests/integration/test_tool_wrappers.py"
+        },
+        {
+          "additions": 79,
+          "binary": false,
+          "deletions": 0,
+          "path": "tests/unit/test_gate.py"
+        },
+        {
+          "additions": 5,
+          "binary": false,
+          "deletions": 0,
+          "path": "tools/hooks/pre_command.py"
+        }
+      ],
+      "totals": {
+        "additions": 566,
+        "deletions": 26,
+        "files": 16
+      }
+    },
+    "goal": "Track 1 fail-closed hardening for GateFacts defaults (R-1), pre_command default-deny contract (R-2), and status_service readiness checks (R-3)",
+    "route": "REVIEW",
+    "verification_level": "V1",
+    "verification_summary": {
+      "reproduce_command": [
+        "python",
+        "-m",
+        "aiflow",
+        "verify",
+        "TASK-0216",
+        "--actor",
+        "implementer"
+      ],
+      "required_checks": [
+        {
+          "check_id": "contract",
+          "status": "passed"
+        },
+        {
+          "check_id": "coverage_xml",
+          "status": "passed"
+        },
+        {
+          "check_id": "diff_coverage",
+          "status": "passed"
+        },
+        {
+          "check_id": "mypy",
+          "status": "passed"
+        },
+        {
+          "check_id": "regression_tests",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_format_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "scope",
+          "status": "passed"
+        },
+        {
+          "check_id": "smoke",
+          "status": "passed"
+        },
+        {
+          "check_id": "unit_tests",
+          "status": "passed"
+        }
+      ],
+      "unverified_scenarios": [],
+      "verification_level": "V1"
+    }
+  },
+  "context_sha256": "53d1a74aab4e98bca0be74fe5078d9677c61390093f5ba316aa2b6216cf5aaba",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "evidence_sha256": "26c86c921b4f80dafe0f9d3ed7a95b7bf7b39cb0778a1cd4ba26c922ae7b1825",
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "implementation",
+  "schema_version": "1.0",
+  "spec_sha256": "f3f63a0872bcfc11540b8f5edeeeef7a0d653a7dcf7241b54d7cd70c6e111bc8",
+  "subject_commit": "650aaa191b2dfa06decf74ec832986b7cfa24334",
+  "task_id": "TASK-0216"
+}

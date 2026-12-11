@@ -291,7 +291,7 @@ def _evidence_status(value: dict[str, Any] | None, current: dict[str, object]) -
     ):
         return "awaiting_implementation_review_or_finalization"
     if current.get("verification_level") == "V2" and any(
-        current.get(k) is False for k in V2_CODE_APPROVAL_FACTS
+        current.get(k) is not True for k in V2_CODE_APPROVAL_FACTS
     ):
         return "stale"
     return "passed"
@@ -358,9 +358,9 @@ def _merge_readiness(
     classification: str,
     approvals: str,
     evidence: str,
-    policy_ready: bool = True,
-    repository_ready: bool = True,
-    scope_ready: bool = True,
+    policy_ready: bool = False,
+    repository_ready: bool = False,
+    scope_ready: bool = False,
 ) -> str:
     if state != "APPROVED_FOR_MERGE":
         return "not_applicable"
@@ -428,9 +428,9 @@ def summarize_task(repository_root: Path, task_id: str) -> StatusSummary:
         classification=cls_status,
         approvals=app_status,
         evidence=ev_status,
-        policy_ready=current.get("classification_policy_current") is not False,
-        repository_ready=current.get("merge_repository_current") is not False,
-        scope_ready=current.get("merge_scope_current") is not False,
+        policy_ready=current.get("classification_policy_current") is True,
+        repository_ready=current.get("merge_repository_current") is True,
+        scope_ready=current.get("merge_scope_current") is True,
     )
     v2_code_ok = not is_v2 or all(current.get(k) is True for k in V2_CODE_APPROVAL_FACTS)
     next_events = tuple(
