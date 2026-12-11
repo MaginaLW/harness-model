@@ -6,9 +6,9 @@ Prompts ask AI agents to follow engineering discipline; `aiflow` enforces it wit
 
 | Version / Policy | Core Footprint | Automated Tests | Core Branch Coverage | Static & AST Safety | Self-Hosted Track Record |
 |---|---|---|---|---|---|
-| `v0.5.1` · Policy `2.6.0` | `61` modules · `29.4K` non-blank SLOC (`-80.54%` slimmed) | `1,245+` tests (`0` failed; bounded Windows symlink skips) | **`92%`** (`src/aiflow` combined; gate `>=85%` total/branch · `>=90%` diff) | `mypy --strict` `0` err · Ruff clean · `0` code TODOs | `215` tasks · `297+` PRs · `5/5` safeguard mutants killed |
+| `v0.5.1` · Policy `2.6.0` | `61` modules · `29.4K` non-blank SLOC (`-80.54%` slimmed) | `1,248+` tests (`0` failed; bounded Windows symlink skips) | **`92%`** (`src/aiflow` combined; gate `>=85%` total/branch · `>=90%` diff) | `mypy --strict` `0` err · Ruff clean · `0` code TODOs | `216` tasks · `300+` PRs · `5/5` safeguard mutants killed |
 
-*Primary receipts: [`TASK-0215` V1 evidence](.ai/tasks/TASK-0215/evidence.json) · [`TASK-0213` V1 evidence](.ai/tasks/TASK-0213/evidence.json) · [`TASK-0209` V2 evidence](.ai/tasks/TASK-0209/evidence.json) · [CI quality gate](.github/workflows/ai-quality-gate.yml) · [executable hygiene suite](tests/integration/test_doc_hygiene.py).*
+*Primary receipts: [`TASK-0216` V1 evidence](.ai/tasks/TASK-0216/evidence.json) · [`TASK-0215` V1 evidence](.ai/tasks/TASK-0215/evidence.json) · [`TASK-0213` V1 evidence](.ai/tasks/TASK-0213/evidence.json) · [`TASK-0209` V2 evidence](.ai/tasks/TASK-0209/evidence.json) · [CI quality gate](.github/workflows/ai-quality-gate.yml) · [executable hygiene suite](tests/integration/test_doc_hygiene.py).*
 
 ## Why `aiflow` Exists
 
