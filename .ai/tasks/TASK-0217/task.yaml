@@ -11,7 +11,7 @@ allowed_scope:
 base_commit: bd7b50b3c5f16d4a14ac595ebdf64920b5d76ca1
 branch: codex/release-v0.5.2
 created_at: '2026-12-11T13:50:37Z'
-current_state: APPROVED_FOR_MERGE
+current_state: MERGED
 decision_units:
 - business_direction_count: 1
   change_characteristics:
@@ -76,6 +76,6 @@ schema_version: '1.0'
 spec_frozen_at: '2026-12-11T13:51:10Z'
 subject_commit: 14b64a8b0d210a7738ecd791850ce5c3221ea80b
 task_id: TASK-0217
-updated_at: '2026-12-11T14:39:24Z'
+updated_at: '2026-12-11T14:44:58Z'
 worktree_dirty: false
 worktree_dirty_paths: []
