@@ -1,0 +1,51 @@
+{
+  "base_commit": "bd7b50b3c5f16d4a14ac595ebdf64920b5d76ca1",
+  "branch": "codex/release-v0.5.2",
+  "classification_input_sha256": "e0480b238dbeebf7c040a5d21dd7912212f4f2437b0c3b1b9819a0542c0cb1ae",
+  "content": {
+    "allowed_scope": [
+      "pyproject.toml",
+      "uv.lock",
+      "src/aiflow/__init__.py",
+      "src/aiflow/resource_bundle.py",
+      "tests/unit/test_cli.py",
+      "tests/unit/test_resource_bundle.py",
+      "examples/showcase/build_dashboard.py",
+      "CHANGELOG.md",
+      "README.md"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Bump aiflow release baseline from 0.5.1 to 0.5.2 (pyproject.toml, uv.lock, __version__, CLI_VERSION, tests, showcase fallback, CHANGELOG, README) without creating git tag or Release",
+        "impact_scope": [
+          "pyproject.toml",
+          "uv.lock",
+          "src/aiflow/__init__.py",
+          "src/aiflow/resource_bundle.py",
+          "tests/unit/test_cli.py",
+          "tests/unit/test_resource_bundle.py",
+          "examples/showcase/build_dashboard.py",
+          "CHANGELOG.md",
+          "README.md"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "goal": "Bump aiflow release baseline from 0.5.1 to 0.5.2 (pyproject.toml, uv.lock, __version__, CLI_VERSION, tests, showcase fallback, CHANGELOG, README) without creating git tag or Release",
+    "route": "REVIEW",
+    "verification_level": "V1"
+  },
+  "context_sha256": "686afd5479069deaf105159c2d97c3c644ea809f075be64fcb5c2a0934487f99",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "design",
+  "schema_version": "1.0",
+  "spec_sha256": "4dd3b56487495c0579d167191b314fabcfad3a4be54bb915d3b5cca0b15b2665",
+  "task_id": "TASK-0217"
+}

@@ -6,7 +6,7 @@ Prompts ask AI agents to follow engineering discipline; `aiflow` enforces it wit
 
 | Version / Policy | Core Footprint | Automated Tests | Core Branch Coverage | Static & AST Safety | Self-Hosted Track Record |
 |---|---|---|---|---|---|
-| `v0.5.1` · Policy `2.6.0` | `61` modules · `29.4K` non-blank SLOC (`-80.54%` slimmed) | `1,248+` tests (`0` failed; bounded Windows symlink skips) | **`92%`** (`src/aiflow` combined; gate `>=85%` total/branch · `>=90%` diff) | `mypy --strict` `0` err · Ruff clean · `0` code TODOs | `216` tasks · `300+` PRs · `5/5` safeguard mutants killed |
+| `v0.5.2` · Policy `2.6.0` | `61` modules · `29.4K` non-blank SLOC (`-80.54%` slimmed) | `1,248+` tests (`0` failed; bounded Windows symlink skips) | **`92%`** (`src/aiflow` combined; gate `>=85%` total/branch · `>=90%` diff) | `mypy --strict` `0` err · Ruff clean · `0` code TODOs | `216+` tasks · `301+` PRs · `5/5` safeguard mutants killed |
 
 *Primary receipts: [`TASK-0216` V1 evidence](.ai/tasks/TASK-0216/evidence.json) · [`TASK-0215` V1 evidence](.ai/tasks/TASK-0215/evidence.json) · [`TASK-0213` V1 evidence](.ai/tasks/TASK-0213/evidence.json) · [`TASK-0209` V2 evidence](.ai/tasks/TASK-0209/evidence.json) · [CI quality gate](.github/workflows/ai-quality-gate.yml) · [executable hygiene suite](tests/integration/test_doc_hygiene.py).*
 
@@ -59,7 +59,7 @@ python examples/showcase/evaluate_readiness.py --format json
 Authentic output shape (`--fast` runs in `< 4s` cross-platform; full live mode executes all 5 safeguard detectors on Windows Python 3.11 / pytest 9.1.1):
 
 ```text
-aiflow live proof · v0.5.1 · Policy 2.6.0 · offline sandbox (0 host files touched)
+aiflow live proof · v0.5.2 · Policy 2.6.0 · offline sandbox (0 host files touched)
 ====================================================================================
 [ACT 1/3] Fail-Closed BLOCK & Zero-Mutation Proof (PILOT-BLOCK contract)
   Policy rule hit  : HARD-BLOCK-IRREVERSIBLE-NO-BACKUP -> state=BLOCKED
