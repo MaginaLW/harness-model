@@ -73,23 +73,23 @@ class GateFacts:
     verification_level: str
     ask_required: bool = False
     review_required: bool = False
-    repository_current: bool = True
-    scope_current: bool = True
-    classification_current: bool = True
-    specification_current: bool = True
-    ask_answered: bool = True
-    spec_approval_current: bool = True
-    evidence_current: bool = True
-    evidence_passed: bool = True
-    code_approval_current: bool = True
+    repository_current: bool = False
+    scope_current: bool = False
+    classification_current: bool = False
+    specification_current: bool = False
+    ask_answered: bool = False
+    spec_approval_current: bool = False
+    evidence_current: bool = False
+    evidence_passed: bool = False
+    code_approval_current: bool = False
     unresolved_block_or_escalation: bool = False
-    v2_final_evidence: bool = True
-    v2_snapshot_current: bool = True
-    v2_verifier_independent: bool = True
-    v2_context_current: bool = True
-    v2_reviews_current: bool = True
-    v2_checks_current: bool = True
-    v2_mutation_killed: bool = True
+    v2_final_evidence: bool = False
+    v2_snapshot_current: bool = False
+    v2_verifier_independent: bool = False
+    v2_context_current: bool = False
+    v2_reviews_current: bool = False
+    v2_checks_current: bool = False
+    v2_mutation_killed: bool = False
 
 
 @dataclass(frozen=True)

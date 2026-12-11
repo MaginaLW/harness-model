@@ -20,6 +20,24 @@ from aiflow.storage import atomic_write_json, read_task_json, resolve_task_path
 from tools.ci import resolve_task
 
 TABLE = Path(__file__).resolve().parents[2] / "tests/fixtures/parity/decision-table.json"
+_PASSING_GATE_PROOFS: dict[str, bool] = {
+    "repository_current": True,
+    "scope_current": True,
+    "classification_current": True,
+    "specification_current": True,
+    "ask_answered": True,
+    "spec_approval_current": True,
+    "evidence_current": True,
+    "evidence_passed": True,
+    "code_approval_current": True,
+    "v2_final_evidence": True,
+    "v2_snapshot_current": True,
+    "v2_verifier_independent": True,
+    "v2_context_current": True,
+    "v2_reviews_current": True,
+    "v2_checks_current": True,
+    "v2_mutation_killed": True,
+}
 
 
 def _rows() -> list[dict[str, object]]:
@@ -57,7 +75,7 @@ def test_package_local_and_ci_gate_have_identical_machine_decisions(
     before = _digest(TABLE)
     facts = row["facts"]
     assert isinstance(facts, dict)
-    package = evaluate_gate_facts(GateFacts(**facts))  # type: ignore[arg-type]
+    package = evaluate_gate_facts(GateFacts(**{**_PASSING_GATE_PROOFS, **facts}))  # type: ignore[arg-type]
     monkeypatch.setattr(cli, "evaluate_gate", lambda *args, **kwargs: package)
     repository = create_repository(tmp_path / "repository")
     monkeypatch.chdir(repository)

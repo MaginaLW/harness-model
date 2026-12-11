@@ -1,0 +1,13 @@
+{
+  "context_sha256": "b56af2a24d0f3c280abe63e47975a55346da6ec41157448b0087b0130cae1b29",
+  "findings": [],
+  "outcome": "APPROVE",
+  "recorded_at": "2026-12-11T08:00:00Z",
+  "review_id": "REV-0001",
+  "review_stage": "design",
+  "reviewer": "gemini-4-neon-independent-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "The frozen specification for TASK-0216 (spec_sha256: f3f63a0872bcfc11540b8f5edeeeef7a0d653a7dcf7241b54d7cd70c6e111bc8) is complete, fail-closed, policy-compliant, and accurately scoped against src/aiflow/gate.py, src/aiflow/status_service.py, tools/hooks/pre_command.py, and all repository callers.",
+  "task_id": "TASK-0216"
+}

@@ -184,10 +184,18 @@ def test_non_governance_tail_is_rejected_by_shared_gate() -> None:
             current_state="APPROVED_FOR_MERGE",
             route="AUTO",
             verification_level="V0",
+            repository_current=True,
             scope_current=False,
+            classification_current=True,
+            specification_current=True,
+            ask_answered=True,
+            spec_approval_current=True,
+            evidence_current=True,
+            evidence_passed=True,
+            code_approval_current=True,
         )
     )
-    assert dec.passed is False and "GATE_SCOPE_CHANGED" in dec.reason_codes
+    assert dec.passed is False and dec.reason_codes == ("GATE_SCOPE_CHANGED",)
 
 
 def test_task_resolution_router_closeouts_and_ambiguity(
