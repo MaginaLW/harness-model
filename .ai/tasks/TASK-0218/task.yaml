@@ -1,0 +1,71 @@
+allowed_scope:
+- src/aiflow/codex_permissions.py
+- src/aiflow/cli.py
+- tests/unit/test_codex_permissions.py
+- tests/integration/test_codex_permissions_cli.py
+- tests/unit/test_cli.py
+base_commit: 64907a82e7f096b7ad91bd823ede444e6e381496
+branch: codex/codex-permissions-activation-design
+created_at: '2026-12-11T14:50:49Z'
+current_state: APPROVED_FOR_MERGE
+decision_units:
+- business_direction_count: 1
+  change_characteristics:
+    behavior_changed: true
+    code_modified: true
+    error_detectability: high
+    interaction_scope: cross_file
+    mechanical: false
+    regression_risk: true
+  controlled_actions: []
+  decision_unit_id: DU-001
+  external_side_effects: []
+  goal: Design controlled repo-local activation and atomic rollback for Codex permissions
+    (T-3)
+  impact:
+    level: medium
+  impact_categories: []
+  impact_scope:
+  - src/aiflow/codex_permissions.py
+  - src/aiflow/cli.py
+  - tests/unit/test_codex_permissions.py
+  - tests/integration/test_codex_permissions_cli.py
+  - tests/unit/test_cli.py
+  inputs: []
+  permission_requirements: []
+  planned_actions:
+  - Implement the bounded task objective
+  protections:
+    dry_run: true
+    verified_backup: true
+  reversibility: reversible
+  schema_version: '1.0'
+  scope:
+    clear: true
+  task_id: TASK-0218
+  verification:
+    automatic: true
+    tools_missing: false
+  verification_methods:
+  - Define and run executable verification
+  verification_requirements:
+    acceptance_required: false
+    independent_verifier_required: false
+    integration_required: false
+    targeted_mutation_required: false
+forbidden_actions:
+- deploy
+- delete
+- secret_export
+- paid_external_call
+frozen_spec_sha256: 6227014bc435b483f2b13df296e71e392b0c611fc5916c4fef27cfbb1ff4201c
+goal: Design controlled repo-local activation and atomic rollback for Codex permissions
+  (T-3)
+repository_id: b85e5a53-4935-4436-bdbc-c26a241bfae8
+schema_version: '1.0'
+spec_frozen_at: '2026-12-11T14:53:53Z'
+subject_commit: f6692ac10c43c42b2970eb9708a730eada50a0cf
+task_id: TASK-0218
+updated_at: '2026-12-11T16:43:38Z'
+worktree_dirty: false
+worktree_dirty_paths: []

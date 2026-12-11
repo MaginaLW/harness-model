@@ -82,8 +82,11 @@ def test_codex_help_lists_render_and_check_and_epilog(
     codex_help = run_aiflow("codex", "--help")
     assert root.returncode == codex_help.returncode == 0
     assert "Codex Prep" in root.stdout
+    assert "codex (render, check, activate, rollback)" in root.stdout
     assert "render" in codex_help.stdout
     assert "check" in codex_help.stdout
+    assert "activate" in codex_help.stdout
+    assert "rollback" in codex_help.stdout
 
 
 def test_codex_cli_dispatch_in_process(
@@ -91,6 +94,8 @@ def test_codex_cli_dispatch_in_process(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    import shutil
+
     repo_root = Path(__file__).resolve().parents[2]
     monkeypatch.chdir(repo_root)
 
@@ -118,3 +123,23 @@ def test_codex_cli_dispatch_in_process(
     bad_cfg.write_text('sandbox_mode = "workspace-write"\ndefault_permissions = ":workspace"\n')
     assert cli.main(["codex", "check", "--config", str(bad_cfg), "--format", "text"]) == 2
     assert "FAIL" in capsys.readouterr().out
+
+    # In-process activate & rollback against an isolated temporary repo
+    temp_repo = tmp_path / "inproc-codex-repo"
+    (temp_repo / ".ai").mkdir(parents=True)
+    shutil.copytree(repo_root / ".ai" / "policy", temp_repo / ".ai" / "policy")
+    shutil.copytree(repo_root / ".ai" / "schemas", temp_repo / ".ai" / "schemas")
+    subprocess.run(["git", "init", str(temp_repo)], check=True, capture_output=True, text=True)
+    monkeypatch.chdir(temp_repo)
+
+    assert cli.main(["codex", "activate", "--format", "text"]) == 0
+    assert "activation_planned" in capsys.readouterr().out
+
+    assert cli.main(["codex", "activate", "--apply", "--format", "json"]) == 0
+    assert json.loads(capsys.readouterr().out)["activation_status"] == "activated_repo_local"
+
+    assert cli.main(["codex", "rollback", "--format", "text"]) == 0
+    assert "rollback_planned" in capsys.readouterr().out
+
+    assert cli.main(["codex", "rollback", "--apply", "--format", "json"]) == 0
+    assert json.loads(capsys.readouterr().out)["activation_status"] == "rolled_back"
