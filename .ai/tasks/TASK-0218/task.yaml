@@ -7,7 +7,7 @@ allowed_scope:
 base_commit: 64907a82e7f096b7ad91bd823ede444e6e381496
 branch: codex/codex-permissions-activation-design
 created_at: '2026-12-11T14:50:49Z'
-current_state: IMPLEMENTING
+current_state: APPROVED_FOR_MERGE
 decision_units:
 - business_direction_count: 1
   change_characteristics:
@@ -64,8 +64,8 @@ goal: Design controlled repo-local activation and atomic rollback for Codex perm
 repository_id: b85e5a53-4935-4436-bdbc-c26a241bfae8
 schema_version: '1.0'
 spec_frozen_at: '2026-12-11T14:53:53Z'
-subject_commit: 64907a82e7f096b7ad91bd823ede444e6e381496
+subject_commit: f6692ac10c43c42b2970eb9708a730eada50a0cf
 task_id: TASK-0218
-updated_at: '2026-12-11T16:13:45Z'
+updated_at: '2026-12-11T16:43:38Z'
 worktree_dirty: false
 worktree_dirty_paths: []
