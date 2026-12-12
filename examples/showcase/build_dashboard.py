@@ -77,7 +77,7 @@ def _collect_repo_meta(root: Path) -> dict[str, Any]:
     )
     bootstrap_active = isinstance(bootstrap_data, dict) and bootstrap_data.get("status") == "active"
     head_sha = _git(root, "rev-parse", "HEAD") or "unknown"
-    latest_tag = _git(root, "describe", "--tags", "--abbrev=0", "--match", "v*") or "v0.5.2"
+    latest_tag = _git(root, "describe", "--tags", "--abbrev=0", "--match", "v*") or "v0.6.0"
     commits = int(_git(root, "rev-list", "--count", "HEAD") or "0")
     merges = int(_git(root, "rev-list", "--first-parent", "--merges", "--count", "HEAD") or "0")
     tracked = [p for p in _git(root, "ls-files").splitlines() if p]

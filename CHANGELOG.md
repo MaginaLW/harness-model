@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+## 0.6.0 - 2026-12-12
+
+- **版本基线升级（`TASK-0219`）**：源码包、`__version__`、`CLI_VERSION`、`uv.lock`、`README.md` 及展示回退标签由 `0.5.2` 升级至 `0.6.0`，汇总纳入 `TASK-0218` 与文档同步（`PR #306` / `PR #307`），`POLICY_VERSION` 保持 `2.6.0`、`BUNDLE_VERSION` 保持 `1.0`，第三方依赖零变更；`v0.6.0` annotated tag 与 GitHub Release 留待合入 `main` 后由项目所有者执行。
 - **仓库级 Codex 权限受控激活与原子回滚（`TASK-0218`，`PR #304`，收尾 `PR #305`）**：在 `src/aiflow/codex_permissions.py` 与 `src/aiflow/cli.py` 新增 `aiflow codex activate` 与 `aiflow codex rollback` 子命令（默认 `--dry-run`，需显式 `--apply` 落盘，保留 `render` 的 `prepared_only_not_activated` 离线契约）；写入边界严格限定于 `<repo_root>/.codex/` 白名单路径（拒绝宿主机 `~/.codex`、`$CODEX_HOME`、`.ai`、`.git`、符号链接、Windows verbatim 逃逸与仓库外路径，`CODEX_ACTIVATION_TARGET_FORBIDDEN`）；采用 TOML 双分块受管合并（`ROOT` 置于首个表头前、`PERMISSIONS` 置于文末）+ 合并前/后 `tomllib.loads` 与 `check_codex_config_conflicts` 双校验（`CODEX_MANAGED_BLOCK_CORRUPTED` / `CODEX_CONFIG_CONFLICT`），并实现不可变前置备份、同目录 staging/`fsync`/`os.replace` 原子发布、异常自动回滚（`CODEX_ACTIVATION_FAILED`）及回滚前漂移/备份哈希校验（`CODEX_ROLLBACK_DRIFT_DETECTED` / `CODEX_ROLLBACK_BACKUP_CORRUPTED`）；经独立设计复审 `REV-0001 APPROVE` 与独立实现审查 `REV-0002 APPROVE`（`0` open findings）、V1 `10/10`（`1,253 passed`，`src/aiflow` 综合覆盖率 `92%`，diff 覆盖率 `96%`）、真实 `codex` CLI 集成测试 `38/38 passed`、`aiflow gate` 与 `ai-quality-gate` 合入（`e5335c06`）并完成 `MERGED` 收尾（`c7312180`）。
 
 ## 0.5.2 - 2026-12-11

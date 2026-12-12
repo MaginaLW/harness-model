@@ -1,0 +1,79 @@
+allowed_scope:
+- pyproject.toml
+- uv.lock
+- src/aiflow/__init__.py
+- src/aiflow/resource_bundle.py
+- tests/unit/test_cli.py
+- tests/unit/test_resource_bundle.py
+- examples/showcase/build_dashboard.py
+- CHANGELOG.md
+- README.md
+base_commit: a82a923421588b9cb3404352e470e10d5a5200cb
+branch: codex/release-v0.6.0
+created_at: '2026-12-12T00:14:24Z'
+current_state: APPROVED_FOR_MERGE
+decision_units:
+- business_direction_count: 1
+  change_characteristics:
+    behavior_changed: true
+    code_modified: true
+    error_detectability: high
+    interaction_scope: cross_file
+    mechanical: false
+    regression_risk: true
+  controlled_actions: []
+  decision_unit_id: DU-001
+  external_side_effects: []
+  goal: Bump aiflow release baseline from 0.5.2 to 0.6.0 (incorporating TASK-0218
+    repo-local Codex activation and rollback) without creating git tag or Release
+  impact:
+    level: medium
+  impact_categories: []
+  impact_scope:
+  - pyproject.toml
+  - uv.lock
+  - src/aiflow/__init__.py
+  - src/aiflow/resource_bundle.py
+  - tests/unit/test_cli.py
+  - tests/unit/test_resource_bundle.py
+  - examples/showcase/build_dashboard.py
+  - CHANGELOG.md
+  - README.md
+  inputs: []
+  permission_requirements: []
+  planned_actions:
+  - Implement the bounded task objective
+  protections:
+    dry_run: true
+    verified_backup: true
+  reversibility: reversible
+  schema_version: '1.0'
+  scope:
+    clear: true
+  task_id: TASK-0219
+  verification:
+    automatic: true
+    tools_missing: false
+  verification_methods:
+  - Define and run executable verification
+  verification_requirements:
+    acceptance_required: false
+    independent_verifier_required: false
+    integration_required: false
+    targeted_mutation_required: false
+forbidden_actions:
+- deploy
+- delete
+- secret_export
+- paid_external_call
+frozen_spec_sha256: 3e9215473a54c1f36634fda02fbf7d4e2d4c60ac2667a753d39052736679fba4
+goal: Bump aiflow release baseline from 0.5.2 to 0.6.0 (incorporating TASK-0218 repo-local
+  Codex activation and rollback) without creating git tag or Release
+repository_id: b85e5a53-4935-4436-bdbc-c26a241bfae8
+schema_version: '1.0'
+spec_frozen_at: '2026-12-12T00:14:49Z'
+subject_commit: dabc7b42657dff6c2dc580c11de29577cc027745
+task_id: TASK-0219
+updated_at: '2026-12-12T00:37:26Z'
+worktree_dirty: false
+worktree_dirty_paths: []

@@ -1,0 +1,51 @@
+{
+  "base_commit": "a82a923421588b9cb3404352e470e10d5a5200cb",
+  "branch": "codex/release-v0.6.0",
+  "classification_input_sha256": "6d35473b1a85c784a5519a786b20512ec13aa746bb5fb3f4056caaab9f4829b4",
+  "content": {
+    "allowed_scope": [
+      "pyproject.toml",
+      "uv.lock",
+      "src/aiflow/__init__.py",
+      "src/aiflow/resource_bundle.py",
+      "tests/unit/test_cli.py",
+      "tests/unit/test_resource_bundle.py",
+      "examples/showcase/build_dashboard.py",
+      "CHANGELOG.md",
+      "README.md"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Bump aiflow release baseline from 0.5.2 to 0.6.0 (incorporating TASK-0218 repo-local Codex activation and rollback) without creating git tag or Release",
+        "impact_scope": [
+          "pyproject.toml",
+          "uv.lock",
+          "src/aiflow/__init__.py",
+          "src/aiflow/resource_bundle.py",
+          "tests/unit/test_cli.py",
+          "tests/unit/test_resource_bundle.py",
+          "examples/showcase/build_dashboard.py",
+          "CHANGELOG.md",
+          "README.md"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "goal": "Bump aiflow release baseline from 0.5.2 to 0.6.0 (incorporating TASK-0218 repo-local Codex activation and rollback) without creating git tag or Release",
+    "route": "REVIEW",
+    "verification_level": "V1"
+  },
+  "context_sha256": "7bedd48f1d784e3e29930dc509b6724a51ebdb660ad8742a5c193e554520e76b",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "design",
+  "schema_version": "1.0",
+  "spec_sha256": "3e9215473a54c1f36634fda02fbf7d4e2d4c60ac2667a753d39052736679fba4",
+  "task_id": "TASK-0219"
+}
