@@ -7,6 +7,7 @@ import errno
 import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import stat
@@ -283,6 +284,8 @@ def _render_profile_lines(name: str, workspace_entries: Mapping[str, str]) -> li
         "network = { enabled = false }",
         "",
         f"[permissions.{name}.filesystem]",
+        "# Recursive deny patterns scan at most 6 levels. Deeper matches are not guaranteed.",
+        "glob_scan_max_depth = 6",
         '":minimal" = "read"',
         "",
         f'[permissions.{name}.filesystem.":workspace_roots"]',
@@ -422,28 +425,61 @@ def _has_model_pin(value: Any) -> bool:
     return False
 
 
-def check_codex_config_conflicts(config_toml_text: str) -> tuple[dict[str, str], ...]:
-    """Detect conflicts and unsafe settings in Codex config TOML text."""
+def _parse_codex_config(config_toml_text: str) -> dict[str, Any]:
     try:
-        data = tomllib.loads(config_toml_text)
+        return tomllib.loads(config_toml_text)
     except (tomllib.TOMLDecodeError, ValueError, RecursionError) as error:
         raise ContractError(
             "Codex configuration is not valid TOML",
             code="CODEX_CONFIG_INVALID_TOML",
         ) from error
 
+
+def _valid_approval_policy(policy: object) -> bool:
+    if isinstance(policy, str):
+        return policy in {"on-request", "on-failure", "never"}
+    if not isinstance(policy, dict) or policy.keys() != {"granular"}:
+        return False
+    granular = policy["granular"]
+    required = {"sandbox_approval", "rules", "mcp_elicitations"}
+    return (
+        isinstance(granular, dict)
+        and required <= granular.keys() <= required | {"request_permissions", "skill_approval"}
+        and all(isinstance(value, bool) for value in granular.values())
+    )
+
+
+def _uses_legacy_sandbox(data: Mapping[str, Any]) -> bool:
+    return "sandbox_mode" in data or "sandbox_workspace_write" in data
+
+
+def _uses_permissions(data: Mapping[str, Any]) -> bool:
+    return "default_permissions" in data or "permissions" in data
+
+
+def check_codex_config_conflicts(config_toml_text: str) -> tuple[dict[str, str], ...]:
+    """Detect conflicts and unsafe settings in Codex config TOML text."""
+    return _config_findings(_parse_codex_config(config_toml_text))
+
+
+def _config_findings(data: Mapping[str, Any]) -> tuple[dict[str, str], ...]:
     findings: list[dict[str, str]] = []
 
     def _add(code: str, severity: str, message: str) -> None:
         findings.append({"code": code, "severity": severity, "message": message})
 
-    has_legacy = "sandbox_mode" in data or "sandbox_workspace_write" in data
-    has_modern = "default_permissions" in data or "permissions" in data
-    if has_legacy and has_modern:
+    if _uses_legacy_sandbox(data) and _uses_permissions(data):
         _add(
             "CODEX_LEGACY_SANDBOX_CONFLICT",
             "high",
             "Legacy sandbox_mode/sandbox_workspace_write conflicts with permissions profiles",
+        )
+
+    if "approval_policy" in data and not _valid_approval_policy(data["approval_policy"]):
+        _add(
+            "CODEX_APPROVAL_POLICY_INVALID",
+            "high",
+            "approval_policy must be a supported policy name or a granular approval table",
         )
 
     agents = data.get("agents")
@@ -477,13 +513,30 @@ def check_codex_config_conflicts(config_toml_text: str) -> tuple[dict[str, str],
                 f"default_permissions '{default_perm}' is not built-in or under [permissions]",
             )
 
+    if "permissions" in data and not isinstance(permissions, Mapping):
+        _add("CODEX_PERMISSIONS_INVALID", "high", "permissions must be a table")
     if isinstance(permissions, Mapping):
         for prof_name, prof_cfg in permissions.items():
             if not isinstance(prof_cfg, Mapping):
+                if prof_name != default_perm:  # The selected invalid profile was reported above.
+                    _add("CODEX_PERMISSIONS_INVALID", "high", "Each profile must be a table")
                 continue
-            fs = prof_cfg.get("filesystem")
+            network = prof_cfg.get("network", {})
+            if not isinstance(network, Mapping) or not isinstance(
+                network.get("enabled", False), bool
+            ):
+                _add("CODEX_PERMISSIONS_INVALID", "high", "Invalid network permissions table")
+            fs = prof_cfg.get("filesystem", {})
             if not isinstance(fs, Mapping):
+                _add("CODEX_PERMISSIONS_INVALID", "high", "filesystem must be a table")
                 continue
+            depth = fs.get("glob_scan_max_depth", 1)
+            if type(depth) is not int or depth <= 0:
+                _add(
+                    "CODEX_GLOB_SCAN_MAX_DEPTH_INVALID",
+                    "high",
+                    "filesystem.glob_scan_max_depth must be a positive integer",
+                )
             if ":project_roots" in fs:
                 _add(
                     "CODEX_DEPRECATED_PROJECT_ROOTS_KEY",
@@ -492,7 +545,7 @@ def check_codex_config_conflicts(config_toml_text: str) -> tuple[dict[str, str],
                 )
             for key in fs:
                 if (
-                    key != ":project_roots"
+                    key != "glob_scan_max_depth"
                     and not key.startswith(":")
                     and not key.startswith("~/")
                     and not _is_absolute_toml_path(key)
@@ -802,8 +855,8 @@ def _read_bounded_fd(fd: int, max_bytes: int) -> bytes:
     return b"".join(chunks)
 
 
-def check_codex_config_file(config_path: Path) -> dict[str, Any]:
-    """Safely validate a Codex config TOML file via single-open descriptor checks."""
+def _read_codex_config_bytes(config_path: Path) -> bytes:
+    """Read one bounded config file via single-open descriptor checks."""
     fd = _open_config_fd(config_path)
     try:
         try:
@@ -823,7 +876,7 @@ def check_codex_config_file(config_path: Path) -> dict[str, Any]:
             "CODEX_CONFIG_TOO_LARGE",
         )
         try:
-            raw_bytes = _read_bounded_fd(fd, MAX_CONFIG_FILE_BYTES)
+            return _read_bounded_fd(fd, MAX_CONFIG_FILE_BYTES)
         except OSError as error:
             raise ContractError(
                 "Could not read Codex config file", code="CODEX_CONFIG_UNREADABLE"
@@ -831,14 +884,37 @@ def check_codex_config_file(config_path: Path) -> dict[str, Any]:
     finally:
         os.close(fd)
 
+
+def _decode_codex_config(raw_bytes: bytes) -> str:
     try:
-        text = raw_bytes.decode("utf-8")
+        return raw_bytes.decode("utf-8")
     except UnicodeError as error:
         raise ContractError(
             "Codex config file is not valid UTF-8", code="CODEX_CONFIG_INVALID_UTF8"
         ) from error
 
-    findings = list(check_codex_config_conflicts(text))
+
+def check_codex_config_file(
+    config_path: Path, *, user_config: Path | None = None
+) -> dict[str, Any]:
+    """Check project policy and optionally compare sandbox keys across two explicit files."""
+    project = _parse_codex_config(_decode_codex_config(_read_codex_config_bytes(config_path)))
+    findings = list(_config_findings(project))
+    if user_config is not None:
+        user = _parse_codex_config(_decode_codex_config(_read_codex_config_bytes(user_config)))
+        if (_uses_legacy_sandbox(user) and _uses_permissions(project)) or (
+            _uses_permissions(user) and _uses_legacy_sandbox(project)
+        ):
+            findings.append(
+                {
+                    "code": "CODEX_CROSS_LAYER_SANDBOX_CONFLICT",
+                    "severity": "warning",
+                    "message": (
+                        "User and project layers mix legacy sandbox settings and permission "
+                        "profiles. Verify the effective permissions at runtime."
+                    ),
+                }
+            )
     return {
         "schema_version": "1.0",
         "kind": "aiflow-codex-config-check",
@@ -1811,12 +1887,129 @@ def _merge_managed_codex_config(
     return "\n".join(lines) + "\n"
 
 
+@dataclass(frozen=True)
+class _ActivationState:
+    # Current bytes include the receipt for compensation. The backup spans the whole cycle.
+    current: dict[str, bytes | None]
+    receipt: dict[str, Any] | None
+    backup: dict[str, bytes | None]
+
+    @property
+    def active(self) -> bool:
+        return (
+            self.receipt is not None and self.receipt["activation_status"] == "activated_repo_local"
+        )
+
+
+_BACKUP_CORRUPTED = "CODEX_ROLLBACK_BACKUP_CORRUPTED"
+
+
+def _read_activation_file(path: Path, code: str) -> bytes | None:
+    _check_no_symlink_components(
+        path, symlink_code="CODEX_ACTIVATION_TARGET_FORBIDDEN", inspect_code=code
+    )
+    try:
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return None
+        _need(stat.S_ISREG(info.st_mode), "Expected a regular Codex activation file", code)
+        if path.name == _MANAGED_CONFIG_REL:
+            return _read_codex_config_bytes(path)
+        return path.read_bytes()
+    except OSError as error:
+        raise ContractError("Could not read Codex activation file", code=code) from error
+
+
+def _activation_json(data: bytes) -> dict[str, Any]:
+    try:
+        value = json.loads(data.decode("utf-8"))
+    except (ValueError, RecursionError) as error:
+        raise ContractError(
+            "Malformed Codex activation metadata", code=_BACKUP_CORRUPTED
+        ) from error
+    if not isinstance(value, dict):
+        raise ContractError("Invalid Codex activation metadata", code=_BACKUP_CORRUPTED)
+    return value
+
+
+def _valid_digest(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) is not None
+
+
+def _load_activation_state(codex_dir: Path) -> _ActivationState:
+    current = {
+        rel: _read_activation_file(codex_dir / rel, "CODEX_ACTIVATION_TARGET_FORBIDDEN")
+        for rel in _MANAGED_ACTIVATION_FILES
+    }
+    raw = _read_activation_file(codex_dir / _ACTIVATION_RECEIPT_NAME, _BACKUP_CORRUPTED)
+    current[_ACTIVATION_RECEIPT_NAME] = raw
+    if raw is None:
+        return _ActivationState(current, None, {})
+
+    receipt = _activation_json(raw)
+    activation_id = receipt.get("activation_id")
+    pre = receipt.get("pre_image_sha256")
+    post = receipt.get("post_image_sha256")
+    status = receipt.get("activation_status")
+    _need(
+        receipt.get("schema_version") == "1.0"
+        and receipt.get("kind") == "aiflow-codex-activation-receipt"
+        and isinstance(activation_id, str)
+        and re.fullmatch(r"act-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}", activation_id) is not None
+        and receipt.get("backup_dir") == f"{_ACTIVATION_BACKUPS_DIR}/{activation_id}"
+        and isinstance(receipt.get("policy_version"), str)
+        and _valid_digest(receipt.get("policy_sha256"))
+        and receipt.get("default_profile") in CODEX_PROFILE_NAMES
+        and isinstance(receipt.get("activated_at"), str)
+        and status in ("activated_repo_local", "rolled_back")
+        and (status != "rolled_back" or isinstance(receipt.get("rolled_back_at"), str))
+        and isinstance(pre, dict)
+        and isinstance(post, dict)
+        and pre.keys() == post.keys() == set(_MANAGED_ACTIVATION_FILES)
+        and all(value is None or _valid_digest(value) for value in pre.values())
+        and all(_valid_digest(value) for value in post.values()),
+        "Codex activation receipt is missing or has invalid fields",
+        _BACKUP_CORRUPTED,
+    )
+    if status == "rolled_back":
+        return _ActivationState(current, receipt, {})
+
+    backup_dir = codex_dir / receipt["backup_dir"]
+    meta = _read_activation_file(backup_dir / "backup-meta.json", _BACKUP_CORRUPTED)
+    _need(
+        meta is not None
+        and _activation_json(meta)
+        == {"schema_version": "1.0", "activation_id": activation_id, "pre_image_sha256": pre},
+        "Codex backup metadata is missing or does not match the receipt",
+        _BACKUP_CORRUPTED,
+    )
+    backup: dict[str, bytes | None] = {}
+    for rel in _MANAGED_ACTIVATION_FILES:
+        data = _read_activation_file(backup_dir / rel, _BACKUP_CORRUPTED)
+        _need(
+            (_sha256_bytes(data) if data is not None else None) == receipt["pre_image_sha256"][rel],
+            f"Backup checksum or presence mismatch for '{rel}'",
+            _BACKUP_CORRUPTED,
+            file=rel,
+        )
+        backup[rel] = data
+        live = current[rel]
+        _need(
+            live is not None and _sha256_bytes(live) == receipt["post_image_sha256"][rel],
+            f"Drift detected: managed file '{rel}' is missing or modified",
+            "CODEX_ROLLBACK_DRIFT_DETECTED",
+            file=rel,
+        )
+    return _ActivationState(current, receipt, backup)
+
+
 def _compute_activation_plan(
     repository_root: Path,
     *,
     default_profile: str = DEFAULT_CODEX_PROFILE,
     target_dir: Path | None = None,
-) -> tuple[dict[str, Any], Path, dict[str, bytes | None], dict[str, bytes]]:
+) -> tuple[dict[str, Any], Path, _ActivationState, dict[str, bytes]]:
     codex_dir = _resolve_activation_target(repository_root, target_dir)
     _check_activation_subpaths(codex_dir)
 
@@ -1826,31 +2019,22 @@ def _compute_activation_plan(
     )
     rules_text = render_codex_execpolicy_rules(policy)
 
-    config_path = codex_dir / _MANAGED_CONFIG_REL
-    rules_path = codex_dir / _MANAGED_RULES_REL
-
-    existing_config_bytes: bytes | None = None
+    state = _load_activation_state(codex_dir)
+    existing_config_bytes = state.current[_MANAGED_CONFIG_REL]
     existing_config_text: str | None = None
-    if config_path.exists():
-        preflight = check_codex_config_file(config_path)
+    if existing_config_bytes is not None:
+        existing_config_text = _decode_codex_config(existing_config_bytes)
+        preflight = check_codex_config_conflicts(existing_config_text)
         _need(
-            bool(preflight["passed"]),
+            not preflight,
             "Existing Codex config.toml has policy/config conflicts",
             "CODEX_CONFIG_CONFLICT",
-            findings=preflight["findings"],
+            findings=list(preflight),
         )
-        existing_config_bytes = config_path.read_bytes()
-        existing_config_text = existing_config_bytes.decode("utf-8")
 
-    existing_rules_bytes: bytes | None = None
+    existing_rules_bytes = state.current[_MANAGED_RULES_REL]
     existing_rules_text: str | None = None
-    if rules_path.exists():
-        _need(
-            rules_path.is_file(),
-            "Existing Codex rules target must be a regular file",
-            "CODEX_ACTIVATION_TARGET_FORBIDDEN",
-        )
-        existing_rules_bytes = rules_path.read_bytes()
+    if existing_rules_bytes is not None:
         existing_rules_text = existing_rules_bytes.decode("utf-8", errors="replace")
 
     candidate_config_text = _merge_managed_codex_config(
@@ -1872,6 +2056,11 @@ def _compute_activation_plan(
     )
 
     candidate_config_bytes = candidate_config_text.encode("utf-8")
+    _need(
+        len(candidate_config_bytes) <= MAX_CONFIG_FILE_BYTES,
+        "Merged Codex configuration is too large to activate safely",
+        "CODEX_CONFIG_TOO_LARGE",
+    )
     candidate_rules_bytes = rules_text.encode("utf-8")
 
     config_changed = existing_config_bytes != candidate_config_bytes
@@ -1928,15 +2117,11 @@ def _compute_activation_plan(
             _MANAGED_RULES_REL: rules_diff,
         },
     }
-    pre_images: dict[str, bytes | None] = {
-        _MANAGED_CONFIG_REL: existing_config_bytes,
-        _MANAGED_RULES_REL: existing_rules_bytes,
-    }
     post_images: dict[str, bytes] = {
         _MANAGED_CONFIG_REL: candidate_config_bytes,
         _MANAGED_RULES_REL: candidate_rules_bytes,
     }
-    return plan, codex_dir, pre_images, post_images
+    return plan, codex_dir, state, post_images
 
 
 def _atomic_write_bytes(target_path: Path, data: bytes, staging_paths: list[Path]) -> None:
@@ -1959,18 +2144,81 @@ def _atomic_write_bytes(target_path: Path, data: bytes, staging_paths: list[Path
         staging_paths.remove(stage_path)
 
 
-def _restore_pre_images(
-    codex_dir: Path, pre_images: Mapping[str, bytes | None], staging_paths: list[Path]
+def _json_bytes(data: Mapping[str, Any]) -> bytes:
+    return (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+
+def _write_image(path: Path, image: bytes | None, staging: list[Path]) -> None:
+    if image is None:
+        path.unlink()
+    else:
+        _atomic_write_bytes(path, image, staging)
+
+
+def _publish_activation(
+    codex_dir: Path,
+    state: _ActivationState,
+    images: Mapping[str, bytes | None],
+    receipt: dict[str, Any],
 ) -> None:
-    for rel in _MANAGED_ACTIVATION_FILES:
-        target_path = codex_dir / rel
-        pre_data = pre_images[rel]
-        if pre_data is None:
-            with suppress(FileNotFoundError):
-                target_path.unlink()
-        else:
-            target_path.parent.mkdir(parents=True, exist_ok=True)
-            _atomic_write_bytes(target_path, pre_data, staging_paths)
+    # Write the receipt last. A failed replace can raise after publishing its new bytes.
+    changes = {**images, _ACTIVATION_RECEIPT_NAME: _json_bytes(receipt)}
+    attempted: list[str] = []
+    staging: list[Path] = []
+    try:
+        if not state.active:
+            (codex_dir / "rules").mkdir(parents=True, exist_ok=True)
+            backup_dir = codex_dir / receipt["backup_dir"]
+            backup_dir.mkdir(parents=True, exist_ok=False)
+            for rel in _MANAGED_ACTIVATION_FILES:
+                data = state.current[rel]
+                if data is not None:
+                    path = backup_dir / rel
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    _atomic_write_bytes(path, data, staging)
+            meta = {k: receipt[k] for k in ("schema_version", "activation_id", "pre_image_sha256")}
+            _atomic_write_bytes(backup_dir / "backup-meta.json", _json_bytes(meta), staging)
+
+        for rel, image in changes.items():
+            path = codex_dir / rel
+            _need(
+                _read_activation_file(path, "CODEX_ACTIVATION_FAILED") == state.current[rel],
+                "Codex activation target changed before publication",
+                "CODEX_ROLLBACK_DRIFT_DETECTED",
+                file=rel,
+            )
+            attempted.append(rel)
+            _write_image(path, image, staging)
+    except BaseException as error:
+        failed: list[str] = []
+        for rel in reversed(attempted):
+            path = codex_dir / rel
+            try:
+                live = _read_activation_file(path, "CODEX_ACTIVATION_FAILED")
+                if live == state.current[rel]:
+                    continue
+                if live != changes[rel]:
+                    failed.append(rel)  # Never overwrite an unrelated edit.
+                    continue
+                _write_image(path, state.current[rel], staging)
+            except BaseException:
+                failed.append(rel)
+        if failed:
+            raise ContractError(
+                "Codex activation update failed and compensation was incomplete",
+                code="CODEX_ACTIVATION_FAILED",
+                details={"unrestored_files": failed, "backup_dir": receipt["backup_dir"]},
+            ) from error
+        if isinstance(error, ContractError):
+            raise
+        raise ContractError(
+            "Failed to update repo-local Codex activation",
+            code="CODEX_ACTIVATION_FAILED",
+        ) from error
+    finally:
+        for stage_path in staging:
+            with suppress(OSError):
+                stage_path.unlink()
 
 
 def plan_codex_activation(
@@ -1996,7 +2244,7 @@ def apply_codex_activation(
     dry_run: bool = True,
 ) -> dict[str, Any]:
     """Plan or atomically apply repo-local Codex permission activation."""
-    plan, codex_dir, pre_images, post_images = _compute_activation_plan(
+    plan, codex_dir, state, post_images = _compute_activation_plan(
         repository_root,
         default_profile=default_profile,
         target_dir=target_dir,
@@ -2010,77 +2258,34 @@ def apply_codex_activation(
             "activation_status": "already_activated",
         }
 
-    activation_id = _new_activation_id()
+    if state.active:
+        assert state.receipt is not None
+        activation_id = state.receipt["activation_id"]
+        pre_hashes = state.receipt["pre_image_sha256"]
+    else:
+        activation_id = _new_activation_id()
+        pre_hashes = {
+            rel: plan["target_digests"][rel]["before_sha256"] for rel in _MANAGED_ACTIVATION_FILES
+        }
     activated_at = _utc_now_iso()
     backup_rel = f"{_ACTIVATION_BACKUPS_DIR}/{activation_id}"
-    backup_dir = codex_dir / backup_rel
     receipt_path = codex_dir / _ACTIVATION_RECEIPT_NAME
-    staging_paths: list[Path] = []
-    try:
-        (codex_dir / "rules").mkdir(parents=True, exist_ok=True)
-        backup_dir.mkdir(parents=True, exist_ok=False)
-        for rel in _MANAGED_ACTIVATION_FILES:
-            pre_data = pre_images[rel]
-            if pre_data is not None:
-                bpath = backup_dir / rel
-                bpath.parent.mkdir(parents=True, exist_ok=True)
-                _atomic_write_bytes(bpath, pre_data, staging_paths)
-
-        backup_meta = {
-            "schema_version": "1.0",
-            "activation_id": activation_id,
-            "pre_image_sha256": {
-                rel: plan["target_digests"][rel]["before_sha256"]
-                for rel in _MANAGED_ACTIVATION_FILES
-            },
-        }
-        _atomic_write_bytes(
-            backup_dir / "backup-meta.json",
-            (json.dumps(backup_meta, indent=2, sort_keys=True) + "\n").encode("utf-8"),
-            staging_paths,
-        )
-
-        for rel in _MANAGED_ACTIVATION_FILES:
-            _atomic_write_bytes(codex_dir / rel, post_images[rel], staging_paths)
-
-        receipt = {
-            "schema_version": "1.0",
-            "kind": "aiflow-codex-activation-receipt",
-            "activation_id": activation_id,
-            "policy_version": plan["policy_version"],
-            "policy_sha256": plan["policy_sha256"],
-            "default_profile": default_profile,
-            "pre_image_sha256": {
-                rel: plan["target_digests"][rel]["before_sha256"]
-                for rel in _MANAGED_ACTIVATION_FILES
-            },
-            "post_image_sha256": {
-                rel: plan["target_digests"][rel]["after_sha256"]
-                for rel in _MANAGED_ACTIVATION_FILES
-            },
-            "backup_dir": backup_rel,
-            "activated_at": activated_at,
-            "activation_status": "activated_repo_local",
-        }
-        _atomic_write_bytes(
-            receipt_path,
-            (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode("utf-8"),
-            staging_paths,
-        )
-    except BaseException as error:
-        for stage_path in list(staging_paths):
-            with suppress(OSError):
-                stage_path.unlink()
-        staging_paths.clear()
-        with suppress(BaseException):
-            _restore_pre_images(codex_dir, pre_images, staging_paths)
-        for stage_path in list(staging_paths):
-            with suppress(OSError):
-                stage_path.unlink()
-        raise ContractError(
-            "Failed to apply repo-local Codex activation",
-            code="CODEX_ACTIVATION_FAILED",
-        ) from error
+    receipt = {
+        "schema_version": "1.0",
+        "kind": "aiflow-codex-activation-receipt",
+        "activation_id": activation_id,
+        "policy_version": plan["policy_version"],
+        "policy_sha256": plan["policy_sha256"],
+        "default_profile": default_profile,
+        "pre_image_sha256": pre_hashes,
+        "post_image_sha256": {
+            rel: plan["target_digests"][rel]["after_sha256"] for rel in _MANAGED_ACTIVATION_FILES
+        },
+        "backup_dir": backup_rel,
+        "activated_at": activated_at,
+        "activation_status": "activated_repo_local",
+    }
+    _publish_activation(codex_dir, state, post_images, receipt)
 
     return {
         **plan,
@@ -2091,38 +2296,6 @@ def apply_codex_activation(
         "backup_dir": backup_rel,
         "receipt_path": str(receipt_path),
     }
-
-
-def _load_activation_receipt(receipt_path: Path) -> dict[str, Any]:
-    _need(
-        receipt_path.exists(),
-        "Codex activation receipt not found",
-        "CODEX_ACTIVATION_RECEIPT_NOT_FOUND",
-    )
-    _need(
-        receipt_path.is_file(),
-        "Codex activation receipt must be a regular file",
-        "CODEX_ROLLBACK_BACKUP_CORRUPTED",
-    )
-    try:
-        data = json.loads(receipt_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as error:
-        raise ContractError(
-            "Codex activation receipt is unreadable or malformed",
-            code="CODEX_ROLLBACK_BACKUP_CORRUPTED",
-        ) from error
-    _need(
-        isinstance(data, dict)
-        and isinstance(data.get("activation_id"), str)
-        and isinstance(data.get("activation_status"), str)
-        and isinstance(data.get("pre_image_sha256"), dict)
-        and isinstance(data.get("post_image_sha256"), dict)
-        and isinstance(data.get("backup_dir"), str),
-        "Codex activation receipt is missing required fields",
-        "CODEX_ROLLBACK_BACKUP_CORRUPTED",
-    )
-    assert isinstance(data, dict)
-    return data
 
 
 def rollback_codex_activation(
@@ -2136,11 +2309,14 @@ def rollback_codex_activation(
     _check_activation_subpaths(codex_dir)
 
     receipt_path = codex_dir / _ACTIVATION_RECEIPT_NAME
-    receipt = _load_activation_receipt(receipt_path)
-    activation_id = str(receipt["activation_id"])
-    status = str(receipt["activation_status"])
-
-    if status == "rolled_back":
+    state = _load_activation_state(codex_dir)
+    receipt = state.receipt
+    if receipt is None:
+        raise ContractError(
+            "Codex activation receipt not found", code="CODEX_ACTIVATION_RECEIPT_NOT_FOUND"
+        )
+    activation_id = receipt["activation_id"]
+    if not state.active:
         return {
             "schema_version": "1.0",
             "kind": "aiflow-codex-rollback",
@@ -2152,79 +2328,8 @@ def rollback_codex_activation(
             "receipt_path": str(receipt_path),
         }
 
-    _need(
-        status == "activated_repo_local",
-        f"Unexpected activation receipt status: {status}",
-        "CODEX_ROLLBACK_BACKUP_CORRUPTED",
-    )
-
-    post_hashes = receipt["post_image_sha256"]
-    for rel in _MANAGED_ACTIVATION_FILES:
-        expected_post = post_hashes.get(rel)
-        disk_path = codex_dir / rel
-        if not isinstance(expected_post, str) or not disk_path.is_file():
-            raise ContractError(
-                f"Drift detected: managed file '{rel}' is missing or modified",
-                code="CODEX_ROLLBACK_DRIFT_DETECTED",
-                details={"file": rel},
-            )
-        if _sha256_bytes(disk_path.read_bytes()) != expected_post:
-            raise ContractError(
-                f"Drift detected: managed file '{rel}' was modified after activation",
-                code="CODEX_ROLLBACK_DRIFT_DETECTED",
-                details={"file": rel},
-            )
-
-    backup_rel = str(receipt["backup_dir"])
-    backups_root = (codex_dir / _ACTIVATION_BACKUPS_DIR).resolve()
-    raw_backup_dir = codex_dir / backup_rel
-    _check_no_symlink_components(
-        raw_backup_dir,
-        symlink_code="CODEX_ACTIVATION_TARGET_FORBIDDEN",
-        inspect_code="CODEX_ROLLBACK_BACKUP_CORRUPTED",
-    )
-    backup_dir = raw_backup_dir.resolve()
-    _need(
-        backup_dir.is_relative_to(backups_root)
-        and backup_dir != backups_root
-        and backup_dir.is_dir(),
-        "Codex activation backup directory is missing or invalid",
-        "CODEX_ROLLBACK_BACKUP_CORRUPTED",
-    )
-
-    pre_hashes = receipt["pre_image_sha256"]
-    restore_data: dict[str, bytes | None] = {}
-    for rel in _MANAGED_ACTIVATION_FILES:
-        expected_pre = pre_hashes.get(rel)
-        if expected_pre is None:
-            restore_data[rel] = None
-            continue
-        _need(
-            isinstance(expected_pre, str),
-            f"Invalid pre-image checksum entry for '{rel}'",
-            "CODEX_ROLLBACK_BACKUP_CORRUPTED",
-        )
-        bpath = backup_dir / rel
-        _check_no_symlink_components(
-            bpath,
-            symlink_code="CODEX_ACTIVATION_TARGET_FORBIDDEN",
-            inspect_code="CODEX_ROLLBACK_BACKUP_CORRUPTED",
-        )
-        _need(
-            bpath.is_file(),
-            f"Backup file missing for '{rel}'",
-            "CODEX_ROLLBACK_BACKUP_CORRUPTED",
-            file=rel,
-        )
-        bdata = bpath.read_bytes()
-        _need(
-            _sha256_bytes(bdata) == expected_pre,
-            f"Backup checksum mismatch for '{rel}'",
-            "CODEX_ROLLBACK_BACKUP_CORRUPTED",
-            file=rel,
-        )
-        restore_data[rel] = bdata
-
+    backup_rel = receipt["backup_dir"]
+    restore_data = state.backup
     restored_actions = {
         rel: ("restore" if data is not None else "remove") for rel, data in restore_data.items()
     }
@@ -2242,25 +2347,12 @@ def rollback_codex_activation(
             "restored_files": restored_actions,
         }
 
-    staging_paths: list[Path] = []
-    try:
-        _restore_pre_images(codex_dir, restore_data, staging_paths)
-        updated_receipt = dict(receipt)
-        updated_receipt["activation_status"] = "rolled_back"
-        updated_receipt["rolled_back_at"] = _utc_now_iso()
-        _atomic_write_bytes(
-            receipt_path,
-            (json.dumps(updated_receipt, indent=2, sort_keys=True) + "\n").encode("utf-8"),
-            staging_paths,
-        )
-    except BaseException as error:
-        for stage_path in list(staging_paths):
-            with suppress(OSError):
-                stage_path.unlink()
-        raise ContractError(
-            "Failed to roll back repo-local Codex activation",
-            code="CODEX_ACTIVATION_FAILED",
-        ) from error
+    updated_receipt = {
+        **receipt,
+        "activation_status": "rolled_back",
+        "rolled_back_at": _utc_now_iso(),
+    }
+    _publish_activation(codex_dir, state, restore_data, updated_receipt)
 
     return {
         "schema_version": "1.0",

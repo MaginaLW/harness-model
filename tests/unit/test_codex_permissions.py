@@ -112,6 +112,7 @@ def test_render_codex_config_toml_profiles_and_secret_denies() -> None:
         prof = perms[prof_name]
         assert prof["network"] == {"enabled": False}
         fs = prof["filesystem"]
+        assert fs["glob_scan_max_depth"] == 6
         assert fs[":minimal"] == "read"
         assert ":project_roots" not in fs
         ws = fs[":workspace_roots"]
@@ -236,6 +237,26 @@ def test_render_codex_execpolicy_rules_ast_and_actions() -> None:
             'default_permissions = "danger-full-access"\n',
             "CODEX_DANGEROUS_FULL_ACCESS",
         ),
+        ("approval_policy = 123", "CODEX_APPROVAL_POLICY_INVALID"),
+        ('approval_policy = "unknown"', "CODEX_APPROVAL_POLICY_INVALID"),
+        ("approval_policy = {granular={rules=true}}", "CODEX_APPROVAL_POLICY_INVALID"),
+        (
+            "[approval_policy.granular]\nrules = true\nsandbox_approval = false\n"
+            "mcp_elicitations = true\nskill_approval = 1",
+            "CODEX_APPROVAL_POLICY_INVALID",
+        ),
+        ('default_permissions = ":workspace"\npermissions = "bad"', "CODEX_PERMISSIONS_INVALID"),
+        ('[permissions]\nscalar = "bad"', "CODEX_PERMISSIONS_INVALID"),
+        ('[permissions.p]\nfilesystem = "bad"', "CODEX_PERMISSIONS_INVALID"),
+        ("[permissions.p]\nnetwork = false", "CODEX_PERMISSIONS_INVALID"),
+        ("[permissions.p.network]\nenabled = 1", "CODEX_PERMISSIONS_INVALID"),
+        *[
+            (
+                f"[permissions.p.filesystem]\nglob_scan_max_depth = {depth}",
+                "CODEX_GLOB_SCAN_MAX_DEPTH_INVALID",
+            )
+            for depth in ("0", "-1", "true", "1.5", '"6"')
+        ],
     ],
 )
 def test_check_codex_config_conflicts_rules(toml_text: str, expected_code: str) -> None:
@@ -244,32 +265,65 @@ def test_check_codex_config_conflicts_rules(toml_text: str, expected_code: str) 
     assert expected_code in codes
 
 
-def test_check_codex_config_conflicts_valid_and_non_mapping_sections() -> None:
+def test_check_codex_config_conflicts_valid_sections() -> None:
     valid = (
         'approval_policy = "on-request"\n'
         'default_permissions = "p"\n'
         "[permissions.p]\n"
-        "invalid = true\n"
         "[permissions.p.filesystem]\n"
+        "glob_scan_max_depth = 12\n"
         '":minimal" = "read"\n'
         '"~/safe" = "read"\n'
         '"/opt/tools" = "read"\n'
         '"C:/tools" = "read"\n'
         '"\\\\\\\\server\\\\share\\\\tools" = "read"\n'
-        "[permissions.ignored]\n"
-        'filesystem = "not-a-table"\n'
-        "[permissions]\n"
-        'scalar = "skip"\n'
     )
     assert cp.check_codex_config_conflicts(valid) == ()
-    assert (
-        cp.check_codex_config_conflicts('default_permissions = ":workspace"\npermissions = "bad"\n')
-        == ()
+    granular = (
+        "[approval_policy.granular]\nrules = true\nsandbox_approval = false\n"
+        "mcp_elicitations = true\nrequest_permissions = true\nskill_approval = false"
     )
+    assert cp.check_codex_config_conflicts(granular) == ()
+    assert cp.check_codex_config_conflicts('approval_policy = "on-failure"') == ()
 
     with pytest.raises(ContractError) as exc:
         cp.check_codex_config_conflicts("not = [valid")
     assert exc.value.code == "CODEX_CONFIG_INVALID_TOML"
+
+
+def test_codex_check_user_layer_is_explicit_and_private(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from aiflow.cli import main
+
+    project = tmp_path / "project.toml"
+    user = tmp_path / "config.toml"
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    user.write_bytes(b'sandbox_mode = "workspace-write"\nmodel = "private-value"\n')
+    project.write_bytes(b'default_permissions = ":workspace"\n')
+    original = (project.read_bytes(), user.read_bytes())
+    args = ["codex", "check", "--config", str(project)]
+    assert main(args) == 0
+    assert json.loads(capsys.readouterr().out)["findings"] == []
+
+    assert main([*args, "--user-config", str(user)]) == 2
+    output = capsys.readouterr()
+    assert "private-value" not in output.out + output.err
+    (finding,) = json.loads(output.out)["findings"]
+    assert finding["code"] == "CODEX_CROSS_LAYER_SANDBOX_CONFLICT"
+    assert finding["severity"] == "warning"
+    assert (project.read_bytes(), user.read_bytes()) == original
+
+    project.write_bytes(b"[sandbox_workspace_write]\nnetwork_access = false\n")
+    assert cp.check_codex_config_file(project, user_config=user)["passed"]
+    user.write_bytes(b'default_permissions = "private-value"\n')
+    assert main([*args, "--user-config", str(user), "--format", "text"]) == 2
+    output = capsys.readouterr()
+    assert finding["code"] in output.out
+    assert "private-value" not in output.out + output.err
+    user.write_bytes(b'key = "private-value')
+    assert main([*args, "--user-config", str(user)]) == 1
+    assert "private-value" not in capsys.readouterr().err
 
 
 def test_check_codex_config_file_error_contracts(
@@ -2282,6 +2336,7 @@ def test_codex_activation_toml_safe_split_blocks_and_conflicts(tmp_path: Path) -
     )
 
     # 2. Only user root keys (no tables)
+    cp.rollback_codex_activation(repo, dry_run=False)
     cfg.write_text('web_search = "cached"\n', encoding="utf-8")
     plan_root_only = cp.plan_codex_activation(repo)
     assert plan_root_only["changed"] is True
@@ -2289,6 +2344,7 @@ def test_codex_activation_toml_safe_split_blocks_and_conflicts(tmp_path: Path) -
     assert tomllib.loads(cfg.read_text(encoding="utf-8"))["web_search"] == "cached"
 
     # 3. Only user tables (no root keys)
+    cp.rollback_codex_activation(repo, dry_run=False)
     cfg.write_text("[features]\nshell_snapshot = true\n", encoding="utf-8")
     cp.apply_codex_activation(repo, dry_run=False)
     tbl_only = tomllib.loads(cfg.read_text(encoding="utf-8"))
@@ -2296,6 +2352,7 @@ def test_codex_activation_toml_safe_split_blocks_and_conflicts(tmp_path: Path) -
     assert tbl_only["default_permissions"] == "aiflow-workspace"
 
     # 4. Corrupted managed markers -> CODEX_MANAGED_BLOCK_CORRUPTED (zero writes)
+    cp.rollback_codex_activation(repo, dry_run=False)
     corrupted_samples = (
         f'{cp._ROOT_BLOCK_BEGIN}\nweb_search = "cached"\n',
         f"{cp._ROOT_BLOCK_END}\n",
@@ -2518,3 +2575,165 @@ def test_codex_activation_rollback_lifecycle_and_safety_guards(
     with pytest.raises(ContractError) as bad_json_err:
         cp.rollback_codex_activation(repo_b, dry_run=False)
     assert bad_json_err.value.code == "CODEX_ROLLBACK_BACKUP_CORRUPTED"
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_codex_switches_keep_first_snapshot(tmp_path: Path, existing: bool) -> None:
+    repo = _make_temp_policy_repo(tmp_path)
+    root = repo / ".codex"
+    config = root / "config.toml"
+    rules = root / "rules/aiflow-permissions.rules"
+    if existing:
+        rules.parent.mkdir(parents=True)
+        config.write_bytes(b'# User\r\nweb_search = "cached"\r\n')
+        rules.write_bytes(b"\xff\r\n")
+    first = cp.apply_codex_activation(repo, dry_run=False)
+    backup = root / first["backup_dir"]
+    meta = (backup / "backup-meta.json").read_bytes()
+    for profile in ("aiflow-readonly", "aiflow-safe-surface", "aiflow-workspace"):
+        changed = cp.apply_codex_activation(repo, default_profile=profile, dry_run=False)
+        assert changed["activation_id"] == first["activation_id"]
+        assert changed["backup_dir"] == first["backup_dir"]
+        assert (backup / "backup-meta.json").read_bytes() == meta
+        parsed = tomllib.loads(config.read_text(encoding="utf-8"))
+        assert parsed["default_permissions"] == profile
+        assert parsed["permissions"][profile]["filesystem"]["glob_scan_max_depth"] == 6
+    assert cp.rollback_codex_activation(repo, dry_run=False)["changed"]
+    assert not cp.rollback_codex_activation(repo, dry_run=False)["changed"]
+    if existing:
+        assert config.read_bytes() == b'# User\r\nweb_search = "cached"\r\n'
+        assert rules.read_bytes() == b"\xff\r\n"
+    else:
+        assert not config.exists() and not rules.exists()
+
+
+def test_codex_switch_and_rollback_reject_unverified_snapshots(tmp_path: Path) -> None:
+    repo = _make_temp_policy_repo(tmp_path)
+    root = repo / ".codex"
+    root.mkdir()
+    config = root / "config.toml"
+    config.write_bytes(b"")
+    first = cp.apply_codex_activation(repo, dry_run=False)
+    receipt = Path(first["receipt_path"])
+    backup = root / first["backup_dir"]
+    meta = backup / "backup-meta.json"
+    rules = "rules/aiflow-permissions.rules"
+    corrupt = "CODEX_ROLLBACK_BACKUP_CORRUPTED"
+    drift = "CODEX_ROLLBACK_DRIFT_DETECTED"
+
+    def snapshot() -> dict[Path, bytes]:
+        return {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+    def reject(code: str) -> None:
+        before = snapshot()
+        for dry_run in (True, False):
+            with pytest.raises(ContractError) as switch:
+                cp.apply_codex_activation(repo, default_profile="aiflow-readonly", dry_run=dry_run)
+            assert switch.value.code == code
+            with pytest.raises(ContractError) as rollback:
+                cp.rollback_codex_activation(repo, dry_run=dry_run)
+            assert rollback.value.code == code
+            assert snapshot() == before
+
+    original = receipt.read_bytes()
+    for field, rel in (("pre_image_sha256", "config.toml"), ("post_image_sha256", rules)):
+        data = json.loads(original)
+        del data[field][rel]
+        receipt.write_text(json.dumps(data), encoding="utf-8")
+        reject(corrupt)
+    data = json.loads(original)
+    data["pre_image_sha256"]["config.toml"] = None
+    receipt.write_text(json.dumps(data), encoding="utf-8")
+    reject(corrupt)
+    receipt.write_bytes(original)
+    original_meta = meta.read_bytes()
+    meta.unlink()
+    reject(corrupt)
+    meta.write_bytes(b"[]")
+    reject(corrupt)
+    meta.write_bytes(original_meta)
+    (backup / rules).parent.mkdir()
+    (backup / rules).write_bytes(b"unexpected")
+    reject(corrupt)
+    (backup / rules).unlink()
+    (root / rules).unlink()
+    reject(drift)
+    config.write_bytes(b"# manual edit\n")
+    reject(drift)
+
+
+@pytest.mark.parametrize(
+    ("operation", "target"),
+    [("switch", "receipt"), ("rollback", "rules"), ("rollback", "receipt")],
+)
+def test_codex_publication_failure_compensates_and_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str, target: str
+) -> None:
+    repo = _make_temp_policy_repo(tmp_path)
+    root = repo / ".codex"
+    config = root / "config.toml"
+    rules = root / "rules/aiflow-permissions.rules"
+    if target == "rules":
+        rules.parent.mkdir(parents=True)
+        rules.write_bytes(b"original rules\r\n")
+    first = cp.apply_codex_activation(repo, dry_run=False)
+    receipt = Path(first["receipt_path"])
+    paths = (config, rules, receipt)
+    before = [path.read_bytes() for path in paths]
+    publish = cp._publish_staged_entry
+    fail_at = rules if target == "rules" else receipt
+    fired = False
+
+    def fail_once(src: Path, dst: Path) -> None:
+        nonlocal fired
+        publish(src, dst)
+        if dst == fail_at and not fired:
+            fired = True
+            raise OSError("failure immediately after replace")
+
+    def run() -> None:
+        if operation == "switch":
+            cp.apply_codex_activation(repo, default_profile="aiflow-readonly", dry_run=False)
+        else:
+            cp.rollback_codex_activation(repo, dry_run=False)
+
+    monkeypatch.setattr(cp, "_publish_staged_entry", fail_once)
+    with pytest.raises(ContractError) as exc:
+        run()
+    assert exc.value.code == "CODEX_ACTIVATION_FAILED"
+    assert [path.read_bytes() for path in paths] == before
+    assert not list(root.rglob(".aiflow-stage-*"))
+    run()
+    if operation == "switch":
+        assert json.loads(receipt.read_bytes())["default_profile"] == "aiflow-readonly"
+        cp.rollback_codex_activation(repo, dry_run=False)
+    assert not config.exists()
+    if target == "rules":
+        assert rules.read_bytes() == b"original rules\r\n"
+    else:
+        assert not rules.exists()
+
+
+def test_codex_compensation_preserves_unrelated_edit_and_reports_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _make_temp_policy_repo(tmp_path)
+    root = repo / ".codex"
+    first = cp.apply_codex_activation(repo, dry_run=False)
+    config = root / "config.toml"
+    receipt = Path(first["receipt_path"])
+    before = receipt.read_bytes()
+
+    def interrupt(src: Path, dst: Path) -> None:
+        if dst == receipt:
+            config.write_bytes(b"# unrelated edit\n")
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(cp, "_publish_staged_entry", interrupt)
+    with pytest.raises(ContractError) as exc:
+        cp.rollback_codex_activation(repo, dry_run=False)
+    assert exc.value.details["backup_dir"] == first["backup_dir"]
+    assert set(exc.value.details["unrestored_files"]) == set(cp._MANAGED_ACTIVATION_FILES)
+    assert config.read_bytes() == b"# unrelated edit\n"
+    assert receipt.read_bytes() == before
+    assert not list(root.rglob(".aiflow-stage-*"))
