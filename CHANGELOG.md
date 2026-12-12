@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **Codex 自定义权限（TASK-0220）**。同一激活周期内多次切档共用首次快照，回滚核对收据、备份和当前内容，写入失败时尝试补偿。修正权限配置类型和扫描深度校验，增加 `check --user-config` 跨层诊断。本仓库忽略本地回执和备份，新增可选的 App Server 与 Windows MXC 测试。默认档和受治理路径的写权限保持不变。
+
 ## 0.6.0 - 2026-12-12
 
 - **版本基线升级（`TASK-0219`）**：源码包、`__version__`、`CLI_VERSION`、`uv.lock`、`README.md` 及展示回退标签由 `0.5.2` 升级至 `0.6.0`，汇总纳入 `TASK-0218` 与文档同步（`PR #306` / `PR #307`），`POLICY_VERSION` 保持 `2.6.0`、`BUNDLE_VERSION` 保持 `1.0`，第三方依赖零变更；`v0.6.0` annotated tag 与 GitHub Release 留待合入 `main` 后由项目所有者执行。

@@ -121,6 +121,38 @@ python -m aiflow codex check --config <PATH-TO-CONFIG.TOML>
 
 > 说明：所有导出产物均处于 `prepared_only_not_activated` 状态，绝不会自动激活或改写仓库 `.codex/config.toml`、用户 `~/.codex` 或 `$CODEX_HOME`。
 
+### 选择权限档与退出
+
+| 仓库权限档 | 普通文档和测试 | 受治理源码、任务账本、授权文件 |
+| --- | --- | --- |
+| `aiflow-readonly` | 只读 | 只读 |
+| `aiflow-safe-surface` | 可读写 | 只读 |
+| `aiflow-workspace`（默认） | 可读写 | 只读 |
+
+两个可写档当前权限相同。`.git` 和 `.codex` 保持只读，不能靠切档获得提交或写入任务账本的权限。三个档都关闭沙箱网络，保留七条敏感文件拒绝规则。`glob_scan_max_depth = 6` 限制递归扫描深度，更深层的匹配没有保证。
+
+在目标仓库根目录先预览。下面的命令均不写文件。最后一条用于已有项目配置的场景，只有显式传入 `--user-config` 才会读取指定的用户层文件。
+
+```sh
+python -m aiflow codex activate --profile aiflow-readonly --format json
+python -m aiflow codex check --config .codex/config.toml --user-config <USER-CONFIG.TOML>
+```
+
+跨层混用旧沙箱设置和新权限表时，检查返回 `CODEX_CROSS_LAYER_SANDBOX_CONFLICT` 警告、`passed=false` 和退出码 2。实际选档需要在受信任项目的新会话中核实。`already_activated` 只说明文件内容一致。
+
+仅在获准写入目标仓库时，给 `activate` 追加 `--apply`。切档后先运行 `python -m aiflow codex rollback` 预览，再用 `python -m aiflow codex rollback --apply` 一次恢复本周期首次激活前的内容，原先不存在的文件会移除。旧版激活只能恢复收据和备份可证明的快照。发现文件漂移或备份损坏时先保留现场。可捕获的写入失败会尝试补偿，断电或强制终止后需要人工核对。
+
+本仓库忽略 `.codex/.aiflow-activation-receipt.json` 和 `.codex/.aiflow-backups/`。备份可能含个人配置，请勿强制加入 Git。配置和 `.codex/rules/aiflow-permissions.rules` 仍会出现在 Git 差异中，提交前逐项检查。其他仓库需要自行核对忽略规则。
+
+### 在临时仓库验证 Codex 后端
+
+以下 PowerShell 示例使用本机 Codex 可执行文件、临时仓库和独立的 `CODEX_HOME`，不发送模型请求。已在 Codex 0.177.1 验证。App Server 用临时会话检查默认档和三个显式档位，Windows 测试从临时沙箱日志确认 MXC 完成执行，并核对普通文档、受治理目录和测试 `.env` 的访问。缺少可执行文件设置或 MXC 不可用时，检查跳过的原因，跳过项不算实测通过。
+
+```powershell
+$env:CODEX_TEST_BINARY = (Get-Command codex.exe -CommandType Application).Source
+.\.venv\Scripts\python.exe -m pytest tests/integration/test_codex_permissions_runtime.py -q -rs
+```
+
 ## 环境自检与常见问题
 
 ```powershell
