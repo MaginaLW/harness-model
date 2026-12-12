@@ -1,0 +1,186 @@
+{
+  "base_commit": "ffe18d2cdd7b23a26ff094f81f8e3949552891ae",
+  "branch": "codex/codex-permissions-w01",
+  "classification_input_sha256": "86fdd78362eeb465d54f704fc77d49638b58d0c181805aa4183069575a1f0fa8",
+  "content": {
+    "allowed_scope": [
+      "src/aiflow/codex_permissions.py",
+      "src/aiflow/cli.py",
+      "tests/unit/test_codex_permissions.py",
+      ".gitignore"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Harden Codex permission rollback, config validation and local state isolation (W0-W1)",
+        "impact_scope": [
+          "src/aiflow/codex_permissions.py",
+          "src/aiflow/cli.py",
+          "tests/unit/test_codex_permissions.py",
+          ".gitignore"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "diff_summary": {
+      "changed_paths": [
+        ".ai/tasks/TASK-0220/approvals.json",
+        ".ai/tasks/TASK-0220/classification.json",
+        ".ai/tasks/TASK-0220/events.jsonl",
+        ".ai/tasks/TASK-0220/review-contexts/8a8f49dc3dc3c64d54156cf886c72ea6e44f8dc08b2c8b26a221486892fc8f10.json",
+        ".ai/tasks/TASK-0220/reviews/REV-0001-r0001.json",
+        ".ai/tasks/TASK-0220/spec.md",
+        ".ai/tasks/TASK-0220/task.yaml",
+        ".gitignore",
+        "src/aiflow/cli.py",
+        "src/aiflow/codex_permissions.py",
+        "tests/unit/test_codex_permissions.py"
+      ],
+      "files": [
+        {
+          "additions": 16,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0220/approvals.json"
+        },
+        {
+          "additions": 64,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0220/classification.json"
+        },
+        {
+          "additions": 8,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0220/events.jsonl"
+        },
+        {
+          "additions": 41,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0220/review-contexts/8a8f49dc3dc3c64d54156cf886c72ea6e44f8dc08b2c8b26a221486892fc8f10.json"
+        },
+        {
+          "additions": 13,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0220/reviews/REV-0001-r0001.json"
+        },
+        {
+          "additions": 35,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0220/spec.md"
+        },
+        {
+          "additions": 72,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0220/task.yaml"
+        },
+        {
+          "additions": 2,
+          "binary": false,
+          "deletions": 0,
+          "path": ".gitignore"
+        },
+        {
+          "additions": 2,
+          "binary": false,
+          "deletions": 1,
+          "path": "src/aiflow/cli.py"
+        },
+        {
+          "additions": 338,
+          "binary": false,
+          "deletions": 246,
+          "path": "src/aiflow/codex_permissions.py"
+        },
+        {
+          "additions": 228,
+          "binary": false,
+          "deletions": 9,
+          "path": "tests/unit/test_codex_permissions.py"
+        }
+      ],
+      "totals": {
+        "additions": 819,
+        "deletions": 256,
+        "files": 11
+      }
+    },
+    "goal": "Harden Codex permission rollback, config validation and local state isolation (W0-W1)",
+    "route": "REVIEW",
+    "verification_level": "V1",
+    "verification_summary": {
+      "reproduce_command": [
+        "python",
+        "-m",
+        "aiflow",
+        "verify",
+        "TASK-0220",
+        "--actor",
+        "implementer"
+      ],
+      "required_checks": [
+        {
+          "check_id": "contract",
+          "status": "passed"
+        },
+        {
+          "check_id": "coverage_xml",
+          "status": "passed"
+        },
+        {
+          "check_id": "diff_coverage",
+          "status": "passed"
+        },
+        {
+          "check_id": "mypy",
+          "status": "passed"
+        },
+        {
+          "check_id": "regression_tests",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_format_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "scope",
+          "status": "passed"
+        },
+        {
+          "check_id": "smoke",
+          "status": "passed"
+        },
+        {
+          "check_id": "unit_tests",
+          "status": "passed"
+        }
+      ],
+      "unverified_scenarios": [],
+      "verification_level": "V1"
+    }
+  },
+  "context_sha256": "f357bc22ed5bd805dd5bc8175f88a0d0ffcb7598fd269b33eeb58b7b9df19179",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "evidence_sha256": "b99862c63365baa42949d08eee479b15e8ade709b4fed492cf352390f046a6a0",
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "implementation",
+  "schema_version": "1.0",
+  "spec_sha256": "4ae2afe5cfc0c173d74b10fcc16038c1f053b46cf934d64bec8feb1e66527a8a",
+  "subject_commit": "0357884580deec1be629782247a9e5437e6c58d7",
+  "task_id": "TASK-0220"
+}
