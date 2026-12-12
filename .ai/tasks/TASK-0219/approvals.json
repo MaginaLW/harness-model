@@ -12,5 +12,20 @@
     "spec_sha256": "3e9215473a54c1f36634fda02fbf7d4e2d4c60ac2667a753d39052736679fba4",
     "subject_commit": "a82a923421588b9cb3404352e470e10d5a5200cb",
     "task_id": "TASK-0219"
+  },
+  {
+    "actor": "project-owner",
+    "approval_type": "code",
+    "approved_at": "2026-12-12T00:37:26Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "a82a923421588b9cb3404352e470e10d5a5200cb",
+    "decision_unit_id": "DU-001",
+    "evidence_sha256": "07b45a16b7d917782430a409afe0a6626814d5d3baa1f5fc19a7850e3f6015d3",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权: independent implementation review REV-0002 APPROVE with 0 open findings for commit dabc7b42657dff6c2dc580c11de29577cc027745 and passing V1 10/10 verification (1,253 passed, 92% coverage, 100% diff coverage); tag/Release remain Owner-only.",
+    "schema_version": "1.0",
+    "spec_sha256": "3e9215473a54c1f36634fda02fbf7d4e2d4c60ac2667a753d39052736679fba4",
+    "subject_commit": "dabc7b42657dff6c2dc580c11de29577cc027745",
+    "task_id": "TASK-0219"
   }
 ]
