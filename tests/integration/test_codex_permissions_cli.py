@@ -191,6 +191,17 @@ def test_codex_activate_and_rollback_cli_end_to_end(
     shutil.copytree(REPO_ROOT / ".ai" / "policy", repo / ".ai" / "policy")
     shutil.copytree(REPO_ROOT / ".ai" / "schemas", repo / ".ai" / "schemas")
     subprocess.run(["git", "init", str(repo)], check=True, capture_output=True, text=True)
+    shutil.copyfile(REPO_ROOT / ".gitignore", repo / ".gitignore")
+
+    def git_lines(*args: str) -> list[str]:
+        return subprocess.run(
+            ["git", *args],
+            cwd=repo,
+            text=True,
+            capture_output=True,
+            check=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        ).stdout.splitlines()
 
     def _run(*args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -225,6 +236,19 @@ def test_codex_activate_and_rollback_cli_end_to_end(
     assert (repo / ".codex" / "config.toml").is_file()
     assert (repo / ".codex" / "rules" / "aiflow-permissions.rules").is_file()
     assert (repo / ".codex" / ".aiflow-activation-receipt.json").is_file()
+    status = ("status", "--porcelain", "--untracked-files=all", "--", ".codex")
+    assert git_lines(*status) == [
+        "?? .codex/config.toml",
+        "?? .codex/rules/aiflow-permissions.rules",
+    ]
+    receipt = ".codex/.aiflow-activation-receipt.json"
+    backup = f".codex/{applied_payload['backup_dir']}/backup-meta.json"
+    assert (repo / backup).is_file()
+    matches = git_lines("check-ignore", "-v", "--", receipt, backup)
+    assert [line.split(":", 2)[::2] for line in matches] == [
+        [".gitignore", f"/{receipt}\t{receipt}"],
+        [".gitignore", f"/.codex/.aiflow-backups/\t{backup}"],
+    ]
 
     # 3. Idempotent second apply is zero-write no-op
     applied2 = _run("codex", "activate", "--apply", "--format", "json")
@@ -253,6 +277,8 @@ def test_codex_activate_and_rollback_cli_end_to_end(
     assert rb_apply.returncode == 0, rb_apply.stderr
     assert json.loads(rb_apply.stdout)["activation_status"] == "rolled_back"
     assert not (repo / ".codex" / "config.toml").exists()
+    assert not (repo / ".codex" / "rules" / "aiflow-permissions.rules").exists()
+    assert git_lines(*status) == []
 
     # 6. Idempotent second rollback
     rb_noop = _run("codex", "rollback", "--apply", "--format", "json")
