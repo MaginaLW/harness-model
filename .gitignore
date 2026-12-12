@@ -13,3 +13,5 @@ __pycache__/
 *.egg-info/
 /.reasonix/
 /.claude/worktrees/
+/.codex/.aiflow-activation-receipt.json
+/.codex/.aiflow-backups/
