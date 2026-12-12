@@ -143,6 +143,7 @@ _CODEX_TABLE = """
 render|render offline Codex permission profiles and execpolicy rules|--output-dir:p|\
 --profile:=aiflow-workspace|--dry-run:*|--format:c=fmt:=json
 check|check a Codex config.toml for conflicts without activating|--config:!:p|\
+--user-config:p:h=also check for mixed sandbox settings across user and project layers|\
 --format:c=fmt:=json
 activate|plan or apply repo-local Codex permission activation|--profile:=aiflow-workspace|\
 --target-dir:p|--apply:*|--format:c=fmt:=json
@@ -522,7 +523,7 @@ def _dispatch_codex(args: Namespace, root: Path) -> int:
                 f"dry_run={res['dry_run']}"
             )
         return 0
-    chk = check_codex_config_file(args.config)
+    chk = check_codex_config_file(args.config, user_config=args.user_config)
     if args.format == "json":
         _write_line(_jdump(chk))
     else:

@@ -1,0 +1,13 @@
+{
+  "context_sha256": "8a8f49dc3dc3c64d54156cf886c72ea6e44f8dc08b2c8b26a221486892fc8f10",
+  "findings": [],
+  "outcome": "APPROVE",
+  "recorded_at": "2026-12-12T15:45:06Z",
+  "review_id": "REV-0001",
+  "review_stage": "design",
+  "reviewer": "codex-design-independent",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "The frozen REVIEW/V1 scope addresses the observed loss of the original snapshot on profile switches, missing digest keys treated as absence, and partial rollback writes. Check the receipt, backup metadata, file hashes and live bytes before mutation. Keep the cycle baseline separate from the immediate pre-operation state for compensation, including receipt failure. The opt-in layer diagnostic, explicit finite scan depth, and two root-local ignore rules preserve the specified three profiles, default, network restrictions, seven deny entries and governed read-only paths. The existing malformed-table contract requires a paired unit test change. Isolated runtime tests remain separate. No open design findings. Implementation, runtime behavior and delivery require their own verification.",
+  "task_id": "TASK-0220"
+}
