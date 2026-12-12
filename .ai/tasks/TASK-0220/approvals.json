@@ -1,0 +1,16 @@
+[
+  {
+    "actor": "project-owner",
+    "approval_type": "spec",
+    "approved_at": "2026-12-12T15:45:44Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "ffe18d2cdd7b23a26ff094f81f8e3949552891ae",
+    "decision_unit_id": "DU-001",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权，独立设计审查 REV-0001 APPROVE，0 项未决。限冻结规格 4ae2afe5 的 W1 仓内修复与回归，不授权真实激活、扩权或外部动作。",
+    "schema_version": "1.0",
+    "spec_sha256": "4ae2afe5cfc0c173d74b10fcc16038c1f053b46cf934d64bec8feb1e66527a8a",
+    "subject_commit": "ffe18d2cdd7b23a26ff094f81f8e3949552891ae",
+    "task_id": "TASK-0220"
+  }
+]
