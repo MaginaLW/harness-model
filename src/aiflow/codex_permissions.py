@@ -518,7 +518,8 @@ def _config_findings(data: Mapping[str, Any]) -> tuple[dict[str, str], ...]:
     if isinstance(permissions, Mapping):
         for prof_name, prof_cfg in permissions.items():
             if not isinstance(prof_cfg, Mapping):
-                if prof_name != default_perm:  # The selected invalid profile was reported above.
+                # A malformed selected custom profile was already reported as undefined.
+                if prof_name != default_perm or prof_name in _BUILTIN_CODEX_PROFILES:
                     _add("CODEX_PERMISSIONS_INVALID", "high", "Each profile must be a table")
                 continue
             network = prof_cfg.get("network", {})
@@ -531,11 +532,11 @@ def _config_findings(data: Mapping[str, Any]) -> tuple[dict[str, str], ...]:
                 _add("CODEX_PERMISSIONS_INVALID", "high", "filesystem must be a table")
                 continue
             depth = fs.get("glob_scan_max_depth", 1)
-            if type(depth) is not int or depth <= 0:
+            if type(depth) is not int or not 1 <= depth <= 2**63 - 1:
                 _add(
                     "CODEX_GLOB_SCAN_MAX_DEPTH_INVALID",
                     "high",
-                    "filesystem.glob_scan_max_depth must be a positive integer",
+                    "filesystem.glob_scan_max_depth must be a positive signed 64-bit integer",
                 )
             if ":project_roots" in fs:
                 _add(
@@ -543,10 +544,18 @@ def _config_findings(data: Mapping[str, Any]) -> tuple[dict[str, str], ...]:
                     "high",
                     f"Profile '{prof_name}' uses deprecated ':project_roots' filesystem key",
                 )
-            for key in fs:
+            for key, access in fs.items():
+                if key == "glob_scan_max_depth":
+                    continue
+                values = access.values() if isinstance(access, Mapping) else (access,)
+                if any(value not in ("read", "write", "none", "deny") for value in values):
+                    _add(
+                        "CODEX_PERMISSIONS_INVALID",
+                        "high",
+                        "Filesystem entries require an access mode or a single level of path rules",
+                    )
                 if (
-                    key != "glob_scan_max_depth"
-                    and not key.startswith(":")
+                    not key.startswith(":")
                     and not key.startswith("~/")
                     and not _is_absolute_toml_path(key)
                 ):
@@ -855,7 +864,7 @@ def _read_bounded_fd(fd: int, max_bytes: int) -> bytes:
     return b"".join(chunks)
 
 
-def _read_codex_config_bytes(config_path: Path) -> bytes:
+def _read_codex_config_bytes(config_path: Path, max_bytes: int = MAX_CONFIG_FILE_BYTES) -> bytes:
     """Read one bounded config file via single-open descriptor checks."""
     fd = _open_config_fd(config_path)
     try:
@@ -871,12 +880,12 @@ def _read_codex_config_bytes(config_path: Path) -> bytes:
             "CODEX_CONFIG_NOT_FOUND",
         )
         _need(
-            info.st_size <= MAX_CONFIG_FILE_BYTES,
-            f"Codex config file exceeds {MAX_CONFIG_FILE_BYTES} bytes",
+            info.st_size <= max_bytes,
+            f"Codex config file exceeds {max_bytes} bytes",
             "CODEX_CONFIG_TOO_LARGE",
         )
         try:
-            return _read_bounded_fd(fd, MAX_CONFIG_FILE_BYTES)
+            return _read_bounded_fd(fd, max_bytes)
         except OSError as error:
             raise ContractError(
                 "Could not read Codex config file", code="CODEX_CONFIG_UNREADABLE"
@@ -1904,7 +1913,9 @@ class _ActivationState:
 _BACKUP_CORRUPTED = "CODEX_ROLLBACK_BACKUP_CORRUPTED"
 
 
-def _read_activation_file(path: Path, code: str) -> bytes | None:
+def _read_activation_file(
+    path: Path, code: str, config_limit: int = MAX_CONFIG_FILE_BYTES
+) -> bytes | None:
     _check_no_symlink_components(
         path, symlink_code="CODEX_ACTIVATION_TARGET_FORBIDDEN", inspect_code=code
     )
@@ -1915,7 +1926,7 @@ def _read_activation_file(path: Path, code: str) -> bytes | None:
             return None
         _need(stat.S_ISREG(info.st_mode), "Expected a regular Codex activation file", code)
         if path.name == _MANAGED_CONFIG_REL:
-            return _read_codex_config_bytes(path)
+            return _read_codex_config_bytes(path, config_limit)
         return path.read_bytes()
     except OSError as error:
         raise ContractError("Could not read Codex activation file", code=code) from error
@@ -1937,16 +1948,7 @@ def _valid_digest(value: object) -> bool:
     return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) is not None
 
 
-def _load_activation_state(codex_dir: Path) -> _ActivationState:
-    current = {
-        rel: _read_activation_file(codex_dir / rel, "CODEX_ACTIVATION_TARGET_FORBIDDEN")
-        for rel in _MANAGED_ACTIVATION_FILES
-    }
-    raw = _read_activation_file(codex_dir / _ACTIVATION_RECEIPT_NAME, _BACKUP_CORRUPTED)
-    current[_ACTIVATION_RECEIPT_NAME] = raw
-    if raw is None:
-        return _ActivationState(current, None, {})
-
+def _decode_activation_receipt(raw: bytes) -> dict[str, Any]:
     receipt = _activation_json(raw)
     activation_id = receipt.get("activation_id")
     pre = receipt.get("pre_image_sha256")
@@ -1972,9 +1974,26 @@ def _load_activation_state(codex_dir: Path) -> _ActivationState:
         "Codex activation receipt is missing or has invalid fields",
         _BACKUP_CORRUPTED,
     )
-    if status == "rolled_back":
+    return receipt
+
+
+def _load_activation_state(
+    codex_dir: Path, active_config_limit: int = MAX_CONFIG_FILE_BYTES
+) -> _ActivationState:
+    raw = _read_activation_file(codex_dir / _ACTIVATION_RECEIPT_NAME, _BACKUP_CORRUPTED)
+    receipt = _decode_activation_receipt(raw) if raw is not None else None
+    active = receipt is not None and receipt["activation_status"] == "activated_repo_local"
+    limit = active_config_limit if active else MAX_CONFIG_FILE_BYTES
+    current = {
+        rel: _read_activation_file(codex_dir / rel, "CODEX_ACTIVATION_TARGET_FORBIDDEN", limit)
+        for rel in _MANAGED_ACTIVATION_FILES
+    }
+    current[_ACTIVATION_RECEIPT_NAME] = raw
+    if receipt is None or not active:
         return _ActivationState(current, receipt, {})
 
+    activation_id = receipt["activation_id"]
+    pre = receipt["pre_image_sha256"]
     backup_dir = codex_dir / receipt["backup_dir"]
     meta = _read_activation_file(backup_dir / "backup-meta.json", _BACKUP_CORRUPTED)
     _need(
@@ -1988,7 +2007,7 @@ def _load_activation_state(codex_dir: Path) -> _ActivationState:
     for rel in _MANAGED_ACTIVATION_FILES:
         data = _read_activation_file(backup_dir / rel, _BACKUP_CORRUPTED)
         _need(
-            (_sha256_bytes(data) if data is not None else None) == receipt["pre_image_sha256"][rel],
+            (_sha256_bytes(data) if data is not None else None) == pre[rel],
             f"Backup checksum or presence mismatch for '{rel}'",
             _BACKUP_CORRUPTED,
             file=rel,
@@ -2163,6 +2182,7 @@ def _publish_activation(
 ) -> None:
     # Write the receipt last. A failed replace can raise after publishing its new bytes.
     changes = {**images, _ACTIVATION_RECEIPT_NAME: _json_bytes(receipt)}
+    config_limit = max(MAX_CONFIG_FILE_BYTES, len(state.current[_MANAGED_CONFIG_REL] or b""))
     attempted: list[str] = []
     staging: list[Path] = []
     try:
@@ -2182,7 +2202,8 @@ def _publish_activation(
         for rel, image in changes.items():
             path = codex_dir / rel
             _need(
-                _read_activation_file(path, "CODEX_ACTIVATION_FAILED") == state.current[rel],
+                _read_activation_file(path, "CODEX_ACTIVATION_FAILED", config_limit)
+                == state.current[rel],
                 "Codex activation target changed before publication",
                 "CODEX_ROLLBACK_DRIFT_DETECTED",
                 file=rel,
@@ -2194,7 +2215,7 @@ def _publish_activation(
         for rel in reversed(attempted):
             path = codex_dir / rel
             try:
-                live = _read_activation_file(path, "CODEX_ACTIVATION_FAILED")
+                live = _read_activation_file(path, "CODEX_ACTIVATION_FAILED", config_limit)
                 if live == state.current[rel]:
                     continue
                 if live != changes[rel]:
@@ -2309,7 +2330,8 @@ def rollback_codex_activation(
     _check_activation_subpaths(codex_dir)
 
     receipt_path = codex_dir / _ACTIVATION_RECEIPT_NAME
-    state = _load_activation_state(codex_dir)
+    # Older releases capped the input but appended managed blocks beyond that cap.
+    state = _load_activation_state(codex_dir, active_config_limit=2 * MAX_CONFIG_FILE_BYTES)
     receipt = state.receipt
     if receipt is None:
         raise ContractError(

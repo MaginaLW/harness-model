@@ -246,16 +246,29 @@ def test_render_codex_execpolicy_rules_ast_and_actions() -> None:
             "CODEX_APPROVAL_POLICY_INVALID",
         ),
         ('default_permissions = ":workspace"\npermissions = "bad"', "CODEX_PERMISSIONS_INVALID"),
+        (
+            'default_permissions = ":workspace"\n[permissions]\n":workspace" = 123',
+            "CODEX_PERMISSIONS_INVALID",
+        ),
         ('[permissions]\nscalar = "bad"', "CODEX_PERMISSIONS_INVALID"),
         ('[permissions.p]\nfilesystem = "bad"', "CODEX_PERMISSIONS_INVALID"),
         ("[permissions.p]\nnetwork = false", "CODEX_PERMISSIONS_INVALID"),
         ("[permissions.p.network]\nenabled = 1", "CODEX_PERMISSIONS_INVALID"),
         *[
+            (f"[permissions.p.filesystem]\n{rule}", "CODEX_PERMISSIONS_INVALID")
+            for rule in (
+                '":workspace_roots" = 123',
+                '":minimal" = false',
+                '":workspace_roots"."." = "bogus"',
+                '":workspace_roots".sub.child = "read"',
+            )
+        ],
+        *[
             (
                 f"[permissions.p.filesystem]\nglob_scan_max_depth = {depth}",
                 "CODEX_GLOB_SCAN_MAX_DEPTH_INVALID",
             )
-            for depth in ("0", "-1", "true", "1.5", '"6"')
+            for depth in ("0", "-1", "true", "1.5", '"6"', str(2**63))
         ],
     ],
 )
@@ -279,6 +292,13 @@ def test_check_codex_config_conflicts_valid_sections() -> None:
         '"\\\\\\\\server\\\\share\\\\tools" = "read"\n'
     )
     assert cp.check_codex_config_conflicts(valid) == ()
+    fragment = (
+        f"[permissions.p.filesystem]\nglob_scan_max_depth = {2**63 - 1}\n"
+        '":minimal" = "none"\n'
+        '[permissions.p.filesystem.":workspace_roots"]\n'
+        '"." = "write"\n"docs" = "read"\n".env" = "deny"\n'
+    )
+    assert cp.check_codex_config_conflicts(fragment) == ()
     granular = (
         "[approval_policy.granular]\nrules = true\nsandbox_approval = false\n"
         "mcp_elicitations = true\nrequest_permissions = true\nskill_approval = false"
@@ -2605,6 +2625,54 @@ def test_codex_switches_keep_first_snapshot(tmp_path: Path, existing: bool) -> N
         assert rules.read_bytes() == b"\xff\r\n"
     else:
         assert not config.exists() and not rules.exists()
+
+
+def test_codex_rollback_allows_legacy_managed_bytes_beyond_input_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _make_temp_policy_repo(tmp_path)
+    root = repo / ".codex"
+    root.mkdir()
+    config = root / "config.toml"
+    original = b"#" * cp.MAX_CONFIG_FILE_BYTES
+    config.write_bytes(original)
+    with pytest.raises(ContractError) as too_big:
+        cp.apply_codex_activation(repo, dry_run=False)
+    assert too_big.value.code == "CODEX_CONFIG_TOO_LARGE"
+    assert config.read_bytes() == original
+
+    # Reconstruct a legacy receipt that binds an over-limit managed file.
+    config.write_bytes(b"# user\n")
+    first = cp.apply_codex_activation(repo, dry_run=False)
+    receipt = Path(first["receipt_path"])
+    legacy = original + b"\n" + config.read_bytes()
+    config.write_bytes(legacy)
+    data = json.loads(receipt.read_bytes())
+    data["post_image_sha256"]["config.toml"] = cp._sha256_bytes(legacy)
+    receipt.write_text(json.dumps(data), encoding="utf-8")
+    for check in (
+        lambda: cp.check_codex_config_file(config),
+        lambda: cp.plan_codex_activation(repo),
+    ):
+        with pytest.raises(ContractError) as limited:
+            check()
+        assert limited.value.code == "CODEX_CONFIG_TOO_LARGE"
+    assert cp.rollback_codex_activation(repo)["changed"]
+    publish = cp._publish_staged_entry
+
+    def interrupt(src: Path, dst: Path) -> None:
+        if dst == receipt:
+            raise OSError("receipt failure")
+        publish(src, dst)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cp, "_publish_staged_entry", interrupt)
+        with pytest.raises(ContractError) as failure:
+            cp.rollback_codex_activation(repo, dry_run=False)
+        assert failure.value.code == "CODEX_ACTIVATION_FAILED"
+    assert config.read_bytes() == legacy
+    assert cp.rollback_codex_activation(repo, dry_run=False)["changed"]
+    assert config.read_bytes() == b"# user\n"
 
 
 def test_codex_switch_and_rollback_reject_unverified_snapshots(tmp_path: Path) -> None:
