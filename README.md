@@ -109,9 +109,9 @@ python -m aiflow init uninstall --target /path/to/your-python-repo --keep-histor
 
 Reference portable CI workflow: [external-python-ci.yml](examples/adoption/external-python-ci.yml).
 
-### Offline Codex Permissions Preview & Conflict Check (`prepared_only_not_activated`)
+### Codex Permissions Preview, Conflict Check, Repo-Local Activate & Rollback
 
-Deterministically project AI Flow Policy into Codex permission profiles and Starlark `execpolicy` rules, or audit an existing Codex TOML config for conflicts without modifying repo `.codex/config.toml` or `~/.codex`:
+Deterministically project AI Flow Policy into Codex permission profiles and Starlark `execpolicy` rules, audit existing TOML configs, or opt into controlled **repo-local** `.codex/` activation and atomic rollback (always dry-run by default; `render` remains `prepared_only_not_activated`; host `~/.codex` and `$CODEX_HOME` are never modified):
 
 ```bash
 # 1. Inspect deterministic policy projection as JSON (writes nothing)
@@ -122,6 +122,12 @@ python -m aiflow codex render --output-dir <DIR> --profile aiflow-workspace
 
 # 3. Check an existing Codex config TOML for conflicting agent/permission entries
 python -m aiflow codex check --config <PATH-TO-CONFIG.TOML>
+
+# 4. Preview TOML-safe repo-local activation diff (dry-run by default; pass --apply to write)
+python -m aiflow codex activate --format json
+
+# 5. Preview or execute atomic repo-local rollback with drift & backup SHA-256 guards
+python -m aiflow codex rollback --format json
 ```
 
 ## v1.0 Scope Firewall: Shipped vs. Explicitly Deferred
@@ -133,7 +139,7 @@ python -m aiflow codex check --config <PATH-TO-CONFIG.TOML>
 | 14-state event-sourced ledger, 4 deterministic routes (`AUTO`/`ASK`/`REVIEW`/`BLOCK`), dynamic escalation & evidence-backed resolution | **Phase 3 / Phase 4 research**: `V3` verification, confidence auto-scoring, automatic model routing, and human-cost telemetry (`not_started`) |
 | V0 (`5` checks), V1 (`10` checks, `85%` core branch / `90%` diff coverage), and V2 (`14` checks, independent verifier + `5/5` targeted safeguard mutants) | **External Node Stage B** & **Dedicated Private Replay GitHub App (`TASK-0188`)**: explicitly paused / `HOLD` |
 | Staged structured reviews (`design` + `implementation`), version-bound approvals, and 19-code local/CI parity Gate | **OS-level sandboxing & authenticated external `push`/`merge` enforcement**: documented runtime gap (`pre_command.py` logs and denies only; `actor` is a task-local audit label; only `targeted_mutation_v2` is single-use code-enforced) |
-| Turnkey Python cross-repo `init install / upgrade / uninstall`, offline `aiflow codex render\|check` (Codex permission profile & Starlark `execpolicy` renderer + conflict checker, `prepared_only_not_activated`), portable `aiflow.coverage_check` / `aiflow.closeout_check`, showcase demo & HTML Control Plane | **Removing Maintenance Mode (`.ai/bootstrap-mode.yaml`)**: strictly project-owner-only decision |
+| Turnkey Python cross-repo `init install / upgrade / uninstall`, `aiflow codex render\|check\|activate\|rollback` (offline preview `prepared_only_not_activated`, TOML conflict checker, and controlled repo-local `.codex/` activation + atomic rollback; host `~/.codex` / `$CODEX_HOME` forbidden), portable `aiflow.coverage_check` / `aiflow.closeout_check`, showcase demo & HTML Control Plane | **Removing Maintenance Mode (`.ai/bootstrap-mode.yaml`)**: strictly project-owner-only decision |
 
 ## Navigation & Governance
 
