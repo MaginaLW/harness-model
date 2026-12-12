@@ -1,0 +1,55 @@
+{
+  "context_sha256": "f357bc22ed5bd805dd5bc8175f88a0d0ffcb7598fd269b33eeb58b7b9df19179",
+  "findings": [
+    {
+      "evidence_refs": [
+        "src/aiflow/codex_permissions.py",
+        ".ai/tasks/TASK-0220/spec.md",
+        "tests/unit/test_codex_permissions.py"
+      ],
+      "finding_id": "RF-001",
+      "location": {
+        "line": 1917,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "resolution": {
+        "actor": "implementer",
+        "reason": "At 6b6b1688 the reviewer replayed a real legacy 264304-byte activation and restored the exact 262144-byte baseline. Six injected faults compensated successfully and retained retryability. Ordinary input limits and drift checks still hold.",
+        "resolved_at": "2026-12-12T16:46:10Z"
+      },
+      "severity": "high",
+      "status": "resolved",
+      "title": "The input size limit blocks rollback of valid legacy activations near the limit"
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/codex_permissions.py",
+        ".ai/tasks/TASK-0220/spec.md",
+        "tests/unit/test_codex_permissions.py",
+        "tests/integration/test_codex_permissions_cli.py"
+      ],
+      "finding_id": "RF-002",
+      "location": {
+        "line": 521,
+        "path": "src/aiflow/codex_permissions.py"
+      },
+      "resolution": {
+        "actor": "implementer",
+        "reason": "At 6b6b1688 the independent reviewer matched Codex 0.177.1 on all 11 isolated inputs. Six invalid profile, access and overflow cases were rejected and five valid controls passed.",
+        "resolved_at": "2026-12-12T16:46:10Z"
+      },
+      "severity": "medium",
+      "status": "resolved",
+      "title": "Permission checks accept malformed profiles, invalid filesystem access entries and out-of-range scan depths"
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-12T16:46:10Z",
+  "review_id": "REV-0002",
+  "review_stage": "implementation",
+  "reviewer": "codex-implementation-independent",
+  "revision": 3,
+  "schema_version": "1.0",
+  "summary": "All ten V1 checks passed at 03578845. In 48 isolated single-fault cases, publication compensated and retried successfully. Two independent reproductions require changes. RF-001. At ffe18d2c, activating a 262144-byte TOML comment (# followed by 262142 letters a and LF) produced a 264304-byte managed file. Both rollback modes at 03578845 fail with CODEX_CONFIG_TOO_LARGE before checking the valid receipt. Baseline rollback restores the original bytes. Support verified legacy output during rollback, including publication and compensation reads, while preserving the size limit on fresh input. RF-002. With default_permissions set to p, the checker accepted a boolean :minimal value, an integer :workspace_roots value, and a nested access value of bogus. It also accepted a scalar :workspace profile selected by the same built-in name and scan depth 9223372036854775808. Codex 0.177.1 rejected each in offline strict-config tests and accepted depth 9223372036854775807. Validate permission value types, table shapes and integer range. Add regressions for both findings.",
+  "task_id": "TASK-0220"
+}
