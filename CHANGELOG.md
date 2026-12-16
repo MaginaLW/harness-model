@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- **未启动验证漂移检测原语（`TASK-0221`，`PR #313` / `#293`）**：在 `aiflow status`（`src/aiflow/status_service.py`）向后兼容新增 `verification_run_state`（7 值闭集）与 `verification_drift_reason`（`VERIFICATION_NOT_STARTED_*`），覆盖全部 5 个活动非 `VERIFYING` 状态并保持 `StatusSummary` 17/18 参构造与 19 键 JSON 契约；在 `aiflow advise`（`src/aiflow/advisory_service.py`）透出漂移状态并按 Fail-Closed 守卫阻断冲突的 finalize/merge/sync 指引（含 `subject_sync_ineligible`、删除后未暂存恢复路径复核、`net_revert_to_subject`、Node 3.2.0 V2 恢复路径及 `FAILED` 强制升级标记独立保留 `failed_escalation_required`）；在 `EvidenceReason` / `.ai/schemas/observation.schema.json` 追加 `"not_started"` 并将 `observation_service.py` 收紧至 `read_task_record_strict`（挂起 `task.yaml.next` 零写拒绝）；配套在 `docs/operations/recovery.md` 新增 `REC-12`。经独立设计审查 `REV-0006 APPROVE`、独立实现复审 `REV-0017 APPROVE`（0 项未决）、V1 `10/10`（`1,290 passed`，`src/aiflow` 综合覆盖率 `92%`，diff 覆盖率 `99%`）、`aiflow gate` 与 `ai-quality-gate` 合入并完成 `MERGED` 收尾。
 - **Codex 自定义权限（TASK-0220）**。同一激活周期内多次切档共用首次快照，回滚核对收据、备份和当前内容，写入失败时尝试补偿。修正权限配置类型和扫描深度校验，增加 `check --user-config` 跨层诊断。本仓库忽略本地回执和备份，新增可选的 App Server 与 Windows MXC 测试。默认档和受治理路径的写权限保持不变。
 
 ## 0.6.0 - 2026-12-12
