@@ -1,0 +1,85 @@
+{
+  "context_sha256": "b0f290a08d5fbd68d275ea7fc48fc09125cbd8619aec2f4f7d54ea0894c4a15d",
+  "findings": [
+    {
+      "evidence_refs": [
+        "src/aiflow/status_service.py:226-238",
+        "src/aiflow/status_service.py:268-272",
+        "src/aiflow/status_service.py:375-385",
+        "src/aiflow/git_context.py:239",
+        "src/aiflow/git_context.py:518-540",
+        "tests/integration/test_advise_command.py:991-1004",
+        "Read-only replay of a restored 120000 entry in IMPLEMENTING and FAILED, followed by simulated ledger-only Git assessment"
+      ],
+      "finding_id": "RF-014",
+      "location": {
+        "line": 234,
+        "path": "src/aiflow/status_service.py"
+      },
+      "resolution": {
+        "actor": "implementer",
+        "reason": "Fixed in 6fc4edcc: deleted custom _matches_subject_entry and split _net_subject_to_worktree_paths into (definite, ambiguous) where deleted&untracked paths (including 120000 symlinks) require staging and reassessment before sync/begin/verify; once staged, Git natively compares symlink targets; V1 10/10 passed.",
+        "resolved_at": "2026-12-16T21:04:09Z"
+      },
+      "severity": "medium",
+      "status": "resolved",
+      "title": "Handle identical restored in-repository symlinks. The helper rejects mode 120000 unconditionally, so restoring a deleted symlink with its original target alongside another task's allowed ledger still produces sync and retry guidance. Committing the restoration leaves only the ledger and fails VERIFY_SCOPE_EXCEEDED. Compare the link target without following it, or require staging and reassessment before recommending sync."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/status_service.py:239-248",
+        "src/aiflow/scope.py:202-218",
+        "tests/integration/test_advise_command.py:991-1004",
+        "Git git-config documentation for core.fileMode default true",
+        "Read-only replay comparing identical 100755 blobs restored as 0644 with unset versus explicitly true core.filemode",
+        "Read-only replay of subject mode 100644 restored as 0655 with core.filemode=true"
+      ],
+      "finding_id": "RF-015",
+      "location": {
+        "line": 241,
+        "path": "src/aiflow/status_service.py"
+      },
+      "resolution": {
+        "actor": "implementer",
+        "reason": "Fixed in 6fc4edcc: deleted custom _matches_subject_entry and core.filemode/0o111 reimplementation; deleted-restored executable files require staging and reassessment, after which Git natively evaluates core.filemode (default true) and owner execute bit; V1 10/10 passed.",
+        "resolved_at": "2026-12-16T21:04:09Z"
+      },
+      "severity": "medium",
+      "status": "resolved",
+      "title": "Match Git's executable-mode semantics and preserve unknown configuration failures. An unset core.filemode defaults to true, but the exception handler skips mode comparison. Restoring a deleted 100755 script with identical bytes and mode 0644 consequently hides a real mode change. The 0o111 mask also treats group-only or other-only execute permissions as Git executable changes. Use Git's owner execute bit and distinguish unset configuration from collection failure."
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0221/spec.md:23-25",
+        "src/aiflow/advisory_service.py:608-619",
+        "src/aiflow/advisory_service.py:650-656",
+        "src/aiflow/advisory_service.py:686-705",
+        "src/aiflow/task_service.py:962-969",
+        "tests/unit/test_advisory_service.py:996-1031",
+        "Read-only FAILED replay with scope_expanded=true and an allowed ledger-only change, including the bound-HEAD MM cancellation variant, returned only subject_sync_ineligible"
+      ],
+      "finding_id": "RF-016",
+      "location": {
+        "line": 687,
+        "path": "src/aiflow/advisory_service.py"
+      },
+      "resolution": {
+        "actor": "implementer",
+        "reason": "Fixed in 6fc4edcc: advise_task now emits failed_escalation_required independently whenever FAILED has an escalating failure marker and verification_not_started did not already emit escalation (including under scope_blocked/subject_sync_ineligible and non-drifted FAILED), while keeping sync/begin/verify suppressed; V1 10/10 passed.",
+        "resolved_at": "2026-12-16T21:04:09Z"
+      },
+      "severity": "medium",
+      "status": "resolved",
+      "title": "Preserve mandatory FAILED escalation when the remaining allowed changes are sync-ineligible. With scope_expanded=true and only another task's explicitly allowed ledger changed, scope_blocked suppresses the escalation check entirely. Advice recommends repairing or pairing changes without requiring escalation, although begin rejects retry until escalation. Emit the escalation requirement independently while retaining the sync, begin and verify suppression."
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-16T21:04:09Z",
+  "review_id": "REV-0015",
+  "review_stage": "implementation",
+  "reviewer": "codex-implementation-independent",
+  "revision": 4,
+  "schema_version": "1.0",
+  "summary": "Recomputed the review context and validated all four REV-0014 revisions. Read-only replays confirmed the original RF-011, RF-012 and RF-013 scenarios in both lifecycle states. The 19-key JSON schema and 17/18-argument constructors remain compatible. Local V1 evidence matches the candidate and its identical archive. Logs confirm 10/10 checks, 1,290 passed and 12 skipped. Recomputed 92.40% combined, 86.48% branch and 241/250 diff coverage. No unauthorized paths, Owner-only edits or tracked privacy leaks found. Three advisory correctness defects remain. No files were modified or full suite rerun.",
+  "task_id": "TASK-0221"
+}

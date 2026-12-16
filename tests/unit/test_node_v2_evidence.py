@@ -497,10 +497,14 @@ def test_node_v2_status_uses_actual_shared_final_guards_and_never_recovers_or_wr
                 mp,
                 status,
                 read_task_record_strict=lambda *_, t=task: TaskRecord(
-                    t, ({"event_type": "implementation_started", "actor": "implementer"},)
+                    t,
+                    (
+                        {"event_type": "implementation_started", "actor": "implementer"},
+                        {"event_type": "verification_passed", "actor": "verifier"},
+                    ),
                 ),
                 collect_git_context=lambda *_, e=ev: SimpleNamespace(
-                    head=e["subject_commit"], worktree_dirty=True, dirty_paths=()
+                    head=e["subject_commit"], worktree_dirty=False, dirty_paths=()
                 ),
                 _classification=lambda *_, cl=cl: (cl["effective_route"], "V2", cl, False),
                 _current_facts=lambda *_a, c=cur, **_kw: dict(c),

@@ -1,0 +1,55 @@
+{
+  "base_commit": "e9f65dab8c76265e83e4b59a5e80d5e77fac573e",
+  "branch": "codex/issue-293-unstarted-verify-drift",
+  "classification_input_sha256": "3d2d5ac01000df85a786d1a6a0cf4cc49286be5b2308547d1a9334d5ab81e355",
+  "content": {
+    "allowed_scope": [
+      "src/aiflow/status_service.py",
+      "src/aiflow/advisory_service.py",
+      "src/aiflow/observation.py",
+      "src/aiflow/observation_service.py",
+      ".ai/schemas/observation.schema.json",
+      "tests/integration/test_status_command.py",
+      "tests/unit/test_advisory_service.py",
+      "tests/integration/test_advise_command.py",
+      "tests/unit/test_observation.py",
+      "tests/unit/test_observation_service.py",
+      "tests/integration/test_observation_parity.py"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Detect unstarted verification drift on modified worktrees or subjects (Issue #293)",
+        "impact_scope": [
+          "src/aiflow/status_service.py",
+          "src/aiflow/advisory_service.py",
+          "src/aiflow/observation.py",
+          "src/aiflow/observation_service.py",
+          ".ai/schemas/observation.schema.json",
+          "tests/integration/test_status_command.py",
+          "tests/unit/test_advisory_service.py",
+          "tests/integration/test_advise_command.py",
+          "tests/unit/test_observation.py",
+          "tests/unit/test_observation_service.py",
+          "tests/integration/test_observation_parity.py"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "goal": "Detect unstarted verification drift on modified worktrees or subjects (Issue #293)",
+    "route": "REVIEW",
+    "verification_level": "V1"
+  },
+  "context_sha256": "dcc3605f87fbdf4e3289149323979193b1107cb25bf1817c840f8380ca511553",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "design",
+  "schema_version": "1.0",
+  "spec_sha256": "717ac4deac03b54176831bcf0230b46f49471931578e30abcf45dac913ba1d41",
+  "task_id": "TASK-0221"
+}

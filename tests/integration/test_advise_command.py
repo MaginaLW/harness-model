@@ -459,3 +459,826 @@ def test_advise_terminal_merged_after_branch_deleted_and_error_visibility(
         )
         is None
     )
+
+
+def test_advise_issue_293_unstarted_verification_drift_and_rec11_contrast(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = create_test_repo(tmp_path / "repo")
+    monkeypatch.chdir(repo)
+    assert main(["start", "--objective", "issue 293 repro", "--allow", "tracked.txt"]) == 0
+    resolve_task_path(repo, "TASK-0001", "spec.md").write_text(SPEC_TEXT, encoding="utf-8")
+    facts_p = tmp_path / "facts.json"
+    facts_p.write_text(json.dumps(_facts_dict("medium", True)), encoding="utf-8")
+    assert (
+        main(
+            [
+                "facts",
+                "TASK-0001",
+                "--decision-unit",
+                "DU-001",
+                "--input",
+                str(facts_p),
+                "--actor",
+                "p",
+            ]
+        )
+        == 0
+    )
+    assert main(["classify", "TASK-0001", "--actor", "p"]) == 0
+    assert main(["freeze", "TASK-0001", "--actor", "p"]) == 0
+    record_review_doc(repo, stage="design", review_id="REV-0001", actor="independent-reviewer")
+    assert main(["approve", "TASK-0001", "--type", "spec", "--actor", "po", "--reason", "ok"]) == 0
+    assert main(["begin", "TASK-0001", "--actor", "impl"]) == 0
+    capsys.readouterr()
+
+    # Repro 1 (IMPLEMENTING): edit file -> dirty -> committed unsynced -> synced without verify;
+    # no conflicting legacy implementation_result / subject_sync verify advice leaks.
+    (repo / "tracked.txt").write_text("edit-1\n", encoding="utf-8")
+    r_dirty = _assert_advise(repo, capsys, "IMPLEMENTING")
+    assert (
+        r_dirty["native_constraints"]["verification_run_state"] == "not_started"
+        and r_dirty["native_constraints"]["verification_drift_reason"]
+        == "VERIFICATION_NOT_STARTED_DIRTY_WORKTREE"
+        and [i["condition"] for i in r_dirty["advice_items"]] == ["verification_not_started"]
+    )
+
+    commit_git(repo, "edit 1", "tracked.txt")
+    r_unsynced = _assert_advise(repo, capsys, "IMPLEMENTING")
+    assert r_unsynced["native_constraints"][
+        "verification_drift_reason"
+    ] == "VERIFICATION_NOT_STARTED_UNSYNCED_COMMIT" and [
+        i["condition"] for i in r_unsynced["advice_items"]
+    ] == ["verification_not_started"]
+
+    assert main(["sync", "TASK-0001", "--actor", "impl"]) == 0
+    capsys.readouterr()
+    r_synced = _assert_advise(repo, capsys, "IMPLEMENTING")
+    assert r_synced["native_constraints"][
+        "verification_drift_reason"
+    ] == "VERIFICATION_NOT_STARTED_UNVERIFIED_SUBJECT" and [
+        i["condition"] for i in r_synced["advice_items"]
+    ] == ["verification_not_started"]
+
+    # Complete Round 1 verify -> WAITING_FOR_FINAL_REVIEW (passed)
+    monkeypatch.setattr(verification_service, "parse_verification_plan", _plan_builder(True))
+    assert main(["verify", "TASK-0001", "--actor", "verifier"]) == 0
+    capsys.readouterr()
+    r_pass = _assert_advise(repo, capsys, "WAITING_FOR_FINAL_REVIEW")
+    assert (
+        r_pass["native_constraints"]["verification_run_state"] == "passed"
+        and r_pass["native_constraints"]["verification_drift_reason"] is None
+    )
+
+    # Repro 2 (WAITING_FOR_FINAL_REVIEW Round-2 edit): dirty -> unsynced -> synced without verify
+    (repo / "tracked.txt").write_text("edit-2\n", encoding="utf-8")
+    r2_dirty = _assert_advise(repo, capsys, "WAITING_FOR_FINAL_REVIEW")
+    assert (
+        r2_dirty["native_constraints"]["verification_run_state"] == "not_started"
+        and r2_dirty["native_constraints"]["verification_drift_reason"]
+        == "VERIFICATION_NOT_STARTED_DIRTY_WORKTREE"
+    )
+    commit_git(repo, "edit 2", "tracked.txt")
+    r2_unsynced = _assert_advise(repo, capsys, "WAITING_FOR_FINAL_REVIEW")
+    assert (
+        r2_unsynced["native_constraints"]["verification_drift_reason"]
+        == "VERIFICATION_NOT_STARTED_UNSYNCED_COMMIT"
+    )
+    assert main(["sync", "TASK-0001", "--actor", "impl"]) == 0
+    capsys.readouterr()
+    r2_synced = _assert_advise(repo, capsys, "WAITING_FOR_FINAL_REVIEW")
+    assert (
+        r2_synced["native_constraints"]["verification_drift_reason"]
+        == "VERIFICATION_NOT_STARTED_UNVERIFIED_SUBJECT"
+    )
+
+    # Contrast with REC-11 (VERIFYING): active/interrupted run reports verifying, no drift.
+    from aiflow.task_service import load_task_record
+
+    verification_service._start_local_verification(
+        repo, "TASK-0001", load_task_record(repo, "TASK-0001"), "verifier"
+    )
+    r_ver = _assert_advise(repo, capsys, "VERIFYING")
+    assert (
+        r_ver["native_constraints"]["verification_run_state"] == "verifying"
+        and r_ver["native_constraints"]["verification_drift_reason"] is None
+        and not any(i["condition"] == "verification_not_started" for i in r_ver["advice_items"])
+    )
+
+    # Staged renames from out-of-scope sources (including cache-named tracked files like .coverage
+    # and pkg/a.pyc) to allowed destination must emit stop_out_of_scope and suppress actionable
+    # drift/verify advice using the single StatusSummary snapshot (no second Git reread).
+    from aiflow import advisory_service, status_service
+    from aiflow.errors import AiflowError
+
+    for idx, src_rel in enumerate(("tracked.txt", ".coverage", "pkg/a.pyc")):
+        r_ren = create_test_repo(tmp_path / f"repo-rename-{idx}")
+        if src_rel != "tracked.txt":
+            sp = r_ren / src_rel
+            sp.parent.mkdir(parents=True, exist_ok=True)
+            sp.write_text("tracked cache-named file\n", encoding="utf-8")
+            run_git(r_ren, "add", "-f", src_rel)
+            run_git(
+                r_ren,
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@e.i",
+                "commit",
+                "-m",
+                f"add {src_rel}",
+            )
+        monkeypatch.chdir(r_ren)
+        assert main(["start", "--objective", "rename oos", "--allow", "renamed.txt"]) == 0
+        resolve_task_path(r_ren, "TASK-0001", "spec.md").write_text(
+            SPEC_TEXT.replace("tracked.txt", "renamed.txt"), encoding="utf-8"
+        )
+        f_ren = tmp_path / f"facts-ren-{idx}.json"
+        f_ren.write_text(json.dumps(_facts_dict("low", False)), encoding="utf-8")
+        assert (
+            main(
+                [
+                    "facts",
+                    "TASK-0001",
+                    "--decision-unit",
+                    "DU-001",
+                    "--input",
+                    str(f_ren),
+                    "--actor",
+                    "p",
+                ]
+            )
+            == 0
+        )
+        assert main(["classify", "TASK-0001", "--actor", "p"]) == 0
+        assert main(["freeze", "TASK-0001", "--actor", "p"]) == 0
+        assert main(["begin", "TASK-0001", "--actor", "impl"]) == 0
+        run_git(r_ren, "mv", "-f", src_rel, "renamed.txt")
+        capsys.readouterr()
+        assert not hasattr(advisory_service, "collect_git_context")
+        assert not hasattr(advisory_service, "load_policy_bundle")
+        ren_rep = _assert_advise(r_ren, capsys, "IMPLEMENTING")
+        ren_conds = [i["condition"] for i in ren_rep["advice_items"]]
+        assert (
+            "worktree_dirty_out_of_scope" in ren_conds
+            and "verification_not_started" not in ren_conds
+            and "implementation_result" not in ren_conds
+        )
+        if idx == 0:
+            with monkeypatch.context() as mp:
+                mp.setattr(
+                    status_service,
+                    "collect_git_context",
+                    lambda *_a, **_kw: (_ for _ in ()).throw(
+                        AiflowError("git failed", code="GIT_CONTEXT_FAILED")
+                    ),
+                )
+                assert main(["advise", "TASK-0001", "--format", "json"]) == 1
+                capsys.readouterr()
+        elif idx == 1:
+            # Policy read failure during drift must fail closed as retain_unknown (no verify cmd).
+            run_git(r_ren, "reset", "--hard", "HEAD")
+            (r_ren / "renamed.txt").write_text("in-scope\n", encoding="utf-8")
+            with monkeypatch.context() as mp:
+                mp.setattr(
+                    status_service,
+                    "load_policy_bundle",
+                    lambda *_a, **_kw: (_ for _ in ()).throw(
+                        AiflowError("policy failed", code="POLICY_READ_FAILED")
+                    ),
+                )
+                pk_rep = _assert_advise(r_ren, capsys, "IMPLEMENTING")
+                pk_conds = [i["condition"] for i in pk_rep["advice_items"]]
+                assert (
+                    "verification_policy_unavailable" in pk_conds
+                    and "verification_not_started" not in pk_conds
+                    and all(
+                        "aiflow verify" not in i["suggested_next_step"]
+                        for i in pk_rep["advice_items"]
+                    )
+                )
+            # Escaping symlink at an allowed path must emit stop_out_of_scope (no commit/verify).
+            outside_target = tmp_path / "outside-escape-target.txt"
+            outside_target.write_text("outside\n", encoding="utf-8")
+            (r_ren / "renamed.txt").unlink()
+            try:
+                (r_ren / "renamed.txt").symlink_to(outside_target)
+            except OSError:
+                pass
+            else:
+                sym_rep = _assert_advise(r_ren, capsys, "IMPLEMENTING")
+                sym_conds = [i["condition"] for i in sym_rep["advice_items"]]
+                assert (
+                    "worktree_dirty_out_of_scope" in sym_conds
+                    and "verification_not_started" not in sym_conds
+                    and "implementation_result" not in sym_conds
+                )
+        elif idx == 2:
+            # RF-011: Committed out-of-scope rename + task-only dirty file in IMPLEMENTING & FAILED
+            # must emit committed_scope_out_of_scope and suppress sync/begin/verify.
+            run_git(
+                r_ren,
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@e.i",
+                "commit",
+                "-m",
+                "commit out-of-scope rename",
+            )
+            resolve_task_path(r_ren, "TASK-0001", "note.md").write_text("task\n", encoding="utf-8")
+            coos_impl = _assert_advise(r_ren, capsys, "IMPLEMENTING")
+            impl_conds = [i["condition"] for i in coos_impl["advice_items"]]
+            assert (
+                "committed_scope_out_of_scope" in impl_conds
+                and "verification_not_started" not in impl_conds
+                and all(
+                    "aiflow verify" not in i["suggested_next_step"]
+                    and "aiflow sync" not in i["suggested_next_step"]
+                    for i in coos_impl["advice_items"]
+                )
+            )
+            # RF-010 non-drift IMPLEMENTING POLICY_READ_FAILED + RF-011 FAILED committed rename +
+            # RF-004 APPROVED_FOR_MERGE unknown-dirty integration checks.
+            run_git(r_ren, "reset", "--hard", "HEAD~1")
+            resolve_task_path(r_ren, "TASK-0001", "note.md").unlink()
+            with monkeypatch.context() as mp:
+                mp.setattr(
+                    status_service,
+                    "load_policy_bundle",
+                    lambda *_a, **_kw: (_ for _ in ()).throw(
+                        AiflowError("policy failed", code="POLICY_READ_FAILED")
+                    ),
+                )
+                nd_pk = _assert_advise(r_ren, capsys, "IMPLEMENTING")
+                assert (
+                    nd_pk["native_constraints"]["verification_run_state"] == "no_changes"
+                    and "verification_policy_unavailable"
+                    in [i["condition"] for i in nd_pk["advice_items"]]
+                    and all(
+                        "aiflow verify" not in i["suggested_next_step"]
+                        for i in nd_pk["advice_items"]
+                    )
+                )
+            (r_ren / "renamed.txt").write_text("ok\n", encoding="utf-8")
+            commit_git(r_ren, "add allowed file", "renamed.txt")
+            assert main(["sync", "TASK-0001", "--actor", "impl"]) == 0
+            monkeypatch.setattr(
+                verification_service, "parse_verification_plan", _plan_builder(False)
+            )
+            assert main(["verify", "TASK-0001", "--actor", "verifier"]) == 0
+            run_git(r_ren, "mv", "-f", src_rel, "renamed.txt")
+            run_git(
+                r_ren,
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@e.i",
+                "commit",
+                "-m",
+                "commit out-of-scope rename after fail",
+            )
+            resolve_task_path(r_ren, "TASK-0001", "note.md").write_text("task\n", encoding="utf-8")
+            capsys.readouterr()
+            coos_fail = _assert_advise(r_ren, capsys, "FAILED")
+            fail_conds = [i["condition"] for i in coos_fail["advice_items"]]
+            assert (
+                "committed_scope_out_of_scope" in fail_conds
+                and "verification_not_started" not in fail_conds
+                and all(
+                    "aiflow begin" not in i["suggested_next_step"]
+                    and "aiflow verify" not in i["suggested_next_step"]
+                    for i in coos_fail["advice_items"]
+                )
+            )
+            run_git(r_ren, "reset", "--hard", "HEAD~1")
+            resolve_task_path(r_ren, "TASK-0001", "note.md").unlink()
+            assert main(["begin", "TASK-0001", "--actor", "impl", "--reason", "retry"]) == 0
+            monkeypatch.setattr(
+                verification_service, "parse_verification_plan", _plan_builder(True)
+            )
+            assert main(["verify", "TASK-0001", "--actor", "verifier"]) == 0
+            run_git(r_ren, "mv", "-f", src_rel, "renamed.txt")
+            capsys.readouterr()
+            app_ren = _assert_advise(r_ren, capsys, "APPROVED_FOR_MERGE")
+            app_conds = [i["condition"] for i in app_ren["advice_items"]]
+            assert (
+                "worktree_dirty_out_of_scope" in app_conds
+                and "reverification" not in app_conds
+                and "verification_not_started" not in app_conds
+                and all(
+                    "aiflow verify" not in i["suggested_next_step"] for i in app_ren["advice_items"]
+                )
+            )
+            # RF-004: APPROVED_FOR_MERGE with unknown dirty paths integration check.
+            from dataclasses import replace as dc_replace
+
+            real_ctx = status_service.collect_git_context(r_ren)
+            unk_ctx = dc_replace(
+                real_ctx, worktree_dirty=True, dirty_paths=(), worktree_scope_paths=()
+            )
+            with monkeypatch.context() as mp:
+                mp.setattr(status_service, "collect_git_context", lambda *_a, **_kw: unk_ctx)
+                app_unk_rep = _assert_advise(r_ren, capsys, "APPROVED_FOR_MERGE")
+                app_unk_conds = [i["condition"] for i in app_unk_rep["advice_items"]]
+                assert (
+                    "worktree_dirty_paths_unknown" in app_unk_conds
+                    and "reverification" not in app_unk_conds
+                    and "verification_not_started" not in app_unk_conds
+                    and all(
+                        "aiflow verify" not in i["suggested_next_step"]
+                        for i in app_unk_rep["advice_items"]
+                    )
+                )
+
+    # RF-011: subject..HEAD modifying ONLY another task's explicitly allowed .ai/tasks/<OTHER>/**
+    # ledger is unsynchronizable (VERIFY_SCOPE_EXCEEDED); advise must block sync/begin/verify.
+    r_other = create_test_repo(tmp_path / "repo-other-task-ledger")
+    monkeypatch.chdir(r_other)
+    assert main(["start", "--objective", "other ledger", "--allow", ".ai/tasks/TASK-0002/**"]) == 0
+    resolve_task_path(r_other, "TASK-0001", "spec.md").write_text(
+        SPEC_TEXT.replace("tracked.txt", ".ai/tasks/TASK-0002/**"), encoding="utf-8"
+    )
+    f_oth = tmp_path / "facts-oth.json"
+    f_oth.write_text(json.dumps(_facts_dict("low", False)), encoding="utf-8")
+    assert (
+        main(
+            [
+                "facts",
+                "TASK-0001",
+                "--decision-unit",
+                "DU-001",
+                "--input",
+                str(f_oth),
+                "--actor",
+                "p",
+            ]
+        )
+        == 0
+    )
+    assert main(["classify", "TASK-0001", "--actor", "p"]) == 0
+    assert main(["freeze", "TASK-0001", "--actor", "p"]) == 0
+    record_review_doc(r_other, stage="design", review_id="REV-0001", actor="independent-reviewer")
+    assert main(["approve", "TASK-0001", "--type", "spec", "--actor", "po", "--reason", "ok"]) == 0
+    assert main(["begin", "TASK-0001", "--actor", "impl"]) == 0
+    other_ledger = r_other / ".ai/tasks/TASK-0002/task.yaml"
+    other_ledger.parent.mkdir(parents=True, exist_ok=True)
+    other_ledger.write_text("schema_version: '1.0'\n# edited\n", encoding="utf-8")
+    capsys.readouterr()
+    # Before commit (dirty worktree) in IMPLEMENTING: distinct subject_sync_ineligible
+    oth_impl_dirty = _assert_advise(r_other, capsys, "IMPLEMENTING")
+    assert [(i["category"], i["condition"]) for i in oth_impl_dirty["advice_items"]] == [
+        ("repair_in_scope", "subject_sync_ineligible")
+    ]
+    assert all(
+        "aiflow sync" not in i["suggested_next_step"]
+        and "aiflow verify" not in i["suggested_next_step"]
+        for i in oth_impl_dirty["advice_items"]
+    )
+    # After commit (clean worktree first, then with task-only dirty file) in IMPLEMENTING:
+    commit_git(r_other, "edit other task ledger only", ".ai/tasks/TASK-0002/task.yaml")
+    capsys.readouterr()
+    oth_impl_clean = _assert_advise(r_other, capsys, "IMPLEMENTING")
+    assert [(i["category"], i["condition"]) for i in oth_impl_clean["advice_items"]] == [
+        ("repair_in_scope", "subject_sync_ineligible")
+    ]
+    resolve_task_path(r_other, "TASK-0001", "note.md").write_text("task\n", encoding="utf-8")
+    capsys.readouterr()
+    oth_impl = _assert_advise(r_other, capsys, "IMPLEMENTING")
+    assert [(i["category"], i["condition"]) for i in oth_impl["advice_items"]] == [
+        ("repair_in_scope", "subject_sync_ineligible")
+    ]
+    run_git(r_other, "reset", "--hard", "HEAD~1")
+    resolve_task_path(r_other, "TASK-0001", "note.md").unlink()
+    monkeypatch.setattr(verification_service, "parse_verification_plan", _plan_builder(False))
+    assert main(["verify", "TASK-0001", "--actor", "verifier"]) == 0
+    other_ledger.parent.mkdir(parents=True, exist_ok=True)
+    other_ledger.write_text("schema_version: '1.0'\n# edited after fail\n", encoding="utf-8")
+    capsys.readouterr()
+    # Before commit (dirty worktree) in FAILED:
+    oth_fail_dirty = _assert_advise(r_other, capsys, "FAILED")
+    assert [(i["category"], i["condition"]) for i in oth_fail_dirty["advice_items"]] == [
+        ("repair_in_scope", "subject_sync_ineligible")
+    ]
+    assert all(
+        "aiflow begin" not in i["suggested_next_step"]
+        and "aiflow verify" not in i["suggested_next_step"]
+        for i in oth_fail_dirty["advice_items"]
+    )
+    # After commit in FAILED:
+    commit_git(r_other, "edit other task ledger after fail", ".ai/tasks/TASK-0002/task.yaml")
+    resolve_task_path(r_other, "TASK-0001", "note.md").write_text("task\n", encoding="utf-8")
+    capsys.readouterr()
+    oth_fail = _assert_advise(r_other, capsys, "FAILED")
+    assert [(i["category"], i["condition"]) for i in oth_fail["advice_items"]] == [
+        ("repair_in_scope", "subject_sync_ineligible")
+    ]
+
+    # RF-011 mixed-revert cancellation: commit allowed source + other-task ledger without syncing,
+    # then restore source in worktree to subject_commit version -> net diff contains only other
+    # ledger -> advise must emit subject_sync_ineligible in both IMPLEMENTING and FAILED.
+    r_mix = create_test_repo(tmp_path / "repo-mixed-cancel")
+    orig_tracked = (r_mix / "tracked.txt").read_text(encoding="utf-8")
+    monkeypatch.chdir(r_mix)
+    assert (
+        main(
+            [
+                "start",
+                "--objective",
+                "mixed revert cancel",
+                "--allow",
+                "tracked.txt",
+                "--allow",
+                ".ai/tasks/TASK-0002/**",
+            ]
+        )
+        == 0
+    )
+    resolve_task_path(r_mix, "TASK-0001", "spec.md").write_text(SPEC_TEXT, encoding="utf-8")
+    f_mix = tmp_path / "facts-mix.json"
+    f_mix.write_text(json.dumps(_facts_dict("low", False)), encoding="utf-8")
+    assert (
+        main(
+            [
+                "facts",
+                "TASK-0001",
+                "--decision-unit",
+                "DU-001",
+                "--input",
+                str(f_mix),
+                "--actor",
+                "p",
+            ]
+        )
+        == 0
+    )
+    assert main(["classify", "TASK-0001", "--actor", "p"]) == 0
+    assert main(["freeze", "TASK-0001", "--actor", "p"]) == 0
+    record_review_doc(r_mix, stage="design", review_id="REV-0001", actor="independent-reviewer")
+    assert main(["approve", "TASK-0001", "--type", "spec", "--actor", "po", "--reason", "ok"]) == 0
+    assert main(["begin", "TASK-0001", "--actor", "impl"]) == 0
+
+    def _commit_mixed(tag: str) -> None:
+        (r_mix / "tracked.txt").write_text(f"source-{tag}\n", encoding="utf-8")
+        oth = r_mix / ".ai/tasks/TASK-0002/task.yaml"
+        oth.parent.mkdir(parents=True, exist_ok=True)
+        oth.write_text(f"schema_version: '1.0'\n# {tag}\n", encoding="utf-8")
+        run_git(r_mix, "add", "tracked.txt", ".ai/tasks/TASK-0002/task.yaml")
+        run_git(
+            r_mix,
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@e.i",
+            "commit",
+            "-m",
+            f"mixed {tag}",
+        )
+
+    # IMPLEMENTING: non-canceling dirty edit still sync-eligible; restoring tracked.txt cancels it.
+    _commit_mixed("impl")
+    (r_mix / "tracked.txt").write_text("still-modified\n", encoding="utf-8")
+    capsys.readouterr()
+    mix_keep = _assert_advise(r_mix, capsys, "IMPLEMENTING")
+    assert [i["condition"] for i in mix_keep["advice_items"]] == ["verification_not_started"]
+    assert (
+        "confirm `subject_commit` advances to HEAD"
+        in (mix_keep["advice_items"][0]["suggested_next_step"])
+    )
+    (r_mix / "tracked.txt").write_text(orig_tracked, encoding="utf-8")
+    capsys.readouterr()
+    mix_cancel_impl = _assert_advise(r_mix, capsys, "IMPLEMENTING")
+    assert [(i["category"], i["condition"]) for i in mix_cancel_impl["advice_items"]] == [
+        ("repair_in_scope", "subject_sync_ineligible")
+    ]
+    assert all(
+        "aiflow sync" not in i["suggested_next_step"]
+        and "aiflow verify" not in i["suggested_next_step"]
+        for i in mix_cancel_impl["advice_items"]
+    )
+
+    # FAILED: same mixed-revert cancellation must also block sync/begin/verify.
+    run_git(r_mix, "reset", "--hard", "HEAD~1")
+    monkeypatch.setattr(verification_service, "parse_verification_plan", _plan_builder(False))
+    assert main(["verify", "TASK-0001", "--actor", "verifier"]) == 0
+    _commit_mixed("failed")
+    (r_mix / "tracked.txt").write_text(orig_tracked, encoding="utf-8")
+    capsys.readouterr()
+    mix_cancel_fail = _assert_advise(r_mix, capsys, "FAILED")
+    assert [(i["category"], i["condition"]) for i in mix_cancel_fail["advice_items"]] == [
+        ("repair_in_scope", "subject_sync_ineligible")
+    ]
+    assert all(
+        "aiflow begin" not in i["suggested_next_step"]
+        and "aiflow verify" not in i["suggested_next_step"]
+        for i in mix_cancel_fail["advice_items"]
+    )
+
+    # REV-0014 RF-011/RF-012/RF-013: deleted-restored unstaged cancellation, bound-HEAD MM
+    # cancellation, and full-revert empty net diff in both IMPLEMENTING and FAILED.
+    def _commit_del_mixed(tag: str) -> None:
+        run_git(r_mix, "rm", "tracked.txt")
+        oth = r_mix / ".ai/tasks/TASK-0002/task.yaml"
+        oth.parent.mkdir(parents=True, exist_ok=True)
+        oth.write_text(f"schema_version: '1.0'\n# del-{tag}\n", encoding="utf-8")
+        run_git(r_mix, "add", ".ai/tasks/TASK-0002/task.yaml")
+        run_git(
+            r_mix,
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@e.i",
+            "commit",
+            "-m",
+            f"del mixed {tag}",
+        )
+
+    def _assert_rev14_cases(state: str, tag: str) -> None:
+        # RF-011 / REV-0015: commit deletion of tracked.txt + other-task ledger, then restore
+        # tracked.txt unchanged (unstaged) -> stage-and-reassess (no sync/begin/verify); once
+        # staged -> subject_sync_ineligible; once modified -> sync-eligible drift.
+        _commit_del_mixed(tag)
+        (r_mix / "tracked.txt").write_text(orig_tracked, encoding="utf-8")
+        capsys.readouterr()
+        del_unstaged = _assert_advise(r_mix, capsys, state)
+        assert [i["condition"] for i in del_unstaged["advice_items"]] == [
+            "verification_not_started"
+        ]
+        du_step = del_unstaged["advice_items"][0]["suggested_next_step"]
+        assert (
+            "aiflow status TASK-0001" in du_step
+            and "aiflow advise TASK-0001" in du_step
+            and "aiflow sync" not in du_step
+            and "aiflow begin" not in du_step
+            and "aiflow verify" not in du_step
+        )
+        run_git(r_mix, "add", "tracked.txt")
+        capsys.readouterr()
+        del_staged = _assert_advise(r_mix, capsys, state)
+        assert [(i["category"], i["condition"]) for i in del_staged["advice_items"]] == [
+            ("repair_in_scope", "subject_sync_ineligible")
+        ]
+        (r_mix / "tracked.txt").write_text("modified-restored\n", encoding="utf-8")
+        capsys.readouterr()
+        del_keep = _assert_advise(r_mix, capsys, state)
+        assert [i["condition"] for i in del_keep["advice_items"]] == ["verification_not_started"]
+        assert "aiflow sync TASK-0001" in del_keep["advice_items"][0]["suggested_next_step"]
+        run_git(r_mix, "reset", "--hard", "HEAD~1")
+        if (r_mix / ".ai/tasks/TASK-0002/task.yaml").exists():
+            (r_mix / ".ai/tasks/TASK-0002/task.yaml").unlink()
+
+        # RF-012: bound HEAD == subject_commit with staged edit + restored working copy (MM)
+        # alongside other-task ledger -> subject_sync_ineligible.
+        (r_mix / "tracked.txt").write_text(f"staged-{tag}\n", encoding="utf-8")
+        run_git(r_mix, "add", "tracked.txt")
+        (r_mix / "tracked.txt").write_text(orig_tracked, encoding="utf-8")
+        oth = r_mix / ".ai/tasks/TASK-0002/task.yaml"
+        oth.parent.mkdir(parents=True, exist_ok=True)
+        oth.write_text(f"schema_version: '1.0'\n# mm-{tag}\n", encoding="utf-8")
+        capsys.readouterr()
+        mm_rep = _assert_advise(r_mix, capsys, state)
+        assert [(i["category"], i["condition"]) for i in mm_rep["advice_items"]] == [
+            ("repair_in_scope", "subject_sync_ineligible")
+        ]
+        run_git(r_mix, "reset", "--hard", "HEAD")
+        oth.unlink()
+
+        # RF-013: full revert of unsynced mixed commit -> empty net non-governance diff ->
+        # revert-and-reassess guidance (no demand that subject_commit advance to HEAD).
+        _commit_mixed(f"fullrev-{tag}")
+        (r_mix / "tracked.txt").write_text(orig_tracked, encoding="utf-8")
+        (r_mix / ".ai/tasks/TASK-0002/task.yaml").unlink()
+        capsys.readouterr()
+        fr_rep = _assert_advise(r_mix, capsys, state)
+        assert [i["condition"] for i in fr_rep["advice_items"]] == ["verification_not_started"]
+        fr_step = fr_rep["advice_items"][0]["suggested_next_step"]
+        assert (
+            "aiflow status TASK-0001" in fr_step
+            and "aiflow advise TASK-0001" in fr_step
+            and "confirm `subject_commit` advances to HEAD" not in fr_step
+            and "aiflow verify" not in fr_step
+        )
+        run_git(r_mix, "reset", "--hard", "HEAD~1")
+
+    # Run REV-0014 cases in FAILED first (current state), then re-enter IMPLEMENTING and re-run.
+    run_git(r_mix, "reset", "--hard", "HEAD~1")
+    _assert_rev14_cases("FAILED", "failed")
+    assert main(["begin", "TASK-0001", "--actor", "impl", "--reason", "retry rev14"]) == 0
+    _assert_rev14_cases("IMPLEMENTING", "impl")
+
+    # RF-016: FAILED with scope_expanded=True preserves mandatory escalation alongside
+    # subject_sync_ineligible (both direct other-task ledger and bound-HEAD MM cancellation).
+    from aiflow.task_service import transition_task_record
+
+    for tgt_s, etype, pre, pl in (
+        ("VERIFYING", "verification_started", {"implementation_complete"}, {}),
+        ("FAILED", "verification_failed", {"verification_failed"}, {"scope_expanded": True}),
+    ):
+        transition_task_record(
+            r_mix,
+            "TASK-0001",
+            target_state=tgt_s,
+            event_type=etype,
+            actor="verifier",
+            payload=pl,
+            satisfied_preconditions=pre,
+        )
+    oth_esc = r_mix / ".ai/tasks/TASK-0002/task.yaml"
+    oth_esc.parent.mkdir(parents=True, exist_ok=True)
+    oth_esc.write_text("schema_version: '1.0'\n# esc\n", encoding="utf-8")
+    capsys.readouterr()
+    esc_direct = _assert_advise(r_mix, capsys, "FAILED")
+    assert [(i["category"], i["condition"]) for i in esc_direct["advice_items"]] == [
+        ("repair_in_scope", "subject_sync_ineligible"),
+        ("residual_human_decision", "retry_reason_or_escalation"),
+    ]
+    assert any(
+        "aiflow escalate TASK-0001" in i["suggested_next_step"] for i in esc_direct["advice_items"]
+    )
+    assert all(
+        "aiflow sync" not in i["suggested_next_step"]
+        and "aiflow begin" not in i["suggested_next_step"]
+        and "aiflow verify" not in i["suggested_next_step"]
+        for i in esc_direct["advice_items"]
+    )
+    (r_mix / "tracked.txt").write_text("staged-esc\n", encoding="utf-8")
+    run_git(r_mix, "add", "tracked.txt")
+    (r_mix / "tracked.txt").write_text(orig_tracked, encoding="utf-8")
+    capsys.readouterr()
+    esc_mm = _assert_advise(r_mix, capsys, "FAILED")
+    assert [(i["category"], i["condition"]) for i in esc_mm["advice_items"]] == [
+        ("repair_in_scope", "subject_sync_ineligible"),
+        ("residual_human_decision", "retry_reason_or_escalation"),
+    ]
+    assert any(
+        "aiflow escalate TASK-0001" in i["suggested_next_step"] for i in esc_mm["advice_items"]
+    )
+    run_git(r_mix, "reset", "--hard", "HEAD")
+    oth_esc.unlink()
+
+    # RF-014 (120000 symlink) & RF-015 (100755 executable script): unstaged restore after commit
+    # deletion requires staging and reassessment; once staged, Git natively resolves mode/target.
+    r_rev15 = create_test_repo(tmp_path / "repo-rev15-link-exec")
+    (r_rev15 / "script.sh").write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+    run_git(r_rev15, "add", "script.sh")
+    run_git(r_rev15, "update-index", "--chmod=+x", "script.sh")
+    real_symlink = False
+    try:
+        (r_rev15 / "link.txt").symlink_to("tracked.txt")
+    except OSError:
+        import subprocess
+
+        oid = (
+            subprocess.run(
+                ["git", "hash-object", "-w", "--stdin"],
+                cwd=r_rev15,
+                input=b"tracked.txt",
+                capture_output=True,
+                check=True,
+            )
+            .stdout.decode("ascii")
+            .strip()
+        )
+        run_git(r_rev15, "update-index", "--add", "--cacheinfo", f"120000,{oid},link.txt")
+    else:
+        real_symlink = True
+        run_git(r_rev15, "add", "link.txt")
+    run_git(
+        r_rev15,
+        "-c",
+        "user.name=T",
+        "-c",
+        "user.email=t@e.i",
+        "commit",
+        "-m",
+        "add exec script and 120000 symlink",
+    )
+    (r_rev15 / "script.sh").unlink()
+    run_git(r_rev15, "checkout", "--", "script.sh", "link.txt")
+    assert run_git(r_rev15, "status", "--porcelain") == ""
+    monkeypatch.chdir(r_rev15)
+    assert (
+        main(
+            [
+                "start",
+                "--objective",
+                "rev15 link exec",
+                "--allow",
+                "script.sh",
+                "--allow",
+                "link.txt",
+                "--allow",
+                ".ai/tasks/TASK-0002/**",
+            ]
+        )
+        == 0
+    )
+    resolve_task_path(r_rev15, "TASK-0001", "spec.md").write_text(SPEC_TEXT, encoding="utf-8")
+    f_r15 = tmp_path / "facts-r15.json"
+    f_r15.write_text(json.dumps(_facts_dict("low", False)), encoding="utf-8")
+    assert (
+        main(
+            [
+                "facts",
+                "TASK-0001",
+                "--decision-unit",
+                "DU-001",
+                "--input",
+                str(f_r15),
+                "--actor",
+                "p",
+            ]
+        )
+        == 0
+    )
+    assert main(["classify", "TASK-0001", "--actor", "p"]) == 0
+    assert main(["freeze", "TASK-0001", "--actor", "p"]) == 0
+    record_review_doc(r_rev15, stage="design", review_id="REV-0001", actor="independent-reviewer")
+    assert main(["approve", "TASK-0001", "--type", "spec", "--actor", "po", "--reason", "ok"]) == 0
+    assert main(["begin", "TASK-0001", "--actor", "impl"]) == 0
+
+    def _assert_r15_state(state: str, tag: str) -> None:
+        # RF-014: delete 120000 link + other-task ledger, restore link unstaged -> stage & reassess
+        run_git(r_rev15, "rm", "link.txt")
+        oth = r_rev15 / ".ai/tasks/TASK-0002/task.yaml"
+        oth.parent.mkdir(parents=True, exist_ok=True)
+        oth.write_text(f"schema_version: '1.0'\n# link-{tag}\n", encoding="utf-8")
+        run_git(r_rev15, "add", ".ai/tasks/TASK-0002/task.yaml")
+        run_git(
+            r_rev15,
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@e.i",
+            "commit",
+            "-m",
+            f"rm link {tag}",
+        )
+        if real_symlink:
+            (r_rev15 / "link.txt").symlink_to("tracked.txt")
+        else:
+            (r_rev15 / "link.txt").write_text("tracked.txt", encoding="utf-8")
+        capsys.readouterr()
+        l_rep = _assert_advise(r_rev15, capsys, state)
+        assert [i["condition"] for i in l_rep["advice_items"]] == ["verification_not_started"]
+        l_step = l_rep["advice_items"][0]["suggested_next_step"]
+        assert (
+            "aiflow status TASK-0001" in l_step
+            and "aiflow advise TASK-0001" in l_step
+            and "aiflow sync" not in l_step
+            and "aiflow begin" not in l_step
+            and "aiflow verify" not in l_step
+        )
+        if real_symlink:
+            run_git(r_rev15, "add", "link.txt")
+            capsys.readouterr()
+            l_staged = _assert_advise(r_rev15, capsys, state)
+            assert [(i["category"], i["condition"]) for i in l_staged["advice_items"]] == [
+                ("repair_in_scope", "subject_sync_ineligible")
+            ]
+        run_git(r_rev15, "reset", "--hard", "HEAD~1")
+        if oth.exists():
+            oth.unlink()
+
+        # RF-015: delete 100755 script + other-task ledger, restore identical bytes as 0644
+        # (unstaged) -> stage & reassess; after git add (100644 vs 100755) -> sync-eligible.
+        run_git(r_rev15, "rm", "script.sh")
+        oth.parent.mkdir(parents=True, exist_ok=True)
+        oth.write_text(f"schema_version: '1.0'\n# exec-{tag}\n", encoding="utf-8")
+        run_git(r_rev15, "add", ".ai/tasks/TASK-0002/task.yaml")
+        run_git(
+            r_rev15,
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@e.i",
+            "commit",
+            "-m",
+            f"rm script {tag}",
+        )
+        (r_rev15 / "script.sh").write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+        capsys.readouterr()
+        s_rep = _assert_advise(r_rev15, capsys, state)
+        assert [i["condition"] for i in s_rep["advice_items"]] == ["verification_not_started"]
+        s_step = s_rep["advice_items"][0]["suggested_next_step"]
+        assert (
+            "aiflow status TASK-0001" in s_step
+            and "aiflow advise TASK-0001" in s_step
+            and "aiflow sync" not in s_step
+            and "aiflow begin" not in s_step
+            and "aiflow verify" not in s_step
+        )
+        run_git(r_rev15, "add", "script.sh")
+        capsys.readouterr()
+        s_staged = _assert_advise(r_rev15, capsys, state)
+        assert [i["condition"] for i in s_staged["advice_items"]] == ["verification_not_started"]
+        assert "aiflow sync TASK-0001" in s_staged["advice_items"][0]["suggested_next_step"]
+        run_git(r_rev15, "reset", "--hard", "HEAD~1")
+        assert run_git(r_rev15, "diff", "--name-status", "HEAD") == ""
+        if oth.exists():
+            oth.unlink()
+
+    _assert_r15_state("IMPLEMENTING", "impl")
+    monkeypatch.setattr(verification_service, "parse_verification_plan", _plan_builder(False))
+    assert main(["verify", "TASK-0001", "--actor", "verifier"]) == 0
+    _assert_r15_state("FAILED", "failed")

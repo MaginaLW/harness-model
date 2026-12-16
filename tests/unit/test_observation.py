@@ -46,6 +46,11 @@ def _payload(kind: str, summary: dict[str, object], source: str = "cli") -> dict
         ("controlled_file_changed", {"paths": [".github/workflows/gate.yml"]}, PathsSummary),
         ("high_risk_command", {"action": "push", "target_ref": "origin/main"}, CommandSummary),
         ("evidence_missing", {"artifact": "evidence", "reason_code": "stale"}, EvidenceSummary),
+        (
+            "evidence_missing",
+            {"artifact": "evidence", "reason_code": "not_started"},
+            EvidenceSummary,
+        ),
     ],
 )
 def test_parse_serialize_round_trip_for_each_kind(

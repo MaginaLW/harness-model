@@ -122,6 +122,7 @@ def _install_real_facts(
         "dirty_paths": (),
         **(ctx_ch or {}),
     }
+    mp.setattr(f"{MOD}.read_task_record_strict", lambda *_a: TaskRecord(task, ()))
     mp.setattr(f"{MOD}.load_task_record", lambda *_a: TaskRecord(task, ()))
     mp.setattr(f"{MOD}.collect_git_context", lambda *_a: GitContext(**ctx))  # type: ignore[arg-type]
     mp.setattr(f"{MOD}.commits_are_ancestral", lambda *_a, **_kw: ancestral)
@@ -138,6 +139,7 @@ def _install_real_facts(
 
 def test_ci_observation_and_missing_task(monkeypatch: pytest.MonkeyPatch) -> None:
     writes, escs = _mock_writes(monkeypatch)
+    monkeypatch.setattr(f"{MOD}.read_task_record_strict", lambda *_a: writes.append("strict"))
     monkeypatch.setattr(f"{MOD}.load_task_record", lambda *_a: writes.append("load"))
     with pytest.raises(ContractError) as err:
         apply_observation(
@@ -156,7 +158,7 @@ def test_ci_observation_and_missing_task(monkeypatch: pytest.MonkeyPatch) -> Non
 
     mw, _ = _mock_writes(monkeypatch)
     monkeypatch.setattr(
-        f"{MOD}.load_task_record",
+        f"{MOD}.read_task_record_strict",
         lambda *_a: (_ for _ in ()).throw(ContractError("m", code="TASK_NOT_FOUND")),
     )
     with pytest.raises(ContractError) as e2:

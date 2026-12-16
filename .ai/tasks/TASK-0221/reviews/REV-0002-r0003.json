@@ -1,0 +1,76 @@
+{
+  "context_sha256": "dcc3605f87fbdf4e3289149323979193b1107cb25bf1817c840f8380ca511553",
+  "findings": [
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0221/spec.md:16-18",
+        "src/aiflow/verification_service.py:422-453",
+        "src/aiflow/status_service.py:282-292",
+        "src/aiflow/status_service.py:443-459",
+        "src/aiflow/advisory_service.py:97-98",
+        "src/aiflow/advisory_service.py:323-325"
+      ],
+      "finding_id": "RF-001",
+      "location": {
+        "line": 25,
+        "path": ".ai/tasks/TASK-0221/spec.md"
+      },
+      "resolution": {
+        "actor": "implementer",
+        "reason": "Gated V2 missing_conditions override in status_service on verification_run_state == awaiting_finalization and suppressed v2_finalization advice on not_started; added V2 abandon/retry regression requirements.",
+        "resolved_at": "2026-12-16T15:05:28Z"
+      },
+      "severity": "high",
+      "status": "resolved",
+      "title": "After a V2 pre-review pass, abandoning a rerun and retrying the same subject leaves the old evidence readable. It can override FAILED or IMPLEMENTING missing conditions and still prompt --finalize. Gate the V2 finalization override on awaiting_finalization and test both abandonment and retry."
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0221/spec.md:39-40",
+        "src/aiflow/scope.py:317-325",
+        "src/aiflow/git_context.py:513-554",
+        "src/aiflow/task_service.py:679-695"
+      ],
+      "finding_id": "RF-002",
+      "location": {
+        "line": 17,
+        "path": ".ai/tasks/TASK-0221/spec.md"
+      },
+      "resolution": {
+        "actor": "implementer",
+        "reason": "Added synced_since_run to _verification_event_facts so any post-begin subject_commit_synchronized (including change+revert empty diff) reports VERIFICATION_NOT_STARTED_UNVERIFIED_SUBJECT; reserved no_changes for untouched initial cycle.",
+        "resolved_at": "2026-12-16T15:05:28Z"
+      },
+      "severity": "medium",
+      "status": "resolved",
+      "title": "IMPLEMENTING can miss a newly synchronized subject when a change is synced and then its revert is synced before verification. The base-to-subject diff is empty despite two sync events. Require UNVERIFIED_SUBJECT for a sync after begin and reserve no_changes for an untouched initial cycle."
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0221/spec.md:27",
+        "src/aiflow/observation_service.py:34-37",
+        "src/aiflow/observation_decision.py:80-83",
+        "src/aiflow/observation_decision.py:117-124",
+        "src/aiflow/cli.py:621",
+        "tests/unit/test_observation_decision.py:119-127"
+      ],
+      "finding_id": "RF-003",
+      "location": {
+        "line": 29,
+        "path": ".ai/tasks/TASK-0221/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Valid binding alone does not imply refuse. The unchanged evidence_missing matrix returns record on BLOCK and refuse on AUTO, ASK and REVIEW. Specify and test parity by route, retaining exit 2, execution_allowed=false and evidence_current_and_passed_required for both dispositions."
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-16T15:05:28Z",
+  "review_id": "REV-0002",
+  "review_stage": "design",
+  "reviewer": "codex-design-independent",
+  "revision": 3,
+  "schema_version": "1.0",
+  "summary": "The frozen spec, review context and RF-004 scope expansion match. All eight prior findings are marked resolved. The five-state drift coverage, FAILED retry order, strict observation read, positional compatibility, provisional handling and stale-HEAD rejection are specified. Three gaps remain in event precedence, V2 advice and BLOCK disposition. All can be fixed within scope.",
+  "task_id": "TASK-0221"
+}

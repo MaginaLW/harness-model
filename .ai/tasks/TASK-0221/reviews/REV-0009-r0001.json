@@ -1,0 +1,90 @@
+{
+  "context_sha256": "77aca8b36f2860072c3f0f3b18ac79a7c632d58e057ac941934cec614b3a940e",
+  "findings": [
+    {
+      "evidence_refs": [
+        "src/aiflow/advisory_service.py:273-308",
+        "src/aiflow/advisory_service.py:545-554",
+        "src/aiflow/status_service.py:507-519",
+        "src/aiflow/status_service.py:616-617",
+        "src/aiflow/freshness.py:152-154",
+        "tests/unit/test_advisory_service.py:708-734",
+        "tests/integration/test_advise_command.py:568-636"
+      ],
+      "finding_id": "RF-004",
+      "location": {
+        "line": 273,
+        "path": "src/aiflow/advisory_service.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "APPROVED_FOR_MERGE still emits conflicting legacy verify instructions when dirty paths are out of scope or unknown. Read-only probes reproduced worktree_dirty_out_of_scope alongside reverify_evidence for tracked cache-file renames, and worktree_dirty_paths_unknown alongside reverify_evidence or reverify_fallback. Suppress legacy verification whenever verification_run_state is not_started, independently of whether actionable drift advice is allowed. Cover both complete advice lists."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/advisory_service.py:336-350",
+        "src/aiflow/classification_service.py:78-87",
+        "src/aiflow/classification_service.py:276-305",
+        "src/aiflow/escalation.py:65-73",
+        "src/aiflow/task_service.py:944-979",
+        "src/aiflow/state.py:35-42",
+        "src/aiflow/status_service.py:46",
+        "tests/unit/test_advisory_service.py:575-613",
+        "tests/unit/test_installed_mutation_transactions.py:267-283"
+      ],
+      "finding_id": "RF-007",
+      "location": {
+        "line": 340,
+        "path": "src/aiflow/advisory_service.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Node 3.2 V2 recovery explains VERIFY_STATE_INVALID and sync preservation, but resolve/classify/begin omits mandatory REVIEW routing prerequisites. Reclassification returns WAITING_FOR_SPEC_REVIEW and an immediate begin reproducibly raises STATE_TRANSITION_NOT_ALLOWED. Explain applicable escalation authorization, ASK resolution, design review and spec approval through READY_TO_IMPLEMENT before begin. Test the actual routing conditions, including code_approval for WAITING_FOR_FINAL_REVIEW."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/advisory_service.py:197-207",
+        "src/aiflow/advisory_service.py:545-546",
+        "src/aiflow/advisory_service.py:577-604",
+        "src/aiflow/scope.py:106-116",
+        "src/aiflow/scope.py:158-167",
+        "src/aiflow/git_context.py:525-536",
+        ".ai/tasks/TASK-0221/spec.md:23"
+      ],
+      "finding_id": "RF-009",
+      "location": {
+        "line": 204,
+        "path": "src/aiflow/advisory_service.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "The advisory scope check disables cache exemptions but omits repository_root, bypassing the existing symlink escape check. A simulated allowed filename resolving outside the repository was rejected by strict assess_scope while IMPLEMENTING advice still recommended commit, sync and verify. Pass repository_root to _dirty_oos and add a regression covering an escaping symlink."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/advisory_service.py:583-604",
+        "src/aiflow/policy.py:415-422",
+        "src/aiflow/verification_service.py:721-731",
+        "src/aiflow/verification_service.py:792-808",
+        "tests/unit/test_advisory_service.py:541-613"
+      ],
+      "finding_id": "RF-010",
+      "location": {
+        "line": 591,
+        "path": "src/aiflow/advisory_service.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "A failed advisory Policy reread silently falls back to non-Node verification guidance. Injecting POLICY_READ_FAILED after a valid Node 3.2 V2 status restored a direct verify command without required materials, installed mutations or state recovery. The Node input guard rejected it with NODE_MUTATIONS_INVALID. Preserve trusted Policy facts from the original assessment or suppress actionable verification guidance when Policy cannot be established."
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-16T17:45:55Z",
+  "review_id": "REV-0009",
+  "review_stage": "implementation",
+  "reviewer": "codex-implementation-independent",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "Recomputed the exact review context and validated all five REV-0008 revisions. Working-tree V1 evidence matches 5b449b13fb3f2c63c1ac7cc3e594bbc6c3736295 and its byte-identical archive. Logs confirm 10/10 checks, 1,290 passed, 12 skipped, 92% combined coverage and 86.45% branch coverage. Independently recomputed 100% diff coverage (144/144). RF-003 snapshot preservation and RF-008 cache exclusions are correct. Read-only probes reproduced remaining advisory defects affecting RF-003, RF-004 and RF-007. No unauthorized file changes, Owner-only edits or tracked privacy leaks found. No files modified or verification suite rerun. The repository's review-record.schema.json additionally requires recorded_at for persistence.",
+  "task_id": "TASK-0221"
+}

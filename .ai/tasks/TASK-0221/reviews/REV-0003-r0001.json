@@ -1,0 +1,29 @@
+{
+  "context_sha256": "187a9e09f9440ae2b733f6d360383522f7e71573472d15c154ef93de5ba4126c",
+  "findings": [
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0221/spec.md:14-19",
+        ".ai/tasks/TASK-0221/spec.md:40-41",
+        "src/aiflow/verification_service.py:422-453"
+      ],
+      "finding_id": "RF-001",
+      "location": {
+        "line": 40,
+        "path": ".ai/tasks/TASK-0221/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Split the abandonment regression in criterion 1. A clean rerun abandoned on the same subject records verification_failed without a subsequent sync, so lines 15 and 41 require (failed, null). Criterion 1 instead requires not_started for every listed case. Expect not_started only after drift or retry, and assert no finalization override or --finalize advice in both cases."
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-16T15:07:02Z",
+  "review_id": "REV-0003",
+  "review_stage": "design",
+  "reviewer": "codex-design-independent",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "RF-002 and RF-003 are resolved by event ordering for synced reverts and route-specific observe dispositions. RF-001 correctly gates V2 finalization, but acceptance criteria 1 and 2 prescribe conflicting states for an unchanged abandoned rerun.",
+  "task_id": "TASK-0221"
+}

@@ -1,0 +1,139 @@
+{
+  "context_sha256": "fd8a552000bc1264ba9767c8299aac128cce283cc476ac806f7610fd2b65961e",
+  "findings": [
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0221/spec.md:51",
+        "src/aiflow/status_service.py:322-325",
+        "src/aiflow/status_service.py:484-487",
+        "tests/integration/test_status_command.py:1040-1065"
+      ],
+      "finding_id": "RF-001",
+      "location": {
+        "line": 322,
+        "path": "src/aiflow/status_service.py"
+      },
+      "resolution": {
+        "actor": "implementer",
+        "reason": "Set subject_non_gov=True in status_service._current_facts AiflowError fallback and added clean-baseline IMPLEMENTING (HEAD==subject==base) regression tests in tests/integration/test_status_command.py (f75f74da).",
+        "resolved_at": "2026-12-16T16:43:58Z"
+      },
+      "severity": "high",
+      "status": "resolved",
+      "title": "On initial IMPLEMENTING with HEAD == subject == base, an AiflowError from path collection or governance assessment leaves both SHA-derived drift flags false. I reproduced no_changes for both failures. Preserve the error as unverified drift and test this clean baseline."
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0221/spec.md:23-25",
+        "src/aiflow/advisory_service.py:65-66",
+        "src/aiflow/advisory_service.py:424-439",
+        "src/aiflow/task_service.py:960-969",
+        "tests/unit/test_advisory_service.py:533-584"
+      ],
+      "finding_id": "RF-002",
+      "location": {
+        "line": 543,
+        "path": "src/aiflow/advisory_service.py"
+      },
+      "resolution": {
+        "actor": "implementer",
+        "reason": "Suppressed conflicting legacy retry_reason_or_escalation advice item in advisory_service._add_condition_advice when verification_run_state=='not_started' and asserted full advice_items list in tests/unit/test_advisory_service.py (f75f74da).",
+        "resolved_at": "2026-12-16T16:43:58Z"
+      },
+      "severity": "high",
+      "status": "resolved",
+      "title": "FAILED with scope_expanded and stale evidence emits both escalate and a bare begin. Ordinary dirty failures also get this second retry instruction without sync, actor or reason. Suppress the conflicting legacy item and assert the entire report."
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0221/spec.md:23",
+        "src/aiflow/advisory_service.py:196-205",
+        "src/aiflow/status_service.py:270-282",
+        "tests/unit/test_git_context.py:527-542"
+      ],
+      "finding_id": "RF-003",
+      "location": {
+        "line": 529,
+        "path": "src/aiflow/advisory_service.py"
+      },
+      "resolution": {
+        "actor": "implementer",
+        "reason": "Checked both rename endpoints via collect_git_context().worktree_scope_paths in advisory_service._dirty_oos and added staged out-of-scope rename regression test in tests/integration/test_advise_command.py (f75f74da).",
+        "resolved_at": "2026-12-16T16:43:58Z"
+      },
+      "severity": "medium",
+      "status": "resolved",
+      "title": "The drift advice checks only destination paths. A staged rename from tracked.txt to allowed renamed.txt still suggests commit and sync even when deleting tracked.txt is out of scope. Check both endpoints before issuing advice."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/advisory_service.py:315-342",
+        "src/aiflow/verification_service.py:798-803",
+        "src/aiflow/verification_service.py:894-901",
+        "src/aiflow/verifier_service.py:116-127",
+        "src/aiflow/verifier_service.py:226-230"
+      ],
+      "finding_id": "RF-004",
+      "location": {
+        "line": 328,
+        "path": "src/aiflow/advisory_service.py"
+      },
+      "resolution": {
+        "actor": "implementer",
+        "reason": "Distinguished --actor <VERIFIER> in advisory_service._verification_not_started_step and appended --node-materials <SHA256> (plus --installed-mutations <IMUT-ID> for V2) under Node policy, verified in tests/unit/test_advisory_service.py (f75f74da).",
+        "resolved_at": "2026-12-16T16:43:58Z"
+      },
+      "severity": "medium",
+      "status": "resolved",
+      "title": "The retry template uses the same actor placeholder for begin and verify, which fails V2 independence if reused. Node verification also rejects the suggested command without --node-materials and, for V2, --installed-mutations. Distinguish the verifier and include applicable inputs."
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0221/spec.md:29",
+        "tests/integration/test_observation_parity.py:46-52",
+        "tests/integration/test_observation_parity.py:359-374",
+        "src/aiflow/task_service.py:403-404",
+        "src/aiflow/task_service.py:514-538"
+      ],
+      "finding_id": "RF-005",
+      "location": {
+        "line": 365,
+        "path": "tests/integration/test_observation_parity.py"
+      },
+      "resolution": {
+        "actor": "implementer",
+        "reason": "Updated tests/integration/test_observation_parity.py to construct a genuinely recoverable pending VERIFYING transition, assert STATE_MATERIALIZATION_MISMATCH and byte-identical ledger in both dry-run and ci modes, and prove load_task_record mutates the fixture (f75f74da).",
+        "resolved_at": "2026-12-16T16:43:58Z"
+      },
+      "severity": "medium",
+      "status": "resolved",
+      "title": "The pending-recovery test copies the already-current task.yaml after begin. The old recovering loader also rejects that invalid patch without writing. Exercise a valid interrupted transition or subject sync and assert STATE_MATERIALIZATION_MISMATCH and identical ledger bytes in both read-only modes."
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0221/spec.md:40-41",
+        "tests/integration/test_status_command.py:91-134",
+        "tests/integration/test_status_command.py:842-847",
+        "tests/integration/test_status_command.py:873-892",
+        "tests/integration/test_gate_command.py:91-109"
+      ],
+      "finding_id": "RF-006",
+      "location": {
+        "line": 874,
+        "path": "tests/integration/test_status_command.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "The VERIFIED case starts without evidence and never syncs the new commit. It cannot catch an old pass masking a later sync. The purported attestation case also never commits governance files alone. Assert both transitions with explicit HEAD and subject bindings."
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-16T16:43:58Z",
+  "review_id": "REV-0007",
+  "review_stage": "implementation",
+  "reviewer": "codex-implementation-independent",
+  "revision": 6,
+  "schema_version": "1.0",
+  "summary": "Recomputed the requested context and matched the working-tree V1 evidence to d44c847b4d388b79bc99a193f36c570eb88c6b4c and its archived run. Logs confirm 10/10 checks, 1,290 passed, 12 skipped, 86.37% branch and 100% diff coverage (99/99). Read-only probes confirmed event precedence, five-state drift priority, REC-11 isolation, StatusSummary compatibility and observe routing. V2 finalization is gated correctly. No scope, Owner-only, Policy, privacy or assertion regressions found in the diff. Failure handling, advice and regression coverage need changes.",
+  "task_id": "TASK-0221"
+}

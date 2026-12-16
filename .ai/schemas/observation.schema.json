@@ -37,7 +37,7 @@
       "required": ["artifact", "reason_code"],
       "properties": {
         "artifact": {"enum": ["classification", "specification", "design_review", "spec_approval", "evidence", "verification_snapshot", "targeted_mutation_evidence", "implementation_review", "code_approval", "action_approval", "ci_evidence"]},
-        "reason_code": {"enum": ["missing", "invalid", "stale", "not_passed"]}
+        "reason_code": {"enum": ["missing", "invalid", "stale", "not_passed", "not_started"]}
       }
     },
     "summary": {

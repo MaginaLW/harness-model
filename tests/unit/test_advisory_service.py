@@ -39,6 +39,11 @@ def _summary(**kw: Any) -> StatusSummary:
         "classification": "fresh",
         "approvals": "current",
         "evidence": "not_available",
+        "policy_kind": "python",
+        "committed_scope_oos": (),
+        "sync_ineligible_paths": (),
+        "net_revert_to_subject": False,
+        "restored_untracked_paths": (),
     }
     return StatusSummary(**{**base, **kw})
 
@@ -504,3 +509,624 @@ def test_mismatch_stale_reverification_scope_and_formatting(
     monkeypatch.setattr(advisory_service, "summarize_task", _missing)
     with pytest.raises(StorageError, match="Missing task"):
         advise_task(tmp_path, "TASK-9999")
+
+
+def test_verification_not_started_advisory_matrix_and_guardrails(
+    run_adv: Callable[..., dict[str, Any]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert not hasattr(advisory_service, "load_policy_bundle")
+
+    # 1. IMPLEMENTING across all 3 drift reasons + text rendering + distinct verifier placeholder;
+    #    legacy implementation_result / subject_sync must be suppressed so no bare verify leaks.
+    for reason, expected_cmd in (
+        ("VERIFICATION_NOT_STARTED_DIRTY_WORKTREE", "Commit in-scope changes"),
+        ("VERIFICATION_NOT_STARTED_UNSYNCED_COMMIT", "aiflow sync TASK-0001"),
+        ("VERIFICATION_NOT_STARTED_UNVERIFIED_SUBJECT", "not in VERIFYING / REC-11"),
+    ):
+        rep = run_adv(
+            current_state="IMPLEMENTING",
+            missing_conditions=("implementation_result",),
+            observed_head=COMMIT_B
+            if reason == "VERIFICATION_NOT_STARTED_UNSYNCED_COMMIT"
+            else COMMIT_A,
+            verification_run_state="not_started",
+            verification_drift_reason=reason,
+        )
+        assert rep["native_constraints"]["verification_run_state"] == "not_started"
+        assert rep["native_constraints"]["verification_drift_reason"] == reason
+        assert [i["condition"] for i in rep["advice_items"]] == ["verification_not_started"]
+        item = rep["advice_items"][0]
+        assert item["category"] == "complete_machine_evidence"
+        assert expected_cmd in item["suggested_next_step"]
+        assert "--actor <VERIFIER>" in item["suggested_next_step"]
+        if reason in {
+            "VERIFICATION_NOT_STARTED_DIRTY_WORKTREE",
+            "VERIFICATION_NOT_STARTED_UNSYNCED_COMMIT",
+        }:
+            assert "confirm `subject_commit` advances to HEAD" in item["suggested_next_step"]
+        txt = format_advisory_text(rep)
+        assert f"Verification run: not_started ({reason})" in txt
+
+    # Node V1 and Node 3.2 V2 guidance from preserved StatusSummary.policy_kind (no Policy reread)
+    n1 = run_adv(
+        current_state="IMPLEMENTING",
+        verification_level="V1",
+        policy_kind="node",
+        missing_conditions=("implementation_result",),
+        verification_run_state="not_started",
+        verification_drift_reason="VERIFICATION_NOT_STARTED_UNVERIFIED_SUBJECT",
+    )
+    assert [i["condition"] for i in n1["advice_items"]] == ["verification_not_started"]
+    step_n1 = n1["advice_items"][0]["suggested_next_step"]
+    assert "--node-materials <SHA256>" in step_n1 and "--installed-mutations" not in step_n1
+
+    n2_gate = GateDecision("TASK-0001", False, "REVIEW", "V2", ("GATE_STATE_INVALID",), ())
+    n2 = run_adv(
+        current_state="IMPLEMENTING",
+        verification_level="V2",
+        policy_kind="node_3_2",
+        gate=n2_gate,
+        missing_conditions=("implementation_result",),
+        verification_run_state="not_started",
+        verification_drift_reason="VERIFICATION_NOT_STARTED_UNVERIFIED_SUBJECT",
+    )
+    assert [i["condition"] for i in n2["advice_items"]] == ["verification_not_started"]
+    step_n2 = n2["advice_items"][0]["suggested_next_step"]
+    assert (
+        "--actor <VERIFIER>" in step_n2
+        and "--node-materials <SHA256>" in step_n2
+        and "--installed-mutations <IMUT-ID>" in step_n2
+    )
+
+    # Policy unavailable or omitted fails closed as retain_unknown with zero actionable verify
+    for bad_pk in ("unavailable", None):
+        pk_rep = run_adv(
+            current_state="IMPLEMENTING",
+            verification_level="V2",
+            policy_kind=bad_pk,
+            gate=n2_gate,
+            missing_conditions=("implementation_result",),
+            verification_run_state="not_started",
+            verification_drift_reason="VERIFICATION_NOT_STARTED_UNVERIFIED_SUBJECT",
+        )
+        assert [(i["category"], i["condition"]) for i in pk_rep["advice_items"]] == [
+            ("retain_unknown", "verification_policy_unavailable")
+        ]
+        assert "aiflow verify" not in pk_rep["advice_items"][0]["suggested_next_step"]
+
+    # Node 3.2 V2 in VERIFIED / WAITING_FOR_FINAL_REVIEW / APPROVED_FOR_MERGE (including
+    # final_route, code_approval, reverification, and external_merge):
+    # direct verify is rejected (VERIFY_STATE_INVALID) and sync preserves state -> must guide
+    # full lawful re-entry through READY_TO_IMPLEMENT before begin, with no bare verify.
+    for st, miss, reason, need_sync, exp_conds in (
+        (
+            "VERIFIED",
+            ("final_route",),
+            "VERIFICATION_NOT_STARTED_DIRTY_WORKTREE",
+            True,
+            ["verification_not_started"],
+        ),
+        (
+            "WAITING_FOR_FINAL_REVIEW",
+            ("reverification",),
+            "VERIFICATION_NOT_STARTED_UNSYNCED_COMMIT",
+            True,
+            ["verification_not_started"],
+        ),
+        (
+            "WAITING_FOR_FINAL_REVIEW",
+            ("code_approval",),
+            "VERIFICATION_NOT_STARTED_UNVERIFIED_SUBJECT",
+            False,
+            ["verification_not_started", "implementation_review", "code_approval"],
+        ),
+        (
+            "APPROVED_FOR_MERGE",
+            ("reverification",),
+            "VERIFICATION_NOT_STARTED_UNVERIFIED_SUBJECT",
+            False,
+            ["verification_not_started"],
+        ),
+        (
+            "APPROVED_FOR_MERGE",
+            ("external_merge",),
+            "VERIFICATION_NOT_STARTED_UNVERIFIED_SUBJECT",
+            False,
+            ["verification_not_started", "external_merge"],
+        ),
+    ):
+        nv2_rep = run_adv(
+            current_state=st,
+            verification_level="V2",
+            policy_kind="node_3_2",
+            gate=n2_gate,
+            missing_conditions=miss,
+            observed_head=COMMIT_B if need_sync else COMMIT_A,
+            evidence="stale",
+            verification_run_state="not_started",
+            verification_drift_reason=reason,
+        )
+        assert [i["condition"] for i in nv2_rep["advice_items"]] == exp_conds
+        step_nv2 = nv2_rep["advice_items"][0]["suggested_next_step"]
+        assert (
+            "IMPLEMENTING" in step_nv2
+            and "VERIFY_STATE_INVALID" in step_nv2
+            and "aiflow escalate TASK-0001" in step_nv2
+            and "aiflow resolve" in step_nv2
+            and "aiflow classify" in step_nv2
+            and "answer" in step_nv2
+            and "approve --type spec" in step_nv2
+            and "READY_TO_IMPLEMENT" in step_nv2
+            and "aiflow begin" in step_nv2
+            and "--actor <VERIFIER>" in step_nv2
+            and "--node-materials <SHA256>" in step_nv2
+            and "--installed-mutations <IMUT-ID>" in step_nv2
+            and (("aiflow sync TASK-0001" in step_nv2) == need_sync)
+        )
+
+    # 2. FAILED: no conflicting legacy retry_reason_or_escalation item on drift;
+    #    sync before begin on dirty/unsynced, begin->verify on synced, escalate on marker.
+    f_dirty = run_adv(
+        current_state="FAILED",
+        missing_conditions=("retry_reason_or_escalation",),
+        evidence="stale",
+        verification_run_state="not_started",
+        verification_drift_reason="VERIFICATION_NOT_STARTED_DIRTY_WORKTREE",
+    )
+    assert [i["condition"] for i in f_dirty["advice_items"]] == ["verification_not_started"]
+    step_fd = f_dirty["advice_items"][0]["suggested_next_step"]
+    assert (
+        step_fd.index("aiflow sync") < step_fd.index("aiflow begin")
+        and "--actor <VERIFIER>" in step_fd
+    )
+
+    f_unsync = run_adv(
+        current_state="FAILED",
+        missing_conditions=("retry_reason_or_escalation",),
+        evidence="stale",
+        verification_run_state="not_started",
+        verification_drift_reason="VERIFICATION_NOT_STARTED_UNSYNCED_COMMIT",
+    )
+    assert [i["condition"] for i in f_unsync["advice_items"]] == ["verification_not_started"]
+    step_fu = f_unsync["advice_items"][0]["suggested_next_step"]
+    assert step_fu.index("aiflow sync") < step_fu.index("aiflow begin")
+
+    f_sync = run_adv(
+        current_state="FAILED",
+        missing_conditions=("retry_reason_or_escalation",),
+        evidence="stale",
+        verification_run_state="not_started",
+        verification_drift_reason="VERIFICATION_NOT_STARTED_UNVERIFIED_SUBJECT",
+    )
+    assert [i["condition"] for i in f_sync["advice_items"]] == ["verification_not_started"]
+    step_fs = f_sync["advice_items"][0]["suggested_next_step"]
+    assert (
+        "aiflow begin TASK-0001" in step_fs
+        and "aiflow verify TASK-0001 --actor <VERIFIER>" in step_fs
+    )
+
+    f_esc = run_adv(
+        current_state="FAILED",
+        missing_conditions=("retry_reason_or_escalation",),
+        evidence="stale",
+        events=(_ev("verification_failed", 3, scope_expanded=True),),
+        verification_run_state="not_started",
+        verification_drift_reason="VERIFICATION_NOT_STARTED_DIRTY_WORKTREE",
+    )
+    assert [i["condition"] for i in f_esc["advice_items"]] == ["verification_not_started"]
+    step_fe = f_esc["advice_items"][0]["suggested_next_step"]
+    assert "aiflow escalate TASK-0001" in step_fe and "aiflow begin" not in step_fe
+
+    # 3. VERIFIED suppresses final_route; APPROVED_FOR_MERGE refuses external_merge_pass;
+    #    WAITING_FOR_FINAL_REVIEW suppresses both v2_finalization & verification_evidence;
+    #    reverification suppresses legacy sync/evidence/fallback (keeps stale class/approval);
+    #    unknown_dirty suppresses verification_not_started and implementation_result;
+    #    finalization is suppressed during not_started drift.
+    ver_drift = run_adv(
+        current_state="VERIFIED",
+        missing_conditions=("final_route",),
+        verification_run_state="not_started",
+        verification_drift_reason="VERIFICATION_NOT_STARTED_DIRTY_WORKTREE",
+    )
+    assert [i["condition"] for i in ver_drift["advice_items"]] == ["verification_not_started"]
+
+    app_drift = run_adv(
+        current_state="APPROVED_FOR_MERGE",
+        merge_readiness="gate_required",
+        missing_conditions=("external_merge",),
+        evidence="passed",
+        gate_passed=True,
+        gate_codes=(),
+        verification_run_state="not_started",
+        verification_drift_reason="VERIFICATION_NOT_STARTED_DIRTY_WORKTREE",
+    )
+    ext_item = next(i for i in app_drift["advice_items"] if i["condition"] == "external_merge")
+    assert ext_item["category"] == "complete_machine_evidence"
+
+    wfr_v2_drift = run_adv(
+        current_state="WAITING_FOR_FINAL_REVIEW",
+        missing_conditions=("code_approval",),
+        evidence="awaiting_implementation_review_or_finalization",
+        approvals="not_available",
+        reviews=_rev("implementation", "APPROVE"),
+        verification_run_state="not_started",
+        verification_drift_reason="VERIFICATION_NOT_STARTED_UNVERIFIED_SUBJECT",
+    )
+    assert [i["condition"] for i in wfr_v2_drift["advice_items"]] == [
+        "verification_not_started",
+        "code_approval",
+    ]
+
+    rev_drift = run_adv(
+        current_state="APPROVED_FOR_MERGE",
+        merge_readiness="reverification_required",
+        missing_conditions=("reverification",),
+        observed_head=COMMIT_B,
+        classification="stale",
+        approvals="stale",
+        evidence="stale",
+        gate_codes=("GATE_CLASSIFICATION_STALE", "GATE_EVIDENCE_STALE", "GATE_CODE_APPROVAL_STALE"),
+        verification_run_state="not_started",
+        verification_drift_reason="VERIFICATION_NOT_STARTED_UNSYNCED_COMMIT",
+    )
+    assert [i["condition"] for i in rev_drift["advice_items"]] == [
+        "verification_not_started",
+        "classification_stale",
+        "approval_revalidation",
+    ]
+
+    unk_drift = run_adv(
+        current_state="IMPLEMENTING",
+        missing_conditions=("implementation_result",),
+        worktree_dirty=True,
+        dirty_paths=(),
+        verification_run_state="not_started",
+        verification_drift_reason="VERIFICATION_NOT_STARTED_DIRTY_WORKTREE",
+    )
+    assert [i["condition"] for i in unk_drift["advice_items"]] == ["worktree_dirty_paths_unknown"]
+
+    fin_drift = run_adv(
+        current_state="WAITING_FOR_FINAL_REVIEW",
+        missing_conditions=("finalization",),
+        verification_run_state="not_started",
+        verification_drift_reason="VERIFICATION_NOT_STARTED_UNVERIFIED_SUBJECT",
+    )
+    assert [i["condition"] for i in fin_drift["advice_items"]] == ["verification_not_started"]
+
+    # APPROVED_FOR_MERGE reverification with out-of-scope or unknown dirty paths must NOT leak
+    # reverify_evidence or reverify_fallback (bare verify commands).
+    app_oos = run_adv(
+        current_state="APPROVED_FOR_MERGE",
+        merge_readiness="reverification_required",
+        missing_conditions=("reverification",),
+        worktree_dirty=True,
+        dirty_paths=("outside.txt",),
+        evidence="stale",
+        verification_run_state="not_started",
+        verification_drift_reason="VERIFICATION_NOT_STARTED_DIRTY_WORKTREE",
+    )
+    assert [i["condition"] for i in app_oos["advice_items"]] == ["worktree_dirty_out_of_scope"]
+
+    for ev_st in ("stale", "passed"):
+        app_unk = run_adv(
+            current_state="APPROVED_FOR_MERGE",
+            merge_readiness="reverification_required",
+            missing_conditions=("reverification",),
+            worktree_dirty=True,
+            dirty_paths=(),
+            evidence=ev_st,
+            verification_run_state="not_started",
+            verification_drift_reason="VERIFICATION_NOT_STARTED_DIRTY_WORKTREE",
+        )
+        assert [i["condition"] for i in app_unk["advice_items"]] == ["worktree_dirty_paths_unknown"]
+
+    # Escaping symlink under an allowed path must be rejected by _dirty_oos via repository_root.
+    outside_f = tmp_path.parent / "advise-symlink-escape.txt"
+    outside_f.write_text("escape\n", encoding="utf-8")
+    link_p = tmp_path / "src/aiflow/escaped.py"
+    link_p.parent.mkdir(parents=True, exist_ok=True)
+    used_real_symlink = False
+    try:
+        link_p.symlink_to(outside_f)
+        used_real_symlink = True
+    except OSError:
+        link_p.write_text("stub\n", encoding="utf-8")
+    with monkeypatch.context() as mp:
+        if not used_real_symlink:
+            from aiflow import scope as scope_mod
+            from aiflow.errors import ContractError
+
+            mp.setattr(
+                scope_mod,
+                "resolve_repository_path",
+                lambda *_a, **_kw: (_ for _ in ()).throw(
+                    ContractError("symlink escape", code="SCOPE_PATH_ESCAPE")
+                ),
+            )
+        esc_rep = run_adv(
+            current_state="IMPLEMENTING",
+            missing_conditions=("implementation_result",),
+            worktree_dirty=True,
+            dirty_paths=("src/aiflow/escaped.py",),
+            verification_run_state="not_started",
+            verification_drift_reason="VERIFICATION_NOT_STARTED_DIRTY_WORKTREE",
+        )
+        assert [i["condition"] for i in esc_rep["advice_items"]] == ["worktree_dirty_out_of_scope"]
+
+    # RF-004: VERIFYING suppresses verification_result (aiflow verify --finalize) on out-of-scope
+    # or unknown dirty paths while preserving REC-11 when clean.
+    ver_clean = run_adv(
+        current_state="VERIFYING",
+        missing_conditions=("verification_result",),
+        verification_run_state="verifying",
+    )
+    assert [i["condition"] for i in ver_clean["advice_items"]] == ["verification_result"]
+    ver_oos = run_adv(
+        current_state="VERIFYING",
+        missing_conditions=("verification_result",),
+        worktree_dirty=True,
+        dirty_paths=("outside.txt",),
+        verification_run_state="verifying",
+    )
+    assert [i["condition"] for i in ver_oos["advice_items"]] == ["worktree_dirty_out_of_scope"]
+    ver_unk = run_adv(
+        current_state="VERIFYING",
+        missing_conditions=("verification_result",),
+        worktree_dirty=True,
+        dirty_paths=(),
+        verification_run_state="verifying",
+    )
+    assert [i["condition"] for i in ver_unk["advice_items"]] == ["worktree_dirty_paths_unknown"]
+
+    # RF-007: Node 3.2 V2 with task-only attestation ahead of subject (HEAD != subject_commit on
+    # UNVERIFIED_SUBJECT) directs to new task <NEW-TASK-ID> across all 3 post-verify states and
+    # suppresses old-task review/code_approval/reverification/freeze/classify even under
+    # concurrent specification and classification staleness.
+    n2_stale_gate = GateDecision(
+        "TASK-0001",
+        False,
+        "REVIEW",
+        "V2",
+        ("GATE_STATE_INVALID", "GATE_CLASSIFICATION_STALE", "GATE_SPEC_STALE"),
+        (),
+    )
+    for st_att, miss_att, exp_att_conds in (
+        ("VERIFIED", ("final_route",), ["verification_not_started"]),
+        ("WAITING_FOR_FINAL_REVIEW", ("code_approval",), ["verification_not_started"]),
+        ("WAITING_FOR_FINAL_REVIEW", ("implementation_review",), ["verification_not_started"]),
+        ("WAITING_FOR_FINAL_REVIEW", ("reverification",), ["verification_not_started"]),
+        (
+            "APPROVED_FOR_MERGE",
+            ("reverification",),
+            ["status_gate_mismatch", "verification_not_started"],
+        ),
+        (
+            "APPROVED_FOR_MERGE",
+            ("external_merge",),
+            ["status_gate_mismatch", "verification_not_started", "external_merge"],
+        ),
+    ):
+        nv2_att = run_adv(
+            current_state=st_att,
+            verification_level="V2",
+            policy_kind="node_3_2",
+            classification="stale",
+            gate=n2_stale_gate,
+            missing_conditions=miss_att,
+            observed_head=COMMIT_B,
+            evidence="stale",
+            verification_run_state="not_started",
+            verification_drift_reason="VERIFICATION_NOT_STARTED_UNVERIFIED_SUBJECT",
+        )
+        assert [i["condition"] for i in nv2_att["advice_items"]] == exp_att_conds
+        step_att = next(
+            i["suggested_next_step"]
+            for i in nv2_att["advice_items"]
+            if i["condition"] == "verification_not_started"
+        )
+        assert (
+            "CLASSIFICATION_GIT_MISMATCH" in step_att
+            and "aiflow verify <NEW-TASK-ID> --actor <VERIFIER> --node-materials <SHA256> "
+            "--installed-mutations <IMUT-ID>"
+            in step_att
+            and "aiflow escalate" not in step_att
+            and all(
+                "aiflow verify TASK-0001" not in i["suggested_next_step"]
+                and "aiflow freeze" not in i["suggested_next_step"]
+                and "aiflow classify" not in i["suggested_next_step"]
+                for i in nv2_att["advice_items"]
+            )
+        )
+
+    # RF-010: Policy unavailable fails closed on non-drift IMPLEMENTING (no_changes) & VERIFYING,
+    # and still emits verification_policy_unavailable alongside a scope blocker.
+    for st_p, miss_p, vst_p in (
+        ("IMPLEMENTING", ("implementation_result",), "no_changes"),
+        ("VERIFYING", ("verification_result",), "verifying"),
+    ):
+        pol_rep = run_adv(
+            current_state=st_p,
+            policy_kind="unavailable",
+            missing_conditions=miss_p,
+            verification_run_state=vst_p,
+        )
+        assert [(i["category"], i["condition"]) for i in pol_rep["advice_items"]] == [
+            ("retain_unknown", "verification_policy_unavailable")
+        ]
+        assert "aiflow verify" not in pol_rep["advice_items"][0]["suggested_next_step"]
+
+    pol_oos = run_adv(
+        current_state="VERIFYING",
+        policy_kind="unavailable",
+        missing_conditions=("verification_result",),
+        worktree_dirty=True,
+        dirty_paths=(".ai/policy/permissions.yaml",),
+        verification_run_state="verifying",
+    )
+    assert [(i["category"], i["condition"]) for i in pol_oos["advice_items"]] == [
+        ("stop_out_of_scope", "worktree_dirty_out_of_scope"),
+        ("retain_unknown", "verification_policy_unavailable"),
+    ]
+    assert all("aiflow verify" not in i["suggested_next_step"] for i in pol_oos["advice_items"])
+
+    # RF-011: Committed out-of-scope or unknown committed scope blocks sync/begin/verify.
+    for st_c, miss_c in (
+        ("IMPLEMENTING", ("implementation_result",)),
+        ("FAILED", ("retry_reason_or_escalation",)),
+    ):
+        coos_rep = run_adv(
+            current_state=st_c,
+            missing_conditions=miss_c,
+            committed_scope_oos=("tracked.txt",),
+            verification_run_state="not_started",
+            verification_drift_reason="VERIFICATION_NOT_STARTED_UNSYNCED_COMMIT",
+        )
+        assert [(i["category"], i["condition"]) for i in coos_rep["advice_items"]] == [
+            ("stop_out_of_scope", "committed_scope_out_of_scope")
+        ]
+        cunk_rep = run_adv(
+            current_state=st_c,
+            missing_conditions=miss_c,
+            committed_scope_oos=None,
+            verification_run_state="not_started",
+            verification_drift_reason="VERIFICATION_NOT_STARTED_UNSYNCED_COMMIT",
+        )
+        assert [(i["category"], i["condition"]) for i in cunk_rep["advice_items"]] == [
+            ("retain_unknown", "committed_scope_unknown")
+        ]
+        inel_rep = run_adv(
+            current_state=st_c,
+            missing_conditions=miss_c,
+            sync_ineligible_paths=(".ai/tasks/TASK-0002/task.yaml",),
+            verification_run_state="not_started",
+            verification_drift_reason="VERIFICATION_NOT_STARTED_DIRTY_WORKTREE",
+        )
+        assert [(i["category"], i["condition"]) for i in inel_rep["advice_items"]] == [
+            ("repair_in_scope", "subject_sync_ineligible")
+        ]
+        nrev_rep = run_adv(
+            current_state=st_c,
+            missing_conditions=miss_c,
+            net_revert_to_subject=True,
+            verification_run_state="not_started",
+            verification_drift_reason="VERIFICATION_NOT_STARTED_DIRTY_WORKTREE",
+        )
+        assert [i["condition"] for i in nrev_rep["advice_items"]] == ["verification_not_started"]
+        step_nr = nrev_rep["advice_items"][0]["suggested_next_step"]
+        assert (
+            "aiflow status TASK-0001" in step_nr
+            and "aiflow advise TASK-0001" in step_nr
+            and "confirm `subject_commit` advances to HEAD" not in step_nr
+            and "aiflow verify" not in step_nr
+        )
+        rest_rep = run_adv(
+            current_state=st_c,
+            missing_conditions=miss_c,
+            restored_untracked_paths=("tracked.txt",),
+            verification_run_state="not_started",
+            verification_drift_reason="VERIFICATION_NOT_STARTED_DIRTY_WORKTREE",
+        )
+        assert [i["condition"] for i in rest_rep["advice_items"]] == ["verification_not_started"]
+        step_rs = rest_rep["advice_items"][0]["suggested_next_step"]
+        assert (
+            "aiflow status TASK-0001" in step_rs
+            and "aiflow advise TASK-0001" in step_rs
+            and "aiflow sync" not in step_rs
+            and "aiflow begin" not in step_rs
+            and "aiflow verify" not in step_rs
+        )
+
+    nrev_esc = run_adv(
+        current_state="FAILED",
+        missing_conditions=("retry_reason_or_escalation",),
+        events=(_ev("verification_failed", 3, scope_expanded=True),),
+        net_revert_to_subject=True,
+        verification_run_state="not_started",
+        verification_drift_reason="VERIFICATION_NOT_STARTED_DIRTY_WORKTREE",
+    )
+    assert [i["condition"] for i in nrev_esc["advice_items"]] == ["verification_not_started"]
+    assert "aiflow escalate TASK-0001" in nrev_esc["advice_items"][0]["suggested_next_step"]
+
+    rest_esc = run_adv(
+        current_state="FAILED",
+        missing_conditions=("retry_reason_or_escalation",),
+        events=(_ev("verification_failed", 3, scope_expanded=True),),
+        restored_untracked_paths=("tracked.txt",),
+        verification_run_state="not_started",
+        verification_drift_reason="VERIFICATION_NOT_STARTED_DIRTY_WORKTREE",
+    )
+    assert [i["condition"] for i in rest_esc["advice_items"]] == ["verification_not_started"]
+    assert "aiflow escalate TASK-0001" in rest_esc["advice_items"][0]["suggested_next_step"]
+
+    # RF-016: FAILED with escalating failure marker preserves mandatory escalation even when
+    # scope_blocked (sync_ineligible, out-of-scope dirty) or non-drifted FAILED.
+    esc_inel = run_adv(
+        current_state="FAILED",
+        missing_conditions=("retry_reason_or_escalation",),
+        events=(_ev("verification_failed", 3, scope_expanded=True),),
+        sync_ineligible_paths=(".ai/tasks/TASK-0002/task.yaml",),
+        verification_run_state="not_started",
+        verification_drift_reason="VERIFICATION_NOT_STARTED_DIRTY_WORKTREE",
+    )
+    assert [(i["category"], i["condition"]) for i in esc_inel["advice_items"]] == [
+        ("repair_in_scope", "subject_sync_ineligible"),
+        ("residual_human_decision", "retry_reason_or_escalation"),
+    ]
+    assert any(
+        "aiflow escalate TASK-0001" in i["suggested_next_step"] for i in esc_inel["advice_items"]
+    )
+    assert all(
+        "aiflow sync" not in i["suggested_next_step"]
+        and "aiflow begin" not in i["suggested_next_step"]
+        and "aiflow verify" not in i["suggested_next_step"]
+        for i in esc_inel["advice_items"]
+    )
+
+    esc_oos = run_adv(
+        current_state="FAILED",
+        missing_conditions=("retry_reason_or_escalation",),
+        events=(_ev("verification_failed", 3, scope_expanded=True),),
+        worktree_dirty=True,
+        dirty_paths=("outside.txt",),
+        verification_run_state="not_started",
+        verification_drift_reason="VERIFICATION_NOT_STARTED_DIRTY_WORKTREE",
+    )
+    assert [(i["category"], i["condition"]) for i in esc_oos["advice_items"]] == [
+        ("stop_out_of_scope", "worktree_dirty_out_of_scope"),
+        ("residual_human_decision", "retry_reason_or_escalation"),
+    ]
+    assert any(
+        "aiflow escalate TASK-0001" in i["suggested_next_step"] for i in esc_oos["advice_items"]
+    )
+
+    esc_clean = run_adv(
+        current_state="FAILED",
+        missing_conditions=("retry_reason_or_escalation",),
+        events=(_ev("verification_failed", 3, scope_expanded=True),),
+        verification_run_state="failed",
+        verification_drift_reason=None,
+    )
+    assert [(i["category"], i["condition"]) for i in esc_clean["advice_items"]] == [
+        ("residual_human_decision", "retry_reason_or_escalation")
+    ]
+    assert "aiflow escalate TASK-0001" in esc_clean["advice_items"][0]["suggested_next_step"]
+    assert "aiflow begin" not in esc_clean["advice_items"][0]["suggested_next_step"]
+
+    # 4. Non-drifted run states never emit verification_not_started
+    for vstate in (
+        "verifying",
+        "failed",
+        "no_changes",
+        "awaiting_finalization",
+        "passed",
+        "not_applicable",
+    ):
+        clean_rep = run_adv(
+            current_state="IMPLEMENTING",
+            missing_conditions=("implementation_result",),
+            verification_run_state=vstate,
+            verification_drift_reason=None,
+        )
+        assert not any(
+            i["condition"] == "verification_not_started" for i in clean_rep["advice_items"]
+        )

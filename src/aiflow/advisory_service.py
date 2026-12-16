@@ -11,7 +11,7 @@ from aiflow.gate import GateDecision, evaluate_gate
 from aiflow.review_service import list_review_records
 from aiflow.scope import assess_scope
 from aiflow.status_service import StatusSummary, summarize_task
-from aiflow.task_service import load_task_record
+from aiflow.task_service import ESCALATING_FAILURE_MARKERS, load_task_record
 
 ADVISORY_SCHEMA_VERSION, ADVISORY_DESIGN_VERSION = "1.0", "advisory-status-explanation-v0"
 ADVISORY_MODE, ADVISORY_PURPOSE = "offline_advisory", "offline_status_explanation"
@@ -66,6 +66,9 @@ failed_with_evidence|RS|Task is FAILED with evidence (evidence={evidence}).|\
 Repair in scope and retry `aiflow begin {task_id}`.||0
 failed_no_evidence|RU|Task is FAILED without evidence or failure details.|\
 Collect verification evidence before retrying.||0
+failed_escalation_required|HD|\
+Task is FAILED with an escalating failure marker; retry is blocked until escalation.|\
+Run `aiflow escalate {task_id} ...` before retrying.|status:FAILED|1
 resolved_after_block|CM|Resolution follows the latest block/escalation event.|\
 Run `aiflow classify {task_id} --actor <ACTOR>`.||0
 block_missing_cause|RU|Task is {current_state} without reason_code or blocking_reasons.|\
@@ -127,6 +130,25 @@ Merge externally, then `aiflow close {task_id} --result merged`.|\
 status:APPROVED_FOR_MERGE,gate:PASS|0
 external_merge_reject|ME|External merge pending, but Gate has not passed.|\
 Resolve Gate reason codes before merging.|status:external_merge,gate:REJECT|0
+verification_not_started|ME|\
+Unverified changes exist with no active verification run ({drift_reason}; \
+not REC-11 VERIFYING).|{next_step}|status:verification_run_state,status:{drift_reason}|0
+verification_policy_unavailable|RU|\
+Active Policy could not be established to guide verification ({policy_note}).|\
+Restore or validate the repository Policy bundle before running verification.|\
+status:verification_run_state|0
+committed_scope_out_of_scope|OS|Committed paths outside allowed_scope: {preview}{suffix}.|\
+Revert out-of-scope commits or escalate for scope before syncing or verifying.|\
+status:observed_head,task:allowed_scope|0
+committed_scope_unknown|RU|Committed paths could not be checked against allowed_scope.|\
+Inspect git diff against allowed_scope before syncing or verifying.|\
+status:observed_head|0
+subject_sync_ineligible|RS|\
+In-scope changes touch only other-task .ai/tasks/ paths ({preview}{suffix}), \
+which cannot advance subject_commit via aiflow sync (VERIFY_SCOPE_EXCEEDED).|\
+Revert those .ai/tasks/ changes, pair them with an in-scope non-.ai/tasks/ change, \
+or handle them in their owning task before syncing or verifying.|\
+status:observed_head,status:worktree_dirty|0
 unknown_condition|RU|Unclassified missing condition '{condition}'.|\
 Inspect `aiflow status {task_id}` and `aiflow gate {task_id}`.|status:{condition}|0
 """.strip()
@@ -190,16 +212,25 @@ class _AdviceBuilder:
         return list(self._items)
 
 
-def _dirty_oos(summary: StatusSummary, task: Mapping[str, Any]) -> tuple[str, ...]:
-    if not summary.worktree_dirty or not summary.dirty_paths:
+def _dirty_oos(
+    summary: StatusSummary, task: Mapping[str, Any], repository_root: Path | None = None
+) -> tuple[str, ...]:
+    paths = tuple(dict.fromkeys((*summary.dirty_paths, *(summary.worktree_scope_paths or ()))))
+    if not summary.worktree_dirty or not paths:
         return ()
     alw = task.get("allowed_scope")
     if isinstance(alw, list) and alw and all(isinstance(i, str) and i.strip() for i in alw):
         try:
-            return assess_scope(summary.dirty_paths, alw, task_id=summary.task_id).out_of_scope
+            return assess_scope(
+                paths,
+                alw,
+                task_id=summary.task_id,
+                repository_root=repository_root,
+                cache_patterns=(),
+            ).out_of_scope
         except AiflowError:
             pass
-    return tuple(summary.dirty_paths)
+    return paths
 
 
 def _add_review_advice(b: _AdviceBuilder, reviews: Sequence[Mapping[str, Any]], stage: str) -> None:
@@ -257,16 +288,35 @@ def _add_blocked_advice(
     )
 
 
+_VERIFY_CONDITIONS = frozenset(
+    {
+        "implementation_result",
+        "verification_result",
+        "finalization",
+        "final_route",
+        "code_approval",
+        "reverification",
+        "retry_reason_or_escalation",
+    }
+)
+
+
 def _add_reverification(
-    b: _AdviceBuilder, s: StatusSummary, codes: Sequence[str], dirty_oos: tuple[str, ...]
+    b: _AdviceBuilder,
+    s: StatusSummary,
+    codes: Sequence[str],
+    *,
+    scope_blocked: bool = False,
+    policy_known: bool = True,
 ) -> None:
+    suppress_verify = s.verification_run_state == "not_started" or scope_blocked or not policy_known
     sync_hit = (
-        s.subject_commit is not None
+        not suppress_verify
+        and s.subject_commit is not None
         and s.observed_head != s.subject_commit
-        and not dirty_oos
         and "GATE_REPOSITORY_CHANGED" not in codes
     )
-    ev_hit = (
+    ev_hit = not suppress_verify and (
         s.evidence != "passed"
         or "GATE_EVIDENCE_STALE" in codes
         or "GATE_EVIDENCE_NOT_PASSED" in codes
@@ -291,8 +341,116 @@ def _add_reverification(
         if hit:
             b.emit(key, cond)
             added = True
-    if not added:
+    if not added and not suppress_verify:
         b.emit("reverify_fallback", "reverification")
+
+
+def _has_escalating_failure_marker(events: Sequence[Mapping[str, Any]]) -> bool:
+    fail = next((e for e in reversed(events) if e.get("event_type") == "verification_failed"), None)
+    pl = fail.get("payload") if fail is not None else None
+    return isinstance(pl, Mapping) and any(bool(pl.get(m)) for m in ESCALATING_FAILURE_MARKERS)
+
+
+def _verification_not_started_step(
+    task_id: str,
+    state: str,
+    reason: str,
+    *,
+    escalating_failure: bool,
+    node_policy: bool = False,
+    node_v2: bool = False,
+    head_matches_subject: bool = True,
+    net_revert_to_subject: bool = False,
+    restored_untracked_paths: tuple[str, ...] = (),
+) -> str:
+    if state == "FAILED" and escalating_failure:
+        return (
+            f"Failure recorded an escalating marker; run `aiflow escalate {task_id} ...` "
+            "before retrying."
+        )
+    if restored_untracked_paths and reason == "VERIFICATION_NOT_STARTED_DIRTY_WORKTREE":
+        preview = ", ".join(restored_untracked_paths[:5])
+        suffix = (
+            f" (+{len(restored_untracked_paths) - 5} more)"
+            if len(restored_untracked_paths) > 5
+            else ""
+        )
+        return (
+            f"Restored previously-deleted paths ({preview}{suffix}) are untracked, so net "
+            f"sync eligibility relative to subject_commit cannot be determined until staged; "
+            f"stage or discard them in scope, then re-run `aiflow status {task_id}` and "
+            f"`aiflow advise {task_id}` to reassess before syncing, retrying, or verifying."
+        )
+    if net_revert_to_subject and reason == "VERIFICATION_NOT_STARTED_DIRTY_WORKTREE":
+        return (
+            f"Worktree changes revert pending edits back to subject_commit (net non-governance "
+            f"diff is empty, so `aiflow sync {task_id}` will not advance `subject_commit`); "
+            f"commit or discard the revert in scope, then re-run `aiflow status {task_id}` and "
+            f"`aiflow advise {task_id}` to reassess before syncing, retrying, or verifying."
+        )
+    verify_cmd = f"aiflow verify {task_id} --actor <VERIFIER>"
+    if node_policy:
+        verify_cmd += " --node-materials <SHA256>"
+        if node_v2:
+            verify_cmd += " --installed-mutations <IMUT-ID>"
+    if node_v2 and state in {"VERIFIED", "WAITING_FOR_FINAL_REVIEW", "APPROVED_FOR_MERGE"}:
+        new_verify_cmd = verify_cmd.replace(f"verify {task_id}", "verify <NEW-TASK-ID>", 1)
+        if reason == "VERIFICATION_NOT_STARTED_UNVERIFIED_SUBJECT" and not head_matches_subject:
+            return (
+                f"Node V2 verification requires IMPLEMENTING ({state} is rejected with "
+                f"VERIFY_STATE_INVALID) and HEAD differs from subject_commit (same-task "
+                f"recovery classification fails with CLASSIFICATION_GIT_MISMATCH because sync "
+                f"will not advance over task-only commits); start a new task <NEW-TASK-ID> on "
+                f"the target HEAD, prepare fresh installed mutations, then run `{new_verify_cmd}`."
+            )
+        reenter = (
+            f"Node V2 verification requires IMPLEMENTING ({state} is rejected with "
+            f"VERIFY_STATE_INVALID and sync preserves {state}); re-enter IMPLEMENTING via "
+            f"`aiflow escalate {task_id} ...` -> `aiflow resolve` (with applicable authorization) "
+            f"-> `aiflow classify` -> required ASK `answer` and/or design review + "
+            f"`approve --type spec` to reach READY_TO_IMPLEMENT -> `aiflow begin`, prepare "
+            f"fresh installed mutations, and run `{verify_cmd}` (or start a new task "
+            f"<NEW-TASK-ID> and run `{new_verify_cmd}`)."
+        )
+        if reason == "VERIFICATION_NOT_STARTED_DIRTY_WORKTREE":
+            return (
+                f"Commit in-scope changes, run `aiflow sync {task_id} --actor <ACTOR>` and "
+                f"confirm `subject_commit` advances to HEAD. {reenter}"
+            )
+        if reason == "VERIFICATION_NOT_STARTED_UNSYNCED_COMMIT":
+            return (
+                f"Run `aiflow sync {task_id} --actor <ACTOR>` and confirm `subject_commit` "
+                f"advances to HEAD. {reenter}"
+            )
+        return reenter
+    if state == "FAILED":
+        if reason == "VERIFICATION_NOT_STARTED_DIRTY_WORKTREE":
+            return (
+                f"Check scope, commit in-scope changes, run `aiflow sync {task_id} "
+                f"--actor <ACTOR>` and confirm `subject_commit` advances to HEAD, then run "
+                f"`aiflow begin {task_id} --actor <ACTOR> --reason <FIX>` and `{verify_cmd}`."
+            )
+        if reason == "VERIFICATION_NOT_STARTED_UNSYNCED_COMMIT":
+            return (
+                f"Check scope, run `aiflow sync {task_id} --actor <ACTOR>` and confirm "
+                f"`subject_commit` advances to HEAD, then run "
+                f"`aiflow begin {task_id} --actor <ACTOR> --reason <FIX>` and "
+                f"`{verify_cmd}`."
+            )
+        return (
+            f"Run `aiflow begin {task_id} --actor <ACTOR> --reason <FIX>`, then run `{verify_cmd}`."
+        )
+    if reason == "VERIFICATION_NOT_STARTED_DIRTY_WORKTREE":
+        return (
+            f"Commit in-scope changes, run `aiflow sync {task_id} --actor <ACTOR>` and confirm "
+            f"`subject_commit` advances to HEAD, then run `{verify_cmd}`."
+        )
+    if reason == "VERIFICATION_NOT_STARTED_UNSYNCED_COMMIT":
+        return (
+            f"Run `aiflow sync {task_id} --actor <ACTOR>` and confirm `subject_commit` advances "
+            f"to HEAD, then run `{verify_cmd}`."
+        )
+    return f"Run `{verify_cmd}` (task is not in VERIFYING / REC-11)."
 
 
 def _merged_commit(events: Sequence[Mapping[str, Any]]) -> str | None:
@@ -314,15 +472,26 @@ def _add_condition_advice(
     reviews: Sequence[Mapping[str, Any]],
     gate: GateDecision | None,
     codes: Sequence[str],
-    dirty_oos: tuple[str, ...],
+    *,
+    scope_blocked: bool = False,
+    policy_known: bool = True,
+    new_task_only: bool = False,
+    escalating_failure: bool = False,
 ) -> None:
     if s.current_state == "MERGED" and not s.missing_conditions:
         mc = _merged_commit(events)
         b.emit("merged", merge_note=f" (merge commit {mc[:12]})" if mc else "")
         return
+    block_verify = s.verification_run_state == "not_started" or scope_blocked or not policy_known
     for cond in s.missing_conditions:
-        if cond in {"ask_answer", "verification_result", "finalization"}:
+        if cond == "ask_answer":
             b.emit(cond)
+        elif cond == "verification_result":
+            if not scope_blocked and policy_known:
+                b.emit(cond)
+        elif cond == "finalization":
+            if not block_verify:
+                b.emit(cond)
         elif cond in {"classification", "route_resolution"}:
             b.emit("classify_required", cond)
         elif cond == "spec_frozen":
@@ -340,37 +509,43 @@ def _add_condition_advice(
                 b.emit("begin_classification", "classification_freshness")
             elif s.route == "REVIEW" and s.approvals != "current":
                 b.emit("begin_spec_approval", "spec_approval")
-            elif not dirty_oos:
+            elif not scope_blocked:
                 b.emit("begin")
-        elif cond == "implementation_result" and not dirty_oos:
+        elif cond == "implementation_result" and not block_verify:
             if s.subject_commit is None or (
                 s.observed_head != s.subject_commit and not s.worktree_dirty
             ):
                 b.emit("impl_subject_sync", "subject_sync")
             b.emit("implementation_result")
         elif cond == "final_route":
-            if s.route == "REVIEW":
-                _add_review_advice(b, reviews, "implementation")
-            b.emit("final_route")
+            if not block_verify:
+                if s.route == "REVIEW":
+                    _add_review_advice(b, reviews, "implementation")
+                b.emit("final_route")
         elif cond == "implementation_review":
-            _add_review_advice(b, reviews, "implementation")
+            if not new_task_only:
+                _add_review_advice(b, reviews, "implementation")
         elif cond == "code_approval":
-            if s.evidence == "awaiting_implementation_review_or_finalization":
+            if s.evidence == "awaiting_implementation_review_or_finalization" and not block_verify:
                 b.emit("v2_finalization", "verification_finalization")
-            elif s.evidence != "passed":
+            elif s.evidence != "passed" and not block_verify:
                 b.emit("verification_evidence")
-            _add_review_advice(b, reviews, "implementation")
-            b.emit("code_approval")
+            if not new_task_only:
+                _add_review_advice(b, reviews, "implementation")
+                b.emit("code_approval")
         elif cond == "external_merge":
             k = (
                 "external_merge_pass"
-                if gate is not None and gate.passed
+                if gate is not None and gate.passed and not block_verify
                 else "external_merge_reject"
             )
             b.emit(k, "external_merge")
         elif cond == "reverification":
-            _add_reverification(b, s, codes, dirty_oos)
-        elif cond == "retry_reason_or_escalation" and not dirty_oos:
+            if not new_task_only:
+                _add_reverification(
+                    b, s, codes, scope_blocked=scope_blocked, policy_known=policy_known
+                )
+        elif cond == "retry_reason_or_escalation" and not block_verify and not escalating_failure:
             fev = next(
                 (e for e in reversed(events) if e.get("event_type") == "verification_failed"), None
             )
@@ -444,14 +619,59 @@ def advise_task(repository_root: Path, task_id: str) -> dict[str, Any]:
         None,
     )
     codes = list(gate.reason_codes) if gate is not None else []
-    dirty_oos, b = _dirty_oos(s, rec.task), _AdviceBuilder(s)
+    dirty_oos = _dirty_oos(s, rec.task, repository_root)
+    unknown_dirty = s.worktree_dirty and not s.dirty_paths and not s.worktree_scope_paths
+    committed_oos = s.committed_scope_oos
+    committed_unknown = committed_oos is None
+    sync_ineligible = tuple(
+        p for p in s.sync_ineligible_paths if p not in dirty_oos and p not in (committed_oos or ())
+    )
+    policy_known = s.policy_kind in {"python", "node", "node_3_2"}
+    scope_blocked = (
+        bool(dirty_oos)
+        or unknown_dirty
+        or bool(committed_oos)
+        or committed_unknown
+        or bool(sync_ineligible)
+        or "GATE_SCOPE_OUT_OF_BOUNDS" in codes
+        or ("GATE_REPOSITORY_CHANGED" in codes and s.current_state != "MERGED")
+    )
+    verify_relevant = s.verification_run_state == "not_started" or any(
+        c in _VERIFY_CONDITIONS for c in s.missing_conditions
+    )
+    head_matches_subject = s.subject_commit is not None and s.observed_head == s.subject_commit
+    node_v2 = s.policy_kind == "node_3_2" and s.verification_level == "V2"
+    new_task_only = (
+        not scope_blocked
+        and policy_known
+        and node_v2
+        and s.current_state in {"VERIFIED", "WAITING_FOR_FINAL_REVIEW", "APPROVED_FOR_MERGE"}
+        and s.verification_run_state == "not_started"
+        and s.verification_drift_reason == "VERIFICATION_NOT_STARTED_UNVERIFIED_SUBJECT"
+        and not head_matches_subject
+    )
+    b = _AdviceBuilder(s)
     terminal_merged = s.current_state == "MERGED" and not s.missing_conditions and gate_err is None
     if not terminal_merged:
         if dirty_oos:
             sfx = f" (+{len(dirty_oos) - 5} more)" if len(dirty_oos) > 5 else ""
             b.emit("worktree_dirty_out_of_scope", preview=", ".join(dirty_oos[:5]), suffix=sfx)
-        elif s.worktree_dirty and not s.dirty_paths:
+        elif unknown_dirty:
             b.emit("worktree_dirty_paths_unknown")
+        if committed_oos:
+            csfx = f" (+{len(committed_oos) - 5} more)" if len(committed_oos) > 5 else ""
+            b.emit(
+                "committed_scope_out_of_scope", preview=", ".join(committed_oos[:5]), suffix=csfx
+            )
+        elif committed_unknown:
+            b.emit("committed_scope_unknown")
+        if sync_ineligible:
+            ssfx = f" (+{len(sync_ineligible) - 5} more)" if len(sync_ineligible) > 5 else ""
+            b.emit(
+                "subject_sync_ineligible",
+                preview=", ".join(sync_ineligible[:5]),
+                suffix=ssfx,
+            )
         for gcode in ("GATE_SCOPE_OUT_OF_BOUNDS", "GATE_REPOSITORY_CHANGED"):
             if gcode in codes:
                 b.emit(gcode)
@@ -459,6 +679,8 @@ def advise_task(repository_root: Path, task_id: str) -> dict[str, Any]:
             "GATE_SCOPE_OUT_OF_BOUNDS" not in codes
             and "GATE_SCOPE_CHANGED" in codes
             and not dirty_oos
+            and not committed_oos
+            and not sync_ineligible
             and (not s.worktree_dirty or s.current_state not in {"IMPLEMENTING", "FAILED"})
         ):
             b.emit("GATE_SCOPE_CHANGED")
@@ -469,12 +691,66 @@ def advise_task(repository_root: Path, task_id: str) -> dict[str, Any]:
             assert gate is not None
             if _is_mismatch(s, gate):
                 b.emit("status_gate_mismatch", gate_passed=gate.passed)
-            if "reverification" not in s.missing_conditions:
+            if "reverification" not in s.missing_conditions and not new_task_only:
                 if s.classification == "stale" and s.current_state not in {"NEW", "MERGED"}:
                     b.emit("classification_stale")
                 if "GATE_SPEC_STALE" in gate.reason_codes and frozen_sha is not None:
                     b.emit("GATE_SPEC_STALE")
-    _add_condition_advice(b, s, rec.events, reviews, gate, codes, dirty_oos)
+        if not policy_known and verify_relevant:
+            b.emit(
+                "verification_policy_unavailable",
+                policy_note=s.verification_drift_reason or s.verification_run_state,
+            )
+        escalating_failure = s.current_state == "FAILED" and _has_escalating_failure_marker(
+            rec.events
+        )
+        emitted_drift_escalation = False
+        if (
+            not scope_blocked
+            and policy_known
+            and s.verification_run_state == "not_started"
+            and s.verification_drift_reason is not None
+        ):
+            is_node = s.policy_kind != "python"
+            emitted_drift_escalation = escalating_failure
+            b.emit(
+                "verification_not_started",
+                drift_reason=s.verification_drift_reason,
+                next_step=_verification_not_started_step(
+                    s.task_id,
+                    s.current_state,
+                    s.verification_drift_reason,
+                    escalating_failure=escalating_failure,
+                    node_policy=is_node,
+                    node_v2=node_v2,
+                    head_matches_subject=head_matches_subject,
+                    net_revert_to_subject=s.net_revert_to_subject,
+                    restored_untracked_paths=s.restored_untracked_paths,
+                ),
+            )
+        if escalating_failure and not emitted_drift_escalation:
+            fev = next(
+                (e for e in reversed(rec.events) if e.get("event_type") == "verification_failed"),
+                None,
+            )
+            esc_refs = ["status:FAILED"] + (
+                [f"events:seq-{fev.get('sequence')}"] if fev is not None else []
+            )
+            b.emit("failed_escalation_required", "retry_reason_or_escalation", esc_refs)
+    else:
+        escalating_failure = False
+    _add_condition_advice(
+        b,
+        s,
+        rec.events,
+        reviews,
+        gate,
+        codes,
+        scope_blocked=scope_blocked,
+        policy_known=policy_known,
+        new_task_only=new_task_only,
+        escalating_failure=escalating_failure,
+    )
     return {
         "schema_version": ADVISORY_SCHEMA_VERSION,
         "design_version": ADVISORY_DESIGN_VERSION,
@@ -504,6 +780,8 @@ def advise_task(repository_root: Path, task_id: str) -> dict[str, Any]:
             "classification_freshness": s.classification,
             "approval_freshness": s.approvals,
             "evidence_freshness": s.evidence,
+            "verification_run_state": s.verification_run_state,
+            "verification_drift_reason": s.verification_drift_reason,
         },
         "advice_items": b.items,
     }
@@ -542,6 +820,16 @@ def format_advisory_text(report: Mapping[str, Any]) -> str:
         f"spec={b.get('frozen_spec_sha256')}, policy={b.get('policy_sha256')}, "
         f"worktree_dirty={_low(b.get('worktree_dirty'))}"
     )
+    vstate, vreason = c.get("verification_run_state"), c.get("verification_drift_reason")
+    vlines = (
+        [
+            "Verification run: "
+            + vstate
+            + (f" ({vreason})" if isinstance(vreason, str) and vreason else "")
+        ]
+        if isinstance(vstate, str)
+        else []
+    )
     lines = [
         f"Advisory: {r.get('task_id')} ({r.get('mode')} / {r.get('purpose')})",
         f"State: {r.get('lifecycle_state')} | Merge readiness: {r.get('merge_readiness')}",
@@ -551,6 +839,7 @@ def format_advisory_text(report: Mapping[str, Any]) -> str:
         gate_line,
         f"Missing: {', '.join(c.get('missing_conditions', ())) or 'none'}",
         fr,
+        *vlines,
         bd,
     ]
     if not items:

@@ -1,0 +1,713 @@
+{
+  "base_commit": "e9f65dab8c76265e83e4b59a5e80d5e77fac573e",
+  "branch": "codex/issue-293-unstarted-verify-drift",
+  "classification_input_sha256": "05a9a3039dd6f6b0a07d3cc5e1492f67d58456cd01ab4ff7cce6c1707ce5809c",
+  "content": {
+    "allowed_scope": [
+      "src/aiflow/status_service.py",
+      "src/aiflow/advisory_service.py",
+      "src/aiflow/observation.py",
+      "src/aiflow/observation_service.py",
+      ".ai/schemas/observation.schema.json",
+      "tests/integration/test_status_command.py",
+      "tests/unit/test_advisory_service.py",
+      "tests/integration/test_advise_command.py",
+      "tests/unit/test_observation.py",
+      "tests/unit/test_observation_service.py",
+      "tests/integration/test_observation_parity.py",
+      "tests/unit/test_node_v2_evidence.py"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Detect unstarted verification drift on modified worktrees or subjects (Issue #293)",
+        "impact_scope": [
+          "src/aiflow/status_service.py",
+          "src/aiflow/advisory_service.py",
+          "src/aiflow/observation.py",
+          "src/aiflow/observation_service.py",
+          ".ai/schemas/observation.schema.json",
+          "tests/integration/test_status_command.py",
+          "tests/unit/test_advisory_service.py",
+          "tests/integration/test_advise_command.py",
+          "tests/unit/test_observation.py",
+          "tests/unit/test_observation_service.py",
+          "tests/integration/test_observation_parity.py",
+          "tests/unit/test_node_v2_evidence.py"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "diff_summary": {
+      "changed_paths": [
+        ".ai/schemas/observation.schema.json",
+        ".ai/tasks/TASK-0221/approvals.json",
+        ".ai/tasks/TASK-0221/classification.json",
+        ".ai/tasks/TASK-0221/events.jsonl",
+        ".ai/tasks/TASK-0221/evidence.json",
+        ".ai/tasks/TASK-0221/review-contexts/02c6fa94e6a5d35830f7ee7b0a8004b5e52ea86a4b7e0571774594acf8003285.json",
+        ".ai/tasks/TASK-0221/review-contexts/187a9e09f9440ae2b733f6d360383522f7e71573472d15c154ef93de5ba4126c.json",
+        ".ai/tasks/TASK-0221/review-contexts/3a657ab7395f7d87ebcee5241296d88edcea1a5f86fd7592e2168c6f709cc5ce.json",
+        ".ai/tasks/TASK-0221/review-contexts/3ea83f0d11277bcfe0bee9969ea54a17fe500a7b02ef016fa0102a4420f3aac0.json",
+        ".ai/tasks/TASK-0221/review-contexts/4fb81e0a8d848347352f1d9f00b909ae63d5fe1c3b6d653ba91a61917a11c34c.json",
+        ".ai/tasks/TASK-0221/review-contexts/53aba01cc57c741507246fa491717df6ff08522bbdccd5c04442b00be9558fd7.json",
+        ".ai/tasks/TASK-0221/review-contexts/77aca8b36f2860072c3f0f3b18ac79a7c632d58e057ac941934cec614b3a940e.json",
+        ".ai/tasks/TASK-0221/review-contexts/78bcb678f64a0316c9c16585fea80c86bf67943eebe7515d5f7884d7fa0a9e4b.json",
+        ".ai/tasks/TASK-0221/review-contexts/88798e22d236e4c79f19e9a6e96c45a37d964230219c0e3dc4235d7d15623314.json",
+        ".ai/tasks/TASK-0221/review-contexts/9704bb9c58896ac99bd06ce476c4a6c8c69d7af27d09244713e59a466bf58b4d.json",
+        ".ai/tasks/TASK-0221/review-contexts/dcc3605f87fbdf4e3289149323979193b1107cb25bf1817c840f8380ca511553.json",
+        ".ai/tasks/TASK-0221/review-contexts/f4305b940752a145c04d619f889c7f0d7999f35de3aa0f41489a45f9c05ed803.json",
+        ".ai/tasks/TASK-0221/review-contexts/fd8a552000bc1264ba9767c8299aac128cce283cc476ac806f7610fd2b65961e.json",
+        ".ai/tasks/TASK-0221/review-package.md",
+        ".ai/tasks/TASK-0221/reviews/REV-0001-r0001.json",
+        ".ai/tasks/TASK-0221/reviews/REV-0001-r0002.json",
+        ".ai/tasks/TASK-0221/reviews/REV-0001-r0003.json",
+        ".ai/tasks/TASK-0221/reviews/REV-0001-r0004.json",
+        ".ai/tasks/TASK-0221/reviews/REV-0001-r0005.json",
+        ".ai/tasks/TASK-0221/reviews/REV-0001-r0006.json",
+        ".ai/tasks/TASK-0221/reviews/REV-0001-r0007.json",
+        ".ai/tasks/TASK-0221/reviews/REV-0001-r0008.json",
+        ".ai/tasks/TASK-0221/reviews/REV-0001-r0009.json",
+        ".ai/tasks/TASK-0221/reviews/REV-0002-r0001.json",
+        ".ai/tasks/TASK-0221/reviews/REV-0002-r0002.json",
+        ".ai/tasks/TASK-0221/reviews/REV-0002-r0003.json",
+        ".ai/tasks/TASK-0221/reviews/REV-0002-r0004.json",
+        ".ai/tasks/TASK-0221/reviews/REV-0003-r0001.json",
+        ".ai/tasks/TASK-0221/reviews/REV-0003-r0002.json",
+        ".ai/tasks/TASK-0221/reviews/REV-0004-r0001.json",
+        ".ai/tasks/TASK-0221/reviews/REV-0005-r0001.json",
+        ".ai/tasks/TASK-0221/reviews/REV-0005-r0002.json",
+        ".ai/tasks/TASK-0221/reviews/REV-0005-r0003.json",
+        ".ai/tasks/TASK-0221/reviews/REV-0006-r0001.json",
+        ".ai/tasks/TASK-0221/reviews/REV-0007-r0001.json",
+        ".ai/tasks/TASK-0221/reviews/REV-0007-r0002.json",
+        ".ai/tasks/TASK-0221/reviews/REV-0007-r0003.json",
+        ".ai/tasks/TASK-0221/reviews/REV-0007-r0004.json",
+        ".ai/tasks/TASK-0221/reviews/REV-0007-r0005.json",
+        ".ai/tasks/TASK-0221/reviews/REV-0007-r0006.json",
+        ".ai/tasks/TASK-0221/reviews/REV-0007-r0007.json",
+        ".ai/tasks/TASK-0221/reviews/REV-0008-r0001.json",
+        ".ai/tasks/TASK-0221/reviews/REV-0008-r0002.json",
+        ".ai/tasks/TASK-0221/reviews/REV-0008-r0003.json",
+        ".ai/tasks/TASK-0221/reviews/REV-0008-r0004.json",
+        ".ai/tasks/TASK-0221/reviews/REV-0008-r0005.json",
+        ".ai/tasks/TASK-0221/reviews/REV-0009-r0001.json",
+        ".ai/tasks/TASK-0221/reviews/REV-0009-r0002.json",
+        ".ai/tasks/TASK-0221/reviews/REV-0009-r0003.json",
+        ".ai/tasks/TASK-0221/reviews/REV-0009-r0004.json",
+        ".ai/tasks/TASK-0221/reviews/REV-0009-r0005.json",
+        ".ai/tasks/TASK-0221/reviews/REV-0010-r0001.json",
+        ".ai/tasks/TASK-0221/reviews/REV-0010-r0002.json",
+        ".ai/tasks/TASK-0221/reviews/REV-0010-r0003.json",
+        ".ai/tasks/TASK-0221/reviews/REV-0010-r0004.json",
+        ".ai/tasks/TASK-0221/reviews/REV-0010-r0005.json",
+        ".ai/tasks/TASK-0221/reviews/REV-0011-r0001.json",
+        ".ai/tasks/TASK-0221/reviews/REV-0011-r0002.json",
+        ".ai/tasks/TASK-0221/reviews/REV-0011-r0003.json",
+        ".ai/tasks/TASK-0221/reviews/REV-0011-r0004.json",
+        ".ai/tasks/TASK-0221/reviews/REV-0012-r0001.json",
+        ".ai/tasks/TASK-0221/reviews/REV-0012-r0002.json",
+        ".ai/tasks/TASK-0221/reviews/REV-0012-r0003.json",
+        ".ai/tasks/TASK-0221/reviews/REV-0013-r0001.json",
+        ".ai/tasks/TASK-0221/scope-expansion-node-v2-test.md",
+        ".ai/tasks/TASK-0221/scope-expansion-rf004.md",
+        ".ai/tasks/TASK-0221/spec.md",
+        ".ai/tasks/TASK-0221/task.yaml",
+        "src/aiflow/advisory_service.py",
+        "src/aiflow/observation.py",
+        "src/aiflow/observation_service.py",
+        "src/aiflow/status_service.py",
+        "tests/integration/test_advise_command.py",
+        "tests/integration/test_observation_parity.py",
+        "tests/integration/test_status_command.py",
+        "tests/unit/test_advisory_service.py",
+        "tests/unit/test_node_v2_evidence.py",
+        "tests/unit/test_observation.py",
+        "tests/unit/test_observation_service.py"
+      ],
+      "files": [
+        {
+          "additions": 1,
+          "binary": false,
+          "deletions": 1,
+          "path": ".ai/schemas/observation.schema.json"
+        },
+        {
+          "additions": 30,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/approvals.json"
+        },
+        {
+          "additions": 64,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/classification.json"
+        },
+        {
+          "additions": 111,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/events.jsonl"
+        },
+        {
+          "additions": 170,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/evidence.json"
+        },
+        {
+          "additions": 685,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/review-contexts/02c6fa94e6a5d35830f7ee7b0a8004b5e52ea86a4b7e0571774594acf8003285.json"
+        },
+        {
+          "additions": 55,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/review-contexts/187a9e09f9440ae2b733f6d360383522f7e71573472d15c154ef93de5ba4126c.json"
+        },
+        {
+          "additions": 650,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/review-contexts/3a657ab7395f7d87ebcee5241296d88edcea1a5f86fd7592e2168c6f709cc5ce.json"
+        },
+        {
+          "additions": 55,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/review-contexts/3ea83f0d11277bcfe0bee9969ea54a17fe500a7b02ef016fa0102a4420f3aac0.json"
+        },
+        {
+          "additions": 57,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/review-contexts/4fb81e0a8d848347352f1d9f00b909ae63d5fe1c3b6d653ba91a61917a11c34c.json"
+        },
+        {
+          "additions": 566,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/review-contexts/53aba01cc57c741507246fa491717df6ff08522bbdccd5c04442b00be9558fd7.json"
+        },
+        {
+          "additions": 524,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/review-contexts/77aca8b36f2860072c3f0f3b18ac79a7c632d58e057ac941934cec614b3a940e.json"
+        },
+        {
+          "additions": 468,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/review-contexts/78bcb678f64a0316c9c16585fea80c86bf67943eebe7515d5f7884d7fa0a9e4b.json"
+        },
+        {
+          "additions": 608,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/review-contexts/88798e22d236e4c79f19e9a6e96c45a37d964230219c0e3dc4235d7d15623314.json"
+        },
+        {
+          "additions": 56,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/review-contexts/9704bb9c58896ac99bd06ce476c4a6c8c69d7af27d09244713e59a466bf58b4d.json"
+        },
+        {
+          "additions": 55,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/review-contexts/dcc3605f87fbdf4e3289149323979193b1107cb25bf1817c840f8380ca511553.json"
+        },
+        {
+          "additions": 51,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/review-contexts/f4305b940752a145c04d619f889c7f0d7999f35de3aa0f41489a45f9c05ed803.json"
+        },
+        {
+          "additions": 447,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/review-contexts/fd8a552000bc1264ba9767c8299aac128cce283cc476ac806f7610fd2b65961e.json"
+        },
+        {
+          "additions": 77,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/review-package.md"
+        },
+        {
+          "additions": 140,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/reviews/REV-0001-r0001.json"
+        },
+        {
+          "additions": 145,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/reviews/REV-0001-r0002.json"
+        },
+        {
+          "additions": 150,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/reviews/REV-0001-r0003.json"
+        },
+        {
+          "additions": 155,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/reviews/REV-0001-r0004.json"
+        },
+        {
+          "additions": 160,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/reviews/REV-0001-r0005.json"
+        },
+        {
+          "additions": 165,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/reviews/REV-0001-r0006.json"
+        },
+        {
+          "additions": 170,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/reviews/REV-0001-r0007.json"
+        },
+        {
+          "additions": 175,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/reviews/REV-0001-r0008.json"
+        },
+        {
+          "additions": 180,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/reviews/REV-0001-r0009.json"
+        },
+        {
+          "additions": 66,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/reviews/REV-0002-r0001.json"
+        },
+        {
+          "additions": 71,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/reviews/REV-0002-r0002.json"
+        },
+        {
+          "additions": 76,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/reviews/REV-0002-r0003.json"
+        },
+        {
+          "additions": 81,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/reviews/REV-0002-r0004.json"
+        },
+        {
+          "additions": 29,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/reviews/REV-0003-r0001.json"
+        },
+        {
+          "additions": 34,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/reviews/REV-0003-r0002.json"
+        },
+        {
+          "additions": 13,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/reviews/REV-0004-r0001.json"
+        },
+        {
+          "additions": 46,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/reviews/REV-0005-r0001.json"
+        },
+        {
+          "additions": 51,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/reviews/REV-0005-r0002.json"
+        },
+        {
+          "additions": 56,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/reviews/REV-0005-r0003.json"
+        },
+        {
+          "additions": 13,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/reviews/REV-0006-r0001.json"
+        },
+        {
+          "additions": 114,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/reviews/REV-0007-r0001.json"
+        },
+        {
+          "additions": 119,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/reviews/REV-0007-r0002.json"
+        },
+        {
+          "additions": 124,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/reviews/REV-0007-r0003.json"
+        },
+        {
+          "additions": 129,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/reviews/REV-0007-r0004.json"
+        },
+        {
+          "additions": 134,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/reviews/REV-0007-r0005.json"
+        },
+        {
+          "additions": 139,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/reviews/REV-0007-r0006.json"
+        },
+        {
+          "additions": 144,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/reviews/REV-0007-r0007.json"
+        },
+        {
+          "additions": 85,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/reviews/REV-0008-r0001.json"
+        },
+        {
+          "additions": 90,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/reviews/REV-0008-r0002.json"
+        },
+        {
+          "additions": 95,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/reviews/REV-0008-r0003.json"
+        },
+        {
+          "additions": 100,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/reviews/REV-0008-r0004.json"
+        },
+        {
+          "additions": 105,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/reviews/REV-0008-r0005.json"
+        },
+        {
+          "additions": 90,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/reviews/REV-0009-r0001.json"
+        },
+        {
+          "additions": 95,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/reviews/REV-0009-r0002.json"
+        },
+        {
+          "additions": 100,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/reviews/REV-0009-r0003.json"
+        },
+        {
+          "additions": 105,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/reviews/REV-0009-r0004.json"
+        },
+        {
+          "additions": 110,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/reviews/REV-0009-r0005.json"
+        },
+        {
+          "additions": 84,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/reviews/REV-0010-r0001.json"
+        },
+        {
+          "additions": 89,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/reviews/REV-0010-r0002.json"
+        },
+        {
+          "additions": 94,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/reviews/REV-0010-r0003.json"
+        },
+        {
+          "additions": 99,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/reviews/REV-0010-r0004.json"
+        },
+        {
+          "additions": 104,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/reviews/REV-0010-r0005.json"
+        },
+        {
+          "additions": 71,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/reviews/REV-0011-r0001.json"
+        },
+        {
+          "additions": 76,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/reviews/REV-0011-r0002.json"
+        },
+        {
+          "additions": 81,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/reviews/REV-0011-r0003.json"
+        },
+        {
+          "additions": 86,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/reviews/REV-0011-r0004.json"
+        },
+        {
+          "additions": 55,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/reviews/REV-0012-r0001.json"
+        },
+        {
+          "additions": 60,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/reviews/REV-0012-r0002.json"
+        },
+        {
+          "additions": 65,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/reviews/REV-0012-r0003.json"
+        },
+        {
+          "additions": 36,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/reviews/REV-0013-r0001.json"
+        },
+        {
+          "additions": 5,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/scope-expansion-node-v2-test.md"
+        },
+        {
+          "additions": 10,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/scope-expansion-rf004.md"
+        },
+        {
+          "additions": 55,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/spec.md"
+        },
+        {
+          "additions": 88,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0221/task.yaml"
+        },
+        {
+          "additions": 273,
+          "binary": false,
+          "deletions": 29,
+          "path": "src/aiflow/advisory_service.py"
+        },
+        {
+          "additions": 1,
+          "binary": false,
+          "deletions": 0,
+          "path": "src/aiflow/observation.py"
+        },
+        {
+          "additions": 2,
+          "binary": false,
+          "deletions": 2,
+          "path": "src/aiflow/observation_service.py"
+        },
+        {
+          "additions": 255,
+          "binary": false,
+          "deletions": 5,
+          "path": "src/aiflow/status_service.py"
+        },
+        {
+          "additions": 509,
+          "binary": false,
+          "deletions": 0,
+          "path": "tests/integration/test_advise_command.py"
+        },
+        {
+          "additions": 116,
+          "binary": false,
+          "deletions": 0,
+          "path": "tests/integration/test_observation_parity.py"
+        },
+        {
+          "additions": 461,
+          "binary": false,
+          "deletions": 0,
+          "path": "tests/integration/test_status_command.py"
+        },
+        {
+          "additions": 517,
+          "binary": false,
+          "deletions": 0,
+          "path": "tests/unit/test_advisory_service.py"
+        },
+        {
+          "additions": 6,
+          "binary": false,
+          "deletions": 2,
+          "path": "tests/unit/test_node_v2_evidence.py"
+        },
+        {
+          "additions": 5,
+          "binary": false,
+          "deletions": 0,
+          "path": "tests/unit/test_observation.py"
+        },
+        {
+          "additions": 3,
+          "binary": false,
+          "deletions": 1,
+          "path": "tests/unit/test_observation_service.py"
+        }
+      ],
+      "totals": {
+        "additions": 11890,
+        "deletions": 40,
+        "files": 84
+      }
+    },
+    "goal": "Detect unstarted verification drift on modified worktrees or subjects (Issue #293)",
+    "route": "REVIEW",
+    "verification_level": "V1",
+    "verification_summary": {
+      "reproduce_command": [
+        "python",
+        "-m",
+        "aiflow",
+        "verify",
+        "TASK-0221",
+        "--actor",
+        "implementer"
+      ],
+      "required_checks": [
+        {
+          "check_id": "contract",
+          "status": "passed"
+        },
+        {
+          "check_id": "coverage_xml",
+          "status": "passed"
+        },
+        {
+          "check_id": "diff_coverage",
+          "status": "passed"
+        },
+        {
+          "check_id": "mypy",
+          "status": "passed"
+        },
+        {
+          "check_id": "regression_tests",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_format_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "scope",
+          "status": "passed"
+        },
+        {
+          "check_id": "smoke",
+          "status": "passed"
+        },
+        {
+          "check_id": "unit_tests",
+          "status": "passed"
+        }
+      ],
+      "unverified_scenarios": [],
+      "verification_level": "V1"
+    }
+  },
+  "context_sha256": "f1226b586c58087f609cb8f2677db08fd4090b15aea5c233928e9d53971a0eb8",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "evidence_sha256": "f46c0956f562c43abe62f3a6ef28f13344c55714dc271a007eea6481d150f8a1",
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "implementation",
+  "schema_version": "1.0",
+  "spec_sha256": "d95b6495299e00342d83b7ff4f4990102a4144d8e7305279c4a350a1e432d3a4",
+  "subject_commit": "5d40c2ee29125a37d99643c0018ace5d50824b5e",
+  "task_id": "TASK-0221"
+}

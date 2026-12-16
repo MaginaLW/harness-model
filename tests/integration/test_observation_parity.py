@@ -285,3 +285,119 @@ def test_read_only_mode_binding_drift_fails_without_echo(
     assert cli_main(["observe", TASK_ID, "--input", str(p), "--mode", mode]) == 1
     cap = capsys.readouterr()
     assert cap.out == "" and "SECRET_VALUE" not in cap.err and snap_tree(td) == before
+
+
+@pytest.mark.parametrize(("route", "expected_disp"), [("REVIEW", "refuse"), ("BLOCK", "record")])
+def test_not_started_evidence_missing_route_parity_and_unsynced_head_rejection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    route: str,
+    expected_disp: str,
+) -> None:
+    repo = _ready(tmp_path / f"not-started-{route}", monkeypatch, route=route)
+    capsys.readouterr()
+    summary: dict[str, object] = {"artifact": "evidence", "reason_code": "not_started"}
+    td = repo / ".ai/tasks" / TASK_ID
+    before = snap_tree(td)
+    dry = _observe(
+        repo,
+        monkeypatch,
+        capsys,
+        "dry-run",
+        _payload(repo, "cli", "evidence_missing", summary),
+        "ns-dry.json",
+    )
+    ci = _observe(
+        repo,
+        monkeypatch,
+        capsys,
+        "ci",
+        _payload(repo, "ci", "evidence_missing", summary),
+        "ns-ci.json",
+    )
+    assert snap_tree(td) == before
+    app = _observe(
+        repo,
+        monkeypatch,
+        capsys,
+        "apply",
+        _payload(repo, "cli", "evidence_missing", summary),
+        "ns-app.json",
+    )
+    for res in (dry, ci, app):
+        dec = res["decision"]
+        assert isinstance(dec, dict)
+        assert (
+            dec["disposition"] == expected_disp
+            and dec["reason_code"] == "evidence_current_and_passed_required"
+            and dec["execution_allowed"] is False
+        )
+    assert len({_sem(r["decision"]) for r in (dry, ci, app)}) == 1  # type: ignore[arg-type]
+
+    # Unsynced HEAD rejects before the decision matrix with exit 1 and zero writes.
+    before_unsynced = snap_tree(td)
+    (repo / "tracked.txt").write_text("unsynced edit\n", encoding="utf-8")
+    commit_git(repo, "unsynced commit")
+    monkeypatch.chdir(repo)
+    for mode, src in (("dry-run", "cli"), ("ci", "ci")):
+        p = repo / f"ns-unsynced-{mode}.json"
+        p.write_text(json.dumps(_payload(repo, src, "evidence_missing", summary)), encoding="utf-8")
+        assert cli_main(["observe", TASK_ID, "--input", str(p), "--mode", mode]) == 1
+        cap = capsys.readouterr()
+        assert cap.out == "" and snap_tree(td) == before_unsynced
+
+
+@pytest.mark.parametrize(("mode", "source"), [("dry-run", "cli"), ("ci", "ci")])
+def test_read_only_observe_rejects_pending_recovery_without_mutating_ledger(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    mode: str,
+    source: str,
+) -> None:
+    import yaml
+
+    from aiflow.errors import StateTransitionError
+    from aiflow.observation_adapter import parse_observation_mode, run_observation_file
+    from aiflow.state import create_transition_event
+
+    repo = _ready(tmp_path / f"pending-{mode}", monkeypatch)
+    capsys.readouterr()
+    td = repo / ".ai/tasks" / TASK_ID
+    payload = _payload(
+        repo, source, "evidence_missing", {"artifact": "evidence", "reason_code": "not_started"}
+    )
+    # Build a genuinely recoverable interrupted transition (events -> VERIFYING, task.yaml ->
+    # IMPLEMENTING, task.yaml.next -> VERIFYING) that load_task_record would recover/mutate.
+    rec = load_task_record(repo, TASK_ID)
+    tr_ev = create_transition_event(
+        rec.task,
+        target_state="VERIFYING",
+        event_type="verification_started",
+        actor="verifier",
+        payload={},
+        sequence=len(rec.events) + 1,
+        satisfied_preconditions={"implementation_complete"},
+    )
+    staged_task = {**rec.task, "current_state": "VERIFYING", "updated_at": tr_ev["occurred_at"]}
+    (td / "events.jsonl").write_text(
+        "".join(json.dumps(e, sort_keys=True) + "\n" for e in (*rec.events, tr_ev)),
+        encoding="utf-8",
+    )
+    (td / "task.yaml.next").write_text(
+        yaml.safe_dump(staged_task, sort_keys=True), encoding="utf-8"
+    )
+    before = snap_tree(td)
+    monkeypatch.chdir(repo)
+    p = repo / f"pending-{mode}.json"
+    p.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(StateTransitionError) as exc_info:
+        run_observation_file(repo, TASK_ID, p, mode=parse_observation_mode(mode))
+    assert exc_info.value.code == "STATE_MATERIALIZATION_MISMATCH" and snap_tree(td) == before
+    assert cli_main(["observe", TASK_ID, "--input", str(p), "--mode", mode]) == 1
+    cap = capsys.readouterr()
+    assert cap.out == "" and "Replay mismatch" in cap.err and snap_tree(td) == before
+    # Confirm the recovering loader really would mutate the same pending fixture.
+    recovered = load_task_record(repo, TASK_ID)
+    assert recovered.task["current_state"] == "VERIFYING" and snap_tree(td) != before

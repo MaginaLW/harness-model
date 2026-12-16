@@ -1,0 +1,84 @@
+{
+  "context_sha256": "53aba01cc57c741507246fa491717df6ff08522bbdccd5c04442b00be9558fd7",
+  "findings": [
+    {
+      "evidence_refs": [
+        "src/aiflow/advisory_service.py:94-96",
+        "src/aiflow/advisory_service.py:415-421",
+        "src/aiflow/status_service.py:42",
+        "tests/unit/test_advisory_service.py:787-812",
+        "tests/integration/test_advise_command.py:555-566",
+        "tests/integration/test_advise_command.py:677-697"
+      ],
+      "finding_id": "RF-004",
+      "location": {
+        "line": 417,
+        "path": "src/aiflow/advisory_service.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "The verification_result branch ignores block_verify. In VERIFYING, both out-of-scope and unknown dirty paths still produced aiflow verify --finalize alongside the warning. Guard that branch while preserving REC-11. The APPROVED_FOR_MERGE unknown-path case also lacks the requested integration test."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/advisory_service.py:345-361",
+        "src/aiflow/git_context.py:517-554",
+        "src/aiflow/classification_service.py:61-75",
+        "src/aiflow/classification_service.py:402",
+        "tests/unit/test_advisory_service.py:592-654"
+      ],
+      "finding_id": "RF-007",
+      "location": {
+        "line": 345,
+        "path": "src/aiflow/advisory_service.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Node 3.2 V2 now lists the required approvals, but same-task recovery fails when a task-only attestation follows an unverified sync. In WAITING_FOR_FINAL_REVIEW, sync left HEAD ahead of subject and recovery classification raised CLASSIFICATION_GIT_MISMATCH. Check HEAD equality before recommending escalation and direct this case to the new-task alternative."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/advisory_service.py:113-115",
+        "src/aiflow/advisory_service.py:441-446",
+        "src/aiflow/advisory_service.py:576-601",
+        "src/aiflow/status_service.py:491-494",
+        "tests/unit/test_advisory_service.py:572-586"
+      ],
+      "finding_id": "RF-010",
+      "location": {
+        "line": 441,
+        "path": "src/aiflow/advisory_service.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Policy failure is handled only for not_started drift. With IMPLEMENTING at no_changes and POLICY_READ_FAILED, implementation_result still recommended bare aiflow verify. Gate legacy verification commands on trusted Policy and emit retain_unknown with verification_policy_unavailable when it is absent."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/advisory_service.py:369-384",
+        "src/aiflow/advisory_service.py:557-595",
+        "src/aiflow/git_context.py:518-540",
+        "src/aiflow/task_service.py:679-695",
+        "src/aiflow/task_service.py:828-844",
+        "src/aiflow/cli.py:642-646"
+      ],
+      "finding_id": "RF-011",
+      "location": {
+        "line": 577,
+        "path": "src/aiflow/advisory_service.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "After an out-of-scope rename is committed, task-only dirty files hide GATE_SCOPE_CHANGED. IMPLEMENTING recommends sync and verify despite VERIFY_SCOPE_EXCEEDED. In FAILED, the suggested retry then hits BEGIN_GIT_CONTEXT_CHANGED. Check candidate scope or require confirmed synchronization before recommending begin or verify."
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-16T18:14:50Z",
+  "review_id": "REV-0010",
+  "review_stage": "implementation",
+  "reviewer": "codex-implementation-independent",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "Recomputed the required context and validated all five REV-0009 revisions. V1 evidence for 34d634223e7d6cbf816575e916985d09a08b8877 matches its archive byte for byte. Logs confirm 10/10 checks, 1,290 passed and 12 skipped. Recomputed 144/144 diff lines covered and 92.42% combined coverage. RF-009 passed a simulated symlink escape. The reported merge-state, Node routing and drift Policy cases passed, but read-only probes reproduced four remaining advisory issues. No unauthorized paths, Owner-only edits or tracked privacy leaks found. No files modified or full suite rerun.",
+  "task_id": "TASK-0221"
+}

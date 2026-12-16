@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import stat
 import unicodedata
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -47,6 +47,36 @@ MISSING_BY_STATE: dict[str, tuple[str, ...]] = {
     "APPROVED_FOR_MERGE": ("external_merge",),
     "MERGED": (),
 }
+_ACTIVE_VERIFICATION_STATES = frozenset(
+    {
+        "IMPLEMENTING",
+        "VERIFYING",
+        "FAILED",
+        "VERIFIED",
+        "WAITING_FOR_FINAL_REVIEW",
+        "APPROVED_FOR_MERGE",
+    }
+)
+_RETRY_BOUNDARY_EVENTS = frozenset(
+    {
+        "implementation_started",
+        "implementation_retried",
+        "verification_started",
+        "verification_restarted",
+    }
+)
+_RUN_BOUNDARY_EVENTS = frozenset(
+    {
+        "implementation_started",
+        "implementation_retried",
+        "subject_commit_synchronized",
+        "verification_started",
+        "verification_restarted",
+        "verification_passed",
+        "verification_failed",
+        "verification_checked",
+    }
+)
 
 
 class _JsonReport:
@@ -77,10 +107,32 @@ class StatusSummary(_JsonReport):
     approvals: str
     evidence: str
     merge_commit: str | None = field(default=None, repr=False)
+    verification_run_state: str = field(default="not_applicable", kw_only=True)
+    verification_drift_reason: str | None = field(default=None, kw_only=True)
+    worktree_scope_paths: tuple[str, ...] | None = field(
+        default=None, repr=False, compare=False, kw_only=True
+    )
+    policy_kind: str | None = field(default=None, repr=False, compare=False, kw_only=True)
+    committed_scope_oos: tuple[str, ...] | None = field(
+        default=(), repr=False, compare=False, kw_only=True
+    )
+    sync_ineligible_paths: tuple[str, ...] = field(
+        default=(), repr=False, compare=False, kw_only=True
+    )
+    net_revert_to_subject: bool = field(default=False, repr=False, compare=False, kw_only=True)
+    restored_untracked_paths: tuple[str, ...] = field(
+        default=(), repr=False, compare=False, kw_only=True
+    )
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
         d.pop("merge_commit", None)
+        d.pop("worktree_scope_paths", None)
+        d.pop("policy_kind", None)
+        d.pop("committed_scope_oos", None)
+        d.pop("sync_ineligible_paths", None)
+        d.pop("net_revert_to_subject", None)
+        d.pop("restored_untracked_paths", None)
         for k in ("next_events", "missing_conditions", "dirty_paths"):
             d[k] = list(d[k])
         return d
@@ -105,6 +157,11 @@ class StatusSummary(_JsonReport):
                 f"Subject / observed HEAD: {self.subject_commit} / {self.observed_head}",
                 f"Worktree dirty: {str(self.worktree_dirty).lower()}",
                 f"Classification / approvals / evidence: {freshness}",
+                "Verification run: "
+                + self.verification_run_state
+                + (
+                    f" ({self.verification_drift_reason})" if self.verification_drift_reason else ""
+                ),
             )
         )
         return "\n".join(lines)
@@ -170,6 +227,30 @@ def _apply_v2_facts(
     )
 
 
+def _net_subject_to_worktree_paths(
+    root: Path, subject_commit: str
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Return (definite_paths, restored_untracked_paths) between subject_commit and worktree."""
+    diff_out = scope._run_git(root, ("diff", "--name-status", "-z", "--no-renames", subject_commit))
+    parts = [p for p in diff_out.split(b"\0") if p]
+    deleted: set[str] = set()
+    other_tracked: set[str] = set()
+    for i in range(0, len(parts) - 1, 2):
+        code = parts[i]
+        rel = scope.normalize_repository_path(parts[i + 1].decode("utf-8"))
+        if code == b"D":
+            deleted.add(rel)
+        else:
+            other_tracked.add(rel)
+    untracked_out = scope._run_git(root, ("ls-files", "--others", "--exclude-standard", "-z"))
+    untracked = {
+        scope.normalize_repository_path(p) for p in untracked_out.decode("utf-8").split("\0") if p
+    }
+    ambiguous = deleted & untracked
+    definite = (deleted - ambiguous) | other_tracked | (untracked - ambiguous)
+    return tuple(sorted(definite)), tuple(sorted(ambiguous))
+
+
 def _current_facts(
     repository_root: Path,
     task_id: str,
@@ -189,6 +270,7 @@ def _current_facts(
         "attestation_head": observed_head,
         "used_action_sha256s": (),
         "node_policy": True,
+        "policy_kind": "unavailable",
         "now": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
     }
     try:
@@ -198,6 +280,9 @@ def _current_facts(
         if cand and not policy.is_node_policy(bundle):
             facts["policy_sha256"] = "unavailable"
         else:
+            facts["policy_kind"] = (
+                ("node_3_2" if bundle.policy_version == "3.2.0" else "node") if cand else "python"
+            )
             if cls is not None:
                 try:
                     facts["classification_policy_current"] = classification_matches_policy(
@@ -229,6 +314,31 @@ def _current_facts(
         facts["verification_level"] = cls.get("effective_verification_level")
     subj, base = task.get("subject_commit"), task.get("base_commit")
     gov_only = merge_scope = repo_ok = False
+    worktree_non_gov = head_ahead_non_gov = subject_non_gov = False
+    committed_scope_oos: tuple[str, ...] | None = ()
+    sync_ineligible_paths: tuple[str, ...] = ()
+    net_revert_to_subject = False
+    restored_untracked_paths: tuple[str, ...] = ()
+    allowed = task.get("allowed_scope")
+    allowed_strs: tuple[str, ...] | None = (
+        tuple(allowed)
+        if isinstance(allowed, list)
+        and allowed
+        and all(isinstance(i, str) and i.strip() for i in allowed)
+        else None
+    )
+    if context is not None and context.worktree_dirty:
+        wt_scope = getattr(context, "worktree_scope_paths", None)
+        wt_paths = wt_scope if wt_scope is not None else context.dirty_paths
+        if not wt_paths:
+            worktree_non_gov = True
+        else:
+            try:
+                worktree_non_gov = not scope.assess_governance_only_scope(
+                    wt_paths, task_id=tid, repository_root=root
+                ).passed
+            except errors.AiflowError:
+                worktree_non_gov = True
     if isinstance(subj, str) and isinstance(base, str):
         try:
             paths = scope.collect_verification_changed_paths(
@@ -238,10 +348,38 @@ def _current_facts(
                 head_commit=observed_head,
                 worktree_paths=getattr(context, "worktree_scope_paths", None),
             )
-            gov_only = scope.assess_governance_only_scope(
+            pending_sc = scope.assess_governance_only_scope(
                 (*paths.attestation, *paths.worktree), task_id=tid, repository_root=root
-            ).passed
-            allowed = task.get("allowed_scope")
+            )
+            gov_only = pending_sc.passed
+            if not pending_sc.passed:
+                if bool(paths.worktree):
+                    definite, ambiguous = _net_subject_to_worktree_paths(root, subj)
+                    def_sc = scope.assess_governance_only_scope(
+                        definite, task_id=tid, repository_root=root
+                    )
+                    amb_sc = scope.assess_governance_only_scope(
+                        ambiguous, task_id=tid, repository_root=root
+                    )
+                    if not any(not p.startswith(".ai/tasks/") for p in def_sc.out_of_scope):
+                        if amb_sc.out_of_scope:
+                            restored_untracked_paths = amb_sc.out_of_scope
+                        elif def_sc.passed:
+                            net_revert_to_subject = True
+                        else:
+                            sync_ineligible_paths = def_sc.out_of_scope
+                elif not any(not p.startswith(".ai/tasks/") for p in pending_sc.out_of_scope):
+                    sync_ineligible_paths = pending_sc.out_of_scope
+            att_sc = scope.assess_governance_only_scope(
+                paths.attestation, task_id=tid, repository_root=root
+            )
+            head_ahead_non_gov = observed_head != subj and not att_sc.passed
+            subject_non_gov = (
+                subj != base
+                and not scope.assess_governance_only_scope(
+                    paths.committed, task_id=tid, repository_root=root
+                ).passed
+            )
             comm_ok = (
                 isinstance(allowed, list)
                 and all(isinstance(i, str) for i in allowed)
@@ -253,9 +391,25 @@ def _current_facts(
                     cache_patterns=(),
                 ).passed
             )
+            cand_paths = tuple(dict.fromkeys((*paths.committed, *paths.attestation)))
+            if cand_paths:
+                committed_scope_oos = (
+                    scope.assess_scope(
+                        cand_paths,
+                        allowed_strs,
+                        task_id=tid,
+                        repository_root=root,
+                        cache_patterns=(),
+                    ).out_of_scope
+                    if allowed_strs is not None
+                    else None
+                )
             merge_scope = comm_ok and gov_only
         except errors.AiflowError:
             gov_only = merge_scope = False
+            head_ahead_non_gov = observed_head != subj
+            subject_non_gov = True
+            committed_scope_oos = None
         if context is not None:
             try:
                 repo_ok = (
@@ -267,6 +421,35 @@ def _current_facts(
                 )
             except errors.AiflowError:
                 repo_ok = False
+    elif subj is None and isinstance(base, str) and observed_head != base:
+        try:
+            paths = scope.collect_verification_changed_paths(
+                root,
+                base_commit=base,
+                subject_commit=observed_head,
+                head_commit=observed_head,
+                worktree_paths=(),
+            )
+            head_ahead_non_gov = not scope.assess_governance_only_scope(
+                paths.committed, task_id=tid, repository_root=root
+            ).passed
+            if paths.committed:
+                committed_scope_oos = (
+                    scope.assess_scope(
+                        paths.committed,
+                        allowed_strs,
+                        task_id=tid,
+                        repository_root=root,
+                        cache_patterns=(),
+                    ).out_of_scope
+                    if allowed_strs is not None
+                    else None
+                )
+        except errors.AiflowError:
+            head_ahead_non_gov = True
+            committed_scope_oos = None
+    elif not isinstance(base, str):
+        head_ahead_non_gov = observed_head != subj
     if context is not None and all(
         getattr(context, k, None) is not None for k in ("repository_id", "branch")
     ):
@@ -275,6 +458,13 @@ def _current_facts(
         governance_only=gov_only,
         attestation_governance_only=gov_only,
         merge_scope_current=merge_scope,
+        worktree_non_gov=worktree_non_gov,
+        head_ahead_non_gov=head_ahead_non_gov,
+        subject_non_gov=subject_non_gov,
+        committed_scope_oos=committed_scope_oos,
+        sync_ineligible_paths=sync_ineligible_paths,
+        net_revert_to_subject=net_revert_to_subject,
+        restored_untracked_paths=restored_untracked_paths,
     )
     return facts
 
@@ -349,6 +539,61 @@ def _approval_status(
 
 
 _artifact_digest = canonical_sha256
+
+
+def _verification_event_facts(
+    events: Sequence[Mapping[str, Any]],
+) -> tuple[bool, bool, bool, bool]:
+    retried_without_verify = False
+    for ev in reversed(events):
+        et = ev.get("event_type")
+        if et in _RETRY_BOUNDARY_EVENTS:
+            retried_without_verify = et == "implementation_retried"
+            break
+    synced_since_run = latest_run_passed = provisional_checked = False
+    for ev in reversed(events):
+        et = ev.get("event_type")
+        if et in _RUN_BOUNDARY_EVENTS:
+            synced_since_run = et == "subject_commit_synchronized"
+            latest_run_passed = et == "verification_passed"
+            provisional_checked = et == "verification_checked"
+            break
+    return retried_without_verify, synced_since_run, latest_run_passed, provisional_checked
+
+
+def _verification_run_status(
+    *,
+    state: str,
+    evidence: str,
+    worktree_non_gov: bool,
+    head_ahead_non_gov: bool,
+    subject_non_gov: bool,
+    retried_without_verify: bool,
+    synced_since_run: bool,
+    latest_run_passed: bool,
+    provisional_checked: bool,
+) -> tuple[str, str | None]:
+    if state not in _ACTIVE_VERIFICATION_STATES:
+        return "not_applicable", None
+    if state == "VERIFYING":
+        return "verifying", None
+    if worktree_non_gov:
+        return "not_started", "VERIFICATION_NOT_STARTED_DIRTY_WORKTREE"
+    if head_ahead_non_gov:
+        return "not_started", "VERIFICATION_NOT_STARTED_UNSYNCED_COMMIT"
+    if state == "FAILED":
+        if synced_since_run:
+            return "not_started", "VERIFICATION_NOT_STARTED_UNVERIFIED_SUBJECT"
+        return "failed", None
+    if state == "IMPLEMENTING":
+        if subject_non_gov or synced_since_run or retried_without_verify or provisional_checked:
+            return "not_started", "VERIFICATION_NOT_STARTED_UNVERIFIED_SUBJECT"
+        return "no_changes", None
+    if latest_run_passed and evidence == "awaiting_implementation_review_or_finalization":
+        return "awaiting_finalization", None
+    if latest_run_passed and evidence == "passed":
+        return "passed", None
+    return "not_started", "VERIFICATION_NOT_STARTED_UNVERIFIED_SUBJECT"
 
 
 def _merge_readiness(
@@ -440,8 +685,22 @@ def summarize_task(repository_root: Path, task_id: str) -> StatusSummary:
             if src == st_val and (r.event_type != "code_approved" or v2_code_ok)
         )
     )
+    retried_no_v, synced_since_run, latest_passed, prov_checked = _verification_event_facts(
+        record.events
+    )
+    v_state, v_reason = _verification_run_status(
+        state=st_val,
+        evidence=ev_status,
+        worktree_non_gov=current.get("worktree_non_gov") is True,
+        head_ahead_non_gov=current.get("head_ahead_non_gov") is True,
+        subject_non_gov=current.get("subject_non_gov") is True,
+        retried_without_verify=retried_no_v,
+        synced_since_run=synced_since_run,
+        latest_run_passed=latest_passed,
+        provisional_checked=prov_checked,
+    )
     missing = MISSING_BY_STATE[st_val]
-    if ev_status == "awaiting_implementation_review_or_finalization" and ev_val is not None:
+    if v_state == "awaiting_finalization" and ev_val is not None:
         from aiflow.review_service import latest_review_assessment
 
         missing = ("implementation_review", "finalization")
@@ -470,11 +729,29 @@ def summarize_task(repository_root: Path, task_id: str) -> StatusSummary:
                 if isinstance(mc, str) and mc.strip():
                     merge_commit = mc.strip()
             break
+    raw_committed_oos = current.get("committed_scope_oos")
+    committed_oos: tuple[str, ...] | None = (
+        tuple(str(p) for p in raw_committed_oos) if isinstance(raw_committed_oos, tuple) else None
+    )
+    raw_sync = current.get("sync_ineligible_paths")
+    sync_ineligible = tuple(str(p) for p in raw_sync) if isinstance(raw_sync, tuple) else ()
+    raw_restored = current.get("restored_untracked_paths")
+    restored_untracked = (
+        tuple(str(p) for p in raw_restored) if isinstance(raw_restored, tuple) else ()
+    )
     return StatusSummary(
         *(tid, g, rid, st_val, readiness, route, ver_lvl, next_events, missing),
         *(base, subj, ctx.head, ctx.worktree_dirty, ctx.dirty_paths, cls_status, app_status),
         ev_status,
         merge_commit=merge_commit,
+        verification_run_state=v_state,
+        verification_drift_reason=v_reason,
+        worktree_scope_paths=getattr(ctx, "worktree_scope_paths", None),
+        policy_kind=str(current.get("policy_kind", "unavailable")),
+        committed_scope_oos=committed_oos,
+        sync_ineligible_paths=sync_ineligible,
+        net_revert_to_subject=bool(current.get("net_revert_to_subject")),
+        restored_untracked_paths=restored_untracked,
     )
 
 
