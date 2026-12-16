@@ -119,6 +119,7 @@ class StatusSummary(_JsonReport):
     sync_ineligible_paths: tuple[str, ...] = field(
         default=(), repr=False, compare=False, kw_only=True
     )
+    net_revert_to_subject: bool = field(default=False, repr=False, compare=False, kw_only=True)
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -127,6 +128,7 @@ class StatusSummary(_JsonReport):
         d.pop("policy_kind", None)
         d.pop("committed_scope_oos", None)
         d.pop("sync_ineligible_paths", None)
+        d.pop("net_revert_to_subject", None)
         for k in ("next_events", "missing_conditions", "dirty_paths"):
             d[k] = list(d[k])
         return d
@@ -221,18 +223,53 @@ def _apply_v2_facts(
     )
 
 
+def _matches_subject_entry(root: Path, subject_commit: str, rel_path: str) -> bool:
+    """Return True iff an untracked working-tree file matches subject_commit blob and mode."""
+    tree_out = scope._run_git(root, ("ls-tree", "-z", subject_commit, "--", rel_path))
+    entry = tree_out.split(b"\0", 1)[0]
+    if not entry:
+        return False
+    meta, _ = entry.split(b"\t", 1)
+    subj_mode, obj_type, subj_oid = meta.decode("ascii").split(" ")
+    if obj_type != "blob" or subj_mode not in {"100644", "100755"}:
+        return False
+    st = (root / rel_path).lstat()
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    try:
+        fm = scope._run_git(root, ("config", "--bool", "--get", "core.filemode")).strip()
+    except errors.AiflowError:
+        fm = b""
+    if fm == b"true":
+        wt_mode = "100755" if (st.st_mode & 0o111) else "100644"
+        if wt_mode != subj_mode:
+            return False
+    wt_oid = scope._run_git(root, ("hash-object", "--", rel_path)).decode("ascii").strip()
+    return wt_oid == subj_oid
+
+
 def _net_subject_to_worktree_paths(root: Path, subject_commit: str) -> tuple[str, ...]:
     """Compute exact net changed paths from subject_commit to the current working tree."""
-    diff_out = scope._run_git(
-        root,
-        ("diff", "--name-status", "-z", "--find-renames", "--find-copies", subject_commit),
-    )
-    tracked = scope._parse_nul_entries(diff_out, is_status=False)
+    diff_out = scope._run_git(root, ("diff", "--name-status", "-z", "--no-renames", subject_commit))
+    parts = [p for p in diff_out.split(b"\0") if p]
+    deleted: set[str] = set()
+    other_tracked: set[str] = set()
+    for i in range(0, len(parts) - 1, 2):
+        code = parts[i]
+        rel = scope.normalize_repository_path(parts[i + 1].decode("utf-8"))
+        if code == b"D":
+            deleted.add(rel)
+        else:
+            other_tracked.add(rel)
     untracked_out = scope._run_git(root, ("ls-files", "--others", "--exclude-standard", "-z"))
     untracked = {
         scope.normalize_repository_path(p) for p in untracked_out.decode("utf-8").split("\0") if p
     }
-    return tuple(sorted(tracked | untracked))
+    for rel in list(deleted & untracked):
+        if _matches_subject_entry(root, subject_commit, rel):
+            deleted.discard(rel)
+            untracked.discard(rel)
+    return tuple(sorted(deleted | other_tracked | untracked))
 
 
 def _current_facts(
@@ -301,6 +338,7 @@ def _current_facts(
     worktree_non_gov = head_ahead_non_gov = subject_non_gov = False
     committed_scope_oos: tuple[str, ...] | None = ()
     sync_ineligible_paths: tuple[str, ...] = ()
+    net_revert_to_subject = False
     allowed = task.get("allowed_scope")
     allowed_strs: tuple[str, ...] | None = (
         tuple(allowed)
@@ -335,22 +373,18 @@ def _current_facts(
             )
             gov_only = pending_sc.passed
             if not pending_sc.passed:
-                if not any(not p.startswith(".ai/tasks/") for p in pending_sc.out_of_scope):
-                    sync_ineligible_paths = pending_sc.out_of_scope
-                elif (
-                    any(p.startswith(".ai/tasks/") for p in pending_sc.out_of_scope)
-                    and observed_head != subj
-                    and bool(paths.worktree)
-                ):
+                if bool(paths.worktree):
                     net_sc = scope.assess_governance_only_scope(
                         _net_subject_to_worktree_paths(root, subj),
                         task_id=tid,
                         repository_root=root,
                     )
-                    if not net_sc.passed and not any(
-                        not p.startswith(".ai/tasks/") for p in net_sc.out_of_scope
-                    ):
+                    if net_sc.passed:
+                        net_revert_to_subject = True
+                    elif not any(not p.startswith(".ai/tasks/") for p in net_sc.out_of_scope):
                         sync_ineligible_paths = net_sc.out_of_scope
+                elif not any(not p.startswith(".ai/tasks/") for p in pending_sc.out_of_scope):
+                    sync_ineligible_paths = pending_sc.out_of_scope
             att_sc = scope.assess_governance_only_scope(
                 paths.attestation, task_id=tid, repository_root=root
             )
@@ -444,6 +478,7 @@ def _current_facts(
         subject_non_gov=subject_non_gov,
         committed_scope_oos=committed_scope_oos,
         sync_ineligible_paths=sync_ineligible_paths,
+        net_revert_to_subject=net_revert_to_subject,
     )
     return facts
 
@@ -725,6 +760,7 @@ def summarize_task(repository_root: Path, task_id: str) -> StatusSummary:
         policy_kind=str(current.get("policy_kind", "unavailable")),
         committed_scope_oos=committed_oos,
         sync_ineligible_paths=sync_ineligible,
+        net_revert_to_subject=bool(current.get("net_revert_to_subject")),
     )
 
 

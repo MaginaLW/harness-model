@@ -42,6 +42,7 @@ def _summary(**kw: Any) -> StatusSummary:
         "policy_kind": "python",
         "committed_scope_oos": (),
         "sync_ineligible_paths": (),
+        "net_revert_to_subject": False,
     }
     return StatusSummary(**{**base, **kw})
 
@@ -1002,6 +1003,32 @@ def test_verification_not_started_advisory_matrix_and_guardrails(
         assert [(i["category"], i["condition"]) for i in inel_rep["advice_items"]] == [
             ("repair_in_scope", "subject_sync_ineligible")
         ]
+        nrev_rep = run_adv(
+            current_state=st_c,
+            missing_conditions=miss_c,
+            net_revert_to_subject=True,
+            verification_run_state="not_started",
+            verification_drift_reason="VERIFICATION_NOT_STARTED_DIRTY_WORKTREE",
+        )
+        assert [i["condition"] for i in nrev_rep["advice_items"]] == ["verification_not_started"]
+        step_nr = nrev_rep["advice_items"][0]["suggested_next_step"]
+        assert (
+            "aiflow status TASK-0001" in step_nr
+            and "aiflow advise TASK-0001" in step_nr
+            and "confirm `subject_commit` advances to HEAD" not in step_nr
+            and "aiflow verify" not in step_nr
+        )
+
+    nrev_esc = run_adv(
+        current_state="FAILED",
+        missing_conditions=("retry_reason_or_escalation",),
+        events=(_ev("verification_failed", 3, scope_expanded=True),),
+        net_revert_to_subject=True,
+        verification_run_state="not_started",
+        verification_drift_reason="VERIFICATION_NOT_STARTED_DIRTY_WORKTREE",
+    )
+    assert [i["condition"] for i in nrev_esc["advice_items"]] == ["verification_not_started"]
+    assert "aiflow escalate TASK-0001" in nrev_esc["advice_items"][0]["suggested_next_step"]
 
     # 4. Non-drifted run states never emit verification_not_started
     for vstate in (

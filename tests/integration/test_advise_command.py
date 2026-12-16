@@ -968,3 +968,79 @@ def test_advise_issue_293_unstarted_verification_drift_and_rec11_contrast(
         and "aiflow verify" not in i["suggested_next_step"]
         for i in mix_cancel_fail["advice_items"]
     )
+
+    # REV-0014 RF-011/RF-012/RF-013: deleted-restored unstaged cancellation, bound-HEAD MM
+    # cancellation, and full-revert empty net diff in both IMPLEMENTING and FAILED.
+    def _commit_del_mixed(tag: str) -> None:
+        run_git(r_mix, "rm", "tracked.txt")
+        oth = r_mix / ".ai/tasks/TASK-0002/task.yaml"
+        oth.parent.mkdir(parents=True, exist_ok=True)
+        oth.write_text(f"schema_version: '1.0'\n# del-{tag}\n", encoding="utf-8")
+        run_git(r_mix, "add", ".ai/tasks/TASK-0002/task.yaml")
+        run_git(
+            r_mix,
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@e.i",
+            "commit",
+            "-m",
+            f"del mixed {tag}",
+        )
+
+    def _assert_rev14_cases(state: str, tag: str) -> None:
+        # RF-011: commit deletion of tracked.txt + other-task ledger, then restore tracked.txt
+        # unchanged (unstaged) -> subject_sync_ineligible; modify restored file -> sync-eligible.
+        _commit_del_mixed(tag)
+        (r_mix / "tracked.txt").write_text(orig_tracked, encoding="utf-8")
+        capsys.readouterr()
+        del_cancel = _assert_advise(r_mix, capsys, state)
+        assert [(i["category"], i["condition"]) for i in del_cancel["advice_items"]] == [
+            ("repair_in_scope", "subject_sync_ineligible")
+        ]
+        (r_mix / "tracked.txt").write_text("modified-restored\n", encoding="utf-8")
+        capsys.readouterr()
+        del_keep = _assert_advise(r_mix, capsys, state)
+        assert [i["condition"] for i in del_keep["advice_items"]] == ["verification_not_started"]
+        run_git(r_mix, "reset", "--hard", "HEAD~1")
+        if (r_mix / ".ai/tasks/TASK-0002/task.yaml").exists():
+            (r_mix / ".ai/tasks/TASK-0002/task.yaml").unlink()
+
+        # RF-012: bound HEAD == subject_commit with staged edit + restored working copy (MM)
+        # alongside other-task ledger -> subject_sync_ineligible.
+        (r_mix / "tracked.txt").write_text(f"staged-{tag}\n", encoding="utf-8")
+        run_git(r_mix, "add", "tracked.txt")
+        (r_mix / "tracked.txt").write_text(orig_tracked, encoding="utf-8")
+        oth = r_mix / ".ai/tasks/TASK-0002/task.yaml"
+        oth.parent.mkdir(parents=True, exist_ok=True)
+        oth.write_text(f"schema_version: '1.0'\n# mm-{tag}\n", encoding="utf-8")
+        capsys.readouterr()
+        mm_rep = _assert_advise(r_mix, capsys, state)
+        assert [(i["category"], i["condition"]) for i in mm_rep["advice_items"]] == [
+            ("repair_in_scope", "subject_sync_ineligible")
+        ]
+        run_git(r_mix, "reset", "--hard", "HEAD")
+        oth.unlink()
+
+        # RF-013: full revert of unsynced mixed commit -> empty net non-governance diff ->
+        # revert-and-reassess guidance (no demand that subject_commit advance to HEAD).
+        _commit_mixed(f"fullrev-{tag}")
+        (r_mix / "tracked.txt").write_text(orig_tracked, encoding="utf-8")
+        (r_mix / ".ai/tasks/TASK-0002/task.yaml").unlink()
+        capsys.readouterr()
+        fr_rep = _assert_advise(r_mix, capsys, state)
+        assert [i["condition"] for i in fr_rep["advice_items"]] == ["verification_not_started"]
+        fr_step = fr_rep["advice_items"][0]["suggested_next_step"]
+        assert (
+            "aiflow status TASK-0001" in fr_step
+            and "aiflow advise TASK-0001" in fr_step
+            and "confirm `subject_commit` advances to HEAD" not in fr_step
+            and "aiflow verify" not in fr_step
+        )
+        run_git(r_mix, "reset", "--hard", "HEAD~1")
+
+    # Run REV-0014 cases in FAILED first (current state), then re-enter IMPLEMENTING and re-run.
+    run_git(r_mix, "reset", "--hard", "HEAD~1")
+    _assert_rev14_cases("FAILED", "failed")
+    assert main(["begin", "TASK-0001", "--actor", "impl", "--reason", "retry rev14"]) == 0
+    _assert_rev14_cases("IMPLEMENTING", "impl")

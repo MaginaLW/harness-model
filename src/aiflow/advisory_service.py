@@ -357,11 +357,19 @@ def _verification_not_started_step(
     node_policy: bool = False,
     node_v2: bool = False,
     head_matches_subject: bool = True,
+    net_revert_to_subject: bool = False,
 ) -> str:
     if state == "FAILED" and escalating_failure:
         return (
             f"Failure recorded an escalating marker; run `aiflow escalate {task_id} ...` "
             "before retrying."
+        )
+    if net_revert_to_subject and reason == "VERIFICATION_NOT_STARTED_DIRTY_WORKTREE":
+        return (
+            f"Worktree changes revert pending edits back to subject_commit (net non-governance "
+            f"diff is empty, so `aiflow sync {task_id}` will not advance `subject_commit`); "
+            f"commit or discard the revert in scope, then re-run `aiflow status {task_id}` and "
+            f"`aiflow advise {task_id}` to reassess before syncing, retrying, or verifying."
         )
     verify_cmd = f"aiflow verify {task_id} --actor <VERIFIER>"
     if node_policy:
@@ -693,6 +701,7 @@ def advise_task(repository_root: Path, task_id: str) -> dict[str, Any]:
                     node_policy=is_node,
                     node_v2=node_v2,
                     head_matches_subject=head_matches_subject,
+                    net_revert_to_subject=s.net_revert_to_subject,
                 ),
             )
     _add_condition_advice(
