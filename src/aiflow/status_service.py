@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import stat
 import unicodedata
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -47,6 +47,36 @@ MISSING_BY_STATE: dict[str, tuple[str, ...]] = {
     "APPROVED_FOR_MERGE": ("external_merge",),
     "MERGED": (),
 }
+_ACTIVE_VERIFICATION_STATES = frozenset(
+    {
+        "IMPLEMENTING",
+        "VERIFYING",
+        "FAILED",
+        "VERIFIED",
+        "WAITING_FOR_FINAL_REVIEW",
+        "APPROVED_FOR_MERGE",
+    }
+)
+_RETRY_BOUNDARY_EVENTS = frozenset(
+    {
+        "implementation_started",
+        "implementation_retried",
+        "verification_started",
+        "verification_restarted",
+    }
+)
+_RUN_BOUNDARY_EVENTS = frozenset(
+    {
+        "implementation_started",
+        "implementation_retried",
+        "subject_commit_synchronized",
+        "verification_started",
+        "verification_restarted",
+        "verification_passed",
+        "verification_failed",
+        "verification_checked",
+    }
+)
 
 
 class _JsonReport:
@@ -77,6 +107,8 @@ class StatusSummary(_JsonReport):
     approvals: str
     evidence: str
     merge_commit: str | None = field(default=None, repr=False)
+    verification_run_state: str = field(default="not_applicable", kw_only=True)
+    verification_drift_reason: str | None = field(default=None, kw_only=True)
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -105,6 +137,11 @@ class StatusSummary(_JsonReport):
                 f"Subject / observed HEAD: {self.subject_commit} / {self.observed_head}",
                 f"Worktree dirty: {str(self.worktree_dirty).lower()}",
                 f"Classification / approvals / evidence: {freshness}",
+                "Verification run: "
+                + self.verification_run_state
+                + (
+                    f" ({self.verification_drift_reason})" if self.verification_drift_reason else ""
+                ),
             )
         )
         return "\n".join(lines)
@@ -229,6 +266,22 @@ def _current_facts(
         facts["verification_level"] = cls.get("effective_verification_level")
     subj, base = task.get("subject_commit"), task.get("base_commit")
     gov_only = merge_scope = repo_ok = False
+    worktree_non_gov = head_ahead_non_gov = subject_non_gov = False
+    if context is not None and context.worktree_dirty:
+        wt_paths = (
+            context.worktree_scope_paths
+            if context.worktree_scope_paths is not None
+            else context.dirty_paths
+        )
+        if not wt_paths:
+            worktree_non_gov = True
+        else:
+            try:
+                worktree_non_gov = not scope.assess_governance_only_scope(
+                    wt_paths, task_id=tid, repository_root=root
+                ).passed
+            except errors.AiflowError:
+                worktree_non_gov = True
     if isinstance(subj, str) and isinstance(base, str):
         try:
             paths = scope.collect_verification_changed_paths(
@@ -241,6 +294,18 @@ def _current_facts(
             gov_only = scope.assess_governance_only_scope(
                 (*paths.attestation, *paths.worktree), task_id=tid, repository_root=root
             ).passed
+            head_ahead_non_gov = (
+                observed_head != subj
+                and not scope.assess_governance_only_scope(
+                    paths.attestation, task_id=tid, repository_root=root
+                ).passed
+            )
+            subject_non_gov = (
+                subj != base
+                and not scope.assess_governance_only_scope(
+                    paths.committed, task_id=tid, repository_root=root
+                ).passed
+            )
             allowed = task.get("allowed_scope")
             comm_ok = (
                 isinstance(allowed, list)
@@ -256,6 +321,8 @@ def _current_facts(
             merge_scope = comm_ok and gov_only
         except errors.AiflowError:
             gov_only = merge_scope = False
+            head_ahead_non_gov = observed_head != subj
+            subject_non_gov = subj != base
         if context is not None:
             try:
                 repo_ok = (
@@ -267,6 +334,22 @@ def _current_facts(
                 )
             except errors.AiflowError:
                 repo_ok = False
+    elif subj is None and isinstance(base, str) and observed_head != base:
+        try:
+            paths = scope.collect_verification_changed_paths(
+                root,
+                base_commit=base,
+                subject_commit=observed_head,
+                head_commit=observed_head,
+                worktree_paths=(),
+            )
+            head_ahead_non_gov = not scope.assess_governance_only_scope(
+                paths.committed, task_id=tid, repository_root=root
+            ).passed
+        except errors.AiflowError:
+            head_ahead_non_gov = True
+    elif not isinstance(base, str):
+        head_ahead_non_gov = observed_head != subj
     if context is not None and all(
         getattr(context, k, None) is not None for k in ("repository_id", "branch")
     ):
@@ -275,6 +358,9 @@ def _current_facts(
         governance_only=gov_only,
         attestation_governance_only=gov_only,
         merge_scope_current=merge_scope,
+        worktree_non_gov=worktree_non_gov,
+        head_ahead_non_gov=head_ahead_non_gov,
+        subject_non_gov=subject_non_gov,
     )
     return facts
 
@@ -349,6 +435,61 @@ def _approval_status(
 
 
 _artifact_digest = canonical_sha256
+
+
+def _verification_event_facts(
+    events: Sequence[Mapping[str, Any]],
+) -> tuple[bool, bool, bool, bool]:
+    retried_without_verify = False
+    for ev in reversed(events):
+        et = ev.get("event_type")
+        if et in _RETRY_BOUNDARY_EVENTS:
+            retried_without_verify = et == "implementation_retried"
+            break
+    synced_since_run = latest_run_passed = provisional_checked = False
+    for ev in reversed(events):
+        et = ev.get("event_type")
+        if et in _RUN_BOUNDARY_EVENTS:
+            synced_since_run = et == "subject_commit_synchronized"
+            latest_run_passed = et == "verification_passed"
+            provisional_checked = et == "verification_checked"
+            break
+    return retried_without_verify, synced_since_run, latest_run_passed, provisional_checked
+
+
+def _verification_run_status(
+    *,
+    state: str,
+    evidence: str,
+    worktree_non_gov: bool,
+    head_ahead_non_gov: bool,
+    subject_non_gov: bool,
+    retried_without_verify: bool,
+    synced_since_run: bool,
+    latest_run_passed: bool,
+    provisional_checked: bool,
+) -> tuple[str, str | None]:
+    if state not in _ACTIVE_VERIFICATION_STATES:
+        return "not_applicable", None
+    if state == "VERIFYING":
+        return "verifying", None
+    if worktree_non_gov:
+        return "not_started", "VERIFICATION_NOT_STARTED_DIRTY_WORKTREE"
+    if head_ahead_non_gov:
+        return "not_started", "VERIFICATION_NOT_STARTED_UNSYNCED_COMMIT"
+    if state == "FAILED":
+        if synced_since_run:
+            return "not_started", "VERIFICATION_NOT_STARTED_UNVERIFIED_SUBJECT"
+        return "failed", None
+    if state == "IMPLEMENTING":
+        if subject_non_gov or synced_since_run or retried_without_verify or provisional_checked:
+            return "not_started", "VERIFICATION_NOT_STARTED_UNVERIFIED_SUBJECT"
+        return "no_changes", None
+    if latest_run_passed and evidence == "awaiting_implementation_review_or_finalization":
+        return "awaiting_finalization", None
+    if latest_run_passed and evidence == "passed":
+        return "passed", None
+    return "not_started", "VERIFICATION_NOT_STARTED_UNVERIFIED_SUBJECT"
 
 
 def _merge_readiness(
@@ -440,8 +581,22 @@ def summarize_task(repository_root: Path, task_id: str) -> StatusSummary:
             if src == st_val and (r.event_type != "code_approved" or v2_code_ok)
         )
     )
+    retried_no_v, synced_since_run, latest_passed, prov_checked = _verification_event_facts(
+        record.events
+    )
+    v_state, v_reason = _verification_run_status(
+        state=st_val,
+        evidence=ev_status,
+        worktree_non_gov=current.get("worktree_non_gov") is True,
+        head_ahead_non_gov=current.get("head_ahead_non_gov") is True,
+        subject_non_gov=current.get("subject_non_gov") is True,
+        retried_without_verify=retried_no_v,
+        synced_since_run=synced_since_run,
+        latest_run_passed=latest_passed,
+        provisional_checked=prov_checked,
+    )
     missing = MISSING_BY_STATE[st_val]
-    if ev_status == "awaiting_implementation_review_or_finalization" and ev_val is not None:
+    if v_state == "awaiting_finalization" and ev_val is not None:
         from aiflow.review_service import latest_review_assessment
 
         missing = ("implementation_review", "finalization")
@@ -475,6 +630,8 @@ def summarize_task(repository_root: Path, task_id: str) -> StatusSummary:
         *(base, subj, ctx.head, ctx.worktree_dirty, ctx.dirty_paths, cls_status, app_status),
         ev_status,
         merge_commit=merge_commit,
+        verification_run_state=v_state,
+        verification_drift_reason=v_reason,
     )
 
 

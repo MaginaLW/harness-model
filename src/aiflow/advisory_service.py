@@ -11,7 +11,7 @@ from aiflow.gate import GateDecision, evaluate_gate
 from aiflow.review_service import list_review_records
 from aiflow.scope import assess_scope
 from aiflow.status_service import StatusSummary, summarize_task
-from aiflow.task_service import load_task_record
+from aiflow.task_service import ESCALATING_FAILURE_MARKERS, load_task_record
 
 ADVISORY_SCHEMA_VERSION, ADVISORY_DESIGN_VERSION = "1.0", "advisory-status-explanation-v0"
 ADVISORY_MODE, ADVISORY_PURPOSE = "offline_advisory", "offline_status_explanation"
@@ -127,6 +127,9 @@ Merge externally, then `aiflow close {task_id} --result merged`.|\
 status:APPROVED_FOR_MERGE,gate:PASS|0
 external_merge_reject|ME|External merge pending, but Gate has not passed.|\
 Resolve Gate reason codes before merging.|status:external_merge,gate:REJECT|0
+verification_not_started|ME|\
+Unverified changes exist with no active verification run ({drift_reason}; \
+not REC-11 VERIFYING).|{next_step}|status:verification_run_state,status:{drift_reason}|0
 unknown_condition|RU|Unclassified missing condition '{condition}'.|\
 Inspect `aiflow status {task_id}` and `aiflow gate {task_id}`.|status:{condition}|0
 """.strip()
@@ -295,6 +298,50 @@ def _add_reverification(
         b.emit("reverify_fallback", "reverification")
 
 
+def _has_escalating_failure_marker(events: Sequence[Mapping[str, Any]]) -> bool:
+    fail = next((e for e in reversed(events) if e.get("event_type") == "verification_failed"), None)
+    pl = fail.get("payload") if fail is not None else None
+    return isinstance(pl, Mapping) and any(bool(pl.get(m)) for m in ESCALATING_FAILURE_MARKERS)
+
+
+def _verification_not_started_step(
+    task_id: str, state: str, reason: str, *, escalating_failure: bool
+) -> str:
+    if state == "FAILED" and escalating_failure:
+        return (
+            f"Failure recorded an escalating marker; run `aiflow escalate {task_id} ...` "
+            "before retrying."
+        )
+    if state == "FAILED":
+        if reason == "VERIFICATION_NOT_STARTED_DIRTY_WORKTREE":
+            return (
+                f"Check scope, commit in-scope changes, run `aiflow sync {task_id} "
+                f"--actor <ACTOR>`, then run `aiflow begin {task_id} --actor <ACTOR> "
+                f"--reason <FIX>` and `aiflow verify {task_id} --actor <ACTOR>`."
+            )
+        if reason == "VERIFICATION_NOT_STARTED_UNSYNCED_COMMIT":
+            return (
+                f"Check scope and run `aiflow sync {task_id} --actor <ACTOR>`, then run "
+                f"`aiflow begin {task_id} --actor <ACTOR> --reason <FIX>` and "
+                f"`aiflow verify {task_id} --actor <ACTOR>`."
+            )
+        return (
+            f"Run `aiflow begin {task_id} --actor <ACTOR> --reason <FIX>`, then run "
+            f"`aiflow verify {task_id} --actor <ACTOR>`."
+        )
+    if reason == "VERIFICATION_NOT_STARTED_DIRTY_WORKTREE":
+        return (
+            f"Commit in-scope changes, run `aiflow sync {task_id} --actor <ACTOR>`, and "
+            f"run `aiflow verify {task_id} --actor <ACTOR>`."
+        )
+    if reason == "VERIFICATION_NOT_STARTED_UNSYNCED_COMMIT":
+        return (
+            f"Run `aiflow sync {task_id} --actor <ACTOR>` and "
+            f"`aiflow verify {task_id} --actor <ACTOR>`."
+        )
+    return f"Run `aiflow verify {task_id} --actor <ACTOR>` (task is not in VERIFYING / REC-11)."
+
+
 def _merged_commit(events: Sequence[Mapping[str, Any]]) -> str | None:
     for ev in reversed(events):
         if ev.get("event_type") != "merge_recorded":
@@ -349,13 +396,17 @@ def _add_condition_advice(
                 b.emit("impl_subject_sync", "subject_sync")
             b.emit("implementation_result")
         elif cond == "final_route":
-            if s.route == "REVIEW":
-                _add_review_advice(b, reviews, "implementation")
-            b.emit("final_route")
+            if s.verification_run_state != "not_started":
+                if s.route == "REVIEW":
+                    _add_review_advice(b, reviews, "implementation")
+                b.emit("final_route")
         elif cond == "implementation_review":
             _add_review_advice(b, reviews, "implementation")
         elif cond == "code_approval":
-            if s.evidence == "awaiting_implementation_review_or_finalization":
+            if (
+                s.evidence == "awaiting_implementation_review_or_finalization"
+                and s.verification_run_state != "not_started"
+            ):
                 b.emit("v2_finalization", "verification_finalization")
             elif s.evidence != "passed":
                 b.emit("verification_evidence")
@@ -364,7 +415,7 @@ def _add_condition_advice(
         elif cond == "external_merge":
             k = (
                 "external_merge_pass"
-                if gate is not None and gate.passed
+                if gate is not None and gate.passed and s.verification_run_state != "not_started"
                 else "external_merge_reject"
             )
             b.emit(k, "external_merge")
@@ -474,6 +525,21 @@ def advise_task(repository_root: Path, task_id: str) -> dict[str, Any]:
                     b.emit("classification_stale")
                 if "GATE_SPEC_STALE" in gate.reason_codes and frozen_sha is not None:
                     b.emit("GATE_SPEC_STALE")
+        if (
+            not dirty_oos
+            and s.verification_run_state == "not_started"
+            and s.verification_drift_reason is not None
+        ):
+            b.emit(
+                "verification_not_started",
+                drift_reason=s.verification_drift_reason,
+                next_step=_verification_not_started_step(
+                    s.task_id,
+                    s.current_state,
+                    s.verification_drift_reason,
+                    escalating_failure=_has_escalating_failure_marker(rec.events),
+                ),
+            )
     _add_condition_advice(b, s, rec.events, reviews, gate, codes, dirty_oos)
     return {
         "schema_version": ADVISORY_SCHEMA_VERSION,
@@ -504,6 +570,8 @@ def advise_task(repository_root: Path, task_id: str) -> dict[str, Any]:
             "classification_freshness": s.classification,
             "approval_freshness": s.approvals,
             "evidence_freshness": s.evidence,
+            "verification_run_state": s.verification_run_state,
+            "verification_drift_reason": s.verification_drift_reason,
         },
         "advice_items": b.items,
     }
@@ -542,6 +610,16 @@ def format_advisory_text(report: Mapping[str, Any]) -> str:
         f"spec={b.get('frozen_spec_sha256')}, policy={b.get('policy_sha256')}, "
         f"worktree_dirty={_low(b.get('worktree_dirty'))}"
     )
+    vstate, vreason = c.get("verification_run_state"), c.get("verification_drift_reason")
+    vlines = (
+        [
+            "Verification run: "
+            + vstate
+            + (f" ({vreason})" if isinstance(vreason, str) and vreason else "")
+        ]
+        if isinstance(vstate, str)
+        else []
+    )
     lines = [
         f"Advisory: {r.get('task_id')} ({r.get('mode')} / {r.get('purpose')})",
         f"State: {r.get('lifecycle_state')} | Merge readiness: {r.get('merge_readiness')}",
@@ -551,6 +629,7 @@ def format_advisory_text(report: Mapping[str, Any]) -> str:
         gate_line,
         f"Missing: {', '.join(c.get('missing_conditions', ())) or 'none'}",
         fr,
+        *vlines,
         bd,
     ]
     if not items:

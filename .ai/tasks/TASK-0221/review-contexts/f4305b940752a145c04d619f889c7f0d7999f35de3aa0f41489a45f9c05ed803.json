@@ -1,0 +1,51 @@
+{
+  "base_commit": "e9f65dab8c76265e83e4b59a5e80d5e77fac573e",
+  "branch": "codex/issue-293-unstarted-verify-drift",
+  "classification_input_sha256": "7962b841b209df8e033f1e3257196147251817276a207fc63c952f3d31bcf458",
+  "content": {
+    "allowed_scope": [
+      "src/aiflow/status_service.py",
+      "src/aiflow/advisory_service.py",
+      "src/aiflow/observation.py",
+      ".ai/schemas/observation.schema.json",
+      "tests/integration/test_status_command.py",
+      "tests/unit/test_advisory_service.py",
+      "tests/integration/test_advise_command.py",
+      "tests/unit/test_observation.py",
+      "tests/integration/test_observation_parity.py"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Detect unstarted verification drift on modified worktrees or subjects (Issue #293)",
+        "impact_scope": [
+          "src/aiflow/status_service.py",
+          "src/aiflow/advisory_service.py",
+          "src/aiflow/observation.py",
+          ".ai/schemas/observation.schema.json",
+          "tests/integration/test_status_command.py",
+          "tests/unit/test_advisory_service.py",
+          "tests/integration/test_advise_command.py",
+          "tests/unit/test_observation.py",
+          "tests/integration/test_observation_parity.py"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "goal": "Detect unstarted verification drift on modified worktrees or subjects (Issue #293)",
+    "route": "REVIEW",
+    "verification_level": "V1"
+  },
+  "context_sha256": "f4305b940752a145c04d619f889c7f0d7999f35de3aa0f41489a45f9c05ed803",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "design",
+  "schema_version": "1.0",
+  "spec_sha256": "979eb4c2c28a3f748a9169505cfec72f74b4599572868a525572a7582338f345",
+  "task_id": "TASK-0221"
+}

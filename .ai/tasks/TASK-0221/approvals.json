@@ -1,0 +1,16 @@
+[
+  {
+    "actor": "project-owner",
+    "approval_type": "spec",
+    "approved_at": "2026-12-16T15:09:32Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "e9f65dab8c76265e83e4b59a5e80d5e77fac573e",
+    "decision_unit_id": "DU-001",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权，独立设计复审 REV-0004 APPROVE，REV-0001..REV-0003 全部发现已闭环，0 项未决。限冻结规格范围内的 Issue #293 未启动验证漂移检测实现与回归测试，不授权修改 Policy、扩权或外部付费调用。",
+    "schema_version": "1.0",
+    "spec_sha256": "7c7604b471908c012c7f5eb18519ecd49e8605a098f2740f8d21ab1552fcb970",
+    "subject_commit": "e9f65dab8c76265e83e4b59a5e80d5e77fac573e",
+    "task_id": "TASK-0221"
+  }
+]

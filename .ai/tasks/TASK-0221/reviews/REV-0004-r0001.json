@@ -1,0 +1,13 @@
+{
+  "context_sha256": "3ea83f0d11277bcfe0bee9969ea54a17fe500a7b02ef016fa0102a4420f3aac0",
+  "findings": [],
+  "outcome": "APPROVE",
+  "recorded_at": "2026-12-16T15:09:06Z",
+  "review_id": "REV-0004",
+  "review_stage": "design",
+  "reviewer": "codex-design-independent",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "REV-0003 RF-001 is resolved. Criterion 1 requires (not_started, VERIFICATION_NOT_STARTED_UNVERIFIED_SUBJECT) after clean subject synchronization or implementation retry. Criterion 2 explicitly preserves (failed, null) for an unchanged abandoned rerun in FAILED. Both cases prohibit stale V2 evidence from overriding missing_conditions or prompting --finalize. The acceptance criteria are consistent with the lifecycle and event-ordering rules.",
+  "task_id": "TASK-0221"
+}

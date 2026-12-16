@@ -53,6 +53,7 @@ class EvidenceReason(str, Enum):
     INVALID = "invalid"
     STALE = "stale"
     NOT_PASSED = "not_passed"
+    NOT_STARTED = "not_started"
 
 
 @dataclass(frozen=True)

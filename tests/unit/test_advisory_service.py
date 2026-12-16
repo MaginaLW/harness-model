@@ -504,3 +504,136 @@ def test_mismatch_stale_reverification_scope_and_formatting(
     monkeypatch.setattr(advisory_service, "summarize_task", _missing)
     with pytest.raises(StorageError, match="Missing task"):
         advise_task(tmp_path, "TASK-9999")
+
+
+def test_verification_not_started_advisory_matrix_and_guardrails(
+    run_adv: Callable[..., dict[str, Any]],
+) -> None:
+    # 1. IMPLEMENTING across all 3 drift reasons + text rendering
+    for reason, expected_cmd in (
+        ("VERIFICATION_NOT_STARTED_DIRTY_WORKTREE", "Commit in-scope changes"),
+        ("VERIFICATION_NOT_STARTED_UNSYNCED_COMMIT", "aiflow sync TASK-0001"),
+        ("VERIFICATION_NOT_STARTED_UNVERIFIED_SUBJECT", "not in VERIFYING / REC-11"),
+    ):
+        rep = run_adv(
+            current_state="IMPLEMENTING",
+            missing_conditions=("implementation_result",),
+            verification_run_state="not_started",
+            verification_drift_reason=reason,
+        )
+        assert rep["native_constraints"]["verification_run_state"] == "not_started"
+        assert rep["native_constraints"]["verification_drift_reason"] == reason
+        item = next(i for i in rep["advice_items"] if i["condition"] == "verification_not_started")
+        assert item["category"] == "complete_machine_evidence"
+        assert expected_cmd in item["suggested_next_step"]
+        txt = format_advisory_text(rep)
+        assert f"Verification run: not_started ({reason})" in txt
+
+    # 2. FAILED: sync before begin on dirty/unsynced, begin->verify on synced, escalate on marker
+    f_dirty = run_adv(
+        current_state="FAILED",
+        missing_conditions=("retry_reason_or_escalation",),
+        verification_run_state="not_started",
+        verification_drift_reason="VERIFICATION_NOT_STARTED_DIRTY_WORKTREE",
+    )
+    step_fd = next(
+        i["suggested_next_step"]
+        for i in f_dirty["advice_items"]
+        if i["condition"] == "verification_not_started"
+    )
+    assert step_fd.index("aiflow sync") < step_fd.index("aiflow begin")
+
+    f_unsync = run_adv(
+        current_state="FAILED",
+        missing_conditions=("retry_reason_or_escalation",),
+        verification_run_state="not_started",
+        verification_drift_reason="VERIFICATION_NOT_STARTED_UNSYNCED_COMMIT",
+    )
+    step_fu = next(
+        i["suggested_next_step"]
+        for i in f_unsync["advice_items"]
+        if i["condition"] == "verification_not_started"
+    )
+    assert step_fu.index("aiflow sync") < step_fu.index("aiflow begin")
+
+    f_sync = run_adv(
+        current_state="FAILED",
+        missing_conditions=("retry_reason_or_escalation",),
+        verification_run_state="not_started",
+        verification_drift_reason="VERIFICATION_NOT_STARTED_UNVERIFIED_SUBJECT",
+    )
+    step_fs = next(
+        i["suggested_next_step"]
+        for i in f_sync["advice_items"]
+        if i["condition"] == "verification_not_started"
+    )
+    assert "aiflow begin TASK-0001" in step_fs and "aiflow verify TASK-0001" in step_fs
+
+    f_esc = run_adv(
+        current_state="FAILED",
+        missing_conditions=("retry_reason_or_escalation",),
+        events=(_ev("verification_failed", 3, scope_expanded=True),),
+        verification_run_state="not_started",
+        verification_drift_reason="VERIFICATION_NOT_STARTED_DIRTY_WORKTREE",
+    )
+    step_fe = next(
+        i["suggested_next_step"]
+        for i in f_esc["advice_items"]
+        if i["condition"] == "verification_not_started"
+    )
+    assert "aiflow escalate TASK-0001" in step_fe and "aiflow begin" not in step_fe
+
+    # 3. VERIFIED suppresses final_route; APPROVED_FOR_MERGE refuses external_merge_pass;
+    #    WAITING_FOR_FINAL_REVIEW suppresses v2_finalization when drifted.
+    ver_drift = run_adv(
+        current_state="VERIFIED",
+        missing_conditions=("final_route",),
+        verification_run_state="not_started",
+        verification_drift_reason="VERIFICATION_NOT_STARTED_DIRTY_WORKTREE",
+    )
+    conds_ver = [i["condition"] for i in ver_drift["advice_items"]]
+    assert "verification_not_started" in conds_ver and "final_route" not in conds_ver
+
+    app_drift = run_adv(
+        current_state="APPROVED_FOR_MERGE",
+        merge_readiness="gate_required",
+        missing_conditions=("external_merge",),
+        evidence="passed",
+        gate_passed=True,
+        gate_codes=(),
+        verification_run_state="not_started",
+        verification_drift_reason="VERIFICATION_NOT_STARTED_DIRTY_WORKTREE",
+    )
+    ext_item = next(i for i in app_drift["advice_items"] if i["condition"] == "external_merge")
+    assert ext_item["category"] == "complete_machine_evidence"
+
+    wfr_v2_drift = run_adv(
+        current_state="WAITING_FOR_FINAL_REVIEW",
+        missing_conditions=("code_approval",),
+        evidence="awaiting_implementation_review_or_finalization",
+        approvals="not_available",
+        reviews=_rev("implementation", "APPROVE"),
+        verification_run_state="not_started",
+        verification_drift_reason="VERIFICATION_NOT_STARTED_UNVERIFIED_SUBJECT",
+    )
+    conds_wfr = [i["condition"] for i in wfr_v2_drift["advice_items"]]
+    assert "verification_not_started" in conds_wfr and "verification_finalization" not in conds_wfr
+
+    # 4. Non-drifted run states never emit verification_not_started
+    for vstate in (
+        "verifying",
+        "failed",
+        "no_changes",
+        "awaiting_finalization",
+        "passed",
+        "not_applicable",
+    ):
+        clean_rep = run_adv(
+            current_state="IMPLEMENTING",
+            missing_conditions=("implementation_result",),
+            verification_run_state=vstate,
+            verification_drift_reason=None,
+        )
+        assert not any(
+            i["condition"] == "verification_not_started" for i in clean_rep["advice_items"]
+        )

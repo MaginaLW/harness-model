@@ -1,0 +1,64 @@
+{
+  "base_commit": "e9f65dab8c76265e83e4b59a5e80d5e77fac573e",
+  "change_reason": "unchanged",
+  "classification_input_sha256": "3d2d5ac01000df85a786d1a6a0cf4cc49286be5b2308547d1a9334d5ab81e355",
+  "classifications": [
+    {
+      "classified_at": "2026-12-16T15:00:09Z",
+      "decision_unit_id": "DU-001",
+      "explanation": "A real external action requires review and applicable action authorization.",
+      "explanations": [
+        "A real external action requires review and applicable action authorization.",
+        "Changes that can touch the governance surface require independent review."
+      ],
+      "matched_rules": [
+        {
+          "explanation": "A real external action requires review and applicable action authorization.",
+          "predicate_explanations": [
+            "external_side_effects: not_equals -> true"
+          ],
+          "priority": 760,
+          "route": "REVIEW",
+          "rule_id": "HARD-REVIEW-REAL-EXTERNAL-ACTION"
+        },
+        {
+          "explanation": "Changes that can touch the governance surface require independent review.",
+          "predicate_explanations": [
+            "impact_scope: overlaps_paths -> true"
+          ],
+          "priority": 750,
+          "route": "REVIEW",
+          "rule_id": "HARD-REVIEW-GOVERNANCE-SURFACE"
+        }
+      ],
+      "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+      "policy_version": "2.6.0",
+      "route": "REVIEW",
+      "rule_id": "HARD-REVIEW-REAL-EXTERNAL-ACTION",
+      "verification_blocking_reasons": [],
+      "verification_explanations": [
+        "Behavior changes require V1.",
+        "Code changes require V1.",
+        "Cross-file scope requires V1.",
+        "Regression risk requires V1.",
+        "Non-mechanical work requires V1."
+      ],
+      "verification_level": "V1",
+      "verification_rule_ids": [
+        "VERIFICATION-BEHAVIOR-CHANGED",
+        "VERIFICATION-CODE-MODIFIED",
+        "VERIFICATION-CROSS-FILE",
+        "VERIFICATION-REGRESSION-RISK",
+        "VERIFICATION-NON-MECHANICAL"
+      ]
+    }
+  ],
+  "classified_at": "2026-12-16T15:00:09Z",
+  "effective_route": "REVIEW",
+  "effective_verification_level": "V1",
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "policy_version": "2.6.0",
+  "schema_version": "1.0",
+  "subject_commit": "e9f65dab8c76265e83e4b59a5e80d5e77fac573e",
+  "task_id": "TASK-0221"
+}

@@ -1,0 +1,140 @@
+{
+  "context_sha256": "f4305b940752a145c04d619f889c7f0d7999f35de3aa0f41489a45f9c05ed803",
+  "findings": [
+    {
+      "evidence_refs": [
+        "src/aiflow/state.py:49-53",
+        "src/aiflow/verification_service.py:422-430",
+        "src/aiflow/advisory_service.py:351-372"
+      ],
+      "finding_id": "RF-001",
+      "location": {
+        "line": 27,
+        "path": ".ai/tasks/TASK-0221/spec.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "Require dirty, unsynced and synced-but-unverified cases in VERIFIED and APPROVED_FOR_MERGE. Both permit verification_restarted. A prior pass must not mask drift or leave advice directing the user to finalize or merge the changed candidate."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/task_service.py:679-695",
+        "src/aiflow/task_service.py:960-978",
+        "src/aiflow/verification_service.py:433-453",
+        "src/aiflow/status_service.py:282-297"
+      ],
+      "finding_id": "RF-002",
+      "location": {
+        "line": 10,
+        "path": ".ai/tasks/TASK-0221/spec.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "Define event precedence. A sync after failure can leave FAILED with a clean new subject. Abandoning a rerun can leave an old pass on disk. Require failed for the unchanged failed candidate and not_started after a later sync or retry without a new run, even with that old pass."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/task_service.py:822-845",
+        "src/aiflow/task_service.py:960-978",
+        ".ai/tasks/TASK-0221/task.yaml:9-10"
+      ],
+      "finding_id": "RF-003",
+      "location": {
+        "line": 14,
+        "path": ".ai/tasks/TASK-0221/spec.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "The prescribed first step for FAILED can return BEGIN_GIT_CONTEXT_CHANGED. For new dirty paths or an unsynced implementation commit, check scope, commit as needed and sync before running begin with --actor and --reason. Honor mandatory escalation markers."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/observation_adapter.py:105-110",
+        "src/aiflow/observation_service.py:69-75",
+        "src/aiflow/task_service.py:510-538",
+        "src/aiflow/task_service.py:553-562",
+        ".ai/tasks/TASK-0221/task.yaml:11-20"
+      ],
+      "finding_id": "RF-004",
+      "location": {
+        "line": 38,
+        "path": ".ai/tasks/TASK-0221/spec.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "Observe dry-run and ci can replace task.yaml or append state_recovered when task.yaml.next exists. The recovering reader is outside allowed_scope. Re-scope the strict read path and test pending recovery leaves the ledger byte-identical."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/status_service.py:60-86",
+        "tests/unit/test_cli_error_output.py:36-56",
+        "tests/unit/test_advisory_service.py:43",
+        "tests/integration/test_status_command.py:644-696"
+      ],
+      "finding_id": "RF-005",
+      "location": {
+        "line": 11,
+        "path": ".ai/tasks/TASK-0221/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "merge_commit is already positional argument 18. Inserting ordinary defaults before it silently binds a legacy SHA to verification_run_state. Append after merge_commit or make both additions keyword-only. Test 17 and 18 arguments plus keywords, and extend the exact MERGED JSON key set by only the two public fields."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/verification_service.py:910-917",
+        "src/aiflow/evidence.py:111-119",
+        "src/aiflow/evidence.py:279-302"
+      ],
+      "finding_id": "RF-006",
+      "location": {
+        "line": 28,
+        "path": ".ai/tasks/TASK-0221/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Define unchanged FAILED relative to the bound subject. A failed provisional --check can run on dirty files without recording their contents. The available facts cannot distinguish persistent dirt from a later edit to the same path. Treat unresolved non-governance differences conservatively."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/status_service.py:282-297",
+        "src/aiflow/status_service.py:443-459",
+        "tests/integration/test_status_command.py:573-603",
+        "tests/integration/test_verify_command.py:937-946"
+      ],
+      "finding_id": "RF-007",
+      "location": {
+        "line": 10,
+        "path": ".ai/tasks/TASK-0221/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Specify the run state for fresh V2 pre-review evidence and for verification_checked. The former represents a completed run awaiting review and finalization. The latter returns to IMPLEMENTING with provisional evidence. Neither is an active run, and neither permits final approval."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/observation_service.py:75-95",
+        "src/aiflow/cli.py:334-342",
+        "src/aiflow/cli.py:605-621",
+        "tests/integration/test_observation_parity.py:267-287"
+      ],
+      "finding_id": "RF-008",
+      "location": {
+        "line": 29,
+        "path": ".ai/tasks/TASK-0221/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Limit observe exit 2 parity to valid bindings. With an unsynced HEAD, observe rejects the binding before the decision matrix and exits 1. Require that rejection without writes and test not_started parity separately on a bound subject."
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-16T14:55:18Z",
+  "review_id": "REV-0001",
+  "review_stage": "design",
+  "reviewer": "codex-design-independent",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "The frozen spec and context hashes match. The governance-only, initial begin, MERGED and VERIFYING/REC-11 exclusions are sound. Scope excludes Owner-only paths, Policy 2.6.0 and the decision schema, and defers both docs to PR #2. Revise the lifecycle rules, retry guidance, read-only guarantee and positional contract before implementation.",
+  "task_id": "TASK-0221"
+}

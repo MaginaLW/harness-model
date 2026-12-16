@@ -1,0 +1,86 @@
+allowed_scope:
+- src/aiflow/status_service.py
+- src/aiflow/advisory_service.py
+- src/aiflow/observation.py
+- src/aiflow/observation_service.py
+- .ai/schemas/observation.schema.json
+- tests/integration/test_status_command.py
+- tests/unit/test_advisory_service.py
+- tests/integration/test_advise_command.py
+- tests/unit/test_observation.py
+- tests/unit/test_observation_service.py
+- tests/integration/test_observation_parity.py
+base_commit: e9f65dab8c76265e83e4b59a5e80d5e77fac573e
+branch: codex/issue-293-unstarted-verify-drift
+created_at: '2026-12-16T14:51:15Z'
+current_state: IMPLEMENTING
+decision_units:
+- business_direction_count: 1
+  change_characteristics:
+    behavior_changed: true
+    code_modified: true
+    error_detectability: high
+    interaction_scope: cross_file
+    mechanical: false
+    regression_risk: true
+  controlled_actions: []
+  decision_unit_id: DU-001
+  external_side_effects:
+  - push
+  - merge
+  goal: 'Detect unstarted verification drift on modified worktrees or subjects (Issue
+    #293)'
+  impact:
+    level: medium
+  impact_categories:
+  - external_action
+  impact_scope:
+  - src/aiflow/status_service.py
+  - src/aiflow/advisory_service.py
+  - src/aiflow/observation.py
+  - src/aiflow/observation_service.py
+  - .ai/schemas/observation.schema.json
+  - tests/integration/test_status_command.py
+  - tests/unit/test_advisory_service.py
+  - tests/integration/test_advise_command.py
+  - tests/unit/test_observation.py
+  - tests/unit/test_observation_service.py
+  - tests/integration/test_observation_parity.py
+  inputs: []
+  permission_requirements: []
+  planned_actions:
+  - Implement the bounded task objective
+  protections:
+    dry_run: true
+    verified_backup: true
+  reversibility: reversible
+  schema_version: '1.0'
+  scope:
+    clear: true
+  task_id: TASK-0221
+  verification:
+    automatic: true
+    tools_missing: false
+  verification_methods:
+  - Define and run executable verification
+  verification_requirements:
+    acceptance_required: false
+    independent_verifier_required: false
+    integration_required: false
+    targeted_mutation_required: false
+forbidden_actions:
+- deploy
+- delete
+- secret_export
+- paid_external_call
+frozen_spec_sha256: 7c7604b471908c012c7f5eb18519ecd49e8605a098f2740f8d21ab1552fcb970
+goal: 'Detect unstarted verification drift on modified worktrees or subjects (Issue
+  #293)'
+repository_id: b85e5a53-4935-4436-bdbc-c26a241bfae8
+schema_version: '1.0'
+spec_frozen_at: '2026-12-16T15:08:17Z'
+subject_commit: e9f65dab8c76265e83e4b59a5e80d5e77fac573e
+task_id: TASK-0221
+updated_at: '2026-12-16T15:09:32Z'
+worktree_dirty: false
+worktree_dirty_paths: []

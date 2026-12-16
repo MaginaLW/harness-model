@@ -29,7 +29,7 @@ from aiflow.observation_decision import (
 )
 from aiflow.policy import load_policy_bundle
 from aiflow.storage import canonical_sha256, read_task_dict
-from aiflow.task_service import load_task_record, record_task_event
+from aiflow.task_service import load_task_record, read_task_record_strict, record_task_event
 
 _OBS_STATES = frozenset(
     "WAITING_FOR_ASK WAITING_FOR_SPEC_REVIEW READY_TO_IMPLEMENT IMPLEMENTING VERIFYING "
@@ -70,7 +70,7 @@ def _current_facts(
     repository_root: Path, task_id: str, observation: Observation
 ) -> tuple[dict[str, object], Mapping[str, object], DecisionRoute, VerificationLevel]:
     _need(isinstance(observation, Observation), "OBSERVATION_INVALID")
-    record = load_task_record(repository_root, task_id)
+    record = read_task_record_strict(repository_root, task_id)
     task = record.task
     _need(task.get("current_state") in _OBS_STATES, "OBSERVATION_STATE_INVALID")
     base, subj = task["base_commit"], task["subject_commit"] or task["base_commit"]

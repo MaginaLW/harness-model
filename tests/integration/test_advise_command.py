@@ -459,3 +459,105 @@ def test_advise_terminal_merged_after_branch_deleted_and_error_visibility(
         )
         is None
     )
+
+
+def test_advise_issue_293_unstarted_verification_drift_and_rec11_contrast(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = create_test_repo(tmp_path / "repo")
+    monkeypatch.chdir(repo)
+    assert main(["start", "--objective", "issue 293 repro", "--allow", "tracked.txt"]) == 0
+    resolve_task_path(repo, "TASK-0001", "spec.md").write_text(SPEC_TEXT, encoding="utf-8")
+    facts_p = tmp_path / "facts.json"
+    facts_p.write_text(json.dumps(_facts_dict("medium", True)), encoding="utf-8")
+    assert (
+        main(
+            [
+                "facts",
+                "TASK-0001",
+                "--decision-unit",
+                "DU-001",
+                "--input",
+                str(facts_p),
+                "--actor",
+                "p",
+            ]
+        )
+        == 0
+    )
+    assert main(["classify", "TASK-0001", "--actor", "p"]) == 0
+    assert main(["freeze", "TASK-0001", "--actor", "p"]) == 0
+    record_review_doc(repo, stage="design", review_id="REV-0001", actor="independent-reviewer")
+    assert main(["approve", "TASK-0001", "--type", "spec", "--actor", "po", "--reason", "ok"]) == 0
+    assert main(["begin", "TASK-0001", "--actor", "impl"]) == 0
+    capsys.readouterr()
+
+    # Repro 1 (IMPLEMENTING): edit file -> dirty -> committed unsynced -> synced without verify
+    (repo / "tracked.txt").write_text("edit-1\n", encoding="utf-8")
+    r_dirty = _assert_advise(repo, capsys, "IMPLEMENTING")
+    assert (
+        r_dirty["native_constraints"]["verification_run_state"] == "not_started"
+        and r_dirty["native_constraints"]["verification_drift_reason"]
+        == "VERIFICATION_NOT_STARTED_DIRTY_WORKTREE"
+        and any(i["condition"] == "verification_not_started" for i in r_dirty["advice_items"])
+    )
+
+    commit_git(repo, "edit 1", "tracked.txt")
+    r_unsynced = _assert_advise(repo, capsys, "IMPLEMENTING")
+    assert (
+        r_unsynced["native_constraints"]["verification_drift_reason"]
+        == "VERIFICATION_NOT_STARTED_UNSYNCED_COMMIT"
+    )
+
+    assert main(["sync", "TASK-0001", "--actor", "impl"]) == 0
+    capsys.readouterr()
+    r_synced = _assert_advise(repo, capsys, "IMPLEMENTING")
+    assert (
+        r_synced["native_constraints"]["verification_drift_reason"]
+        == "VERIFICATION_NOT_STARTED_UNVERIFIED_SUBJECT"
+    )
+
+    # Complete Round 1 verify -> WAITING_FOR_FINAL_REVIEW (passed)
+    monkeypatch.setattr(verification_service, "parse_verification_plan", _plan_builder(True))
+    assert main(["verify", "TASK-0001", "--actor", "verifier"]) == 0
+    capsys.readouterr()
+    r_pass = _assert_advise(repo, capsys, "WAITING_FOR_FINAL_REVIEW")
+    assert (
+        r_pass["native_constraints"]["verification_run_state"] == "passed"
+        and r_pass["native_constraints"]["verification_drift_reason"] is None
+    )
+
+    # Repro 2 (WAITING_FOR_FINAL_REVIEW Round-2 edit): dirty -> unsynced -> synced without verify
+    (repo / "tracked.txt").write_text("edit-2\n", encoding="utf-8")
+    r2_dirty = _assert_advise(repo, capsys, "WAITING_FOR_FINAL_REVIEW")
+    assert (
+        r2_dirty["native_constraints"]["verification_run_state"] == "not_started"
+        and r2_dirty["native_constraints"]["verification_drift_reason"]
+        == "VERIFICATION_NOT_STARTED_DIRTY_WORKTREE"
+    )
+    commit_git(repo, "edit 2", "tracked.txt")
+    r2_unsynced = _assert_advise(repo, capsys, "WAITING_FOR_FINAL_REVIEW")
+    assert (
+        r2_unsynced["native_constraints"]["verification_drift_reason"]
+        == "VERIFICATION_NOT_STARTED_UNSYNCED_COMMIT"
+    )
+    assert main(["sync", "TASK-0001", "--actor", "impl"]) == 0
+    capsys.readouterr()
+    r2_synced = _assert_advise(repo, capsys, "WAITING_FOR_FINAL_REVIEW")
+    assert (
+        r2_synced["native_constraints"]["verification_drift_reason"]
+        == "VERIFICATION_NOT_STARTED_UNVERIFIED_SUBJECT"
+    )
+
+    # Contrast with REC-11 (VERIFYING): active/interrupted run reports verifying, no drift.
+    from aiflow.task_service import load_task_record
+
+    verification_service._start_local_verification(
+        repo, "TASK-0001", load_task_record(repo, "TASK-0001"), "verifier"
+    )
+    r_ver = _assert_advise(repo, capsys, "VERIFYING")
+    assert (
+        r_ver["native_constraints"]["verification_run_state"] == "verifying"
+        and r_ver["native_constraints"]["verification_drift_reason"] is None
+        and not any(i["condition"] == "verification_not_started" for i in r_ver["advice_items"])
+    )
