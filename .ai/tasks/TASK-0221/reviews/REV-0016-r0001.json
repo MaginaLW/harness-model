@@ -1,0 +1,35 @@
+{
+  "context_sha256": "5140fb44ba76bede0d0738abecae82514605413acf15a9c8e9fff1f5c77e56c2",
+  "findings": [
+    {
+      "evidence_refs": [
+        "tests/integration/test_advise_command.py:1121-1127",
+        "tests/integration/test_advise_command.py:1146-1158",
+        "tests/integration/test_advise_command.py:1199-1237",
+        "tests/e2e/scenario_support.py:251-276",
+        "src/aiflow/status_service.py:234-251",
+        "src/aiflow/status_service.py:354-370",
+        ".github/workflows/ai-quality-gate.yml:16",
+        ".github/workflows/ai-quality-gate.yml:84-94",
+        "Read-only in-memory replay with M script.sh, D link.txt and untracked link.txt returned sync and verify guidance in IMPLEMENTING and sync, begin and verify guidance in FAILED, both before and after staging the identical link. Native Linux execution was not performed."
+      ],
+      "finding_id": "RF-017",
+      "location": {
+        "line": 1124,
+        "path": "tests/integration/test_advise_command.py"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "Make the executable fixture clean before testing restored symlinks. git update-index --chmod=+x records 100755 while write_text leaves script.sh non-executable on Linux. With core.filemode=true, the resulting definite script modification suppresses restored-path reassessment and makes the RF-014 assertions fail on Ubuntu CI. Set the working-tree executable bit or check out script.sh after committing, then assert a clean fixture before starting the task."
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-16T21:09:29Z",
+  "review_id": "REV-0016",
+  "review_stage": "implementation",
+  "reviewer": "codex-implementation-independent",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "Recomputed the review context and validated all four REV-0015 revisions. Read-only replays confirmed the RF-014, RF-015 and RF-016 production fixes. The 19-key JSON schema and 17/18-argument constructors remain compatible. Local V1 evidence and its identical archive match the candidate, with 10/10 checks passed, 1290 passed, 12 skipped, 92.47% combined coverage and 246/247 diff lines covered. No unauthorized paths, Owner-only changes or tracked privacy leaks found. One cross-platform integration test defect remains. No files were modified or full suite rerun.",
+  "task_id": "TASK-0221"
+}

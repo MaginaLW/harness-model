@@ -1153,8 +1153,9 @@ def test_advise_issue_293_unstarted_verification_drift_and_rec11_contrast(
         "-m",
         "add exec script and 120000 symlink",
     )
-    if not real_symlink:
-        run_git(r_rev15, "checkout", "--", "link.txt")
+    (r_rev15 / "script.sh").unlink()
+    run_git(r_rev15, "checkout", "--", "script.sh", "link.txt")
+    assert run_git(r_rev15, "status", "--porcelain") == ""
     monkeypatch.chdir(r_rev15)
     assert (
         main(
@@ -1273,6 +1274,7 @@ def test_advise_issue_293_unstarted_verification_drift_and_rec11_contrast(
         assert [i["condition"] for i in s_staged["advice_items"]] == ["verification_not_started"]
         assert "aiflow sync TASK-0001" in s_staged["advice_items"][0]["suggested_next_step"]
         run_git(r_rev15, "reset", "--hard", "HEAD~1")
+        assert run_git(r_rev15, "diff", "--name-status", "HEAD") == ""
         if oth.exists():
             oth.unlink()
 
