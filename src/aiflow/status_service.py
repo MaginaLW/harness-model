@@ -112,11 +112,13 @@ class StatusSummary(_JsonReport):
     worktree_scope_paths: tuple[str, ...] | None = field(
         default=None, repr=False, compare=False, kw_only=True
     )
+    policy_kind: str | None = field(default=None, repr=False, compare=False, kw_only=True)
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
         d.pop("merge_commit", None)
         d.pop("worktree_scope_paths", None)
+        d.pop("policy_kind", None)
         for k in ("next_events", "missing_conditions", "dirty_paths"):
             d[k] = list(d[k])
         return d
@@ -230,6 +232,7 @@ def _current_facts(
         "attestation_head": observed_head,
         "used_action_sha256s": (),
         "node_policy": True,
+        "policy_kind": "unavailable",
         "now": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
     }
     try:
@@ -239,6 +242,9 @@ def _current_facts(
         if cand and not policy.is_node_policy(bundle):
             facts["policy_sha256"] = "unavailable"
         else:
+            facts["policy_kind"] = (
+                ("node_3_2" if bundle.policy_version == "3.2.0" else "node") if cand else "python"
+            )
             if cls is not None:
                 try:
                     facts["classification_policy_current"] = classification_matches_policy(
@@ -634,6 +640,7 @@ def summarize_task(repository_root: Path, task_id: str) -> StatusSummary:
         verification_run_state=v_state,
         verification_drift_reason=v_reason,
         worktree_scope_paths=getattr(ctx, "worktree_scope_paths", None),
+        policy_kind=str(current.get("policy_kind", "unavailable")),
     )
 
 

@@ -1,0 +1,100 @@
+{
+  "context_sha256": "78bcb678f64a0316c9c16585fea80c86bf67943eebe7515d5f7884d7fa0a9e4b",
+  "findings": [
+    {
+      "evidence_refs": [
+        "src/aiflow/advisory_service.py:198-213",
+        "src/aiflow/advisory_service.py:517-523",
+        "src/aiflow/git_context.py:248-262",
+        "tests/integration/test_advise_command.py:565-599",
+        ".ai/tasks/TASK-0221/spec.md:23"
+      ],
+      "finding_id": "RF-003",
+      "location": {
+        "line": 521,
+        "path": "src/aiflow/advisory_service.py"
+      },
+      "resolution": {
+        "actor": "implementer",
+        "reason": "Preserved the single GitContext worktree_scope_paths snapshot on StatusSummary (non-public kw_only field popped in to_dict, getattr-guarded for SimpleNamespace mocks) and removed the second collect_git_context reread from advisory_service.py; unknown_dirty suppresses actionable drift/verify advice, verified in test_advisory_service.py and test_advise_command.py (5b449b13).",
+        "resolved_at": "2026-12-16T17:38:00Z"
+      },
+      "severity": "medium",
+      "status": "resolved",
+      "title": "A failed Git context reread silently discards rename sources. With tracked.txt renamed to allowed renamed.txt, injecting AiflowError into advisory_service.collect_git_context restores the unsafe commit and sync advice. Preserve the original complete scope snapshot or suppress actionable advice when it cannot be established."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/advisory_service.py:115-117",
+        "src/aiflow/advisory_service.py:407-412",
+        "src/aiflow/advisory_service.py:426-438",
+        "src/aiflow/advisory_service.py:554-575",
+        "src/aiflow/verification_service.py:798-808",
+        "src/aiflow/verification_service.py:894-903",
+        "tests/unit/test_advisory_service.py:533-566"
+      ],
+      "finding_id": "RF-004",
+      "location": {
+        "line": 412,
+        "path": "src/aiflow/advisory_service.py"
+      },
+      "resolution": {
+        "actor": "implementer",
+        "reason": "Suppressed all conflicting legacy verify/sync commands during not_started drift (implementation_result, impl_subject_sync, finalization, verification_evidence, reverify_subject_sync, reverify_evidence, reverify_fallback) in advisory_service.py and asserted complete advice_items lists across unit and integration tests (5b449b13).",
+        "resolved_at": "2026-12-16T17:38:00Z"
+      },
+      "severity": "medium",
+      "status": "resolved",
+      "title": "IMPLEMENTING drift still emits a second, invalid bare verify command through implementation_result. Both new Node test cases reproduce this in the complete advice_items list. The verifier rejects that command with NODE_MATERIALS_REQUIRED or NODE_MUTATIONS_INVALID. Suppress conflicting legacy verification instructions during drift and assert all emitted commands."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/advisory_service.py:329-357",
+        "src/aiflow/task_service.py:679-695",
+        "src/aiflow/verification_service.py:721-731",
+        "src/aiflow/node_execution.py:2922-2932",
+        "tests/unit/test_advisory_service.py:621-655"
+      ],
+      "finding_id": "RF-007",
+      "location": {
+        "line": 350,
+        "path": "src/aiflow/advisory_service.py"
+      },
+      "resolution": {
+        "actor": "implementer",
+        "reason": "Added Node 3.2.0 V2 state-compatible recovery guidance in advisory_service._verification_not_started_step for VERIFIED, WAITING_FOR_FINAL_REVIEW, and APPROVED_FOR_MERGE (explaining VERIFY_STATE_INVALID and sync state preservation, guiding commit/sync + escalate->resolve/classify/begin to re-enter IMPLEMENTING with fresh installed mutations before verify), covered in test_advisory_service.py (5b449b13).",
+        "resolved_at": "2026-12-16T17:38:01Z"
+      },
+      "severity": "medium",
+      "status": "resolved",
+      "title": "Node 3.2 V2 drift advice recommends direct verification from VERIFIED, WAITING_FOR_FINAL_REVIEW and APPROVED_FOR_MERGE. Sync preserves these states, and the Node verifier rejects all three with VERIFY_STATE_INVALID even when the verifier and mutation arguments are valid. Provide state-compatible recovery guidance and cover these cases."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/advisory_service.py:198-213",
+        "src/aiflow/scope.py:14-22",
+        "src/aiflow/scope.py:142-176",
+        "src/aiflow/git_context.py:525-536",
+        "src/aiflow/gate.py:411-420",
+        "tests/integration/test_advise_command.py:565-599"
+      ],
+      "finding_id": "RF-008",
+      "location": {
+        "line": 210,
+        "path": "src/aiflow/advisory_service.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "The rename scope check retains default cache exemptions. A tracked .coverage or pkg/a.pyc renamed to allowed renamed.txt receives commit and sync advice despite its out-of-scope deletion. Verification and Gate explicitly disable those exemptions. Apply the same strict scope rules to staged rename endpoints and add regression coverage."
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-16T17:38:01Z",
+  "review_id": "REV-0008",
+  "review_stage": "implementation",
+  "reviewer": "codex-implementation-independent",
+  "revision": 4,
+  "schema_version": "1.0",
+  "summary": "Recomputed the exact review context and validated all seven REV-0007 revisions. Working-tree V1 evidence matches f75f74da8bb217461e4c83081d8cc8f0fd530c86 and its byte-identical archived evidence. Logs confirm 10/10 checks, 1,290 passed, 12 skipped, 86.43% branch coverage and 100% diff coverage (124/124). RF-001, RF-002, RF-005 and RF-006 are resolved. Read-only probes reproduced remaining RF-003 and RF-004 defects. No unauthorized scope, Owner-only, Policy or tracked privacy changes found. No files modified.",
+  "task_id": "TASK-0221"
+}

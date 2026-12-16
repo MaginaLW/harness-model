@@ -8,7 +8,6 @@ from typing import Any
 
 from aiflow.errors import AiflowError
 from aiflow.gate import GateDecision, evaluate_gate
-from aiflow.policy import is_node_policy, load_policy_bundle
 from aiflow.review_service import list_review_records
 from aiflow.scope import assess_scope
 from aiflow.status_service import StatusSummary, summarize_task
@@ -131,6 +130,10 @@ Resolve Gate reason codes before merging.|status:external_merge,gate:REJECT|0
 verification_not_started|ME|\
 Unverified changes exist with no active verification run ({drift_reason}; \
 not REC-11 VERIFYING).|{next_step}|status:verification_run_state,status:{drift_reason}|0
+verification_policy_unavailable|RU|\
+Active Policy could not be established for unstarted verification drift ({drift_reason}).|\
+Restore or validate the repository Policy bundle before running verification.|\
+status:verification_run_state,status:{drift_reason}|0
 unknown_condition|RU|Unclassified missing condition '{condition}'.|\
 Inspect `aiflow status {task_id}` and `aiflow gate {task_id}`.|status:{condition}|0
 """.strip()
@@ -194,14 +197,22 @@ class _AdviceBuilder:
         return list(self._items)
 
 
-def _dirty_oos(summary: StatusSummary, task: Mapping[str, Any]) -> tuple[str, ...]:
+def _dirty_oos(
+    summary: StatusSummary, task: Mapping[str, Any], repository_root: Path | None = None
+) -> tuple[str, ...]:
     paths = tuple(dict.fromkeys((*summary.dirty_paths, *(summary.worktree_scope_paths or ()))))
     if not summary.worktree_dirty or not paths:
         return ()
     alw = task.get("allowed_scope")
     if isinstance(alw, list) and alw and all(isinstance(i, str) and i.strip() for i in alw):
         try:
-            return assess_scope(paths, alw, task_id=summary.task_id, cache_patterns=()).out_of_scope
+            return assess_scope(
+                paths,
+                alw,
+                task_id=summary.task_id,
+                repository_root=repository_root,
+                cache_patterns=(),
+            ).out_of_scope
         except AiflowError:
             pass
     return paths
@@ -270,16 +281,14 @@ def _add_reverification(
     *,
     unknown_dirty: bool = False,
 ) -> None:
-    drift_owned = s.verification_run_state == "not_started" and not dirty_oos and not unknown_dirty
+    suppress_verify = s.verification_run_state == "not_started" or bool(dirty_oos) or unknown_dirty
     sync_hit = (
-        not drift_owned
+        not suppress_verify
         and s.subject_commit is not None
         and s.observed_head != s.subject_commit
-        and not dirty_oos
-        and not unknown_dirty
         and "GATE_REPOSITORY_CHANGED" not in codes
     )
-    ev_hit = not drift_owned and (
+    ev_hit = not suppress_verify and (
         s.evidence != "passed"
         or "GATE_EVIDENCE_STALE" in codes
         or "GATE_EVIDENCE_NOT_PASSED" in codes
@@ -304,7 +313,7 @@ def _add_reverification(
         if hit:
             b.emit(key, cond)
             added = True
-    if not added and not drift_owned:
+    if not added and not suppress_verify:
         b.emit("reverify_fallback", "reverification")
 
 
@@ -336,8 +345,10 @@ def _verification_not_started_step(
     if node_v2 and state in {"VERIFIED", "WAITING_FOR_FINAL_REVIEW", "APPROVED_FOR_MERGE"}:
         reenter = (
             f"Node V2 verification requires IMPLEMENTING ({state} is rejected with "
-            f"VERIFY_STATE_INVALID and sync preserves {state}); re-enter IMPLEMENTING "
-            f"via `aiflow escalate {task_id} ...` -> resolve/classify/begin "
+            f"VERIFY_STATE_INVALID and sync preserves {state}); re-enter IMPLEMENTING via "
+            f"`aiflow escalate {task_id} ...` -> `aiflow resolve` (with applicable authorization) "
+            f"-> `aiflow classify` -> required ASK `answer` and/or design review + "
+            f"`approve --type spec` to reach READY_TO_IMPLEMENT -> `aiflow begin` "
             f"(or start a new task), prepare fresh installed mutations, then run `{verify_cmd}`."
         )
         if reason == "VERIFICATION_NOT_STARTED_DIRTY_WORKTREE":
@@ -401,11 +412,12 @@ def _add_condition_advice(
         mc = _merged_commit(events)
         b.emit("merged", merge_note=f" (merge commit {mc[:12]})" if mc else "")
         return
+    block_verify = s.verification_run_state == "not_started" or bool(dirty_oos) or unknown_dirty
     for cond in s.missing_conditions:
         if cond in {"ask_answer", "verification_result"}:
             b.emit(cond)
         elif cond == "finalization":
-            if s.verification_run_state != "not_started":
+            if not block_verify:
                 b.emit(cond)
         elif cond in {"classification", "route_resolution"}:
             b.emit("classify_required", cond)
@@ -426,49 +438,36 @@ def _add_condition_advice(
                 b.emit("begin_spec_approval", "spec_approval")
             elif not dirty_oos and not unknown_dirty:
                 b.emit("begin")
-        elif (
-            cond == "implementation_result"
-            and not dirty_oos
-            and not unknown_dirty
-            and s.verification_run_state != "not_started"
-        ):
+        elif cond == "implementation_result" and not block_verify:
             if s.subject_commit is None or (
                 s.observed_head != s.subject_commit and not s.worktree_dirty
             ):
                 b.emit("impl_subject_sync", "subject_sync")
             b.emit("implementation_result")
         elif cond == "final_route":
-            if s.verification_run_state != "not_started":
+            if not block_verify:
                 if s.route == "REVIEW":
                     _add_review_advice(b, reviews, "implementation")
                 b.emit("final_route")
         elif cond == "implementation_review":
             _add_review_advice(b, reviews, "implementation")
         elif cond == "code_approval":
-            if (
-                s.evidence == "awaiting_implementation_review_or_finalization"
-                and s.verification_run_state != "not_started"
-            ):
+            if s.evidence == "awaiting_implementation_review_or_finalization" and not block_verify:
                 b.emit("v2_finalization", "verification_finalization")
-            elif s.evidence != "passed" and s.verification_run_state != "not_started":
+            elif s.evidence != "passed" and not block_verify:
                 b.emit("verification_evidence")
             _add_review_advice(b, reviews, "implementation")
             b.emit("code_approval")
         elif cond == "external_merge":
             k = (
                 "external_merge_pass"
-                if gate is not None and gate.passed and s.verification_run_state != "not_started"
+                if gate is not None and gate.passed and not block_verify
                 else "external_merge_reject"
             )
             b.emit(k, "external_merge")
         elif cond == "reverification":
             _add_reverification(b, s, codes, dirty_oos, unknown_dirty=unknown_dirty)
-        elif (
-            cond == "retry_reason_or_escalation"
-            and not dirty_oos
-            and not unknown_dirty
-            and s.verification_run_state != "not_started"
-        ):
+        elif cond == "retry_reason_or_escalation" and not block_verify:
             fev = next(
                 (e for e in reversed(events) if e.get("event_type") == "verification_failed"), None
             )
@@ -542,7 +541,7 @@ def advise_task(repository_root: Path, task_id: str) -> dict[str, Any]:
         None,
     )
     codes = list(gate.reason_codes) if gate is not None else []
-    dirty_oos = _dirty_oos(s, rec.task)
+    dirty_oos = _dirty_oos(s, rec.task, repository_root)
     unknown_dirty = s.worktree_dirty and not s.dirty_paths and not s.worktree_scope_paths
     b = _AdviceBuilder(s)
     terminal_merged = s.current_state == "MERGED" and not s.missing_conditions and gate_err is None
@@ -580,28 +579,26 @@ def advise_task(repository_root: Path, task_id: str) -> dict[str, Any]:
             and s.verification_run_state == "not_started"
             and s.verification_drift_reason is not None
         ):
-            is_node = False
-            node_v2 = False
-            try:
-                bundle = load_policy_bundle(repository_root)
-                is_node = is_node_policy(bundle)
-                node_v2 = (
-                    is_node and bundle.policy_version == "3.2.0" and s.verification_level == "V2"
+            if s.policy_kind in {"python", "node", "node_3_2"}:
+                is_node = s.policy_kind != "python"
+                node_v2 = s.policy_kind == "node_3_2" and s.verification_level == "V2"
+                b.emit(
+                    "verification_not_started",
+                    drift_reason=s.verification_drift_reason,
+                    next_step=_verification_not_started_step(
+                        s.task_id,
+                        s.current_state,
+                        s.verification_drift_reason,
+                        escalating_failure=_has_escalating_failure_marker(rec.events),
+                        node_policy=is_node,
+                        node_v2=node_v2,
+                    ),
                 )
-            except AiflowError:
-                pass
-            b.emit(
-                "verification_not_started",
-                drift_reason=s.verification_drift_reason,
-                next_step=_verification_not_started_step(
-                    s.task_id,
-                    s.current_state,
-                    s.verification_drift_reason,
-                    escalating_failure=_has_escalating_failure_marker(rec.events),
-                    node_policy=is_node,
-                    node_v2=node_v2,
-                ),
-            )
+            else:
+                b.emit(
+                    "verification_policy_unavailable",
+                    drift_reason=s.verification_drift_reason,
+                )
     _add_condition_advice(
         b, s, rec.events, reviews, gate, codes, dirty_oos, unknown_dirty=unknown_dirty
     )

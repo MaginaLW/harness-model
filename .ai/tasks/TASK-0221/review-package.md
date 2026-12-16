@@ -2,7 +2,7 @@
 
 ## 审核目标
 
-核对候选提交 `f75f74da8bb217461e4c83081d8cc8f0fd530c86` 相对基线 `e9f65dab8c76265e83e4b59a5e80d5e77fac573e` 的未启动验证漂移检测实现、严格只读观测路径与回归测试。冻结规格见 [spec.md](spec.md)，独立设计审查 `REV-0001`–`REV-0006` 均已完整留痕并闭环（最终设计批准 `REV-0006 APPROVE`，0 项未决）；Round-1 独立实现审查 `REV-0007` 提出的全部 6 项发现（`RF-001`–`RF-006`）均已在本轮候选修复并闭环。
+核对候选提交 `5b449b13fb3f2c63c1ac7cc3e594bbc6c3736295` 相对基线 `e9f65dab8c76265e83e4b59a5e80d5e77fac573e` 的未启动验证漂移检测实现、严格只读观测路径与回归测试。冻结规格见 [spec.md](spec.md)，独立设计审查 `REV-0001`–`REV-0006` 均已完整留痕并闭环（最终设计批准 `REV-0006 APPROVE`，0 项未决）；Round-1（`REV-0007`：`RF-001`–`RF-006`）与 Round-2（`REV-0008`：`RF-003`、`RF-004`、`RF-007`、`RF-008`）全部独立实现审查发现均已在本轮候选修复并闭环。
 
 ## 背景
 
@@ -29,7 +29,12 @@
 
 ## 证据
 
-- **已验证**：绑定至 `f75f74da8bb217461e4c83081d8cc8f0fd530c86` 的完整 V1 验证（[evidence.json](evidence.json)）**10/10 全部通过**：`1,290 passed`、`0 failed`、`12 skipped`（受限环境/Windows 跳过项）；`src/aiflow` 综合覆盖率 **92%**、diff 覆盖率 **100%（124/124 行，0 行缺失）**；`mypy --strict` 0 错（67 文件）；Ruff check/format、`git diff --check`、合约与文档卫生检查全部通过。
+- **已验证**：绑定至 `5b449b13fb3f2c63c1ac7cc3e594bbc6c3736295` 的完整 V1 验证（[evidence.json](evidence.json)）**10/10 全部通过**：`1,290 passed`、`0 failed`、`12 skipped`（受限环境/Windows 跳过项）；`src/aiflow` 综合覆盖率 **92%**、diff 覆盖率 **100%（144/144 行，0 行缺失）**；`mypy --strict` 0 错（67 文件）；Ruff check/format、`git diff --check`、合约与文档卫生检查全部通过。
+- **Round-2 发现闭环（`REV-0008` `RF-003`、`RF-004`、`RF-007`、`RF-008`）**：
+  - `RF-003`：在 `StatusSummary` 追加非公开快照字段 `worktree_scope_paths`（`repr=False, compare=False, kw_only=True`，`to_dict()` 剔除，保持 19 键与 17/18 参位置构造兼容），由 `summarize_task` 通过 `getattr(ctx, "worktree_scope_paths", None)` 一次性捕获并彻底移除 `advisory_service.py` 中的二次 `collect_git_context` 读取；当 `worktree_dirty=True` 且无任何路径信息时由 `unknown_dirty` 阻断可操作漂移建议。
+  - `RF-004`：`advisory_service._add_condition_advice` 与 `_add_reverification` 在 `verification_run_state == "not_started"` 漂移时彻底抑制全部冲突旧验证/同步指令（`implementation_result`、`impl_subject_sync`、`finalization`、`verification_evidence`、`reverify_subject_sync`、`reverify_evidence`、`reverify_fallback`），并在 `test_advisory_service.py` 与 `test_advise_command.py` 断言完整 `advice_items` 列表。
+  - `RF-007`：`advisory_service._verification_not_started_step` 区分 Node 3.2.0 V2（`node_v2=True`），在 `VERIFIED`、`WAITING_FOR_FINAL_REVIEW` 与 `APPROVED_FOR_MERGE` 态明确指出直接 `verify` 会触发 `VERIFY_STATE_INVALID` 且 `sync` 保持当前状态，指引先按需提交/同步后经 `aiflow escalate` -> resolve/classify/begin 重入 `IMPLEMENTING` 并准备新的 installed mutations 再执行 Node V2 `verify`，已在 `test_advisory_service.py` 覆盖三态与完整列表断言。
+  - `RF-008`：`advisory_service._dirty_oos` 显式传入 `cache_patterns=()` 对齐 Verification/Status/Gate 严格范围规则，并在 `test_advise_command.py` 覆盖受跟踪 `.coverage` 与 `pkg/a.pyc` 重命名至允许目标 `renamed.txt` 的越界拦截回归。
 - **Round-1 发现闭环（`REV-0007` `RF-001`–`RF-006`）**：
   - `RF-001`：`status_service._current_facts` 的 `AiflowError` 兜底将 `subject_non_gov` 设为 `True`，并在 `test_status_command.py` 对 `HEAD == subject == base` 干净基线 `IMPLEMENTING` 覆盖两类失败均 Fail-Closed 为 `VERIFICATION_NOT_STARTED_UNVERIFIED_SUBJECT`。
   - `RF-002`：`advisory_service._add_condition_advice` 在 `verification_run_state == "not_started"` 时抑制冲突的旧 `retry_reason_or_escalation` 建议项，并在 `test_advisory_service.py` 断言完整 `advice_items` 列表。

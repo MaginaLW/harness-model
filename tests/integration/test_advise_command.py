@@ -616,6 +616,7 @@ def test_advise_issue_293_unstarted_verification_drift_and_rec11_contrast(
         run_git(r_ren, "mv", "-f", src_rel, "renamed.txt")
         capsys.readouterr()
         assert not hasattr(advisory_service, "collect_git_context")
+        assert not hasattr(advisory_service, "load_policy_bundle")
         ren_rep = _assert_advise(r_ren, capsys, "IMPLEMENTING")
         ren_conds = [i["condition"] for i in ren_rep["advice_items"]]
         assert (
@@ -634,3 +635,63 @@ def test_advise_issue_293_unstarted_verification_drift_and_rec11_contrast(
                 )
                 assert main(["advise", "TASK-0001", "--format", "json"]) == 1
                 capsys.readouterr()
+        elif idx == 1:
+            # Policy read failure during drift must fail closed as retain_unknown (no verify cmd).
+            run_git(r_ren, "reset", "--hard", "HEAD")
+            (r_ren / "renamed.txt").write_text("in-scope\n", encoding="utf-8")
+            with monkeypatch.context() as mp:
+                mp.setattr(
+                    status_service,
+                    "load_policy_bundle",
+                    lambda *_a, **_kw: (_ for _ in ()).throw(
+                        AiflowError("policy failed", code="POLICY_READ_FAILED")
+                    ),
+                )
+                pk_rep = _assert_advise(r_ren, capsys, "IMPLEMENTING")
+                pk_conds = [i["condition"] for i in pk_rep["advice_items"]]
+                assert (
+                    "verification_policy_unavailable" in pk_conds
+                    and "verification_not_started" not in pk_conds
+                    and all(
+                        "aiflow verify" not in i["suggested_next_step"]
+                        for i in pk_rep["advice_items"]
+                    )
+                )
+            # Escaping symlink at an allowed path must emit stop_out_of_scope (no commit/verify).
+            outside_target = tmp_path / "outside-escape-target.txt"
+            outside_target.write_text("outside\n", encoding="utf-8")
+            (r_ren / "renamed.txt").unlink()
+            try:
+                (r_ren / "renamed.txt").symlink_to(outside_target)
+            except OSError:
+                pass
+            else:
+                sym_rep = _assert_advise(r_ren, capsys, "IMPLEMENTING")
+                sym_conds = [i["condition"] for i in sym_rep["advice_items"]]
+                assert (
+                    "worktree_dirty_out_of_scope" in sym_conds
+                    and "verification_not_started" not in sym_conds
+                    and "implementation_result" not in sym_conds
+                )
+        elif idx == 2:
+            # APPROVED_FOR_MERGE with staged cache-named rename out of scope must not leak verify.
+            run_git(r_ren, "reset", "--hard", "HEAD")
+            (r_ren / "renamed.txt").write_text("ok\n", encoding="utf-8")
+            commit_git(r_ren, "add allowed file", "renamed.txt")
+            assert main(["sync", "TASK-0001", "--actor", "impl"]) == 0
+            monkeypatch.setattr(
+                verification_service, "parse_verification_plan", _plan_builder(True)
+            )
+            assert main(["verify", "TASK-0001", "--actor", "verifier"]) == 0
+            run_git(r_ren, "mv", "-f", src_rel, "renamed.txt")
+            capsys.readouterr()
+            app_ren = _assert_advise(r_ren, capsys, "APPROVED_FOR_MERGE")
+            app_conds = [i["condition"] for i in app_ren["advice_items"]]
+            assert (
+                "worktree_dirty_out_of_scope" in app_conds
+                and "reverification" not in app_conds
+                and "verification_not_started" not in app_conds
+                and all(
+                    "aiflow verify" not in i["suggested_next_step"] for i in app_ren["advice_items"]
+                )
+            )
