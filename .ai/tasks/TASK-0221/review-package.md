@@ -2,7 +2,7 @@
 
 ## 审核目标
 
-核对候选提交 `6fc4edcce468a0667addf1e55e8e935bdccb9988` 相对基线 `e9f65dab8c76265e83e4b59a5e80d5e77fac573e` 的未启动验证漂移检测实现、严格只读观测路径与回归测试。冻结规格见 [spec.md](spec.md)，独立设计审查 `REV-0001`–`REV-0006` 均已完整留痕并闭环（最终设计批准 `REV-0006 APPROVE`，0 项未决）；Round-1–Round-9（`REV-0007`–`REV-0015`，含 `REV-0015` `RF-014`、`RF-015`、`RF-016`）全部独立实现审查发现均已在本轮候选修复并闭环。
+核对候选提交 `026d8789136aa6fa8f42f541eefa94972cd78d58` 相对基线 `e9f65dab8c76265e83e4b59a5e80d5e77fac573e` 的未启动验证漂移检测实现、严格只读观测路径与回归测试。冻结规格见 [spec.md](spec.md)，独立设计审查 `REV-0001`–`REV-0006` 均已完整留痕并闭环（最终设计批准 `REV-0006 APPROVE`，0 项未决）；Round-1–Round-10（`REV-0007`–`REV-0016`，含 `REV-0016` `RF-017`）全部独立实现审查发现均已在本轮候选修复并闭环。
 
 ## 背景
 
@@ -29,7 +29,9 @@
 
 ## 证据
 
-- **已验证**：绑定至 `6fc4edcce468a0667addf1e55e8e935bdccb9988` 的完整 V1 验证（[evidence.json](evidence.json)）**10/10 全部通过**：`1,290 passed`、`0 failed`、`12 skipped`（受限环境/Windows 跳过项）；`src/aiflow` 综合覆盖率 **92%**、diff 覆盖率 **99%（246/247 行，1 行缺失）**；`mypy --strict` 0 错（67 文件）；Ruff check/format、`git diff --check`、合约与文档卫生检查全部通过。
+- **已验证**：绑定至 `026d8789136aa6fa8f42f541eefa94972cd78d58` 的完整 V1 验证（[evidence.json](evidence.json)）**10/10 全部通过**：`1,290 passed`、`0 failed`、`12 skipped`（受限环境/Windows 跳过项）；`src/aiflow` 综合覆盖率 **92%**、diff 覆盖率 **99%（246/247 行，1 行缺失）**；`mypy --strict` 0 错（67 文件）；Ruff check/format、`git diff --check`、合约与文档卫生检查全部通过。
+- **Round-10 发现闭环（`REV-0016` `RF-017`）**：
+  - `RF-017`：在 `tests/integration/test_advise_command.py` 的 `r_rev15` 夹具提交 `100755 script.sh` 与 `120000 link.txt` 后，先删除工作区 `script.sh` 再执行 `git checkout -- script.sh link.txt`，并断言 `git status --porcelain == ""`（及每轮 `reset --hard HEAD~1` 后 `git diff --name-status HEAD == ""`），确保 Linux `core.filemode=true` 环境下 `script.sh` 以 `100755` 干净落盘、不干扰 `RF-014` 符号链接断言（生产代码零改动）。
 - **Round-9 发现闭环（`REV-0015` `RF-014`、`RF-015`、`RF-016`）**：
   - `RF-014` / `RF-015`：彻底移除自实现的 `_matches_subject_entry`（不再在 Python 侧模拟 `120000` 符号链接与 `core.filemode`/`0o111` 权限位比对），将 `_net_subject_to_worktree_paths` 拆分为 `(definite, ambiguous)`（其中 `ambiguous = deleted & untracked`），并在 `StatusSummary` 新增非公开字段 `restored_untracked_paths`（`repr=False, compare=False, kw_only=True`，`to_dict()` 剔除）；当不存在确定的非 `.ai/tasks/` 净改动且存在删除后未暂存恢复路径时，`advise` 明确要求先暂存或丢弃恢复路径后重跑 `aiflow status`/`aiflow advise` 复核（零 `sync`/`begin`/`verify` 指令），暂存后由 Git 原生 `git diff --name-status -z --no-renames <subj>` 精确裁决符号链接、`core.filemode` 默认值与属主执行位，已在单元及 `IMPLEMENTING`/`FAILED` 双态覆盖普通文件、`120000` 符号链接与 `100755` 可执行脚本的暂存前后回归。
   - `RF-016`：在 `advisory_service.py` 新增 `failed_escalation_required`（`residual_human_decision`，`retry_reason_or_escalation`），当 `FAILED` 存在升级失败标记且 `verification_not_started` 未发出升级指引时（含 `scope_blocked`/`subject_sync_ineligible`、越界脏路径及无漂移 `FAILED` 场景）独立输出强制 `aiflow escalate` 要求，同时继续抑制 `sync`/`begin`/`verify`，已在单元与 `FAILED` 集成测试（含 `subject_sync_ineligible` 与绑定 HEAD `MM` 抵消场景）覆盖。
@@ -78,7 +80,7 @@
    1. 目标与关键假设是否清楚：是，全部需求与边界均已冻结在 `spec.md` 并经 `REV-0006 APPROVE`。
    2. 是否已核实语言标准库与代码库既有复用机会：是，直接复用 `scope.assess_governance_only_scope`、`scope.collect_verification_changed_paths`、`task_service.ESCALATING_FAILURE_MARKERS` 与 `read_task_record_strict`。
    3. 各修改模块是否存在更简单的直接实现：否，逻辑收敛在纯函数 `_verification_event_facts` / `_verification_run_status` 与 1 行 `read_task_record_strict` 替换，无冗余抽象或新增依赖。
-   4. 新增抽象、分支或配置项是否均有当前明确依据：是，全部状态值与分支均直接对应 Issue #293 与 `REV-0001`–`REV-0015` 审查发现，diff 覆盖率 99%（246/247 行，远超 90% 门禁）。
+   4. 新增抽象、分支或配置项是否均有当前明确依据：是，全部状态值与分支均直接对应 Issue #293 与 `REV-0001`–`REV-0016` 审查发现，diff 覆盖率 99%（246/247 行，远超 90% 门禁）。
    5. 是否只触及了任务范围边界内的文件：是，`scope` 检查通过，全部修改严格位于 `allowed_scope` 12 项文件及 `.ai/tasks/TASK-0221/**` 内。
 
 ## 推荐结论

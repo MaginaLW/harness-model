@@ -26,5 +26,20 @@
     "spec_sha256": "d95b6495299e00342d83b7ff4f4990102a4144d8e7305279c4a350a1e432d3a4",
     "subject_commit": "999b2c0e23cb76fdc69e6d7e96ebf17f9e8d3d28",
     "task_id": "TASK-0221"
+  },
+  {
+    "actor": "project-owner",
+    "approval_type": "code",
+    "approved_at": "2026-12-16T21:32:10Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "e9f65dab8c76265e83e4b59a5e80d5e77fac573e",
+    "decision_unit_id": "DU-001",
+    "evidence_sha256": "81776e9366a0d59d4fc16a2e04c991d80e70722592a4a6d5c7a98b4c8e35266e",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权，候选 026d8789 的独立实施复审 REV-0017 APPROVE，0 项未决，V1 10/10 通过。仅限冻结规格范围，外部交付受 Gate 与当前 PR 必需检查约束。",
+    "schema_version": "1.0",
+    "spec_sha256": "d95b6495299e00342d83b7ff4f4990102a4144d8e7305279c4a350a1e432d3a4",
+    "subject_commit": "026d8789136aa6fa8f42f541eefa94972cd78d58",
+    "task_id": "TASK-0221"
   }
 ]
