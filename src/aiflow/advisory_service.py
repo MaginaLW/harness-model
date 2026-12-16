@@ -363,21 +363,23 @@ def _verification_not_started_step(
         if node_v2:
             verify_cmd += " --installed-mutations <IMUT-ID>"
     if node_v2 and state in {"VERIFIED", "WAITING_FOR_FINAL_REVIEW", "APPROVED_FOR_MERGE"}:
+        new_verify_cmd = verify_cmd.replace(f"verify {task_id}", "verify <NEW-TASK-ID>", 1)
         if reason == "VERIFICATION_NOT_STARTED_UNVERIFIED_SUBJECT" and not head_matches_subject:
             return (
                 f"Node V2 verification requires IMPLEMENTING ({state} is rejected with "
                 f"VERIFY_STATE_INVALID) and HEAD differs from subject_commit (same-task "
                 f"recovery classification fails with CLASSIFICATION_GIT_MISMATCH because sync "
-                f"will not advance over task-only commits); start a new task on the target "
-                f"HEAD, prepare fresh installed mutations, then run `{verify_cmd}`."
+                f"will not advance over task-only commits); start a new task <NEW-TASK-ID> on "
+                f"the target HEAD, prepare fresh installed mutations, then run `{new_verify_cmd}`."
             )
         reenter = (
             f"Node V2 verification requires IMPLEMENTING ({state} is rejected with "
             f"VERIFY_STATE_INVALID and sync preserves {state}); re-enter IMPLEMENTING via "
             f"`aiflow escalate {task_id} ...` -> `aiflow resolve` (with applicable authorization) "
             f"-> `aiflow classify` -> required ASK `answer` and/or design review + "
-            f"`approve --type spec` to reach READY_TO_IMPLEMENT -> `aiflow begin` "
-            f"(or start a new task), prepare fresh installed mutations, then run `{verify_cmd}`."
+            f"`approve --type spec` to reach READY_TO_IMPLEMENT -> `aiflow begin`, prepare "
+            f"fresh installed mutations, and run `{verify_cmd}` (or start a new task "
+            f"<NEW-TASK-ID> and run `{new_verify_cmd}`)."
         )
         if reason == "VERIFICATION_NOT_STARTED_DIRTY_WORKTREE":
             return (
@@ -435,6 +437,7 @@ def _add_condition_advice(
     *,
     scope_blocked: bool = False,
     policy_known: bool = True,
+    new_task_only: bool = False,
 ) -> None:
     if s.current_state == "MERGED" and not s.missing_conditions:
         mc = _merged_commit(events)
@@ -481,14 +484,16 @@ def _add_condition_advice(
                     _add_review_advice(b, reviews, "implementation")
                 b.emit("final_route")
         elif cond == "implementation_review":
-            _add_review_advice(b, reviews, "implementation")
+            if not new_task_only:
+                _add_review_advice(b, reviews, "implementation")
         elif cond == "code_approval":
             if s.evidence == "awaiting_implementation_review_or_finalization" and not block_verify:
                 b.emit("v2_finalization", "verification_finalization")
             elif s.evidence != "passed" and not block_verify:
                 b.emit("verification_evidence")
-            _add_review_advice(b, reviews, "implementation")
-            b.emit("code_approval")
+            if not new_task_only:
+                _add_review_advice(b, reviews, "implementation")
+                b.emit("code_approval")
         elif cond == "external_merge":
             k = (
                 "external_merge_pass"
@@ -497,7 +502,10 @@ def _add_condition_advice(
             )
             b.emit(k, "external_merge")
         elif cond == "reverification":
-            _add_reverification(b, s, codes, scope_blocked=scope_blocked, policy_known=policy_known)
+            if not new_task_only:
+                _add_reverification(
+                    b, s, codes, scope_blocked=scope_blocked, policy_known=policy_known
+                )
         elif cond == "retry_reason_or_escalation" and not block_verify:
             fev = next(
                 (e for e in reversed(events) if e.get("event_type") == "verification_failed"), None
@@ -588,6 +596,17 @@ def advise_task(repository_root: Path, task_id: str) -> dict[str, Any]:
     verify_relevant = s.verification_run_state == "not_started" or any(
         c in _VERIFY_CONDITIONS for c in s.missing_conditions
     )
+    head_matches_subject = s.subject_commit is not None and s.observed_head == s.subject_commit
+    node_v2 = s.policy_kind == "node_3_2" and s.verification_level == "V2"
+    new_task_only = (
+        not scope_blocked
+        and policy_known
+        and node_v2
+        and s.current_state in {"VERIFIED", "WAITING_FOR_FINAL_REVIEW", "APPROVED_FOR_MERGE"}
+        and s.verification_run_state == "not_started"
+        and s.verification_drift_reason == "VERIFICATION_NOT_STARTED_UNVERIFIED_SUBJECT"
+        and not head_matches_subject
+    )
     b = _AdviceBuilder(s)
     terminal_merged = s.current_state == "MERGED" and not s.missing_conditions and gate_err is None
     if not terminal_merged:
@@ -626,19 +645,18 @@ def advise_task(repository_root: Path, task_id: str) -> dict[str, Any]:
                     b.emit("classification_stale")
                 if "GATE_SPEC_STALE" in gate.reason_codes and frozen_sha is not None:
                     b.emit("GATE_SPEC_STALE")
-        if not scope_blocked and not policy_known and verify_relevant:
+        if not policy_known and verify_relevant:
             b.emit(
                 "verification_policy_unavailable",
                 policy_note=s.verification_drift_reason or s.verification_run_state,
             )
-        elif (
+        if (
             not scope_blocked
             and policy_known
             and s.verification_run_state == "not_started"
             and s.verification_drift_reason is not None
         ):
             is_node = s.policy_kind != "python"
-            node_v2 = s.policy_kind == "node_3_2" and s.verification_level == "V2"
             b.emit(
                 "verification_not_started",
                 drift_reason=s.verification_drift_reason,
@@ -649,8 +667,7 @@ def advise_task(repository_root: Path, task_id: str) -> dict[str, Any]:
                     escalating_failure=_has_escalating_failure_marker(rec.events),
                     node_policy=is_node,
                     node_v2=node_v2,
-                    head_matches_subject=s.subject_commit is not None
-                    and s.observed_head == s.subject_commit,
+                    head_matches_subject=head_matches_subject,
                 ),
             )
     _add_condition_advice(
@@ -662,6 +679,7 @@ def advise_task(repository_root: Path, task_id: str) -> dict[str, Any]:
         codes,
         scope_blocked=scope_blocked,
         policy_known=policy_known,
+        new_task_only=new_task_only,
     )
     return {
         "schema_version": ADVISORY_SCHEMA_VERSION,

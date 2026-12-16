@@ -314,11 +314,18 @@ def _current_facts(
             gov_only = scope.assess_governance_only_scope(
                 (*paths.attestation, *paths.worktree), task_id=tid, repository_root=root
             ).passed
-            head_ahead_non_gov = (
-                observed_head != subj
-                and not scope.assess_governance_only_scope(
-                    paths.attestation, task_id=tid, repository_root=root
-                ).passed
+            att_sc = scope.assess_governance_only_scope(
+                paths.attestation, task_id=tid, repository_root=root
+            )
+            head_ahead_non_gov = observed_head != subj and not att_sc.passed
+            unsyncable_att = (
+                att_sc.out_of_scope
+                if (
+                    observed_head != subj
+                    and not att_sc.passed
+                    and not any(not p.startswith(".ai/tasks/") for p in att_sc.out_of_scope)
+                )
+                else ()
             )
             subject_non_gov = (
                 subj != base
@@ -339,17 +346,17 @@ def _current_facts(
             )
             cand_paths = tuple(dict.fromkeys((*paths.committed, *paths.attestation)))
             if cand_paths:
-                committed_scope_oos = (
-                    scope.assess_scope(
+                if allowed_strs is None:
+                    committed_scope_oos = None
+                else:
+                    cand_oos = scope.assess_scope(
                         cand_paths,
                         allowed_strs,
                         task_id=tid,
                         repository_root=root,
                         cache_patterns=(),
                     ).out_of_scope
-                    if allowed_strs is not None
-                    else None
-                )
+                    committed_scope_oos = tuple(dict.fromkeys((*cand_oos, *unsyncable_att)))
             merge_scope = comm_ok and gov_only
         except errors.AiflowError:
             gov_only = merge_scope = False

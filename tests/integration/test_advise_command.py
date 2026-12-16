@@ -790,3 +790,71 @@ def test_advise_issue_293_unstarted_verification_drift_and_rec11_contrast(
                         for i in app_unk_rep["advice_items"]
                     )
                 )
+
+    # RF-011: subject..HEAD modifying ONLY another task's explicitly allowed .ai/tasks/<OTHER>/**
+    # ledger is unsynchronizable (VERIFY_SCOPE_EXCEEDED); advise must block sync/begin/verify.
+    r_other = create_test_repo(tmp_path / "repo-other-task-ledger")
+    monkeypatch.chdir(r_other)
+    assert main(["start", "--objective", "other ledger", "--allow", ".ai/tasks/TASK-0002/**"]) == 0
+    resolve_task_path(r_other, "TASK-0001", "spec.md").write_text(
+        SPEC_TEXT.replace("tracked.txt", ".ai/tasks/TASK-0002/**"), encoding="utf-8"
+    )
+    f_oth = tmp_path / "facts-oth.json"
+    f_oth.write_text(json.dumps(_facts_dict("low", False)), encoding="utf-8")
+    assert (
+        main(
+            [
+                "facts",
+                "TASK-0001",
+                "--decision-unit",
+                "DU-001",
+                "--input",
+                str(f_oth),
+                "--actor",
+                "p",
+            ]
+        )
+        == 0
+    )
+    assert main(["classify", "TASK-0001", "--actor", "p"]) == 0
+    assert main(["freeze", "TASK-0001", "--actor", "p"]) == 0
+    record_review_doc(r_other, stage="design", review_id="REV-0001", actor="independent-reviewer")
+    assert main(["approve", "TASK-0001", "--type", "spec", "--actor", "po", "--reason", "ok"]) == 0
+    assert main(["begin", "TASK-0001", "--actor", "impl"]) == 0
+    other_ledger = r_other / ".ai/tasks/TASK-0002/task.yaml"
+    other_ledger.parent.mkdir(parents=True, exist_ok=True)
+    other_ledger.write_text("schema_version: '1.0'\n# edited\n", encoding="utf-8")
+    commit_git(r_other, "edit other task ledger only", ".ai/tasks/TASK-0002/task.yaml")
+    resolve_task_path(r_other, "TASK-0001", "note.md").write_text("task\n", encoding="utf-8")
+    capsys.readouterr()
+    oth_impl = _assert_advise(r_other, capsys, "IMPLEMENTING")
+    oth_conds = [i["condition"] for i in oth_impl["advice_items"]]
+    assert (
+        "committed_scope_out_of_scope" in oth_conds
+        and "verification_not_started" not in oth_conds
+        and all(
+            "aiflow sync" not in i["suggested_next_step"]
+            and "aiflow verify" not in i["suggested_next_step"]
+            for i in oth_impl["advice_items"]
+        )
+    )
+    run_git(r_other, "reset", "--hard", "HEAD~1")
+    resolve_task_path(r_other, "TASK-0001", "note.md").unlink()
+    monkeypatch.setattr(verification_service, "parse_verification_plan", _plan_builder(False))
+    assert main(["verify", "TASK-0001", "--actor", "verifier"]) == 0
+    other_ledger.parent.mkdir(parents=True, exist_ok=True)
+    other_ledger.write_text("schema_version: '1.0'\n# edited after fail\n", encoding="utf-8")
+    commit_git(r_other, "edit other task ledger after fail", ".ai/tasks/TASK-0002/task.yaml")
+    resolve_task_path(r_other, "TASK-0001", "note.md").write_text("task\n", encoding="utf-8")
+    capsys.readouterr()
+    oth_fail = _assert_advise(r_other, capsys, "FAILED")
+    oth_fconds = [i["condition"] for i in oth_fail["advice_items"]]
+    assert (
+        "committed_scope_out_of_scope" in oth_fconds
+        and "verification_not_started" not in oth_fconds
+        and all(
+            "aiflow begin" not in i["suggested_next_step"]
+            and "aiflow verify" not in i["suggested_next_step"]
+            for i in oth_fail["advice_items"]
+        )
+    )

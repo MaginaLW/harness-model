@@ -871,28 +871,43 @@ def test_verification_not_started_advisory_matrix_and_guardrails(
     assert [i["condition"] for i in ver_unk["advice_items"]] == ["worktree_dirty_paths_unknown"]
 
     # RF-007: Node 3.2 V2 with task-only attestation ahead of subject (HEAD != subject_commit on
-    # UNVERIFIED_SUBJECT) directs to new task instead of same-task escalate/classify.
-    nv2_att = run_adv(
-        current_state="WAITING_FOR_FINAL_REVIEW",
-        verification_level="V2",
-        policy_kind="node_3_2",
-        gate=n2_gate,
-        missing_conditions=("reverification",),
-        observed_head=COMMIT_B,
-        evidence="stale",
-        verification_run_state="not_started",
-        verification_drift_reason="VERIFICATION_NOT_STARTED_UNVERIFIED_SUBJECT",
-    )
-    assert [i["condition"] for i in nv2_att["advice_items"]] == ["verification_not_started"]
-    step_att = nv2_att["advice_items"][0]["suggested_next_step"]
-    assert (
-        "CLASSIFICATION_GIT_MISMATCH" in step_att
-        and "start a new task" in step_att
-        and "aiflow escalate" not in step_att
-        and "--installed-mutations <IMUT-ID>" in step_att
-    )
+    # UNVERIFIED_SUBJECT) directs to new task <NEW-TASK-ID> across all 3 post-verify states and
+    # suppresses old-task review/code_approval/reverification instructions.
+    for st_att, miss_att, exp_att_conds in (
+        ("VERIFIED", ("final_route",), ["verification_not_started"]),
+        ("WAITING_FOR_FINAL_REVIEW", ("code_approval",), ["verification_not_started"]),
+        ("WAITING_FOR_FINAL_REVIEW", ("implementation_review",), ["verification_not_started"]),
+        ("WAITING_FOR_FINAL_REVIEW", ("reverification",), ["verification_not_started"]),
+        ("APPROVED_FOR_MERGE", ("reverification",), ["verification_not_started"]),
+        ("APPROVED_FOR_MERGE", ("external_merge",), ["verification_not_started", "external_merge"]),
+    ):
+        nv2_att = run_adv(
+            current_state=st_att,
+            verification_level="V2",
+            policy_kind="node_3_2",
+            gate=n2_gate,
+            missing_conditions=miss_att,
+            observed_head=COMMIT_B,
+            evidence="stale",
+            verification_run_state="not_started",
+            verification_drift_reason="VERIFICATION_NOT_STARTED_UNVERIFIED_SUBJECT",
+        )
+        assert [i["condition"] for i in nv2_att["advice_items"]] == exp_att_conds
+        step_att = nv2_att["advice_items"][0]["suggested_next_step"]
+        assert (
+            "CLASSIFICATION_GIT_MISMATCH" in step_att
+            and "aiflow verify <NEW-TASK-ID> --actor <VERIFIER> --node-materials <SHA256> "
+            "--installed-mutations <IMUT-ID>"
+            in step_att
+            and "aiflow escalate" not in step_att
+            and all(
+                "aiflow verify TASK-0001" not in i["suggested_next_step"]
+                for i in nv2_att["advice_items"]
+            )
+        )
 
-    # RF-010: Policy unavailable fails closed on non-drift IMPLEMENTING (no_changes) & VERIFYING.
+    # RF-010: Policy unavailable fails closed on non-drift IMPLEMENTING (no_changes) & VERIFYING,
+    # and still emits verification_policy_unavailable alongside a scope blocker.
     for st_p, miss_p, vst_p in (
         ("IMPLEMENTING", ("implementation_result",), "no_changes"),
         ("VERIFYING", ("verification_result",), "verifying"),
@@ -907,6 +922,20 @@ def test_verification_not_started_advisory_matrix_and_guardrails(
             ("retain_unknown", "verification_policy_unavailable")
         ]
         assert "aiflow verify" not in pol_rep["advice_items"][0]["suggested_next_step"]
+
+    pol_oos = run_adv(
+        current_state="VERIFYING",
+        policy_kind="unavailable",
+        missing_conditions=("verification_result",),
+        worktree_dirty=True,
+        dirty_paths=(".ai/policy/permissions.yaml",),
+        verification_run_state="verifying",
+    )
+    assert [(i["category"], i["condition"]) for i in pol_oos["advice_items"]] == [
+        ("stop_out_of_scope", "worktree_dirty_out_of_scope"),
+        ("retain_unknown", "verification_policy_unavailable"),
+    ]
+    assert all("aiflow verify" not in i["suggested_next_step"] for i in pol_oos["advice_items"])
 
     # RF-011: Committed out-of-scope or unknown committed scope blocks sync/begin/verify.
     for st_c, miss_c in (
