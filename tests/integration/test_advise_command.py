@@ -674,11 +674,86 @@ def test_advise_issue_293_unstarted_verification_drift_and_rec11_contrast(
                     and "implementation_result" not in sym_conds
                 )
         elif idx == 2:
-            # APPROVED_FOR_MERGE with staged cache-named rename out of scope must not leak verify.
-            run_git(r_ren, "reset", "--hard", "HEAD")
+            # RF-011: Committed out-of-scope rename + task-only dirty file in IMPLEMENTING & FAILED
+            # must emit committed_scope_out_of_scope and suppress sync/begin/verify.
+            run_git(
+                r_ren,
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@e.i",
+                "commit",
+                "-m",
+                "commit out-of-scope rename",
+            )
+            resolve_task_path(r_ren, "TASK-0001", "note.md").write_text("task\n", encoding="utf-8")
+            coos_impl = _assert_advise(r_ren, capsys, "IMPLEMENTING")
+            impl_conds = [i["condition"] for i in coos_impl["advice_items"]]
+            assert (
+                "committed_scope_out_of_scope" in impl_conds
+                and "verification_not_started" not in impl_conds
+                and all(
+                    "aiflow verify" not in i["suggested_next_step"]
+                    and "aiflow sync" not in i["suggested_next_step"]
+                    for i in coos_impl["advice_items"]
+                )
+            )
+            # RF-010 non-drift IMPLEMENTING POLICY_READ_FAILED + RF-011 FAILED committed rename +
+            # RF-004 APPROVED_FOR_MERGE unknown-dirty integration checks.
+            run_git(r_ren, "reset", "--hard", "HEAD~1")
+            resolve_task_path(r_ren, "TASK-0001", "note.md").unlink()
+            with monkeypatch.context() as mp:
+                mp.setattr(
+                    status_service,
+                    "load_policy_bundle",
+                    lambda *_a, **_kw: (_ for _ in ()).throw(
+                        AiflowError("policy failed", code="POLICY_READ_FAILED")
+                    ),
+                )
+                nd_pk = _assert_advise(r_ren, capsys, "IMPLEMENTING")
+                assert (
+                    nd_pk["native_constraints"]["verification_run_state"] == "no_changes"
+                    and "verification_policy_unavailable"
+                    in [i["condition"] for i in nd_pk["advice_items"]]
+                    and all(
+                        "aiflow verify" not in i["suggested_next_step"]
+                        for i in nd_pk["advice_items"]
+                    )
+                )
             (r_ren / "renamed.txt").write_text("ok\n", encoding="utf-8")
             commit_git(r_ren, "add allowed file", "renamed.txt")
             assert main(["sync", "TASK-0001", "--actor", "impl"]) == 0
+            monkeypatch.setattr(
+                verification_service, "parse_verification_plan", _plan_builder(False)
+            )
+            assert main(["verify", "TASK-0001", "--actor", "verifier"]) == 0
+            run_git(r_ren, "mv", "-f", src_rel, "renamed.txt")
+            run_git(
+                r_ren,
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@e.i",
+                "commit",
+                "-m",
+                "commit out-of-scope rename after fail",
+            )
+            resolve_task_path(r_ren, "TASK-0001", "note.md").write_text("task\n", encoding="utf-8")
+            capsys.readouterr()
+            coos_fail = _assert_advise(r_ren, capsys, "FAILED")
+            fail_conds = [i["condition"] for i in coos_fail["advice_items"]]
+            assert (
+                "committed_scope_out_of_scope" in fail_conds
+                and "verification_not_started" not in fail_conds
+                and all(
+                    "aiflow begin" not in i["suggested_next_step"]
+                    and "aiflow verify" not in i["suggested_next_step"]
+                    for i in coos_fail["advice_items"]
+                )
+            )
+            run_git(r_ren, "reset", "--hard", "HEAD~1")
+            resolve_task_path(r_ren, "TASK-0001", "note.md").unlink()
+            assert main(["begin", "TASK-0001", "--actor", "impl", "--reason", "retry"]) == 0
             monkeypatch.setattr(
                 verification_service, "parse_verification_plan", _plan_builder(True)
             )
@@ -695,3 +770,23 @@ def test_advise_issue_293_unstarted_verification_drift_and_rec11_contrast(
                     "aiflow verify" not in i["suggested_next_step"] for i in app_ren["advice_items"]
                 )
             )
+            # RF-004: APPROVED_FOR_MERGE with unknown dirty paths integration check.
+            from dataclasses import replace as dc_replace
+
+            real_ctx = status_service.collect_git_context(r_ren)
+            unk_ctx = dc_replace(
+                real_ctx, worktree_dirty=True, dirty_paths=(), worktree_scope_paths=()
+            )
+            with monkeypatch.context() as mp:
+                mp.setattr(status_service, "collect_git_context", lambda *_a, **_kw: unk_ctx)
+                app_unk_rep = _assert_advise(r_ren, capsys, "APPROVED_FOR_MERGE")
+                app_unk_conds = [i["condition"] for i in app_unk_rep["advice_items"]]
+                assert (
+                    "worktree_dirty_paths_unknown" in app_unk_conds
+                    and "reverification" not in app_unk_conds
+                    and "verification_not_started" not in app_unk_conds
+                    and all(
+                        "aiflow verify" not in i["suggested_next_step"]
+                        for i in app_unk_rep["advice_items"]
+                    )
+                )

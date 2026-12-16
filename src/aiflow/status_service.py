@@ -113,12 +113,16 @@ class StatusSummary(_JsonReport):
         default=None, repr=False, compare=False, kw_only=True
     )
     policy_kind: str | None = field(default=None, repr=False, compare=False, kw_only=True)
+    committed_scope_oos: tuple[str, ...] | None = field(
+        default=(), repr=False, compare=False, kw_only=True
+    )
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
         d.pop("merge_commit", None)
         d.pop("worktree_scope_paths", None)
         d.pop("policy_kind", None)
+        d.pop("committed_scope_oos", None)
         for k in ("next_events", "missing_conditions", "dirty_paths"):
             d[k] = list(d[k])
         return d
@@ -277,6 +281,15 @@ def _current_facts(
     subj, base = task.get("subject_commit"), task.get("base_commit")
     gov_only = merge_scope = repo_ok = False
     worktree_non_gov = head_ahead_non_gov = subject_non_gov = False
+    committed_scope_oos: tuple[str, ...] | None = ()
+    allowed = task.get("allowed_scope")
+    allowed_strs: tuple[str, ...] | None = (
+        tuple(allowed)
+        if isinstance(allowed, list)
+        and allowed
+        and all(isinstance(i, str) and i.strip() for i in allowed)
+        else None
+    )
     if context is not None and context.worktree_dirty:
         wt_scope = getattr(context, "worktree_scope_paths", None)
         wt_paths = wt_scope if wt_scope is not None else context.dirty_paths
@@ -313,7 +326,6 @@ def _current_facts(
                     paths.committed, task_id=tid, repository_root=root
                 ).passed
             )
-            allowed = task.get("allowed_scope")
             comm_ok = (
                 isinstance(allowed, list)
                 and all(isinstance(i, str) for i in allowed)
@@ -325,11 +337,25 @@ def _current_facts(
                     cache_patterns=(),
                 ).passed
             )
+            cand_paths = tuple(dict.fromkeys((*paths.committed, *paths.attestation)))
+            if cand_paths:
+                committed_scope_oos = (
+                    scope.assess_scope(
+                        cand_paths,
+                        allowed_strs,
+                        task_id=tid,
+                        repository_root=root,
+                        cache_patterns=(),
+                    ).out_of_scope
+                    if allowed_strs is not None
+                    else None
+                )
             merge_scope = comm_ok and gov_only
         except errors.AiflowError:
             gov_only = merge_scope = False
             head_ahead_non_gov = observed_head != subj
             subject_non_gov = True
+            committed_scope_oos = None
         if context is not None:
             try:
                 repo_ok = (
@@ -353,8 +379,21 @@ def _current_facts(
             head_ahead_non_gov = not scope.assess_governance_only_scope(
                 paths.committed, task_id=tid, repository_root=root
             ).passed
+            if paths.committed:
+                committed_scope_oos = (
+                    scope.assess_scope(
+                        paths.committed,
+                        allowed_strs,
+                        task_id=tid,
+                        repository_root=root,
+                        cache_patterns=(),
+                    ).out_of_scope
+                    if allowed_strs is not None
+                    else None
+                )
         except errors.AiflowError:
             head_ahead_non_gov = True
+            committed_scope_oos = None
     elif not isinstance(base, str):
         head_ahead_non_gov = observed_head != subj
     if context is not None and all(
@@ -368,6 +407,7 @@ def _current_facts(
         worktree_non_gov=worktree_non_gov,
         head_ahead_non_gov=head_ahead_non_gov,
         subject_non_gov=subject_non_gov,
+        committed_scope_oos=committed_scope_oos,
     )
     return facts
 
@@ -632,6 +672,10 @@ def summarize_task(repository_root: Path, task_id: str) -> StatusSummary:
                 if isinstance(mc, str) and mc.strip():
                     merge_commit = mc.strip()
             break
+    raw_committed_oos = current.get("committed_scope_oos")
+    committed_oos: tuple[str, ...] | None = (
+        tuple(str(p) for p in raw_committed_oos) if isinstance(raw_committed_oos, tuple) else None
+    )
     return StatusSummary(
         *(tid, g, rid, st_val, readiness, route, ver_lvl, next_events, missing),
         *(base, subj, ctx.head, ctx.worktree_dirty, ctx.dirty_paths, cls_status, app_status),
@@ -641,6 +685,7 @@ def summarize_task(repository_root: Path, task_id: str) -> StatusSummary:
         verification_drift_reason=v_reason,
         worktree_scope_paths=getattr(ctx, "worktree_scope_paths", None),
         policy_kind=str(current.get("policy_kind", "unavailable")),
+        committed_scope_oos=committed_oos,
     )
 
 

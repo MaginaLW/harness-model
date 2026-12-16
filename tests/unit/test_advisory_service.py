@@ -40,6 +40,7 @@ def _summary(**kw: Any) -> StatusSummary:
         "approvals": "current",
         "evidence": "not_available",
         "policy_kind": "python",
+        "committed_scope_oos": (),
     }
     return StatusSummary(**{**base, **kw})
 
@@ -843,6 +844,95 @@ def test_verification_not_started_advisory_matrix_and_guardrails(
             verification_drift_reason="VERIFICATION_NOT_STARTED_DIRTY_WORKTREE",
         )
         assert [i["condition"] for i in esc_rep["advice_items"]] == ["worktree_dirty_out_of_scope"]
+
+    # RF-004: VERIFYING suppresses verification_result (aiflow verify --finalize) on out-of-scope
+    # or unknown dirty paths while preserving REC-11 when clean.
+    ver_clean = run_adv(
+        current_state="VERIFYING",
+        missing_conditions=("verification_result",),
+        verification_run_state="verifying",
+    )
+    assert [i["condition"] for i in ver_clean["advice_items"]] == ["verification_result"]
+    ver_oos = run_adv(
+        current_state="VERIFYING",
+        missing_conditions=("verification_result",),
+        worktree_dirty=True,
+        dirty_paths=("outside.txt",),
+        verification_run_state="verifying",
+    )
+    assert [i["condition"] for i in ver_oos["advice_items"]] == ["worktree_dirty_out_of_scope"]
+    ver_unk = run_adv(
+        current_state="VERIFYING",
+        missing_conditions=("verification_result",),
+        worktree_dirty=True,
+        dirty_paths=(),
+        verification_run_state="verifying",
+    )
+    assert [i["condition"] for i in ver_unk["advice_items"]] == ["worktree_dirty_paths_unknown"]
+
+    # RF-007: Node 3.2 V2 with task-only attestation ahead of subject (HEAD != subject_commit on
+    # UNVERIFIED_SUBJECT) directs to new task instead of same-task escalate/classify.
+    nv2_att = run_adv(
+        current_state="WAITING_FOR_FINAL_REVIEW",
+        verification_level="V2",
+        policy_kind="node_3_2",
+        gate=n2_gate,
+        missing_conditions=("reverification",),
+        observed_head=COMMIT_B,
+        evidence="stale",
+        verification_run_state="not_started",
+        verification_drift_reason="VERIFICATION_NOT_STARTED_UNVERIFIED_SUBJECT",
+    )
+    assert [i["condition"] for i in nv2_att["advice_items"]] == ["verification_not_started"]
+    step_att = nv2_att["advice_items"][0]["suggested_next_step"]
+    assert (
+        "CLASSIFICATION_GIT_MISMATCH" in step_att
+        and "start a new task" in step_att
+        and "aiflow escalate" not in step_att
+        and "--installed-mutations <IMUT-ID>" in step_att
+    )
+
+    # RF-010: Policy unavailable fails closed on non-drift IMPLEMENTING (no_changes) & VERIFYING.
+    for st_p, miss_p, vst_p in (
+        ("IMPLEMENTING", ("implementation_result",), "no_changes"),
+        ("VERIFYING", ("verification_result",), "verifying"),
+    ):
+        pol_rep = run_adv(
+            current_state=st_p,
+            policy_kind="unavailable",
+            missing_conditions=miss_p,
+            verification_run_state=vst_p,
+        )
+        assert [(i["category"], i["condition"]) for i in pol_rep["advice_items"]] == [
+            ("retain_unknown", "verification_policy_unavailable")
+        ]
+        assert "aiflow verify" not in pol_rep["advice_items"][0]["suggested_next_step"]
+
+    # RF-011: Committed out-of-scope or unknown committed scope blocks sync/begin/verify.
+    for st_c, miss_c in (
+        ("IMPLEMENTING", ("implementation_result",)),
+        ("FAILED", ("retry_reason_or_escalation",)),
+    ):
+        coos_rep = run_adv(
+            current_state=st_c,
+            missing_conditions=miss_c,
+            committed_scope_oos=("tracked.txt",),
+            verification_run_state="not_started",
+            verification_drift_reason="VERIFICATION_NOT_STARTED_UNSYNCED_COMMIT",
+        )
+        assert [(i["category"], i["condition"]) for i in coos_rep["advice_items"]] == [
+            ("stop_out_of_scope", "committed_scope_out_of_scope")
+        ]
+        cunk_rep = run_adv(
+            current_state=st_c,
+            missing_conditions=miss_c,
+            committed_scope_oos=None,
+            verification_run_state="not_started",
+            verification_drift_reason="VERIFICATION_NOT_STARTED_UNSYNCED_COMMIT",
+        )
+        assert [(i["category"], i["condition"]) for i in cunk_rep["advice_items"]] == [
+            ("retain_unknown", "committed_scope_unknown")
+        ]
 
     # 4. Non-drifted run states never emit verification_not_started
     for vstate in (

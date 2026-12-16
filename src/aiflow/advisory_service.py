@@ -131,9 +131,15 @@ verification_not_started|ME|\
 Unverified changes exist with no active verification run ({drift_reason}; \
 not REC-11 VERIFYING).|{next_step}|status:verification_run_state,status:{drift_reason}|0
 verification_policy_unavailable|RU|\
-Active Policy could not be established for unstarted verification drift ({drift_reason}).|\
+Active Policy could not be established to guide verification ({policy_note}).|\
 Restore or validate the repository Policy bundle before running verification.|\
-status:verification_run_state,status:{drift_reason}|0
+status:verification_run_state|0
+committed_scope_out_of_scope|OS|Committed paths outside allowed_scope: {preview}{suffix}.|\
+Revert out-of-scope commits or escalate for scope before syncing or verifying.|\
+status:observed_head,task:allowed_scope|0
+committed_scope_unknown|RU|Committed paths could not be checked against allowed_scope.|\
+Inspect git diff against allowed_scope before syncing or verifying.|\
+status:observed_head|0
 unknown_condition|RU|Unclassified missing condition '{condition}'.|\
 Inspect `aiflow status {task_id}` and `aiflow gate {task_id}`.|status:{condition}|0
 """.strip()
@@ -273,15 +279,28 @@ def _add_blocked_advice(
     )
 
 
+_VERIFY_CONDITIONS = frozenset(
+    {
+        "implementation_result",
+        "verification_result",
+        "finalization",
+        "final_route",
+        "code_approval",
+        "reverification",
+        "retry_reason_or_escalation",
+    }
+)
+
+
 def _add_reverification(
     b: _AdviceBuilder,
     s: StatusSummary,
     codes: Sequence[str],
-    dirty_oos: tuple[str, ...],
     *,
-    unknown_dirty: bool = False,
+    scope_blocked: bool = False,
+    policy_known: bool = True,
 ) -> None:
-    suppress_verify = s.verification_run_state == "not_started" or bool(dirty_oos) or unknown_dirty
+    suppress_verify = s.verification_run_state == "not_started" or scope_blocked or not policy_known
     sync_hit = (
         not suppress_verify
         and s.subject_commit is not None
@@ -331,6 +350,7 @@ def _verification_not_started_step(
     escalating_failure: bool,
     node_policy: bool = False,
     node_v2: bool = False,
+    head_matches_subject: bool = True,
 ) -> str:
     if state == "FAILED" and escalating_failure:
         return (
@@ -343,6 +363,14 @@ def _verification_not_started_step(
         if node_v2:
             verify_cmd += " --installed-mutations <IMUT-ID>"
     if node_v2 and state in {"VERIFIED", "WAITING_FOR_FINAL_REVIEW", "APPROVED_FOR_MERGE"}:
+        if reason == "VERIFICATION_NOT_STARTED_UNVERIFIED_SUBJECT" and not head_matches_subject:
+            return (
+                f"Node V2 verification requires IMPLEMENTING ({state} is rejected with "
+                f"VERIFY_STATE_INVALID) and HEAD differs from subject_commit (same-task "
+                f"recovery classification fails with CLASSIFICATION_GIT_MISMATCH because sync "
+                f"will not advance over task-only commits); start a new task on the target "
+                f"HEAD, prepare fresh installed mutations, then run `{verify_cmd}`."
+            )
         reenter = (
             f"Node V2 verification requires IMPLEMENTING ({state} is rejected with "
             f"VERIFY_STATE_INVALID and sync preserves {state}); re-enter IMPLEMENTING via "
@@ -404,18 +432,21 @@ def _add_condition_advice(
     reviews: Sequence[Mapping[str, Any]],
     gate: GateDecision | None,
     codes: Sequence[str],
-    dirty_oos: tuple[str, ...],
     *,
-    unknown_dirty: bool = False,
+    scope_blocked: bool = False,
+    policy_known: bool = True,
 ) -> None:
     if s.current_state == "MERGED" and not s.missing_conditions:
         mc = _merged_commit(events)
         b.emit("merged", merge_note=f" (merge commit {mc[:12]})" if mc else "")
         return
-    block_verify = s.verification_run_state == "not_started" or bool(dirty_oos) or unknown_dirty
+    block_verify = s.verification_run_state == "not_started" or scope_blocked or not policy_known
     for cond in s.missing_conditions:
-        if cond in {"ask_answer", "verification_result"}:
+        if cond == "ask_answer":
             b.emit(cond)
+        elif cond == "verification_result":
+            if not scope_blocked and policy_known:
+                b.emit(cond)
         elif cond == "finalization":
             if not block_verify:
                 b.emit(cond)
@@ -436,7 +467,7 @@ def _add_condition_advice(
                 b.emit("begin_classification", "classification_freshness")
             elif s.route == "REVIEW" and s.approvals != "current":
                 b.emit("begin_spec_approval", "spec_approval")
-            elif not dirty_oos and not unknown_dirty:
+            elif not scope_blocked:
                 b.emit("begin")
         elif cond == "implementation_result" and not block_verify:
             if s.subject_commit is None or (
@@ -466,7 +497,7 @@ def _add_condition_advice(
             )
             b.emit(k, "external_merge")
         elif cond == "reverification":
-            _add_reverification(b, s, codes, dirty_oos, unknown_dirty=unknown_dirty)
+            _add_reverification(b, s, codes, scope_blocked=scope_blocked, policy_known=policy_known)
         elif cond == "retry_reason_or_escalation" and not block_verify:
             fev = next(
                 (e for e in reversed(events) if e.get("event_type") == "verification_failed"), None
@@ -543,6 +574,20 @@ def advise_task(repository_root: Path, task_id: str) -> dict[str, Any]:
     codes = list(gate.reason_codes) if gate is not None else []
     dirty_oos = _dirty_oos(s, rec.task, repository_root)
     unknown_dirty = s.worktree_dirty and not s.dirty_paths and not s.worktree_scope_paths
+    committed_oos = s.committed_scope_oos
+    committed_unknown = committed_oos is None
+    policy_known = s.policy_kind in {"python", "node", "node_3_2"}
+    scope_blocked = (
+        bool(dirty_oos)
+        or unknown_dirty
+        or bool(committed_oos)
+        or committed_unknown
+        or "GATE_SCOPE_OUT_OF_BOUNDS" in codes
+        or ("GATE_REPOSITORY_CHANGED" in codes and s.current_state != "MERGED")
+    )
+    verify_relevant = s.verification_run_state == "not_started" or any(
+        c in _VERIFY_CONDITIONS for c in s.missing_conditions
+    )
     b = _AdviceBuilder(s)
     terminal_merged = s.current_state == "MERGED" and not s.missing_conditions and gate_err is None
     if not terminal_merged:
@@ -551,6 +596,13 @@ def advise_task(repository_root: Path, task_id: str) -> dict[str, Any]:
             b.emit("worktree_dirty_out_of_scope", preview=", ".join(dirty_oos[:5]), suffix=sfx)
         elif unknown_dirty:
             b.emit("worktree_dirty_paths_unknown")
+        if committed_oos:
+            csfx = f" (+{len(committed_oos) - 5} more)" if len(committed_oos) > 5 else ""
+            b.emit(
+                "committed_scope_out_of_scope", preview=", ".join(committed_oos[:5]), suffix=csfx
+            )
+        elif committed_unknown:
+            b.emit("committed_scope_unknown")
         for gcode in ("GATE_SCOPE_OUT_OF_BOUNDS", "GATE_REPOSITORY_CHANGED"):
             if gcode in codes:
                 b.emit(gcode)
@@ -558,6 +610,7 @@ def advise_task(repository_root: Path, task_id: str) -> dict[str, Any]:
             "GATE_SCOPE_OUT_OF_BOUNDS" not in codes
             and "GATE_SCOPE_CHANGED" in codes
             and not dirty_oos
+            and not committed_oos
             and (not s.worktree_dirty or s.current_state not in {"IMPLEMENTING", "FAILED"})
         ):
             b.emit("GATE_SCOPE_CHANGED")
@@ -573,34 +626,42 @@ def advise_task(repository_root: Path, task_id: str) -> dict[str, Any]:
                     b.emit("classification_stale")
                 if "GATE_SPEC_STALE" in gate.reason_codes and frozen_sha is not None:
                     b.emit("GATE_SPEC_STALE")
-        if (
-            not dirty_oos
-            and not unknown_dirty
+        if not scope_blocked and not policy_known and verify_relevant:
+            b.emit(
+                "verification_policy_unavailable",
+                policy_note=s.verification_drift_reason or s.verification_run_state,
+            )
+        elif (
+            not scope_blocked
+            and policy_known
             and s.verification_run_state == "not_started"
             and s.verification_drift_reason is not None
         ):
-            if s.policy_kind in {"python", "node", "node_3_2"}:
-                is_node = s.policy_kind != "python"
-                node_v2 = s.policy_kind == "node_3_2" and s.verification_level == "V2"
-                b.emit(
-                    "verification_not_started",
-                    drift_reason=s.verification_drift_reason,
-                    next_step=_verification_not_started_step(
-                        s.task_id,
-                        s.current_state,
-                        s.verification_drift_reason,
-                        escalating_failure=_has_escalating_failure_marker(rec.events),
-                        node_policy=is_node,
-                        node_v2=node_v2,
-                    ),
-                )
-            else:
-                b.emit(
-                    "verification_policy_unavailable",
-                    drift_reason=s.verification_drift_reason,
-                )
+            is_node = s.policy_kind != "python"
+            node_v2 = s.policy_kind == "node_3_2" and s.verification_level == "V2"
+            b.emit(
+                "verification_not_started",
+                drift_reason=s.verification_drift_reason,
+                next_step=_verification_not_started_step(
+                    s.task_id,
+                    s.current_state,
+                    s.verification_drift_reason,
+                    escalating_failure=_has_escalating_failure_marker(rec.events),
+                    node_policy=is_node,
+                    node_v2=node_v2,
+                    head_matches_subject=s.subject_commit is not None
+                    and s.observed_head == s.subject_commit,
+                ),
+            )
     _add_condition_advice(
-        b, s, rec.events, reviews, gate, codes, dirty_oos, unknown_dirty=unknown_dirty
+        b,
+        s,
+        rec.events,
+        reviews,
+        gate,
+        codes,
+        scope_blocked=scope_blocked,
+        policy_known=policy_known,
     )
     return {
         "schema_version": ADVISORY_SCHEMA_VERSION,

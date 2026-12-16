@@ -2,7 +2,7 @@
 
 ## 审核目标
 
-核对候选提交 `5b449b13fb3f2c63c1ac7cc3e594bbc6c3736295` 相对基线 `e9f65dab8c76265e83e4b59a5e80d5e77fac573e` 的未启动验证漂移检测实现、严格只读观测路径与回归测试。冻结规格见 [spec.md](spec.md)，独立设计审查 `REV-0001`–`REV-0006` 均已完整留痕并闭环（最终设计批准 `REV-0006 APPROVE`，0 项未决）；Round-1（`REV-0007`：`RF-001`–`RF-006`）与 Round-2（`REV-0008`：`RF-003`、`RF-004`、`RF-007`、`RF-008`）全部独立实现审查发现均已在本轮候选修复并闭环。
+核对候选提交 `34d634223e7d6cbf816575e916985d09a08b8877` 相对基线 `e9f65dab8c76265e83e4b59a5e80d5e77fac573e` 的未启动验证漂移检测实现、严格只读观测路径与回归测试。冻结规格见 [spec.md](spec.md)，独立设计审查 `REV-0001`–`REV-0006` 均已完整留痕并闭环（最终设计批准 `REV-0006 APPROVE`，0 项未决）；Round-1（`REV-0007`：`RF-001`–`RF-006`）、Round-2（`REV-0008`：`RF-003`/`RF-004`/`RF-007`/`RF-008`）与 Round-3（`REV-0009`：`RF-004`/`RF-007`/`RF-009`/`RF-010`）全部独立实现审查发现均已在本轮候选修复并闭环。
 
 ## 背景
 
@@ -29,7 +29,12 @@
 
 ## 证据
 
-- **已验证**：绑定至 `5b449b13fb3f2c63c1ac7cc3e594bbc6c3736295` 的完整 V1 验证（[evidence.json](evidence.json)）**10/10 全部通过**：`1,290 passed`、`0 failed`、`12 skipped`（受限环境/Windows 跳过项）；`src/aiflow` 综合覆盖率 **92%**、diff 覆盖率 **100%（144/144 行，0 行缺失）**；`mypy --strict` 0 错（67 文件）；Ruff check/format、`git diff --check`、合约与文档卫生检查全部通过。
+- **已验证**：绑定至 `34d634223e7d6cbf816575e916985d09a08b8877` 的完整 V1 验证（[evidence.json](evidence.json)）**10/10 全部通过**：`1,290 passed`、`0 failed`、`12 skipped`（受限环境/Windows 跳过项）；`src/aiflow` 综合覆盖率 **92%**、diff 覆盖率 **100%（144/144 行，0 行缺失）**；`mypy --strict` 0 错（67 文件）；Ruff check/format、`git diff --check`、合约与文档卫生检查全部通过。
+- **Round-3 发现闭环（`REV-0009` `RF-004`、`RF-007`、`RF-009`、`RF-010`）**：
+  - `RF-004`：`advisory_service._add_reverification` 与 `_add_condition_advice` 统一以 `verification_run_state == "not_started" or bool(dirty_oos) or unknown_dirty` 抑制全部旧验证/同步/finalize 指令（含 `APPROVED_FOR_MERGE` 存在越界或未知脏路径时不再泄漏 `reverify_evidence` / `reverify_fallback`），已在单元与集成测试断言完整 `advice_items` 列表。
+  - `RF-007`：Node 3.2.0 V2 三态恢复指引完整说明 `aiflow escalate` -> `aiflow resolve`（含适用授权）-> `aiflow classify` -> 所需 ASK `answer` 及/或设计审查 + `approve --type spec` 到达 `READY_TO_IMPLEMENT` 后再 `aiflow begin`（或新开任务），并在 `test_advisory_service.py` 覆盖 `final_route`、`reverification`、`code_approval` 与 `external_merge`。
+  - `RF-009`：`advisory_service._dirty_oos` 向 `assess_scope` 透传 `repository_root`，恢复对允许路径名下越界符号链接的拦截，已在单元与集成测试补齐回归。
+  - `RF-010`：在 `StatusSummary` 追加非公开快照字段 `policy_kind`（`repr=False, compare=False, kw_only=True`，`to_dict()` 剔除）并彻底移除 `advisory_service.py` 的二次 `load_policy_bundle` 读取；当 Policy 无法确立（`"unavailable"` 或 `None`）时 Fail-Closed 输出 `verification_policy_unavailable`（`retain_unknown`）且零可执行 `verify` 指令。
 - **Round-2 发现闭环（`REV-0008` `RF-003`、`RF-004`、`RF-007`、`RF-008`）**：
   - `RF-003`：在 `StatusSummary` 追加非公开快照字段 `worktree_scope_paths`（`repr=False, compare=False, kw_only=True`，`to_dict()` 剔除，保持 19 键与 17/18 参位置构造兼容），由 `summarize_task` 通过 `getattr(ctx, "worktree_scope_paths", None)` 一次性捕获并彻底移除 `advisory_service.py` 中的二次 `collect_git_context` 读取；当 `worktree_dirty=True` 且无任何路径信息时由 `unknown_dirty` 阻断可操作漂移建议。
   - `RF-004`：`advisory_service._add_condition_advice` 与 `_add_reverification` 在 `verification_run_state == "not_started"` 漂移时彻底抑制全部冲突旧验证/同步指令（`implementation_result`、`impl_subject_sync`、`finalization`、`verification_evidence`、`reverify_subject_sync`、`reverify_evidence`、`reverify_fallback`），并在 `test_advisory_service.py` 与 `test_advise_command.py` 断言完整 `advice_items` 列表。
