@@ -835,8 +835,13 @@ def test_advise_issue_293_unstarted_verification_drift_and_rec11_contrast(
         and "aiflow verify" not in i["suggested_next_step"]
         for i in oth_impl_dirty["advice_items"]
     )
-    # After commit (subject..HEAD + task-only dirty file) in IMPLEMENTING:
+    # After commit (clean worktree first, then with task-only dirty file) in IMPLEMENTING:
     commit_git(r_other, "edit other task ledger only", ".ai/tasks/TASK-0002/task.yaml")
+    capsys.readouterr()
+    oth_impl_clean = _assert_advise(r_other, capsys, "IMPLEMENTING")
+    assert [(i["category"], i["condition"]) for i in oth_impl_clean["advice_items"]] == [
+        ("repair_in_scope", "subject_sync_ineligible")
+    ]
     resolve_task_path(r_other, "TASK-0001", "note.md").write_text("task\n", encoding="utf-8")
     capsys.readouterr()
     oth_impl = _assert_advise(r_other, capsys, "IMPLEMENTING")
@@ -989,19 +994,35 @@ def test_advise_issue_293_unstarted_verification_drift_and_rec11_contrast(
         )
 
     def _assert_rev14_cases(state: str, tag: str) -> None:
-        # RF-011: commit deletion of tracked.txt + other-task ledger, then restore tracked.txt
-        # unchanged (unstaged) -> subject_sync_ineligible; modify restored file -> sync-eligible.
+        # RF-011 / REV-0015: commit deletion of tracked.txt + other-task ledger, then restore
+        # tracked.txt unchanged (unstaged) -> stage-and-reassess (no sync/begin/verify); once
+        # staged -> subject_sync_ineligible; once modified -> sync-eligible drift.
         _commit_del_mixed(tag)
         (r_mix / "tracked.txt").write_text(orig_tracked, encoding="utf-8")
         capsys.readouterr()
-        del_cancel = _assert_advise(r_mix, capsys, state)
-        assert [(i["category"], i["condition"]) for i in del_cancel["advice_items"]] == [
+        del_unstaged = _assert_advise(r_mix, capsys, state)
+        assert [i["condition"] for i in del_unstaged["advice_items"]] == [
+            "verification_not_started"
+        ]
+        du_step = del_unstaged["advice_items"][0]["suggested_next_step"]
+        assert (
+            "aiflow status TASK-0001" in du_step
+            and "aiflow advise TASK-0001" in du_step
+            and "aiflow sync" not in du_step
+            and "aiflow begin" not in du_step
+            and "aiflow verify" not in du_step
+        )
+        run_git(r_mix, "add", "tracked.txt")
+        capsys.readouterr()
+        del_staged = _assert_advise(r_mix, capsys, state)
+        assert [(i["category"], i["condition"]) for i in del_staged["advice_items"]] == [
             ("repair_in_scope", "subject_sync_ineligible")
         ]
         (r_mix / "tracked.txt").write_text("modified-restored\n", encoding="utf-8")
         capsys.readouterr()
         del_keep = _assert_advise(r_mix, capsys, state)
         assert [i["condition"] for i in del_keep["advice_items"]] == ["verification_not_started"]
+        assert "aiflow sync TASK-0001" in del_keep["advice_items"][0]["suggested_next_step"]
         run_git(r_mix, "reset", "--hard", "HEAD~1")
         if (r_mix / ".ai/tasks/TASK-0002/task.yaml").exists():
             (r_mix / ".ai/tasks/TASK-0002/task.yaml").unlink()
@@ -1044,3 +1065,218 @@ def test_advise_issue_293_unstarted_verification_drift_and_rec11_contrast(
     _assert_rev14_cases("FAILED", "failed")
     assert main(["begin", "TASK-0001", "--actor", "impl", "--reason", "retry rev14"]) == 0
     _assert_rev14_cases("IMPLEMENTING", "impl")
+
+    # RF-016: FAILED with scope_expanded=True preserves mandatory escalation alongside
+    # subject_sync_ineligible (both direct other-task ledger and bound-HEAD MM cancellation).
+    from aiflow.task_service import transition_task_record
+
+    for tgt_s, etype, pre, pl in (
+        ("VERIFYING", "verification_started", {"implementation_complete"}, {}),
+        ("FAILED", "verification_failed", {"verification_failed"}, {"scope_expanded": True}),
+    ):
+        transition_task_record(
+            r_mix,
+            "TASK-0001",
+            target_state=tgt_s,
+            event_type=etype,
+            actor="verifier",
+            payload=pl,
+            satisfied_preconditions=pre,
+        )
+    oth_esc = r_mix / ".ai/tasks/TASK-0002/task.yaml"
+    oth_esc.parent.mkdir(parents=True, exist_ok=True)
+    oth_esc.write_text("schema_version: '1.0'\n# esc\n", encoding="utf-8")
+    capsys.readouterr()
+    esc_direct = _assert_advise(r_mix, capsys, "FAILED")
+    assert [(i["category"], i["condition"]) for i in esc_direct["advice_items"]] == [
+        ("repair_in_scope", "subject_sync_ineligible"),
+        ("residual_human_decision", "retry_reason_or_escalation"),
+    ]
+    assert any(
+        "aiflow escalate TASK-0001" in i["suggested_next_step"] for i in esc_direct["advice_items"]
+    )
+    assert all(
+        "aiflow sync" not in i["suggested_next_step"]
+        and "aiflow begin" not in i["suggested_next_step"]
+        and "aiflow verify" not in i["suggested_next_step"]
+        for i in esc_direct["advice_items"]
+    )
+    (r_mix / "tracked.txt").write_text("staged-esc\n", encoding="utf-8")
+    run_git(r_mix, "add", "tracked.txt")
+    (r_mix / "tracked.txt").write_text(orig_tracked, encoding="utf-8")
+    capsys.readouterr()
+    esc_mm = _assert_advise(r_mix, capsys, "FAILED")
+    assert [(i["category"], i["condition"]) for i in esc_mm["advice_items"]] == [
+        ("repair_in_scope", "subject_sync_ineligible"),
+        ("residual_human_decision", "retry_reason_or_escalation"),
+    ]
+    assert any(
+        "aiflow escalate TASK-0001" in i["suggested_next_step"] for i in esc_mm["advice_items"]
+    )
+    run_git(r_mix, "reset", "--hard", "HEAD")
+    oth_esc.unlink()
+
+    # RF-014 (120000 symlink) & RF-015 (100755 executable script): unstaged restore after commit
+    # deletion requires staging and reassessment; once staged, Git natively resolves mode/target.
+    r_rev15 = create_test_repo(tmp_path / "repo-rev15-link-exec")
+    (r_rev15 / "script.sh").write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+    run_git(r_rev15, "add", "script.sh")
+    run_git(r_rev15, "update-index", "--chmod=+x", "script.sh")
+    real_symlink = False
+    try:
+        (r_rev15 / "link.txt").symlink_to("tracked.txt")
+    except OSError:
+        import subprocess
+
+        oid = (
+            subprocess.run(
+                ["git", "hash-object", "-w", "--stdin"],
+                cwd=r_rev15,
+                input=b"tracked.txt",
+                capture_output=True,
+                check=True,
+            )
+            .stdout.decode("ascii")
+            .strip()
+        )
+        run_git(r_rev15, "update-index", "--add", "--cacheinfo", f"120000,{oid},link.txt")
+    else:
+        real_symlink = True
+        run_git(r_rev15, "add", "link.txt")
+    run_git(
+        r_rev15,
+        "-c",
+        "user.name=T",
+        "-c",
+        "user.email=t@e.i",
+        "commit",
+        "-m",
+        "add exec script and 120000 symlink",
+    )
+    if not real_symlink:
+        run_git(r_rev15, "checkout", "--", "link.txt")
+    monkeypatch.chdir(r_rev15)
+    assert (
+        main(
+            [
+                "start",
+                "--objective",
+                "rev15 link exec",
+                "--allow",
+                "script.sh",
+                "--allow",
+                "link.txt",
+                "--allow",
+                ".ai/tasks/TASK-0002/**",
+            ]
+        )
+        == 0
+    )
+    resolve_task_path(r_rev15, "TASK-0001", "spec.md").write_text(SPEC_TEXT, encoding="utf-8")
+    f_r15 = tmp_path / "facts-r15.json"
+    f_r15.write_text(json.dumps(_facts_dict("low", False)), encoding="utf-8")
+    assert (
+        main(
+            [
+                "facts",
+                "TASK-0001",
+                "--decision-unit",
+                "DU-001",
+                "--input",
+                str(f_r15),
+                "--actor",
+                "p",
+            ]
+        )
+        == 0
+    )
+    assert main(["classify", "TASK-0001", "--actor", "p"]) == 0
+    assert main(["freeze", "TASK-0001", "--actor", "p"]) == 0
+    record_review_doc(r_rev15, stage="design", review_id="REV-0001", actor="independent-reviewer")
+    assert main(["approve", "TASK-0001", "--type", "spec", "--actor", "po", "--reason", "ok"]) == 0
+    assert main(["begin", "TASK-0001", "--actor", "impl"]) == 0
+
+    def _assert_r15_state(state: str, tag: str) -> None:
+        # RF-014: delete 120000 link + other-task ledger, restore link unstaged -> stage & reassess
+        run_git(r_rev15, "rm", "link.txt")
+        oth = r_rev15 / ".ai/tasks/TASK-0002/task.yaml"
+        oth.parent.mkdir(parents=True, exist_ok=True)
+        oth.write_text(f"schema_version: '1.0'\n# link-{tag}\n", encoding="utf-8")
+        run_git(r_rev15, "add", ".ai/tasks/TASK-0002/task.yaml")
+        run_git(
+            r_rev15,
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@e.i",
+            "commit",
+            "-m",
+            f"rm link {tag}",
+        )
+        if real_symlink:
+            (r_rev15 / "link.txt").symlink_to("tracked.txt")
+        else:
+            (r_rev15 / "link.txt").write_text("tracked.txt", encoding="utf-8")
+        capsys.readouterr()
+        l_rep = _assert_advise(r_rev15, capsys, state)
+        assert [i["condition"] for i in l_rep["advice_items"]] == ["verification_not_started"]
+        l_step = l_rep["advice_items"][0]["suggested_next_step"]
+        assert (
+            "aiflow status TASK-0001" in l_step
+            and "aiflow advise TASK-0001" in l_step
+            and "aiflow sync" not in l_step
+            and "aiflow begin" not in l_step
+            and "aiflow verify" not in l_step
+        )
+        if real_symlink:
+            run_git(r_rev15, "add", "link.txt")
+            capsys.readouterr()
+            l_staged = _assert_advise(r_rev15, capsys, state)
+            assert [(i["category"], i["condition"]) for i in l_staged["advice_items"]] == [
+                ("repair_in_scope", "subject_sync_ineligible")
+            ]
+        run_git(r_rev15, "reset", "--hard", "HEAD~1")
+        if oth.exists():
+            oth.unlink()
+
+        # RF-015: delete 100755 script + other-task ledger, restore identical bytes as 0644
+        # (unstaged) -> stage & reassess; after git add (100644 vs 100755) -> sync-eligible.
+        run_git(r_rev15, "rm", "script.sh")
+        oth.parent.mkdir(parents=True, exist_ok=True)
+        oth.write_text(f"schema_version: '1.0'\n# exec-{tag}\n", encoding="utf-8")
+        run_git(r_rev15, "add", ".ai/tasks/TASK-0002/task.yaml")
+        run_git(
+            r_rev15,
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@e.i",
+            "commit",
+            "-m",
+            f"rm script {tag}",
+        )
+        (r_rev15 / "script.sh").write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+        capsys.readouterr()
+        s_rep = _assert_advise(r_rev15, capsys, state)
+        assert [i["condition"] for i in s_rep["advice_items"]] == ["verification_not_started"]
+        s_step = s_rep["advice_items"][0]["suggested_next_step"]
+        assert (
+            "aiflow status TASK-0001" in s_step
+            and "aiflow advise TASK-0001" in s_step
+            and "aiflow sync" not in s_step
+            and "aiflow begin" not in s_step
+            and "aiflow verify" not in s_step
+        )
+        run_git(r_rev15, "add", "script.sh")
+        capsys.readouterr()
+        s_staged = _assert_advise(r_rev15, capsys, state)
+        assert [i["condition"] for i in s_staged["advice_items"]] == ["verification_not_started"]
+        assert "aiflow sync TASK-0001" in s_staged["advice_items"][0]["suggested_next_step"]
+        run_git(r_rev15, "reset", "--hard", "HEAD~1")
+        if oth.exists():
+            oth.unlink()
+
+    _assert_r15_state("IMPLEMENTING", "impl")
+    monkeypatch.setattr(verification_service, "parse_verification_plan", _plan_builder(False))
+    assert main(["verify", "TASK-0001", "--actor", "verifier"]) == 0
+    _assert_r15_state("FAILED", "failed")

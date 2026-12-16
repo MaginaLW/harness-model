@@ -43,6 +43,7 @@ def _summary(**kw: Any) -> StatusSummary:
         "committed_scope_oos": (),
         "sync_ineligible_paths": (),
         "net_revert_to_subject": False,
+        "restored_untracked_paths": (),
     }
     return StatusSummary(**{**base, **kw})
 
@@ -1018,6 +1019,22 @@ def test_verification_not_started_advisory_matrix_and_guardrails(
             and "confirm `subject_commit` advances to HEAD" not in step_nr
             and "aiflow verify" not in step_nr
         )
+        rest_rep = run_adv(
+            current_state=st_c,
+            missing_conditions=miss_c,
+            restored_untracked_paths=("tracked.txt",),
+            verification_run_state="not_started",
+            verification_drift_reason="VERIFICATION_NOT_STARTED_DIRTY_WORKTREE",
+        )
+        assert [i["condition"] for i in rest_rep["advice_items"]] == ["verification_not_started"]
+        step_rs = rest_rep["advice_items"][0]["suggested_next_step"]
+        assert (
+            "aiflow status TASK-0001" in step_rs
+            and "aiflow advise TASK-0001" in step_rs
+            and "aiflow sync" not in step_rs
+            and "aiflow begin" not in step_rs
+            and "aiflow verify" not in step_rs
+        )
 
     nrev_esc = run_adv(
         current_state="FAILED",
@@ -1029,6 +1046,71 @@ def test_verification_not_started_advisory_matrix_and_guardrails(
     )
     assert [i["condition"] for i in nrev_esc["advice_items"]] == ["verification_not_started"]
     assert "aiflow escalate TASK-0001" in nrev_esc["advice_items"][0]["suggested_next_step"]
+
+    rest_esc = run_adv(
+        current_state="FAILED",
+        missing_conditions=("retry_reason_or_escalation",),
+        events=(_ev("verification_failed", 3, scope_expanded=True),),
+        restored_untracked_paths=("tracked.txt",),
+        verification_run_state="not_started",
+        verification_drift_reason="VERIFICATION_NOT_STARTED_DIRTY_WORKTREE",
+    )
+    assert [i["condition"] for i in rest_esc["advice_items"]] == ["verification_not_started"]
+    assert "aiflow escalate TASK-0001" in rest_esc["advice_items"][0]["suggested_next_step"]
+
+    # RF-016: FAILED with escalating failure marker preserves mandatory escalation even when
+    # scope_blocked (sync_ineligible, out-of-scope dirty) or non-drifted FAILED.
+    esc_inel = run_adv(
+        current_state="FAILED",
+        missing_conditions=("retry_reason_or_escalation",),
+        events=(_ev("verification_failed", 3, scope_expanded=True),),
+        sync_ineligible_paths=(".ai/tasks/TASK-0002/task.yaml",),
+        verification_run_state="not_started",
+        verification_drift_reason="VERIFICATION_NOT_STARTED_DIRTY_WORKTREE",
+    )
+    assert [(i["category"], i["condition"]) for i in esc_inel["advice_items"]] == [
+        ("repair_in_scope", "subject_sync_ineligible"),
+        ("residual_human_decision", "retry_reason_or_escalation"),
+    ]
+    assert any(
+        "aiflow escalate TASK-0001" in i["suggested_next_step"] for i in esc_inel["advice_items"]
+    )
+    assert all(
+        "aiflow sync" not in i["suggested_next_step"]
+        and "aiflow begin" not in i["suggested_next_step"]
+        and "aiflow verify" not in i["suggested_next_step"]
+        for i in esc_inel["advice_items"]
+    )
+
+    esc_oos = run_adv(
+        current_state="FAILED",
+        missing_conditions=("retry_reason_or_escalation",),
+        events=(_ev("verification_failed", 3, scope_expanded=True),),
+        worktree_dirty=True,
+        dirty_paths=("outside.txt",),
+        verification_run_state="not_started",
+        verification_drift_reason="VERIFICATION_NOT_STARTED_DIRTY_WORKTREE",
+    )
+    assert [(i["category"], i["condition"]) for i in esc_oos["advice_items"]] == [
+        ("stop_out_of_scope", "worktree_dirty_out_of_scope"),
+        ("residual_human_decision", "retry_reason_or_escalation"),
+    ]
+    assert any(
+        "aiflow escalate TASK-0001" in i["suggested_next_step"] for i in esc_oos["advice_items"]
+    )
+
+    esc_clean = run_adv(
+        current_state="FAILED",
+        missing_conditions=("retry_reason_or_escalation",),
+        events=(_ev("verification_failed", 3, scope_expanded=True),),
+        verification_run_state="failed",
+        verification_drift_reason=None,
+    )
+    assert [(i["category"], i["condition"]) for i in esc_clean["advice_items"]] == [
+        ("residual_human_decision", "retry_reason_or_escalation")
+    ]
+    assert "aiflow escalate TASK-0001" in esc_clean["advice_items"][0]["suggested_next_step"]
+    assert "aiflow begin" not in esc_clean["advice_items"][0]["suggested_next_step"]
 
     # 4. Non-drifted run states never emit verification_not_started
     for vstate in (

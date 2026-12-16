@@ -66,6 +66,9 @@ failed_with_evidence|RS|Task is FAILED with evidence (evidence={evidence}).|\
 Repair in scope and retry `aiflow begin {task_id}`.||0
 failed_no_evidence|RU|Task is FAILED without evidence or failure details.|\
 Collect verification evidence before retrying.||0
+failed_escalation_required|HD|\
+Task is FAILED with an escalating failure marker; retry is blocked until escalation.|\
+Run `aiflow escalate {task_id} ...` before retrying.|status:FAILED|1
 resolved_after_block|CM|Resolution follows the latest block/escalation event.|\
 Run `aiflow classify {task_id} --actor <ACTOR>`.||0
 block_missing_cause|RU|Task is {current_state} without reason_code or blocking_reasons.|\
@@ -358,11 +361,25 @@ def _verification_not_started_step(
     node_v2: bool = False,
     head_matches_subject: bool = True,
     net_revert_to_subject: bool = False,
+    restored_untracked_paths: tuple[str, ...] = (),
 ) -> str:
     if state == "FAILED" and escalating_failure:
         return (
             f"Failure recorded an escalating marker; run `aiflow escalate {task_id} ...` "
             "before retrying."
+        )
+    if restored_untracked_paths and reason == "VERIFICATION_NOT_STARTED_DIRTY_WORKTREE":
+        preview = ", ".join(restored_untracked_paths[:5])
+        suffix = (
+            f" (+{len(restored_untracked_paths) - 5} more)"
+            if len(restored_untracked_paths) > 5
+            else ""
+        )
+        return (
+            f"Restored previously-deleted paths ({preview}{suffix}) are untracked, so net "
+            f"sync eligibility relative to subject_commit cannot be determined until staged; "
+            f"stage or discard them in scope, then re-run `aiflow status {task_id}` and "
+            f"`aiflow advise {task_id}` to reassess before syncing, retrying, or verifying."
         )
     if net_revert_to_subject and reason == "VERIFICATION_NOT_STARTED_DIRTY_WORKTREE":
         return (
@@ -459,6 +476,7 @@ def _add_condition_advice(
     scope_blocked: bool = False,
     policy_known: bool = True,
     new_task_only: bool = False,
+    escalating_failure: bool = False,
 ) -> None:
     if s.current_state == "MERGED" and not s.missing_conditions:
         mc = _merged_commit(events)
@@ -527,7 +545,7 @@ def _add_condition_advice(
                 _add_reverification(
                     b, s, codes, scope_blocked=scope_blocked, policy_known=policy_known
                 )
-        elif cond == "retry_reason_or_escalation" and not block_verify:
+        elif cond == "retry_reason_or_escalation" and not block_verify and not escalating_failure:
             fev = next(
                 (e for e in reversed(events) if e.get("event_type") == "verification_failed"), None
             )
@@ -683,6 +701,10 @@ def advise_task(repository_root: Path, task_id: str) -> dict[str, Any]:
                 "verification_policy_unavailable",
                 policy_note=s.verification_drift_reason or s.verification_run_state,
             )
+        escalating_failure = s.current_state == "FAILED" and _has_escalating_failure_marker(
+            rec.events
+        )
+        emitted_drift_escalation = False
         if (
             not scope_blocked
             and policy_known
@@ -690,6 +712,7 @@ def advise_task(repository_root: Path, task_id: str) -> dict[str, Any]:
             and s.verification_drift_reason is not None
         ):
             is_node = s.policy_kind != "python"
+            emitted_drift_escalation = escalating_failure
             b.emit(
                 "verification_not_started",
                 drift_reason=s.verification_drift_reason,
@@ -697,13 +720,25 @@ def advise_task(repository_root: Path, task_id: str) -> dict[str, Any]:
                     s.task_id,
                     s.current_state,
                     s.verification_drift_reason,
-                    escalating_failure=_has_escalating_failure_marker(rec.events),
+                    escalating_failure=escalating_failure,
                     node_policy=is_node,
                     node_v2=node_v2,
                     head_matches_subject=head_matches_subject,
                     net_revert_to_subject=s.net_revert_to_subject,
+                    restored_untracked_paths=s.restored_untracked_paths,
                 ),
             )
+        if escalating_failure and not emitted_drift_escalation:
+            fev = next(
+                (e for e in reversed(rec.events) if e.get("event_type") == "verification_failed"),
+                None,
+            )
+            esc_refs = ["status:FAILED"] + (
+                [f"events:seq-{fev.get('sequence')}"] if fev is not None else []
+            )
+            b.emit("failed_escalation_required", "retry_reason_or_escalation", esc_refs)
+    else:
+        escalating_failure = False
     _add_condition_advice(
         b,
         s,
@@ -714,6 +749,7 @@ def advise_task(repository_root: Path, task_id: str) -> dict[str, Any]:
         scope_blocked=scope_blocked,
         policy_known=policy_known,
         new_task_only=new_task_only,
+        escalating_failure=escalating_failure,
     )
     return {
         "schema_version": ADVISORY_SCHEMA_VERSION,

@@ -1,0 +1,69 @@
+{
+  "context_sha256": "f1226b586c58087f609cb8f2677db08fd4090b15aea5c233928e9d53971a0eb8",
+  "findings": [
+    {
+      "evidence_refs": [
+        "src/aiflow/status_service.py:224-235",
+        "src/aiflow/status_service.py:345-353",
+        "src/aiflow/git_context.py:517-540",
+        "tests/integration/test_advise_command.py:916-970",
+        "Read-only replay using Git deletion and untracked records for a file whose normalized blob matched the subject"
+      ],
+      "finding_id": "RF-011",
+      "location": {
+        "line": 235,
+        "path": "src/aiflow/status_service.py"
+      },
+      "resolution": {
+        "actor": "implementer",
+        "reason": "Fixed in 36b70047: _matches_subject_entry cancels deleted-then-restored unstaged files matching subject_commit blob+mode; V1 10/10 passed.",
+        "resolved_at": "2026-12-16T20:32:09Z"
+      },
+      "severity": "medium",
+      "status": "resolved",
+      "title": "Commit deletion of an allowed source file alongside another task's allowed ledger edit, then restore the source unchanged without staging it. Git reports the same path as deleted and untracked. The union keeps it, so advise still suggests sync and subsequent begin or verify. Committing the restoration leaves only the other ledger. The Git assessment reports VERIFY_SCOPE_EXCEEDED without advancing the subject. Compare restored content and mode with the subject or require staging and reassessment before suggesting commands."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/status_service.py:333-353",
+        "src/aiflow/advisory_service.py:600-613",
+        "src/aiflow/advisory_service.py:678-698",
+        "Read-only replay with porcelain v2 MM, empty tracked diff and an allowed untracked ledger"
+      ],
+      "finding_id": "RF-012",
+      "location": {
+        "line": 342,
+        "path": "src/aiflow/status_service.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "When HEAD equals subject_commit, stage a source edit, restore its working copy to the subject version and edit another task's allowed ledger. Git reports MM for the source. The net helper correctly returns only the ledger, but the HEAD check skips it. Staging the current tree and committing leaves sync ineligible. Check mixed dirty paths even at the bound HEAD and suppress sync, begin and verify in both states."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/advisory_service.py:402-406",
+        "src/aiflow/advisory_service.py:418-422",
+        "src/aiflow/git_context.py:516-540",
+        "src/aiflow/task_service.py:679-695",
+        "Read-only replay of an empty net diff and simulated post-commit assessment with gate_eligible=true and subject_sync_event=None"
+      ],
+      "finding_id": "RF-013",
+      "location": {
+        "line": 350,
+        "path": "src/aiflow/status_service.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Fully reverting an unsynced mixed commit leaves no net business or other-task changes. Advice still requires subject_commit to advance after committing the revert. The resulting empty subject-to-HEAD diff is eligible but produces no sync event, so that instruction cannot succeed. Direct the user to reassess after committing the revert before recommending sync."
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-16T20:32:09Z",
+  "review_id": "REV-0014",
+  "review_stage": "implementation",
+  "reviewer": "codex-implementation-independent",
+  "revision": 2,
+  "schema_version": "1.0",
+  "summary": "Recomputed the requested context and validated both REV-0013 revisions. The tested mixed revert and non-canceling control behave correctly. Sync advice now requires confirmed subject advancement, but read-only replay exposed remaining failures in IMPLEMENTING and FAILED. V1 evidence and its identical archive match 5d40c2ee29125a37d99643c0018ace5d50824b5e. Logs confirm 10/10 checks, 1,290 passed and 12 skipped. Recomputed 209/209 diff lines covered, 92.46% combined and 86.56% branch coverage. No scope violations, Owner-only edits or tracked privacy leaks found. No files changed or full suite rerun.",
+  "task_id": "TASK-0221"
+}
