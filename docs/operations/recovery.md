@@ -83,6 +83,17 @@
 - 诊断：`status` 停在 `VERIFYING` 且 `events.jsonl` 末尾为 `verification_started`/`verification_restarted`、无运行中验证进程。
 - 恢复：先确认无验证进程运行，执行 `python -m aiflow verify <TASK-ID> --abandon --actor <ACTOR> --reason "<WHY>"` 迁移到 `FAILED`，再按 REC-04 执行 `begin` 与全量 `verify`（`--abandon` 不可与 `--check`/`--finalize`/`--ci` 组合）。
 
+## 未启动验证的假执行空停（REC-12）
+
+- 诊断：运行 `python -m aiflow status <TASK-ID> --format json` 与 `python -m aiflow advise <TASK-ID> --format json`，观察到 `verification_run_state == "not_started"` 且 `verification_drift_reason` 为 `VERIFICATION_NOT_STARTED_DIRTY_WORKTREE`、`VERIFICATION_NOT_STARTED_UNSYNCED_COMMIT` 或 `VERIFICATION_NOT_STARTED_UNVERIFIED_SUBJECT`（明确区别于 `REC-11` 的 `VERIFYING` / `verification_run_state == "verifying"`）。
+- 恢复：
+  - **常规状态（`IMPLEMENTING` / `VERIFIED` / `WAITING_FOR_FINAL_REVIEW` / `APPROVED_FOR_MERGE`）**：按 `advise` 顺序提交范围内改动、执行 `aiflow sync <TASK-ID> --actor <ACTOR>`（确认 `subject_commit` 推进至 `HEAD`）并启动真实全量 `aiflow verify <TASK-ID> --actor <VERIFIER>`；漂移期间不得执行 `--finalize` 或外部合并。
+  - **`FAILED` 态**：若最近 `verification_failed` 含升级标记（`ESCALATING_FAILURE_MARKERS`），即使同时存在范围阻断或不可同步路径，仍须先执行 `aiflow escalate <TASK-ID>`（不得直接 `begin`）；无升级标记时，存在脏工作区或未同步提交须先提交并 `aiflow sync`，再执行 `aiflow begin <TASK-ID> --actor <ACTOR> --reason "<FIX>"` 与 `aiflow verify`（避免触发 `BEGIN_GIT_CONTEXT_CHANGED`）。
+  - **不可同步与净差异复核场景**：仅修改他任务 `.ai/tasks/<OTHER>/**` 路径（`subject_sync_ineligible`）无法通过 `aiflow sync` 推进 `subject_commit`（`VERIFY_SCOPE_EXCEEDED`），须回退、在所属任务处理或配对范围内非 `.ai/tasks/` 改动；存在已提交删除后未暂存恢复路径时，须先暂存或丢弃并重跑 `status`/`advise` 复核；若工作区改动将挂起修改完全回退至 `subject_commit`（净非治理差异为空），须先提交或丢弃回退后重跑 `status`/`advise` 复核。
+  - **Node 3.2.0 V2**：`VERIFIED` / `WAITING_FOR_FINAL_REVIEW` / `APPROVED_FOR_MERGE` 态直接 `verify` 会报 `VERIFY_STATE_INVALID`，需经 `escalate -> resolve -> classify -> begin` 重入 `IMPLEMENTING` 并准备新 installed mutations；若 `HEAD != subject_commit` 且仅含任务级 attestation 提交导致同任务 `classify` 报 `CLASSIFICATION_GIT_MISMATCH`，须在目标 `HEAD` 新开任务后执行 Node V2 `verify`。
+  - **严格只读观测（`observe`）**：对有效绑定 `subject_commit`（`HEAD == subject_commit`）传入 `kind="evidence_missing"`、`reason_code="not_started"` 时，`AUTO`/`ASK`/`REVIEW` 返回 `refuse`、`BLOCK` 返回 `record`（均 exit 2、`execution_allowed: false`）；未同步 `HEAD != subject_commit`（`OBSERVATION_GIT_BINDING_STALE`）或存在挂起 `task.yaml.next` 恢复文件（`STATE_MATERIALIZATION_MISMATCH`）时，`dry-run`/`ci` 均以 exit 1 零写拒绝。
+- 禁止操作：不得仅靠口头宣告替代真实 `aiflow verify` 调用，不得在 `not_started` 漂移下强行 `--finalize` 或合并，不得绕过 `FAILED` 升级标记，不得直接修改 `task.yaml` / `events.jsonl` / `evidence.json`。
+
 ## 恢复后共同检查
 
 1. `python -m aiflow validate <TASK-ID>` 通过。
