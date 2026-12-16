@@ -12,5 +12,19 @@
     "spec_sha256": "7c7604b471908c012c7f5eb18519ecd49e8605a098f2740f8d21ab1552fcb970",
     "subject_commit": "e9f65dab8c76265e83e4b59a5e80d5e77fac573e",
     "task_id": "TASK-0221"
+  },
+  {
+    "actor": "project-owner",
+    "approval_type": "spec",
+    "approved_at": "2026-12-16T15:43:10Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "e9f65dab8c76265e83e4b59a5e80d5e77fac573e",
+    "decision_unit_id": "DU-001",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权，独立设计复审 REV-0006 APPROVE，REV-0005 RF-009/RF-010 均已闭环，0 项未决。",
+    "schema_version": "1.0",
+    "spec_sha256": "d95b6495299e00342d83b7ff4f4990102a4144d8e7305279c4a350a1e432d3a4",
+    "subject_commit": "999b2c0e23cb76fdc69e6d7e96ebf17f9e8d3d28",
+    "task_id": "TASK-0221"
   }
 ]

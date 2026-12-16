@@ -10,6 +10,7 @@ allowed_scope:
 - tests/unit/test_observation.py
 - tests/unit/test_observation_service.py
 - tests/integration/test_observation_parity.py
+- tests/unit/test_node_v2_evidence.py
 base_commit: e9f65dab8c76265e83e4b59a5e80d5e77fac573e
 branch: codex/issue-293-unstarted-verify-drift
 created_at: '2026-12-16T14:51:15Z'
@@ -46,6 +47,7 @@ decision_units:
   - tests/unit/test_observation.py
   - tests/unit/test_observation_service.py
   - tests/integration/test_observation_parity.py
+  - tests/unit/test_node_v2_evidence.py
   inputs: []
   permission_requirements: []
   planned_actions:
@@ -73,14 +75,14 @@ forbidden_actions:
 - delete
 - secret_export
 - paid_external_call
-frozen_spec_sha256: 7c7604b471908c012c7f5eb18519ecd49e8605a098f2740f8d21ab1552fcb970
+frozen_spec_sha256: d95b6495299e00342d83b7ff4f4990102a4144d8e7305279c4a350a1e432d3a4
 goal: 'Detect unstarted verification drift on modified worktrees or subjects (Issue
   #293)'
 repository_id: b85e5a53-4935-4436-bdbc-c26a241bfae8
 schema_version: '1.0'
-spec_frozen_at: '2026-12-16T15:08:17Z'
-subject_commit: e9f65dab8c76265e83e4b59a5e80d5e77fac573e
+spec_frozen_at: '2026-12-16T15:41:40Z'
+subject_commit: 999b2c0e23cb76fdc69e6d7e96ebf17f9e8d3d28
 task_id: TASK-0221
-updated_at: '2026-12-16T15:09:32Z'
+updated_at: '2026-12-16T15:43:10Z'
 worktree_dirty: false
 worktree_dirty_paths: []

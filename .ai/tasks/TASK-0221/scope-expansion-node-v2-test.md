@@ -1,0 +1,5 @@
+# Scope Expansion Evidence — `tests/unit/test_node_v2_evidence.py`
+
+During full V1 verification of `TASK-0221` on commit `999b2c0e` (`1,289 passed`, `100%` diff coverage, `mypy`/Ruff/format/contract/scope all green), `tests/unit/test_node_v2_evidence.py::test_node_v2_status_uses_actual_shared_final_guards_and_never_recovers_or_writes` failed at line 554 because its monkeypatched synthetic `WAITING_FOR_FINAL_REVIEW` fixture omitted a `verification_passed` event and set `worktree_dirty=True` with empty `dirty_paths=()`.
+
+Rather than weakening the approved fail-closed `latest_run_passed` or clean-worktree rules in `src/aiflow/status_service.py`, `TASK-0221` aligns both `allowed_scope` and `decision_units[0].impact_scope` to include `tests/unit/test_node_v2_evidence.py` solely to update that synthetic mock to include `{"event_type": "verification_passed", "actor": "verifier"}` and a clean Git context (`worktree_dirty=False, dirty_paths=()`) for the fresh V2 case, retaining all assertions and production guards.

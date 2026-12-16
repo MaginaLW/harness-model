@@ -1,10 +1,10 @@
 {
   "base_commit": "e9f65dab8c76265e83e4b59a5e80d5e77fac573e",
   "change_reason": "unchanged",
-  "classification_input_sha256": "3d2d5ac01000df85a786d1a6a0cf4cc49286be5b2308547d1a9334d5ab81e355",
+  "classification_input_sha256": "05a9a3039dd6f6b0a07d3cc5e1492f67d58456cd01ab4ff7cce6c1707ce5809c",
   "classifications": [
     {
-      "classified_at": "2026-12-16T15:00:09Z",
+      "classified_at": "2026-12-16T15:41:40Z",
       "decision_unit_id": "DU-001",
       "explanation": "A real external action requires review and applicable action authorization.",
       "explanations": [
@@ -53,12 +53,12 @@
       ]
     }
   ],
-  "classified_at": "2026-12-16T15:00:09Z",
+  "classified_at": "2026-12-16T15:41:40Z",
   "effective_route": "REVIEW",
   "effective_verification_level": "V1",
   "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
   "policy_version": "2.6.0",
   "schema_version": "1.0",
-  "subject_commit": "e9f65dab8c76265e83e4b59a5e80d5e77fac573e",
+  "subject_commit": "999b2c0e23cb76fdc69e6d7e96ebf17f9e8d3d28",
   "task_id": "TASK-0221"
 }
