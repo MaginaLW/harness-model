@@ -272,11 +272,8 @@ def _current_facts(
     gov_only = merge_scope = repo_ok = False
     worktree_non_gov = head_ahead_non_gov = subject_non_gov = False
     if context is not None and context.worktree_dirty:
-        wt_paths = (
-            context.worktree_scope_paths
-            if context.worktree_scope_paths is not None
-            else context.dirty_paths
-        )
+        wt_scope = getattr(context, "worktree_scope_paths", None)
+        wt_paths = wt_scope if wt_scope is not None else context.dirty_paths
         if not wt_paths:
             worktree_non_gov = True
         else:
@@ -636,7 +633,7 @@ def summarize_task(repository_root: Path, task_id: str) -> StatusSummary:
         merge_commit=merge_commit,
         verification_run_state=v_state,
         verification_drift_reason=v_reason,
-        worktree_scope_paths=ctx.worktree_scope_paths,
+        worktree_scope_paths=getattr(ctx, "worktree_scope_paths", None),
     )
 
 
