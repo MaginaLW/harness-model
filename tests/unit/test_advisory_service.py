@@ -507,9 +507,9 @@ def test_mismatch_stale_reverification_scope_and_formatting(
 
 
 def test_verification_not_started_advisory_matrix_and_guardrails(
-    run_adv: Callable[..., dict[str, Any]],
+    run_adv: Callable[..., dict[str, Any]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # 1. IMPLEMENTING across all 3 drift reasons + text rendering
+    # 1. IMPLEMENTING across all 3 drift reasons + text rendering + distinct verifier placeholder
     for reason, expected_cmd in (
         ("VERIFICATION_NOT_STARTED_DIRTY_WORKTREE", "Commit in-scope changes"),
         ("VERIFICATION_NOT_STARTED_UNSYNCED_COMMIT", "aiflow sync TASK-0001"),
@@ -526,61 +526,96 @@ def test_verification_not_started_advisory_matrix_and_guardrails(
         item = next(i for i in rep["advice_items"] if i["condition"] == "verification_not_started")
         assert item["category"] == "complete_machine_evidence"
         assert expected_cmd in item["suggested_next_step"]
+        assert "--actor <VERIFIER>" in item["suggested_next_step"]
         txt = format_advisory_text(rep)
         assert f"Verification run: not_started ({reason})" in txt
 
-    # 2. FAILED: sync before begin on dirty/unsynced, begin->verify on synced, escalate on marker
+    # Node V1 and Node V2 verification guidance include applicable flags
+    with monkeypatch.context() as mp:
+        mp.setattr(advisory_service, "load_policy_bundle", lambda _r: object())
+        mp.setattr(advisory_service, "is_node_policy", lambda _b: True)
+        n1 = run_adv(
+            current_state="IMPLEMENTING",
+            verification_level="V1",
+            missing_conditions=("implementation_result",),
+            verification_run_state="not_started",
+            verification_drift_reason="VERIFICATION_NOT_STARTED_UNVERIFIED_SUBJECT",
+        )
+        step_n1 = next(
+            i["suggested_next_step"]
+            for i in n1["advice_items"]
+            if i["condition"] == "verification_not_started"
+        )
+        assert "--node-materials <SHA256>" in step_n1 and "--installed-mutations" not in step_n1
+        n2 = run_adv(
+            current_state="IMPLEMENTING",
+            verification_level="V2",
+            missing_conditions=("implementation_result",),
+            verification_run_state="not_started",
+            verification_drift_reason="VERIFICATION_NOT_STARTED_UNVERIFIED_SUBJECT",
+        )
+        step_n2 = next(
+            i["suggested_next_step"]
+            for i in n2["advice_items"]
+            if i["condition"] == "verification_not_started"
+        )
+        assert (
+            "--actor <VERIFIER>" in step_n2
+            and "--node-materials <SHA256>" in step_n2
+            and "--installed-mutations <IMUT-ID>" in step_n2
+        )
+
+    # 2. FAILED: no conflicting legacy retry_reason_or_escalation item on drift;
+    #    sync before begin on dirty/unsynced, begin->verify on synced, escalate on marker.
     f_dirty = run_adv(
         current_state="FAILED",
         missing_conditions=("retry_reason_or_escalation",),
+        evidence="stale",
         verification_run_state="not_started",
         verification_drift_reason="VERIFICATION_NOT_STARTED_DIRTY_WORKTREE",
     )
-    step_fd = next(
-        i["suggested_next_step"]
-        for i in f_dirty["advice_items"]
-        if i["condition"] == "verification_not_started"
+    assert [i["condition"] for i in f_dirty["advice_items"]] == ["verification_not_started"]
+    step_fd = f_dirty["advice_items"][0]["suggested_next_step"]
+    assert (
+        step_fd.index("aiflow sync") < step_fd.index("aiflow begin")
+        and "--actor <VERIFIER>" in step_fd
     )
-    assert step_fd.index("aiflow sync") < step_fd.index("aiflow begin")
 
     f_unsync = run_adv(
         current_state="FAILED",
         missing_conditions=("retry_reason_or_escalation",),
+        evidence="stale",
         verification_run_state="not_started",
         verification_drift_reason="VERIFICATION_NOT_STARTED_UNSYNCED_COMMIT",
     )
-    step_fu = next(
-        i["suggested_next_step"]
-        for i in f_unsync["advice_items"]
-        if i["condition"] == "verification_not_started"
-    )
+    assert [i["condition"] for i in f_unsync["advice_items"]] == ["verification_not_started"]
+    step_fu = f_unsync["advice_items"][0]["suggested_next_step"]
     assert step_fu.index("aiflow sync") < step_fu.index("aiflow begin")
 
     f_sync = run_adv(
         current_state="FAILED",
         missing_conditions=("retry_reason_or_escalation",),
+        evidence="stale",
         verification_run_state="not_started",
         verification_drift_reason="VERIFICATION_NOT_STARTED_UNVERIFIED_SUBJECT",
     )
-    step_fs = next(
-        i["suggested_next_step"]
-        for i in f_sync["advice_items"]
-        if i["condition"] == "verification_not_started"
+    assert [i["condition"] for i in f_sync["advice_items"]] == ["verification_not_started"]
+    step_fs = f_sync["advice_items"][0]["suggested_next_step"]
+    assert (
+        "aiflow begin TASK-0001" in step_fs
+        and "aiflow verify TASK-0001 --actor <VERIFIER>" in step_fs
     )
-    assert "aiflow begin TASK-0001" in step_fs and "aiflow verify TASK-0001" in step_fs
 
     f_esc = run_adv(
         current_state="FAILED",
         missing_conditions=("retry_reason_or_escalation",),
+        evidence="stale",
         events=(_ev("verification_failed", 3, scope_expanded=True),),
         verification_run_state="not_started",
         verification_drift_reason="VERIFICATION_NOT_STARTED_DIRTY_WORKTREE",
     )
-    step_fe = next(
-        i["suggested_next_step"]
-        for i in f_esc["advice_items"]
-        if i["condition"] == "verification_not_started"
-    )
+    assert [i["condition"] for i in f_esc["advice_items"]] == ["verification_not_started"]
+    step_fe = f_esc["advice_items"][0]["suggested_next_step"]
     assert "aiflow escalate TASK-0001" in step_fe and "aiflow begin" not in step_fe
 
     # 3. VERIFIED suppresses final_route; APPROVED_FOR_MERGE refuses external_merge_pass;

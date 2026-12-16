@@ -356,19 +356,48 @@ def test_read_only_observe_rejects_pending_recovery_without_mutating_ledger(
     mode: str,
     source: str,
 ) -> None:
+    import yaml
+
+    from aiflow.errors import StateTransitionError
+    from aiflow.observation_adapter import parse_observation_mode, run_observation_file
+    from aiflow.state import create_transition_event
+
     repo = _ready(tmp_path / f"pending-{mode}", monkeypatch)
     capsys.readouterr()
     td = repo / ".ai/tasks" / TASK_ID
     payload = _payload(
         repo, source, "evidence_missing", {"artifact": "evidence", "reason_code": "not_started"}
     )
+    # Build a genuinely recoverable interrupted transition (events -> VERIFYING, task.yaml ->
+    # IMPLEMENTING, task.yaml.next -> VERIFYING) that load_task_record would recover/mutate.
+    rec = load_task_record(repo, TASK_ID)
+    tr_ev = create_transition_event(
+        rec.task,
+        target_state="VERIFYING",
+        event_type="verification_started",
+        actor="verifier",
+        payload={},
+        sequence=len(rec.events) + 1,
+        satisfied_preconditions={"implementation_complete"},
+    )
+    staged_task = {**rec.task, "current_state": "VERIFYING", "updated_at": tr_ev["occurred_at"]}
+    (td / "events.jsonl").write_text(
+        "".join(json.dumps(e, sort_keys=True) + "\n" for e in (*rec.events, tr_ev)),
+        encoding="utf-8",
+    )
     (td / "task.yaml.next").write_text(
-        (td / "task.yaml").read_text(encoding="utf-8"), encoding="utf-8"
+        yaml.safe_dump(staged_task, sort_keys=True), encoding="utf-8"
     )
     before = snap_tree(td)
     monkeypatch.chdir(repo)
     p = repo / f"pending-{mode}.json"
     p.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(StateTransitionError) as exc_info:
+        run_observation_file(repo, TASK_ID, p, mode=parse_observation_mode(mode))
+    assert exc_info.value.code == "STATE_MATERIALIZATION_MISMATCH" and snap_tree(td) == before
     assert cli_main(["observe", TASK_ID, "--input", str(p), "--mode", mode]) == 1
     cap = capsys.readouterr()
-    assert cap.out == "" and snap_tree(td) == before
+    assert cap.out == "" and "Replay mismatch" in cap.err and snap_tree(td) == before
+    # Confirm the recovering loader really would mutate the same pending fixture.
+    recovered = load_task_record(repo, TASK_ID)
+    assert recovered.task["current_state"] == "VERIFYING" and snap_tree(td) != before

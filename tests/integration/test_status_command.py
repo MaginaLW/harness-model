@@ -845,6 +845,16 @@ def test_unstarted_verification_drift_across_lifecycle_and_fail_closed(
     _approve_current_review_implementation(repo, tmp_path / "impl")
     capsys.readouterr()
     assert _status_json(capsys)["verification_run_state"] == "passed"
+    resolve_task_path(repo, TID, "attestation-approved.md").write_text(
+        "gov approved\n", encoding="utf-8"
+    )
+    commit_all(repo, "gov attestation approved")
+    s_app_att = _status_json(capsys)
+    assert (
+        s_app_att["observed_head"] != s_app_att["subject_commit"]
+        and s_app_att["verification_run_state"] == "passed"
+        and s_app_att["verification_drift_reason"] is None
+    )
     allowed_app = load_task_record(repo, TID).task["allowed_scope"]
     app_target = repo / ("tracked.txt" if "tracked.txt" in allowed_app else "src/post_approve.py")
     app_target.parent.mkdir(parents=True, exist_ok=True)
@@ -857,7 +867,8 @@ def test_unstarted_verification_drift_across_lifecycle_and_fail_closed(
     commit_all(repo, "post-approve commit")
     s_app_unsynced = _status_json(capsys)
     assert (
-        s_app_unsynced["verification_run_state"] == "not_started"
+        s_app_unsynced["observed_head"] != s_app_unsynced["subject_commit"]
+        and s_app_unsynced["verification_run_state"] == "not_started"
         and s_app_unsynced["verification_drift_reason"]
         == "VERIFICATION_NOT_STARTED_UNSYNCED_COMMIT"
     )
@@ -865,30 +876,70 @@ def test_unstarted_verification_drift_across_lifecycle_and_fail_closed(
     capsys.readouterr()
     s_app_synced = _status_json(capsys)
     assert (
-        s_app_synced["verification_run_state"] == "not_started"
+        s_app_synced["observed_head"] == s_app_synced["subject_commit"]
+        and s_app_synced["verification_run_state"] == "not_started"
         and s_app_synced["verification_drift_reason"]
         == "VERIFICATION_NOT_STARTED_UNVERIFIED_SUBJECT"
     )
 
-    # VERIFIED state drift matrix
-    r_ver = create_repository(tmp_path / "r-ver")
-    create_task(r_ver, "VERIFIED")
-    monkeypatch.chdir(r_ver)
-    s_ver_unver = _status_json(capsys)
-    assert (
-        s_ver_unver["verification_run_state"] == "not_started"
-        and s_ver_unver["verification_drift_reason"]
-        == "VERIFICATION_NOT_STARTED_UNVERIFIED_SUBJECT"
+    # VERIFIED state drift matrix with real passed evidence + governance-only attestation commit
+    r_ver = _prepare_gate(tmp_path / "r-ver", monkeypatch, review=False)
+    capsys.readouterr()
+    t_ver = read_task_yaml(r_ver, TID, "task.yaml", contract_name="task")
+    t_ver["current_state"] = "VERIFIED"
+    atomic_write_yaml(resolve_task_path(r_ver, TID, "task.yaml"), t_ver)
+    evs_ver = [
+        json.loads(line)
+        for line in resolve_task_path(r_ver, TID, "events.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line
+    ]
+    assert evs_ver[-1]["event_type"] == "merge_approved_automatically"
+    atomic_write_text(
+        resolve_task_path(r_ver, TID, "events.jsonl"),
+        "".join(json.dumps(e, sort_keys=True) + "\n" for e in evs_ver[:-1]),
     )
-    (r_ver / "tracked.txt").write_text("ver dirty\n", encoding="utf-8")
+    s_ver_pass = _status_json(capsys)
+    assert (
+        s_ver_pass["current_state"] == "VERIFIED"
+        and s_ver_pass["evidence"] == "passed"
+        and s_ver_pass["verification_run_state"] == "passed"
+        and s_ver_pass["verification_drift_reason"] is None
+    )
+    # Governance-only attestation commit (HEAD != subject_commit) stays passed
+    att_note = resolve_task_path(r_ver, TID, "attestation-note.md")
+    att_note.write_text("gov attestation\n", encoding="utf-8")
+    commit_all(r_ver, "gov attestation commit")
+    s_ver_att = _status_json(capsys)
+    assert (
+        s_ver_att["observed_head"] != s_ver_att["subject_commit"]
+        and s_ver_att["verification_run_state"] == "passed"
+        and s_ver_att["verification_drift_reason"] is None
+    )
+    # Non-governance edit -> dirty -> unsynced commit -> synced (old pass must not mask later sync)
+    allowed_ver = load_task_record(r_ver, TID).task["allowed_scope"]
+    ver_target = r_ver / ("tracked.txt" if "tracked.txt" in allowed_ver else "src/ver_edit.py")
+    ver_target.parent.mkdir(parents=True, exist_ok=True)
+    ver_target.write_text("ver dirty\n", encoding="utf-8")
     assert (
         _status_json(capsys)["verification_drift_reason"]
         == "VERIFICATION_NOT_STARTED_DIRTY_WORKTREE"
     )
     commit_all(r_ver, "ver unsynced")
+    s_ver_unsync = _status_json(capsys)
     assert (
-        _status_json(capsys)["verification_drift_reason"]
-        == "VERIFICATION_NOT_STARTED_UNSYNCED_COMMIT"
+        s_ver_unsync["observed_head"] != s_ver_unsync["subject_commit"]
+        and s_ver_unsync["verification_drift_reason"] == "VERIFICATION_NOT_STARTED_UNSYNCED_COMMIT"
+    )
+    cli_ok(f"sync {TID} --actor impl")
+    capsys.readouterr()
+    s_ver_synced = _status_json(capsys)
+    assert (
+        s_ver_synced["observed_head"] == s_ver_synced["subject_commit"]
+        and s_ver_synced["verification_run_state"] == "not_started"
+        and s_ver_synced["verification_drift_reason"]
+        == "VERIFICATION_NOT_STARTED_UNVERIFIED_SUBJECT"
     )
 
     # 3. V2 pre-review pass -> abandon rerun -> FAILED ((failed, None), no finalization override)
@@ -1063,3 +1114,28 @@ def test_unstarted_verification_drift_across_lifecycle_and_fail_closed(
             context=dirty_ctx,
         )
         assert f_wt_err["worktree_non_gov"] is True
+
+    # Clean baseline IMPLEMENTING (worktree_dirty=False, HEAD == subject == base): AiflowError in
+    # path collection or governance assessment must fail closed as unverified drift, not no_changes.
+    r_err = create_repository(tmp_path / "r-err")
+    create_task(r_err, "IMPLEMENTING")
+    clean_head = run_git(r_err, "rev-parse", "HEAD")
+    clean_ctx = GitContext(REPOSITORY_ID, str(r_err), "main", clean_head, False, (), ())
+    monkeypatch.chdir(r_err)
+    for attr in ("collect_verification_changed_paths", "assess_governance_only_scope"):
+        with monkeypatch.context() as mp:
+            mp.setattr(status_service, "collect_git_context", lambda *_a, **_kw: clean_ctx)
+            mp.setattr(
+                status_service.scope,
+                attr,
+                lambda *_a, **_kw: (_ for _ in ()).throw(
+                    ContractError("boom", code="SCOPE_PATH_INVALID")
+                ),
+            )
+            s_err = _status_json(capsys)
+            assert (
+                s_err["worktree_dirty"] is False
+                and s_err["verification_run_state"] == "not_started"
+                and s_err["verification_drift_reason"]
+                == "VERIFICATION_NOT_STARTED_UNVERIFIED_SUBJECT"
+            )

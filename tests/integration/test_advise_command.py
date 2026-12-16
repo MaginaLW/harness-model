@@ -561,3 +561,39 @@ def test_advise_issue_293_unstarted_verification_drift_and_rec11_contrast(
         and r_ver["native_constraints"]["verification_drift_reason"] is None
         and not any(i["condition"] == "verification_not_started" for i in r_ver["advice_items"])
     )
+
+    # Staged rename from out-of-scope source to allowed destination must emit stop_out_of_scope
+    # and suppress verification_not_started.
+    r_ren = create_test_repo(tmp_path / "repo-rename")
+    monkeypatch.chdir(r_ren)
+    assert main(["start", "--objective", "rename oos", "--allow", "renamed.txt"]) == 0
+    resolve_task_path(r_ren, "TASK-0001", "spec.md").write_text(
+        SPEC_TEXT.replace("tracked.txt", "renamed.txt"), encoding="utf-8"
+    )
+    f_ren = tmp_path / "facts-ren.json"
+    f_ren.write_text(json.dumps(_facts_dict("low", False)), encoding="utf-8")
+    assert (
+        main(
+            [
+                "facts",
+                "TASK-0001",
+                "--decision-unit",
+                "DU-001",
+                "--input",
+                str(f_ren),
+                "--actor",
+                "p",
+            ]
+        )
+        == 0
+    )
+    assert main(["classify", "TASK-0001", "--actor", "p"]) == 0
+    assert main(["freeze", "TASK-0001", "--actor", "p"]) == 0
+    assert main(["begin", "TASK-0001", "--actor", "impl"]) == 0
+    run_git(r_ren, "mv", "tracked.txt", "renamed.txt")
+    capsys.readouterr()
+    ren_rep = _assert_advise(r_ren, capsys, "IMPLEMENTING")
+    ren_conds = [i["condition"] for i in ren_rep["advice_items"]]
+    assert (
+        "worktree_dirty_out_of_scope" in ren_conds and "verification_not_started" not in ren_conds
+    )

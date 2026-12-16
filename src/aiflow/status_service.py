@@ -322,7 +322,7 @@ def _current_facts(
         except errors.AiflowError:
             gov_only = merge_scope = False
             head_ahead_non_gov = observed_head != subj
-            subject_non_gov = subj != base
+            subject_non_gov = True
         if context is not None:
             try:
                 repo_ok = (

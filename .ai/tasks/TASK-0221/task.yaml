@@ -14,7 +14,7 @@ allowed_scope:
 base_commit: e9f65dab8c76265e83e4b59a5e80d5e77fac573e
 branch: codex/issue-293-unstarted-verify-drift
 created_at: '2026-12-16T14:51:15Z'
-current_state: IMPLEMENTING
+current_state: WAITING_FOR_FINAL_REVIEW
 decision_units:
 - business_direction_count: 1
   change_characteristics:
@@ -81,8 +81,8 @@ goal: 'Detect unstarted verification drift on modified worktrees or subjects (Is
 repository_id: b85e5a53-4935-4436-bdbc-c26a241bfae8
 schema_version: '1.0'
 spec_frozen_at: '2026-12-16T15:41:40Z'
-subject_commit: 999b2c0e23cb76fdc69e6d7e96ebf17f9e8d3d28
+subject_commit: d44c847b4d388b79bc99a193f36c570eb88c6b4c
 task_id: TASK-0221
-updated_at: '2026-12-16T15:43:10Z'
+updated_at: '2026-12-16T16:12:32Z'
 worktree_dirty: false
 worktree_dirty_paths: []

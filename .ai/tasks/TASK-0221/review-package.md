@@ -1,0 +1,48 @@
+# TASK-0221 · 未启动验证漂移检测原语（Issue #293）
+
+## 审核目标
+
+核对候选提交 `d44c847b4d388b79bc99a193f36c570eb88c6b4c` 相对基线 `e9f65dab8c76265e83e4b59a5e80d5e77fac573e` 的未启动验证漂移检测实现、严格只读观测路径与回归测试。冻结规格见 [spec.md](spec.md)，独立设计审查 `REV-0001`–`REV-0006` 均已完整留痕并闭环（最终设计批准 `REV-0006 APPROVE`，0 项未决）。
+
+## 背景
+
+高上下文自主执行期间多次复现「Agent 修改或同步文件后口头宣称已启动验证、实际 `tool_calls` 为空并回落 IDLE」的假执行空停故障。既有 `REC-11` 仅覆盖已写入 `verification_started`/`verification_restarted` 并进入 `VERIFYING` 的中断运行；此前缺少可在执行回合结束时机械区分“已改未启验证（`not_started`）”与 `REC-11`（`verifying`）的只读核验原语。
+
+## 代码地图
+
+- `src/aiflow/status_service.py`：新增 `_verification_event_facts` 与 `_verification_run_status`，在 `_current_facts` 中复用 `scope.assess_governance_only_scope` / `scope.collect_verification_changed_paths` 判定非治理面脏工作区、未同步提交与未验证 subject；在 `StatusSummary` 的第 18 位位置参数 `merge_commit` 之后追加 `kw_only=True` 的 `verification_run_state` 与 `verification_drift_reason`；并将 V2 `missing_conditions` 覆写严格门控在 `verification_run_state == "awaiting_finalization"`。
+- `src/aiflow/advisory_service.py`：在 `native_constraints` 透出两项新字段并在文本输出渲染 `Verification run:`；在非终态 `MERGED`、无越界脏路径且 `verification_run_state == "not_started"` 时输出 `complete_machine_evidence` 建议项 `verification_not_started`；`FAILED` 态优先检查 `ESCALATING_FAILURE_MARKERS`，其余按先 sync 后 begin 顺序指引；漂移时抑制 `VERIFIED` 的 `final_route`、`WAITING_FOR_FINAL_REVIEW` 的 `v2_finalization` 并阻断 `APPROVED_FOR_MERGE` 的 `external_merge_pass`。
+- `src/aiflow/observation.py` 与 `.ai/schemas/observation.schema.json`：在 `EvidenceReason` 与 `evidence_summary.reason_code` 枚举追加 `"not_started"`，保持决策矩阵与 `observation-decision.schema.json` 不变。
+- `src/aiflow/observation_service.py`：将 `_current_facts` 的账本读取由 `load_task_record` 收紧为 `read_task_record_strict`，保证 `observe --mode dry-run/ci` 在存在挂起 `task.yaml.next` 时零写拒绝。
+- 耦合测试：`tests/integration/test_status_command.py`、`tests/unit/test_advisory_service.py`、`tests/integration/test_advise_command.py`、`tests/unit/test_observation.py`、`tests/unit/test_observation_service.py`、`tests/integration/test_observation_parity.py`、`tests/unit/test_node_v2_evidence.py`。
+
+## 语义变更
+
+- `aiflow status --format json` 在既有 17 键基础上向后兼容新增 `verification_run_state`（闭集 7 值：`not_applicable`、`no_changes`、`verifying`、`failed`、`awaiting_finalization`、`passed`、`not_started`）与 `verification_drift_reason`（仅 `not_started` 非空：`VERIFICATION_NOT_STARTED_DIRTY_WORKTREE`、`VERIFICATION_NOT_STARTED_UNSYNCED_COMMIT`、`VERIFICATION_NOT_STARTED_UNVERIFIED_SUBJECT`）；`StatusSummary` 17 参、18 参（`merge_commit`）与关键字构造均保持兼容。
+- `aiflow observe` 支持 `kind="evidence_missing"` + `reason_code="not_started"`：有效绑定 subject 下 `AUTO`/`ASK`/`REVIEW` 返回 `refuse`、`BLOCK` 返回 `record`（均 exit 2、`execution_allowed=false`）；未同步 `HEAD` 仍以 exit 1 零写拒绝；挂起 `task.yaml.next` 下 `dry-run`/`ci` 以 exit 1 拒绝且账本逐字节不变。
+- Policy 2.6.0、Owner-only 路径与 `observation-decision.schema.json` 零改动；恢复手册 `docs/operations/recovery.md`（`REC-12`）与 `CHANGELOG.md` 留待合并后收尾 PR #2 交付。
+
+## 风险
+
+- `StatusSummary.to_dict()` 新增 2 个顶层键，若有外部消费方做严格键集合相等断言需同步认知；现有仓内键集测试已核对仅新增上述 2 键。
+- 上轮候选 `999b2c0e` 在 V1 验证中暴露 `tests/unit/test_node_v2_evidence.py:554` 合成夹具缺少 `verification_passed` 事件且设 `worktree_dirty=True, dirty_paths=()`；已通过合规 `escalate -> resolve -> classify -> freeze -> REV-0006 APPROVE` 路径补齐该夹具并保留全部断言与生产守卫，原失败证据与事件均完整留痕。
+
+## 证据
+
+- **已验证**：绑定至 `d44c847b4d388b79bc99a193f36c570eb88c6b4c` 的完整 V1 验证（[evidence.json](evidence.json)）**10/10 全部通过**：`1,290 passed`、`0 failed`、`12 skipped`（受限环境/Windows 跳过项）；`src/aiflow` 综合覆盖率 **92%**、diff 覆盖率 **100%（99/99 行，0 行缺失）**；`mypy --strict` 0 错（67 文件）；Ruff check/format、`git diff --check`、合约与文档卫生检查全部通过。
+- **未验证**：远端 Linux `ai-quality-gate` CI 需待推送 PR 后执行；`docs/operations/recovery.md`（`REC-12`）与 `CHANGELOG.md` 属安全文档面，留待本 PR 合入后随收尾 PR #2 验证交付；V1 隔离运行跳过的 12 项用例包含 5 项未配置外部 Codex 可执行文件测试、6 项未配置 Node 材料测试及 1 项 Windows 冒号文件名测试。
+
+## 审核问题
+
+1. 5 个活动非 `VERIFYING` 状态的漂移优先级、事件先后规则（含 `FAILED` 后 `sync`、V2 重跑 `--abandon` 残留旧证据、`IMPLEMENTING` 改动后回退双同步及 provisional `verification_checked`）是否严格 Fail-Closed 且与 `REC-11`（`VERIFYING`）无混淆？
+2. `observe --mode dry-run/ci` 在挂起 `task.yaml.next` 场景下是否确实零写拒绝，且 `StatusSummary` 17/18 参位置兼容与 19 键 JSON 契约是否无回归？
+3. 交付边界五项自检结论：
+   1. 目标与关键假设是否清楚：是，全部需求与边界均已冻结在 `spec.md` 并经 `REV-0006 APPROVE`。
+   2. 是否已核实语言标准库与代码库既有复用机会：是，直接复用 `scope.assess_governance_only_scope`、`scope.collect_verification_changed_paths`、`task_service.ESCALATING_FAILURE_MARKERS` 与 `read_task_record_strict`。
+   3. 各修改模块是否存在更简单的直接实现：否，逻辑收敛在纯函数 `_verification_event_facts` / `_verification_run_status` 与 1 行 `read_task_record_strict` 替换，无冗余抽象或新增依赖。
+   4. 新增抽象、分支或配置项是否均有当前明确依据：是，全部状态值与分支均直接对应 Issue #293 与 `REV-0001`–`REV-0005` 审查发现，diff 覆盖率 100%。
+   5. 是否只触及了任务范围边界内的文件：是，`scope` 检查通过，全部修改严格位于 `allowed_scope` 12 项文件及 `.ai/tasks/TASK-0221/**` 内。
+
+## 推荐结论
+
+建议 APPROVE。最终放行取决于独立实现审查结论、代码批准、本地 Gate 及当前 PR 头的远端 `ai-quality-gate` 必需检查。
