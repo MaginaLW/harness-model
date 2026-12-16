@@ -131,6 +131,8 @@ python -m aiflow codex check --config <PATH-TO-CONFIG.TOML>
 
 两个可写档当前权限相同。`.git` 和 `.codex` 保持只读，不能靠切档获得提交或写入任务账本的权限。三个档都关闭沙箱网络，保留七条敏感文件拒绝规则。`glob_scan_max_depth = 6` 限制递归扫描深度，更深层的匹配没有保证。
 
+受治理源码编辑、桌面试用与多工作根隔离仍待验证。后续方案见[Codex「自定义」权限接入计划与验收标准](../superpowers/plans/codex-custom-permissions.md)（待审）。
+
 在目标仓库根目录先预览。下面的命令均不写文件。最后一条用于已有项目配置的场景，只有显式传入 `--user-config` 才会读取指定的用户层文件。
 
 ```sh
