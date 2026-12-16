@@ -2,7 +2,7 @@
 
 ## 审核目标
 
-核对候选提交 `aa8ee5cd41b6e3ee1a503c133569b128eefdc7e7` 相对基线 `e9f65dab8c76265e83e4b59a5e80d5e77fac573e` 的未启动验证漂移检测实现、严格只读观测路径与回归测试。冻结规格见 [spec.md](spec.md)，独立设计审查 `REV-0001`–`REV-0006` 均已完整留痕并闭环（最终设计批准 `REV-0006 APPROVE`，0 项未决）；Round-1–Round-5（`REV-0007`–`REV-0011`，含 `REV-0011` `RF-007`/`RF-010`/`RF-011`）全部独立实现审查发现均已在本轮候选修复并闭环。
+核对候选提交 `299d2e7bb6987956d548cbc199817b3db6d665ac` 相对基线 `e9f65dab8c76265e83e4b59a5e80d5e77fac573e` 的未启动验证漂移检测实现、严格只读观测路径与回归测试。冻结规格见 [spec.md](spec.md)，独立设计审查 `REV-0001`–`REV-0006` 均已完整留痕并闭环（最终设计批准 `REV-0006 APPROVE`，0 项未决）；Round-1–Round-6（`REV-0007`–`REV-0012`，含 `REV-0012` `RF-007`/`RF-011`）全部独立实现审查发现均已在本轮候选修复并闭环。
 
 ## 背景
 
@@ -29,7 +29,10 @@
 
 ## 证据
 
-- **已验证**：绑定至 `aa8ee5cd41b6e3ee1a503c133569b128eefdc7e7` 的完整 V1 验证（[evidence.json](evidence.json)）**10/10 全部通过**：`1,290 passed`、`0 failed`、`12 skipped`（受限环境/Windows 跳过项）；`src/aiflow` 综合覆盖率 **92%**、diff 覆盖率 **99%（187/188 行）**；`mypy --strict` 0 错（67 文件）；Ruff check/format、`git diff --check`、合约与文档卫生检查全部通过。
+- **已验证**：绑定至 `299d2e7bb6987956d548cbc199817b3db6d665ac` 的完整 V1 验证（[evidence.json](evidence.json)）**10/10 全部通过**：`1,290 passed`、`0 failed`、`12 skipped`（受限环境/Windows 跳过项）；`src/aiflow` 综合覆盖率 **92%**、diff 覆盖率 **100%（197/197 行，0 行缺失）**；`mypy --strict` 0 错（67 文件）；Ruff check/format、`git diff --check`、合约与文档卫生检查全部通过。
+- **Round-6 发现闭环（`REV-0012` `RF-007`、`RF-011`）**：
+  - `RF-007`：`advisory_service.advise_task` 在 `new_task_only` 生效时同步抑制旧任务的 `classification_stale`（`aiflow classify`）与 `GATE_SPEC_STALE`（`aiflow freeze`）指令，已在 `test_advisory_service.py` 覆盖并发规格/分类过期场景。
+  - `RF-011`：在 `StatusSummary` 新增非公开字段 `sync_ineligible_paths`（`repr=False, compare=False, kw_only=True`，`to_dict()` 剔除），基于 `(*paths.attestation, *paths.worktree)` 统一检测提交前脏工作区与提交后 `subject..HEAD` 仅改动其他任务 `.ai/tasks/<OTHER>/**` 的不可同步候选；在 `advisory_service.py` 输出独立 `subject_sync_ineligible`（`repair_in_scope`，明确区别于 `allowed_scope` 越界 `stop_out_of_scope`）并抑制 `sync`/`begin`/`verify`，已在单元及 `IMPLEMENTING`/`FAILED` 提交前后集成测试覆盖。
 - **Round-5 发现闭环（`REV-0011` `RF-007`、`RF-010`、`RF-011`）**：
   - `RF-007`：Node 3.2.0 V2 新任务恢复路径改用 `<NEW-TASK-ID>` 生成 `verify` 命令，且在 `new_task_only` 条件下抑制旧任务的 `implementation_review`、`code_approval` 与 `reverification` 建议，已在 `test_advisory_service.py` 覆盖三态及 `code_approval` 路径。
   - `RF-010`：`verification_policy_unavailable` 改为独立于 `scope_blocked` 输出，确保 Policy 缺失与范围阻断同时发生时仍保留该 `retain_unknown` 诊断并继续抑制全部 `verify` 指令。

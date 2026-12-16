@@ -221,6 +221,20 @@ def _apply_v2_facts(
     )
 
 
+def _net_subject_to_worktree_paths(root: Path, subject_commit: str) -> tuple[str, ...]:
+    """Compute exact net changed paths from subject_commit to the current working tree."""
+    diff_out = scope._run_git(
+        root,
+        ("diff", "--name-status", "-z", "--find-renames", "--find-copies", subject_commit),
+    )
+    tracked = scope._parse_nul_entries(diff_out, is_status=False)
+    untracked_out = scope._run_git(root, ("ls-files", "--others", "--exclude-standard", "-z"))
+    untracked = {
+        scope.normalize_repository_path(p) for p in untracked_out.decode("utf-8").split("\0") if p
+    }
+    return tuple(sorted(tracked | untracked))
+
+
 def _current_facts(
     repository_root: Path,
     task_id: str,
@@ -320,14 +334,23 @@ def _current_facts(
                 (*paths.attestation, *paths.worktree), task_id=tid, repository_root=root
             )
             gov_only = pending_sc.passed
-            sync_ineligible_paths = (
-                pending_sc.out_of_scope
-                if (
-                    not pending_sc.passed
-                    and not any(not p.startswith(".ai/tasks/") for p in pending_sc.out_of_scope)
-                )
-                else ()
-            )
+            if not pending_sc.passed:
+                if not any(not p.startswith(".ai/tasks/") for p in pending_sc.out_of_scope):
+                    sync_ineligible_paths = pending_sc.out_of_scope
+                elif (
+                    any(p.startswith(".ai/tasks/") for p in pending_sc.out_of_scope)
+                    and observed_head != subj
+                    and bool(paths.worktree)
+                ):
+                    net_sc = scope.assess_governance_only_scope(
+                        _net_subject_to_worktree_paths(root, subj),
+                        task_id=tid,
+                        repository_root=root,
+                    )
+                    if not net_sc.passed and not any(
+                        not p.startswith(".ai/tasks/") for p in net_sc.out_of_scope
+                    ):
+                        sync_ineligible_paths = net_sc.out_of_scope
             att_sc = scope.assess_governance_only_scope(
                 paths.attestation, task_id=tid, repository_root=root
             )

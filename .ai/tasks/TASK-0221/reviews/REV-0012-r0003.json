@@ -1,0 +1,65 @@
+{
+  "context_sha256": "3a657ab7395f7d87ebcee5241296d88edcea1a5f86fd7592e2168c6f709cc5ce",
+  "findings": [
+    {
+      "evidence_refs": [
+        "src/aiflow/advisory_service.py:601-609",
+        "src/aiflow/advisory_service.py:643-647",
+        "src/aiflow/task_service.py:48-50",
+        "src/aiflow/task_service.py:704-709",
+        "src/aiflow/classification_service.py:61-75",
+        "src/aiflow/gate.py:149-154",
+        "tests/unit/test_advisory_service.py:873-911"
+      ],
+      "finding_id": "RF-007",
+      "location": {
+        "line": 643,
+        "path": "src/aiflow/advisory_service.py"
+      },
+      "resolution": {
+        "actor": "implementer",
+        "reason": "Suppressed old-task classification_stale and GATE_SPEC_STALE when new_task_only is active in advisory_service.advise_task, verified under concurrent specification and classification staleness in tests/unit/test_advisory_service.py (299d2e7b).",
+        "resolved_at": "2026-12-16T19:35:37Z"
+      },
+      "severity": "medium",
+      "status": "resolved",
+      "title": "Node V2 new-task-only recovery still emits invalid old-task commands when specification or classification freshness also fails. A WAITING_FOR_FINAL_REVIEW probe with code_approval, HEAD ahead of subject, UNVERIFIED_SUBJECT and GATE_SPEC_STALE emitted aiflow freeze TASK-0001 before the new-task verification instruction. Freeze is forbidden in that state. A stale classification likewise emits an old-task classify command that fails the Git baseline guard. Suppress these old-task commands when new_task_only is active and cover concurrent freshness failures."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/advisory_service.py:206-224",
+        "src/aiflow/advisory_service.py:392-414",
+        "src/aiflow/advisory_service.py:583-595",
+        "src/aiflow/status_service.py:317-329",
+        "src/aiflow/git_context.py:513-540",
+        "src/aiflow/task_service.py:679-695",
+        "src/aiflow/task_service.py:828-844",
+        "src/aiflow/verification_service.py:913-914",
+        "src/aiflow/cli.py:642-646",
+        "tests/integration/test_advise_command.py:824-860"
+      ],
+      "finding_id": "RF-011",
+      "location": {
+        "line": 394,
+        "path": "src/aiflow/advisory_service.py"
+      },
+      "resolution": {
+        "actor": "implementer",
+        "reason": "Separated non-public StatusSummary.sync_ineligible_paths from committed_scope_oos (checking (*paths.attestation, *paths.worktree) for both before-commit dirty and after-commit subject..HEAD other-task .ai/tasks/ changes) and emitted distinct repair_in_scope subject_sync_ineligible while suppressing sync/begin/verify and GATE_SCOPE_CHANGED, verified before and after commit in IMPLEMENTING and FAILED in tests/integration/test_advise_command.py (299d2e7b).",
+        "resolved_at": "2026-12-16T19:35:37Z"
+      },
+      "severity": "medium",
+      "status": "resolved",
+      "title": "The committed other-task ledger case is blocked, but the same change before commit still receives an unusable recovery sequence. Read-only probes using the explicitly allowed TASK-0220 ledger paths from b300fa91..ecf947d5 reproduced commit followed by sync and verify in IMPLEMENTING, and sync followed by begin and verify in FAILED. After committing those paths alone, Git assessment returns VERIFY_SCOPE_EXCEEDED without advancing subject, and the begin guard raises BEGIN_GIT_CONTEXT_CHANGED. Detect this unsynchronizable dirty candidate or require confirmed subject advancement before recommending subsequent commands. Cover both states before commit and distinguish synchronization ineligibility from an allowed_scope violation."
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-16T19:35:37Z",
+  "review_id": "REV-0012",
+  "review_stage": "implementation",
+  "reviewer": "codex-implementation-independent",
+  "revision": 3,
+  "schema_version": "1.0",
+  "summary": "Recomputed the required context and validated all four REV-0011 revisions. V1 evidence matches aa8ee5cd41b6e3ee1a503c133569b128eefdc7e7 and its byte-identical archive. Logs confirm 10/10 checks, 1,290 passed and 12 skipped. Independently recomputed 187/188 diff lines covered (99%), 92.42% combined coverage and 86.48% branch coverage. The review package's line 69 still incorrectly claims 100% diff coverage. RF-010 is fixed. The targeted RF-007 and RF-011 examples pass, but read-only probes exposed two remaining recovery defects. All 12 non-ledger paths match allowed_scope. No Owner-only edits or tracked privacy leaks found. No files modified or full suite rerun.",
+  "task_id": "TASK-0221"
+}

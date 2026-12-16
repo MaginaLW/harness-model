@@ -389,22 +389,26 @@ def _verification_not_started_step(
         )
         if reason == "VERIFICATION_NOT_STARTED_DIRTY_WORKTREE":
             return (
-                f"Commit in-scope changes and run `aiflow sync {task_id} --actor <ACTOR>`. "
-                f"{reenter}"
+                f"Commit in-scope changes, run `aiflow sync {task_id} --actor <ACTOR>` and "
+                f"confirm `subject_commit` advances to HEAD. {reenter}"
             )
         if reason == "VERIFICATION_NOT_STARTED_UNSYNCED_COMMIT":
-            return f"Run `aiflow sync {task_id} --actor <ACTOR>`. {reenter}"
+            return (
+                f"Run `aiflow sync {task_id} --actor <ACTOR>` and confirm `subject_commit` "
+                f"advances to HEAD. {reenter}"
+            )
         return reenter
     if state == "FAILED":
         if reason == "VERIFICATION_NOT_STARTED_DIRTY_WORKTREE":
             return (
                 f"Check scope, commit in-scope changes, run `aiflow sync {task_id} "
-                f"--actor <ACTOR>`, then run `aiflow begin {task_id} --actor <ACTOR> "
-                f"--reason <FIX>` and `{verify_cmd}`."
+                f"--actor <ACTOR>` and confirm `subject_commit` advances to HEAD, then run "
+                f"`aiflow begin {task_id} --actor <ACTOR> --reason <FIX>` and `{verify_cmd}`."
             )
         if reason == "VERIFICATION_NOT_STARTED_UNSYNCED_COMMIT":
             return (
-                f"Check scope and run `aiflow sync {task_id} --actor <ACTOR>`, then run "
+                f"Check scope, run `aiflow sync {task_id} --actor <ACTOR>` and confirm "
+                f"`subject_commit` advances to HEAD, then run "
                 f"`aiflow begin {task_id} --actor <ACTOR> --reason <FIX>` and "
                 f"`{verify_cmd}`."
             )
@@ -413,11 +417,14 @@ def _verification_not_started_step(
         )
     if reason == "VERIFICATION_NOT_STARTED_DIRTY_WORKTREE":
         return (
-            f"Commit in-scope changes, run `aiflow sync {task_id} --actor <ACTOR>`, and "
-            f"run `{verify_cmd}`."
+            f"Commit in-scope changes, run `aiflow sync {task_id} --actor <ACTOR>` and confirm "
+            f"`subject_commit` advances to HEAD, then run `{verify_cmd}`."
         )
     if reason == "VERIFICATION_NOT_STARTED_UNSYNCED_COMMIT":
-        return f"Run `aiflow sync {task_id} --actor <ACTOR>` and `{verify_cmd}`."
+        return (
+            f"Run `aiflow sync {task_id} --actor <ACTOR>` and confirm `subject_commit` advances "
+            f"to HEAD, then run `{verify_cmd}`."
+        )
     return f"Run `{verify_cmd}` (task is not in VERIFYING / REC-11)."
 
 

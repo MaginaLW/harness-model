@@ -1,0 +1,36 @@
+{
+  "context_sha256": "02c6fa94e6a5d35830f7ee7b0a8004b5e52ea86a4b7e0571774594acf8003285",
+  "findings": [
+    {
+      "evidence_refs": [
+        "src/aiflow/status_service.py:319-330",
+        "src/aiflow/advisory_service.py:398-418",
+        "src/aiflow/advisory_service.py:593-605",
+        "src/aiflow/git_context.py:513-540",
+        "src/aiflow/task_service.py:679-695",
+        "src/aiflow/task_service.py:828-844",
+        "src/aiflow/cli.py:642-646",
+        "src/aiflow/verification_service.py:913-914",
+        "tests/integration/test_advise_command.py:794-870",
+        "Read-only replay with subject b300fa91, HEAD d5dfd99c and simulated worktree restored to tree ecf947d5"
+      ],
+      "finding_id": "RF-011",
+      "location": {
+        "line": 319,
+        "path": "src/aiflow/status_service.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "The union of attestation and worktree paths misses changes that cancel out. Commit an allowed source edit and another task's allowed ledger edit without syncing, then restore the source file to its subject version in the worktree. In both IMPLEMENTING and FAILED, advise recommends committing, syncing and proceeding to verify or begin. The resulting diff contains only the other ledger. The Git assessment returns VERIFY_SCOPE_EXCEEDED. The sync CLI exits zero with the old subject, so begin fails with BEGIN_GIT_CONTEXT_CHANGED or verify with VERIFY_GIT_STALE. Recheck the net diff after commit and require confirmed subject advancement before proceeding. Cover both states."
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-16T19:40:48Z",
+  "review_id": "REV-0013",
+  "review_stage": "implementation",
+  "reviewer": "codex-implementation-independent",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "Recomputed the required context and validated all three REV-0012 revisions. RF-007 is fixed. RF-011 passes the four ledger-only cases, but a mixed revert still produces invalid recovery steps. V1 evidence and its byte-identical archive match 299d2e7bb6987956d548cbc199817b3db6d665ac. Logs confirm 10/10 checks, 1,290 passed and 12 skipped. Independently recomputed 197/197 diff lines covered, 92.45% combined and 86.54% branch coverage. All 12 non-ledger files are in scope. No Owner-only edits or tracked privacy leaks found. Read-only probes performed without modifying files or rerunning the full suite.",
+  "task_id": "TASK-0221"
+}

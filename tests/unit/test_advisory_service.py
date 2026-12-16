@@ -537,6 +537,11 @@ def test_verification_not_started_advisory_matrix_and_guardrails(
         assert item["category"] == "complete_machine_evidence"
         assert expected_cmd in item["suggested_next_step"]
         assert "--actor <VERIFIER>" in item["suggested_next_step"]
+        if reason in {
+            "VERIFICATION_NOT_STARTED_DIRTY_WORKTREE",
+            "VERIFICATION_NOT_STARTED_UNSYNCED_COMMIT",
+        }:
+            assert "confirm `subject_commit` advances to HEAD" in item["suggested_next_step"]
         txt = format_advisory_text(rep)
         assert f"Verification run: not_started ({reason})" in txt
 

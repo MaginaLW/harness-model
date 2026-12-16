@@ -868,3 +868,103 @@ def test_advise_issue_293_unstarted_verification_drift_and_rec11_contrast(
     assert [(i["category"], i["condition"]) for i in oth_fail["advice_items"]] == [
         ("repair_in_scope", "subject_sync_ineligible")
     ]
+
+    # RF-011 mixed-revert cancellation: commit allowed source + other-task ledger without syncing,
+    # then restore source in worktree to subject_commit version -> net diff contains only other
+    # ledger -> advise must emit subject_sync_ineligible in both IMPLEMENTING and FAILED.
+    r_mix = create_test_repo(tmp_path / "repo-mixed-cancel")
+    orig_tracked = (r_mix / "tracked.txt").read_text(encoding="utf-8")
+    monkeypatch.chdir(r_mix)
+    assert (
+        main(
+            [
+                "start",
+                "--objective",
+                "mixed revert cancel",
+                "--allow",
+                "tracked.txt",
+                "--allow",
+                ".ai/tasks/TASK-0002/**",
+            ]
+        )
+        == 0
+    )
+    resolve_task_path(r_mix, "TASK-0001", "spec.md").write_text(SPEC_TEXT, encoding="utf-8")
+    f_mix = tmp_path / "facts-mix.json"
+    f_mix.write_text(json.dumps(_facts_dict("low", False)), encoding="utf-8")
+    assert (
+        main(
+            [
+                "facts",
+                "TASK-0001",
+                "--decision-unit",
+                "DU-001",
+                "--input",
+                str(f_mix),
+                "--actor",
+                "p",
+            ]
+        )
+        == 0
+    )
+    assert main(["classify", "TASK-0001", "--actor", "p"]) == 0
+    assert main(["freeze", "TASK-0001", "--actor", "p"]) == 0
+    record_review_doc(r_mix, stage="design", review_id="REV-0001", actor="independent-reviewer")
+    assert main(["approve", "TASK-0001", "--type", "spec", "--actor", "po", "--reason", "ok"]) == 0
+    assert main(["begin", "TASK-0001", "--actor", "impl"]) == 0
+
+    def _commit_mixed(tag: str) -> None:
+        (r_mix / "tracked.txt").write_text(f"source-{tag}\n", encoding="utf-8")
+        oth = r_mix / ".ai/tasks/TASK-0002/task.yaml"
+        oth.parent.mkdir(parents=True, exist_ok=True)
+        oth.write_text(f"schema_version: '1.0'\n# {tag}\n", encoding="utf-8")
+        run_git(r_mix, "add", "tracked.txt", ".ai/tasks/TASK-0002/task.yaml")
+        run_git(
+            r_mix,
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@e.i",
+            "commit",
+            "-m",
+            f"mixed {tag}",
+        )
+
+    # IMPLEMENTING: non-canceling dirty edit still sync-eligible; restoring tracked.txt cancels it.
+    _commit_mixed("impl")
+    (r_mix / "tracked.txt").write_text("still-modified\n", encoding="utf-8")
+    capsys.readouterr()
+    mix_keep = _assert_advise(r_mix, capsys, "IMPLEMENTING")
+    assert [i["condition"] for i in mix_keep["advice_items"]] == ["verification_not_started"]
+    assert (
+        "confirm `subject_commit` advances to HEAD"
+        in (mix_keep["advice_items"][0]["suggested_next_step"])
+    )
+    (r_mix / "tracked.txt").write_text(orig_tracked, encoding="utf-8")
+    capsys.readouterr()
+    mix_cancel_impl = _assert_advise(r_mix, capsys, "IMPLEMENTING")
+    assert [(i["category"], i["condition"]) for i in mix_cancel_impl["advice_items"]] == [
+        ("repair_in_scope", "subject_sync_ineligible")
+    ]
+    assert all(
+        "aiflow sync" not in i["suggested_next_step"]
+        and "aiflow verify" not in i["suggested_next_step"]
+        for i in mix_cancel_impl["advice_items"]
+    )
+
+    # FAILED: same mixed-revert cancellation must also block sync/begin/verify.
+    run_git(r_mix, "reset", "--hard", "HEAD~1")
+    monkeypatch.setattr(verification_service, "parse_verification_plan", _plan_builder(False))
+    assert main(["verify", "TASK-0001", "--actor", "verifier"]) == 0
+    _commit_mixed("failed")
+    (r_mix / "tracked.txt").write_text(orig_tracked, encoding="utf-8")
+    capsys.readouterr()
+    mix_cancel_fail = _assert_advise(r_mix, capsys, "FAILED")
+    assert [(i["category"], i["condition"]) for i in mix_cancel_fail["advice_items"]] == [
+        ("repair_in_scope", "subject_sync_ineligible")
+    ]
+    assert all(
+        "aiflow begin" not in i["suggested_next_step"]
+        and "aiflow verify" not in i["suggested_next_step"]
+        for i in mix_cancel_fail["advice_items"]
+    )
