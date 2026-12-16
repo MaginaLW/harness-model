@@ -492,30 +492,33 @@ def test_advise_issue_293_unstarted_verification_drift_and_rec11_contrast(
     assert main(["begin", "TASK-0001", "--actor", "impl"]) == 0
     capsys.readouterr()
 
-    # Repro 1 (IMPLEMENTING): edit file -> dirty -> committed unsynced -> synced without verify
+    # Repro 1 (IMPLEMENTING): edit file -> dirty -> committed unsynced -> synced without verify;
+    # no conflicting legacy implementation_result / subject_sync verify advice leaks.
     (repo / "tracked.txt").write_text("edit-1\n", encoding="utf-8")
     r_dirty = _assert_advise(repo, capsys, "IMPLEMENTING")
     assert (
         r_dirty["native_constraints"]["verification_run_state"] == "not_started"
         and r_dirty["native_constraints"]["verification_drift_reason"]
         == "VERIFICATION_NOT_STARTED_DIRTY_WORKTREE"
-        and any(i["condition"] == "verification_not_started" for i in r_dirty["advice_items"])
+        and [i["condition"] for i in r_dirty["advice_items"]] == ["verification_not_started"]
     )
 
     commit_git(repo, "edit 1", "tracked.txt")
     r_unsynced = _assert_advise(repo, capsys, "IMPLEMENTING")
-    assert (
-        r_unsynced["native_constraints"]["verification_drift_reason"]
-        == "VERIFICATION_NOT_STARTED_UNSYNCED_COMMIT"
-    )
+    assert r_unsynced["native_constraints"][
+        "verification_drift_reason"
+    ] == "VERIFICATION_NOT_STARTED_UNSYNCED_COMMIT" and [
+        i["condition"] for i in r_unsynced["advice_items"]
+    ] == ["verification_not_started"]
 
     assert main(["sync", "TASK-0001", "--actor", "impl"]) == 0
     capsys.readouterr()
     r_synced = _assert_advise(repo, capsys, "IMPLEMENTING")
-    assert (
-        r_synced["native_constraints"]["verification_drift_reason"]
-        == "VERIFICATION_NOT_STARTED_UNVERIFIED_SUBJECT"
-    )
+    assert r_synced["native_constraints"][
+        "verification_drift_reason"
+    ] == "VERIFICATION_NOT_STARTED_UNVERIFIED_SUBJECT" and [
+        i["condition"] for i in r_synced["advice_items"]
+    ] == ["verification_not_started"]
 
     # Complete Round 1 verify -> WAITING_FOR_FINAL_REVIEW (passed)
     monkeypatch.setattr(verification_service, "parse_verification_plan", _plan_builder(True))
@@ -562,38 +565,72 @@ def test_advise_issue_293_unstarted_verification_drift_and_rec11_contrast(
         and not any(i["condition"] == "verification_not_started" for i in r_ver["advice_items"])
     )
 
-    # Staged rename from out-of-scope source to allowed destination must emit stop_out_of_scope
-    # and suppress verification_not_started.
-    r_ren = create_test_repo(tmp_path / "repo-rename")
-    monkeypatch.chdir(r_ren)
-    assert main(["start", "--objective", "rename oos", "--allow", "renamed.txt"]) == 0
-    resolve_task_path(r_ren, "TASK-0001", "spec.md").write_text(
-        SPEC_TEXT.replace("tracked.txt", "renamed.txt"), encoding="utf-8"
-    )
-    f_ren = tmp_path / "facts-ren.json"
-    f_ren.write_text(json.dumps(_facts_dict("low", False)), encoding="utf-8")
-    assert (
-        main(
-            [
-                "facts",
-                "TASK-0001",
-                "--decision-unit",
-                "DU-001",
-                "--input",
-                str(f_ren),
-                "--actor",
-                "p",
-            ]
+    # Staged renames from out-of-scope sources (including cache-named tracked files like .coverage
+    # and pkg/a.pyc) to allowed destination must emit stop_out_of_scope and suppress actionable
+    # drift/verify advice using the single StatusSummary snapshot (no second Git reread).
+    from aiflow import advisory_service, status_service
+    from aiflow.errors import AiflowError
+
+    for idx, src_rel in enumerate(("tracked.txt", ".coverage", "pkg/a.pyc")):
+        r_ren = create_test_repo(tmp_path / f"repo-rename-{idx}")
+        if src_rel != "tracked.txt":
+            sp = r_ren / src_rel
+            sp.parent.mkdir(parents=True, exist_ok=True)
+            sp.write_text("tracked cache-named file\n", encoding="utf-8")
+            run_git(r_ren, "add", "-f", src_rel)
+            run_git(
+                r_ren,
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@e.i",
+                "commit",
+                "-m",
+                f"add {src_rel}",
+            )
+        monkeypatch.chdir(r_ren)
+        assert main(["start", "--objective", "rename oos", "--allow", "renamed.txt"]) == 0
+        resolve_task_path(r_ren, "TASK-0001", "spec.md").write_text(
+            SPEC_TEXT.replace("tracked.txt", "renamed.txt"), encoding="utf-8"
         )
-        == 0
-    )
-    assert main(["classify", "TASK-0001", "--actor", "p"]) == 0
-    assert main(["freeze", "TASK-0001", "--actor", "p"]) == 0
-    assert main(["begin", "TASK-0001", "--actor", "impl"]) == 0
-    run_git(r_ren, "mv", "tracked.txt", "renamed.txt")
-    capsys.readouterr()
-    ren_rep = _assert_advise(r_ren, capsys, "IMPLEMENTING")
-    ren_conds = [i["condition"] for i in ren_rep["advice_items"]]
-    assert (
-        "worktree_dirty_out_of_scope" in ren_conds and "verification_not_started" not in ren_conds
-    )
+        f_ren = tmp_path / f"facts-ren-{idx}.json"
+        f_ren.write_text(json.dumps(_facts_dict("low", False)), encoding="utf-8")
+        assert (
+            main(
+                [
+                    "facts",
+                    "TASK-0001",
+                    "--decision-unit",
+                    "DU-001",
+                    "--input",
+                    str(f_ren),
+                    "--actor",
+                    "p",
+                ]
+            )
+            == 0
+        )
+        assert main(["classify", "TASK-0001", "--actor", "p"]) == 0
+        assert main(["freeze", "TASK-0001", "--actor", "p"]) == 0
+        assert main(["begin", "TASK-0001", "--actor", "impl"]) == 0
+        run_git(r_ren, "mv", "-f", src_rel, "renamed.txt")
+        capsys.readouterr()
+        assert not hasattr(advisory_service, "collect_git_context")
+        ren_rep = _assert_advise(r_ren, capsys, "IMPLEMENTING")
+        ren_conds = [i["condition"] for i in ren_rep["advice_items"]]
+        assert (
+            "worktree_dirty_out_of_scope" in ren_conds
+            and "verification_not_started" not in ren_conds
+            and "implementation_result" not in ren_conds
+        )
+        if idx == 0:
+            with monkeypatch.context() as mp:
+                mp.setattr(
+                    status_service,
+                    "collect_git_context",
+                    lambda *_a, **_kw: (_ for _ in ()).throw(
+                        AiflowError("git failed", code="GIT_CONTEXT_FAILED")
+                    ),
+                )
+                assert main(["advise", "TASK-0001", "--format", "json"]) == 1
+                capsys.readouterr()

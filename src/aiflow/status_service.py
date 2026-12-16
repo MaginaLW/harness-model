@@ -109,10 +109,14 @@ class StatusSummary(_JsonReport):
     merge_commit: str | None = field(default=None, repr=False)
     verification_run_state: str = field(default="not_applicable", kw_only=True)
     verification_drift_reason: str | None = field(default=None, kw_only=True)
+    worktree_scope_paths: tuple[str, ...] | None = field(
+        default=None, repr=False, compare=False, kw_only=True
+    )
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
         d.pop("merge_commit", None)
+        d.pop("worktree_scope_paths", None)
         for k in ("next_events", "missing_conditions", "dirty_paths"):
             d[k] = list(d[k])
         return d
@@ -632,6 +636,7 @@ def summarize_task(repository_root: Path, task_id: str) -> StatusSummary:
         merge_commit=merge_commit,
         verification_run_state=v_state,
         verification_drift_reason=v_reason,
+        worktree_scope_paths=ctx.worktree_scope_paths,
     )
 
 

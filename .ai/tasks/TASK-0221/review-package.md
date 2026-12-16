@@ -2,7 +2,7 @@
 
 ## 审核目标
 
-核对候选提交 `d44c847b4d388b79bc99a193f36c570eb88c6b4c` 相对基线 `e9f65dab8c76265e83e4b59a5e80d5e77fac573e` 的未启动验证漂移检测实现、严格只读观测路径与回归测试。冻结规格见 [spec.md](spec.md)，独立设计审查 `REV-0001`–`REV-0006` 均已完整留痕并闭环（最终设计批准 `REV-0006 APPROVE`，0 项未决）。
+核对候选提交 `f75f74da8bb217461e4c83081d8cc8f0fd530c86` 相对基线 `e9f65dab8c76265e83e4b59a5e80d5e77fac573e` 的未启动验证漂移检测实现、严格只读观测路径与回归测试。冻结规格见 [spec.md](spec.md)，独立设计审查 `REV-0001`–`REV-0006` 均已完整留痕并闭环（最终设计批准 `REV-0006 APPROVE`，0 项未决）；Round-1 独立实现审查 `REV-0007` 提出的全部 6 项发现（`RF-001`–`RF-006`）均已在本轮候选修复并闭环。
 
 ## 背景
 
@@ -29,7 +29,14 @@
 
 ## 证据
 
-- **已验证**：绑定至 `d44c847b4d388b79bc99a193f36c570eb88c6b4c` 的完整 V1 验证（[evidence.json](evidence.json)）**10/10 全部通过**：`1,290 passed`、`0 failed`、`12 skipped`（受限环境/Windows 跳过项）；`src/aiflow` 综合覆盖率 **92%**、diff 覆盖率 **100%（99/99 行，0 行缺失）**；`mypy --strict` 0 错（67 文件）；Ruff check/format、`git diff --check`、合约与文档卫生检查全部通过。
+- **已验证**：绑定至 `f75f74da8bb217461e4c83081d8cc8f0fd530c86` 的完整 V1 验证（[evidence.json](evidence.json)）**10/10 全部通过**：`1,290 passed`、`0 failed`、`12 skipped`（受限环境/Windows 跳过项）；`src/aiflow` 综合覆盖率 **92%**、diff 覆盖率 **100%（124/124 行，0 行缺失）**；`mypy --strict` 0 错（67 文件）；Ruff check/format、`git diff --check`、合约与文档卫生检查全部通过。
+- **Round-1 发现闭环（`REV-0007` `RF-001`–`RF-006`）**：
+  - `RF-001`：`status_service._current_facts` 的 `AiflowError` 兜底将 `subject_non_gov` 设为 `True`，并在 `test_status_command.py` 对 `HEAD == subject == base` 干净基线 `IMPLEMENTING` 覆盖两类失败均 Fail-Closed 为 `VERIFICATION_NOT_STARTED_UNVERIFIED_SUBJECT`。
+  - `RF-002`：`advisory_service._add_condition_advice` 在 `verification_run_state == "not_started"` 时抑制冲突的旧 `retry_reason_or_escalation` 建议项，并在 `test_advisory_service.py` 断言完整 `advice_items` 列表。
+  - `RF-003`：`advisory_service._dirty_oos` 合并 `collect_git_context(repository_root).worktree_scope_paths`（回退 `dirty_paths`），并在 `test_advise_command.py` 覆盖暂存重命名（越界源路径 -> 合法目标路径）输出 `worktree_dirty_out_of_scope` 且抑制 `verification_not_started`。
+  - `RF-004`：`advisory_service._verification_not_started_step` 区分 `--actor <VERIFIER>` 并在 Node Policy 下按级别附加 `--node-materials <SHA256>` 与 V2 `--installed-mutations <IMUT-ID>`，已在 `test_advisory_service.py` 回归覆盖。
+  - `RF-005`：`test_observation_parity.py` 构造真实可由 `load_task_record` 恢复改写的挂起 `task.yaml.next` 转换夹具，在 `dry-run` 与 `ci` 两种只读模式下断言 `STATE_MATERIALIZATION_MISMATCH` 与账本逐字节不变，随后证实 `load_task_record` 确会恢复改写。
+  - `RF-006`：`test_status_command.py` 为 `VERIFIED` 与 `APPROVED_FOR_MERGE` 均基于真实通过证据覆盖治理面独立 attestation 提交（`observed_head != subject_commit` 保持 `passed`）及后续非治理修改 -> 未同步提交 -> `sync`（`observed_head == subject_commit` 转为 `not_started`）完整路径。
 - **未验证**：远端 Linux `ai-quality-gate` CI 需待推送 PR 后执行；`docs/operations/recovery.md`（`REC-12`）与 `CHANGELOG.md` 属安全文档面，留待本 PR 合入后随收尾 PR #2 验证交付；V1 隔离运行跳过的 12 项用例包含 5 项未配置外部 Codex 可执行文件测试、6 项未配置 Node 材料测试及 1 项 Windows 冒号文件名测试。
 
 ## 审核问题
