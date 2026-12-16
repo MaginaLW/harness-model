@@ -140,6 +140,12 @@ status:observed_head,task:allowed_scope|0
 committed_scope_unknown|RU|Committed paths could not be checked against allowed_scope.|\
 Inspect git diff against allowed_scope before syncing or verifying.|\
 status:observed_head|0
+subject_sync_ineligible|RS|\
+In-scope changes touch only other-task .ai/tasks/ paths ({preview}{suffix}), \
+which cannot advance subject_commit via aiflow sync (VERIFY_SCOPE_EXCEEDED).|\
+Revert those .ai/tasks/ changes, pair them with an in-scope non-.ai/tasks/ change, \
+or handle them in their owning task before syncing or verifying.|\
+status:observed_head,status:worktree_dirty|0
 unknown_condition|RU|Unclassified missing condition '{condition}'.|\
 Inspect `aiflow status {task_id}` and `aiflow gate {task_id}`.|status:{condition}|0
 """.strip()
@@ -584,12 +590,16 @@ def advise_task(repository_root: Path, task_id: str) -> dict[str, Any]:
     unknown_dirty = s.worktree_dirty and not s.dirty_paths and not s.worktree_scope_paths
     committed_oos = s.committed_scope_oos
     committed_unknown = committed_oos is None
+    sync_ineligible = tuple(
+        p for p in s.sync_ineligible_paths if p not in dirty_oos and p not in (committed_oos or ())
+    )
     policy_known = s.policy_kind in {"python", "node", "node_3_2"}
     scope_blocked = (
         bool(dirty_oos)
         or unknown_dirty
         or bool(committed_oos)
         or committed_unknown
+        or bool(sync_ineligible)
         or "GATE_SCOPE_OUT_OF_BOUNDS" in codes
         or ("GATE_REPOSITORY_CHANGED" in codes and s.current_state != "MERGED")
     )
@@ -622,6 +632,13 @@ def advise_task(repository_root: Path, task_id: str) -> dict[str, Any]:
             )
         elif committed_unknown:
             b.emit("committed_scope_unknown")
+        if sync_ineligible:
+            ssfx = f" (+{len(sync_ineligible) - 5} more)" if len(sync_ineligible) > 5 else ""
+            b.emit(
+                "subject_sync_ineligible",
+                preview=", ".join(sync_ineligible[:5]),
+                suffix=ssfx,
+            )
         for gcode in ("GATE_SCOPE_OUT_OF_BOUNDS", "GATE_REPOSITORY_CHANGED"):
             if gcode in codes:
                 b.emit(gcode)
@@ -630,6 +647,7 @@ def advise_task(repository_root: Path, task_id: str) -> dict[str, Any]:
             and "GATE_SCOPE_CHANGED" in codes
             and not dirty_oos
             and not committed_oos
+            and not sync_ineligible
             and (not s.worktree_dirty or s.current_state not in {"IMPLEMENTING", "FAILED"})
         ):
             b.emit("GATE_SCOPE_CHANGED")
@@ -640,7 +658,7 @@ def advise_task(repository_root: Path, task_id: str) -> dict[str, Any]:
             assert gate is not None
             if _is_mismatch(s, gate):
                 b.emit("status_gate_mismatch", gate_passed=gate.passed)
-            if "reverification" not in s.missing_conditions:
+            if "reverification" not in s.missing_conditions and not new_task_only:
                 if s.classification == "stale" and s.current_state not in {"NEW", "MERGED"}:
                     b.emit("classification_stale")
                 if "GATE_SPEC_STALE" in gate.reason_codes and frozen_sha is not None:

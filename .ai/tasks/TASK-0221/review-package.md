@@ -2,7 +2,7 @@
 
 ## 审核目标
 
-核对候选提交 `197ceb9c74c3ed8dc9e3536c1bef4e17347103a1` 相对基线 `e9f65dab8c76265e83e4b59a5e80d5e77fac573e` 的未启动验证漂移检测实现、严格只读观测路径与回归测试。冻结规格见 [spec.md](spec.md)，独立设计审查 `REV-0001`–`REV-0006` 均已完整留痕并闭环（最终设计批准 `REV-0006 APPROVE`，0 项未决）；Round-1（`REV-0007`）、Round-2（`REV-0008`）、Round-3（`REV-0009`）与 Round-4（`REV-0010`：`RF-004`/`RF-007`/`RF-010`/`RF-011`）全部独立实现审查发现均已在本轮候选修复并闭环。
+核对候选提交 `aa8ee5cd41b6e3ee1a503c133569b128eefdc7e7` 相对基线 `e9f65dab8c76265e83e4b59a5e80d5e77fac573e` 的未启动验证漂移检测实现、严格只读观测路径与回归测试。冻结规格见 [spec.md](spec.md)，独立设计审查 `REV-0001`–`REV-0006` 均已完整留痕并闭环（最终设计批准 `REV-0006 APPROVE`，0 项未决）；Round-1–Round-5（`REV-0007`–`REV-0011`，含 `REV-0011` `RF-007`/`RF-010`/`RF-011`）全部独立实现审查发现均已在本轮候选修复并闭环。
 
 ## 背景
 
@@ -29,7 +29,11 @@
 
 ## 证据
 
-- **已验证**：绑定至 `197ceb9c74c3ed8dc9e3536c1bef4e17347103a1` 的完整 V1 验证（[evidence.json](evidence.json)）**10/10 全部通过**：`1,290 passed`、`0 failed`、`12 skipped`（受限环境/Windows 跳过项）；`src/aiflow` 综合覆盖率 **92%**、diff 覆盖率 **100%（174/174 行，0 行缺失）**；`mypy --strict` 0 错（67 文件）；Ruff check/format、`git diff --check`、合约与文档卫生检查全部通过。
+- **已验证**：绑定至 `aa8ee5cd41b6e3ee1a503c133569b128eefdc7e7` 的完整 V1 验证（[evidence.json](evidence.json)）**10/10 全部通过**：`1,290 passed`、`0 failed`、`12 skipped`（受限环境/Windows 跳过项）；`src/aiflow` 综合覆盖率 **92%**、diff 覆盖率 **99%（187/188 行）**；`mypy --strict` 0 错（67 文件）；Ruff check/format、`git diff --check`、合约与文档卫生检查全部通过。
+- **Round-5 发现闭环（`REV-0011` `RF-007`、`RF-010`、`RF-011`）**：
+  - `RF-007`：Node 3.2.0 V2 新任务恢复路径改用 `<NEW-TASK-ID>` 生成 `verify` 命令，且在 `new_task_only` 条件下抑制旧任务的 `implementation_review`、`code_approval` 与 `reverification` 建议，已在 `test_advisory_service.py` 覆盖三态及 `code_approval` 路径。
+  - `RF-010`：`verification_policy_unavailable` 改为独立于 `scope_blocked` 输出，确保 Policy 缺失与范围阻断同时发生时仍保留该 `retain_unknown` 诊断并继续抑制全部 `verify` 指令。
+  - `RF-011`：`status_service._current_facts` 对齐 `git_context.py:518` 同步资格规则，当 `subject..HEAD` 仅改动其他任务 `.ai/tasks/<OTHER>/**` 账本（即使显式在 `allowed_scope` 内）时将不可同步路径并入 `committed_scope_oos`，确保 `advise` 在 `IMPLEMENTING` 与 `FAILED` 均输出 `committed_scope_out_of_scope` 并抑制 `sync`/`begin`/`verify`。
 - **Round-4 发现闭环（`REV-0010` `RF-004`、`RF-007`、`RF-010`、`RF-011`）**：
   - `RF-004`：`advisory_service._add_condition_advice` 将 `verification_result` 门控在 `not scope_blocked and policy_known`，在 `VERIFYING` 存在越界/未知脏路径时抑制 `aiflow verify --finalize`（干净 `VERIFYING` 保持 `REC-11`），并在 `test_advise_command.py` 补齐 `APPROVED_FOR_MERGE` 未知脏路径集成测试。
   - `RF-007`：Node 3.2.0 V2 三态恢复指引新增 `head_matches_subject` 校验，当 `VERIFICATION_NOT_STARTED_UNVERIFIED_SUBJECT` 且 `observed_head != subject_commit`（如任务级 attestation 提交超前、`sync` 不会推进导致同任务 `classify` 报 `CLASSIFICATION_GIT_MISMATCH`）时直接指引新开任务准备新 installed mutations 后再 `verify`。

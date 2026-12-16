@@ -1038,6 +1038,22 @@ def test_unstarted_verification_drift_across_lifecycle_and_fail_closed(
         context=dirty_empty_ctx,
     )
     assert f_empty["worktree_non_gov"] is True
+    f_no_allow = status_service._current_facts(
+        r_fsync,
+        TID,
+        {
+            "repository_id": REPOSITORY_ID,
+            "branch": "main",
+            "base_commit": load_task_record(r_fsync, TID).task["base_commit"],
+            "subject_commit": head_sha,
+            "allowed_scope": [],
+        },
+        observed_head=head_sha,
+        classification=None,
+        events=(),
+        context=None,
+    )
+    assert f_no_allow["committed_scope_oos"] is None
 
     base_sha = run_git(r_fsync, "rev-parse", "HEAD~1")
     f_subj_none = status_service._current_facts(

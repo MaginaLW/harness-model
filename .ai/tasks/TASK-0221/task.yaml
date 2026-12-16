@@ -81,8 +81,8 @@ goal: 'Detect unstarted verification drift on modified worktrees or subjects (Is
 repository_id: b85e5a53-4935-4436-bdbc-c26a241bfae8
 schema_version: '1.0'
 spec_frozen_at: '2026-12-16T15:41:40Z'
-subject_commit: 197ceb9c74c3ed8dc9e3536c1bef4e17347103a1
+subject_commit: aa8ee5cd41b6e3ee1a503c133569b128eefdc7e7
 task_id: TASK-0221
-updated_at: '2026-12-16T18:46:02Z'
+updated_at: '2026-12-16T19:14:59Z'
 worktree_dirty: false
 worktree_dirty_paths: []

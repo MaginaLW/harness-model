@@ -41,6 +41,7 @@ def _summary(**kw: Any) -> StatusSummary:
         "evidence": "not_available",
         "policy_kind": "python",
         "committed_scope_oos": (),
+        "sync_ineligible_paths": (),
     }
     return StatusSummary(**{**base, **kw})
 
@@ -872,20 +873,38 @@ def test_verification_not_started_advisory_matrix_and_guardrails(
 
     # RF-007: Node 3.2 V2 with task-only attestation ahead of subject (HEAD != subject_commit on
     # UNVERIFIED_SUBJECT) directs to new task <NEW-TASK-ID> across all 3 post-verify states and
-    # suppresses old-task review/code_approval/reverification instructions.
+    # suppresses old-task review/code_approval/reverification/freeze/classify even under
+    # concurrent specification and classification staleness.
+    n2_stale_gate = GateDecision(
+        "TASK-0001",
+        False,
+        "REVIEW",
+        "V2",
+        ("GATE_STATE_INVALID", "GATE_CLASSIFICATION_STALE", "GATE_SPEC_STALE"),
+        (),
+    )
     for st_att, miss_att, exp_att_conds in (
         ("VERIFIED", ("final_route",), ["verification_not_started"]),
         ("WAITING_FOR_FINAL_REVIEW", ("code_approval",), ["verification_not_started"]),
         ("WAITING_FOR_FINAL_REVIEW", ("implementation_review",), ["verification_not_started"]),
         ("WAITING_FOR_FINAL_REVIEW", ("reverification",), ["verification_not_started"]),
-        ("APPROVED_FOR_MERGE", ("reverification",), ["verification_not_started"]),
-        ("APPROVED_FOR_MERGE", ("external_merge",), ["verification_not_started", "external_merge"]),
+        (
+            "APPROVED_FOR_MERGE",
+            ("reverification",),
+            ["status_gate_mismatch", "verification_not_started"],
+        ),
+        (
+            "APPROVED_FOR_MERGE",
+            ("external_merge",),
+            ["status_gate_mismatch", "verification_not_started", "external_merge"],
+        ),
     ):
         nv2_att = run_adv(
             current_state=st_att,
             verification_level="V2",
             policy_kind="node_3_2",
-            gate=n2_gate,
+            classification="stale",
+            gate=n2_stale_gate,
             missing_conditions=miss_att,
             observed_head=COMMIT_B,
             evidence="stale",
@@ -893,7 +912,11 @@ def test_verification_not_started_advisory_matrix_and_guardrails(
             verification_drift_reason="VERIFICATION_NOT_STARTED_UNVERIFIED_SUBJECT",
         )
         assert [i["condition"] for i in nv2_att["advice_items"]] == exp_att_conds
-        step_att = nv2_att["advice_items"][0]["suggested_next_step"]
+        step_att = next(
+            i["suggested_next_step"]
+            for i in nv2_att["advice_items"]
+            if i["condition"] == "verification_not_started"
+        )
         assert (
             "CLASSIFICATION_GIT_MISMATCH" in step_att
             and "aiflow verify <NEW-TASK-ID> --actor <VERIFIER> --node-materials <SHA256> "
@@ -902,6 +925,8 @@ def test_verification_not_started_advisory_matrix_and_guardrails(
             and "aiflow escalate" not in step_att
             and all(
                 "aiflow verify TASK-0001" not in i["suggested_next_step"]
+                and "aiflow freeze" not in i["suggested_next_step"]
+                and "aiflow classify" not in i["suggested_next_step"]
                 for i in nv2_att["advice_items"]
             )
         )
@@ -961,6 +986,16 @@ def test_verification_not_started_advisory_matrix_and_guardrails(
         )
         assert [(i["category"], i["condition"]) for i in cunk_rep["advice_items"]] == [
             ("retain_unknown", "committed_scope_unknown")
+        ]
+        inel_rep = run_adv(
+            current_state=st_c,
+            missing_conditions=miss_c,
+            sync_ineligible_paths=(".ai/tasks/TASK-0002/task.yaml",),
+            verification_run_state="not_started",
+            verification_drift_reason="VERIFICATION_NOT_STARTED_DIRTY_WORKTREE",
+        )
+        assert [(i["category"], i["condition"]) for i in inel_rep["advice_items"]] == [
+            ("repair_in_scope", "subject_sync_ineligible")
         ]
 
     # 4. Non-drifted run states never emit verification_not_started

@@ -1,0 +1,86 @@
+{
+  "context_sha256": "88798e22d236e4c79f19e9a6e96c45a37d964230219c0e3dc4235d7d15623314",
+  "findings": [
+    {
+      "evidence_refs": [
+        "src/aiflow/advisory_service.py:360-372",
+        "src/aiflow/advisory_service.py:485-491",
+        "src/aiflow/status_service.py:46",
+        "src/aiflow/status_service.py:645-663",
+        "src/aiflow/verification_service.py:721-739",
+        "src/aiflow/node_execution.py:1522-1537",
+        "tests/unit/test_advisory_service.py:873-893"
+      ],
+      "finding_id": "RF-007",
+      "location": {
+        "line": 372,
+        "path": "src/aiflow/advisory_service.py"
+      },
+      "resolution": {
+        "actor": "implementer",
+        "reason": "Updated Node 3.2.0 V2 new-task recovery path in advisory_service.py to use <NEW-TASK-ID> in verify commands and suppress old-task implementation_review, code_approval, and reverification advice when new_task_only is active, covered across all 3 post-verification states including code_approval in tests/unit/test_advisory_service.py (aa8ee5cd).",
+        "resolved_at": "2026-12-16T19:07:54Z"
+      },
+      "severity": "medium",
+      "status": "resolved",
+      "title": "Node V2 recovery directs users to a new task but generates the verify command with the original task ID. Read-only probes reproduced this in all three post-verification states. The original task still fails VERIFY_STATE_INVALID and cannot consume the new task's materials. WAITING_FOR_FINAL_REVIEW also emits review and code approval instructions for the original task. Use the new task ID or an explicit placeholder throughout this recovery path and test the actual code_approval route."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/advisory_service.py:575-590",
+        "src/aiflow/advisory_service.py:617-634",
+        "src/aiflow/status_service.py:238-264",
+        "tests/unit/test_advisory_service.py:895-911"
+      ],
+      "finding_id": "RF-010",
+      "location": {
+        "line": 629,
+        "path": "src/aiflow/advisory_service.py"
+      },
+      "resolution": {
+        "actor": "implementer",
+        "reason": "Emitted verification_policy_unavailable independently of scope_blocked in advisory_service.advise_task while retaining command suppression, verified for VERIFYING with Policy failure + dirty .ai/policy/permissions.yaml in tests/unit/test_advisory_service.py (aa8ee5cd).",
+        "resolved_at": "2026-12-16T19:07:54Z"
+      },
+      "severity": "low",
+      "status": "resolved",
+      "title": "The verification_policy_unavailable diagnostic disappears when Policy failure coincides with a scope blocker. A simulated VERIFYING snapshot with POLICY_READ_FAILED and a dirty .ai/policy/permissions.yaml emitted worktree_dirty_out_of_scope and gate_evaluation_unavailable without the required retain_unknown verification_policy_unavailable item. Emit the Policy diagnostic independently of scope blocking while retaining command suppression."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/status_service.py:317-352",
+        "src/aiflow/advisory_service.py:397-412",
+        "src/aiflow/advisory_service.py:580-587",
+        "src/aiflow/advisory_service.py:609-616",
+        "src/aiflow/git_context.py:513-540",
+        "src/aiflow/task_service.py:679-695",
+        "src/aiflow/task_service.py:828-844",
+        "src/aiflow/verification_service.py:913-914",
+        "src/aiflow/cli.py:642-646",
+        ".ai/tasks/TASK-0210/task.yaml:1-4"
+      ],
+      "finding_id": "RF-011",
+      "location": {
+        "line": 340,
+        "path": "src/aiflow/status_service.py"
+      },
+      "resolution": {
+        "actor": "implementer",
+        "reason": "Aligned status_service._current_facts with git_context.py:518 synchronization eligibility by merging unsyncable task-only attestation out_of_scope paths (subject..HEAD touching only another task's .ai/tasks/<OTHER>/**) into committed_scope_oos, verified in IMPLEMENTING and FAILED in tests/integration/test_advise_command.py (aa8ee5cd).",
+        "resolved_at": "2026-12-16T19:07:54Z"
+      },
+      "severity": "medium",
+      "status": "resolved",
+      "title": "Committed scope acceptance still permits an unsynchronizable candidate when subject..HEAD changes only another task's explicitly allowed ledger. A read-only probe using b300fa91..ecf947d5 and current-task dirty files reproduced committed_scope_oos=() and sync followed by verify or begin in IMPLEMENTING and FAILED. The actual Git assessment returned VERIFY_SCOPE_EXCEEDED with no synchronization event, and the begin guard raised BEGIN_GIT_CONTEXT_CHANGED. Account for the synchronization eligibility rule or require confirmed subject advancement before recommending retry or verification."
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-16T19:07:54Z",
+  "review_id": "REV-0011",
+  "review_stage": "implementation",
+  "reviewer": "codex-implementation-independent",
+  "revision": 4,
+  "schema_version": "1.0",
+  "summary": "Recomputed the required context and validated all five REV-0010 revisions. V1 evidence matches 197ceb9c74c3ed8dc9e3536c1bef4e17347103a1 and its byte-identical archive. Logs confirm 10/10 checks, 1,290 passed and 12 skipped. Independently recomputed 174/174 covered diff lines, 92.43% combined coverage and 86.48% branch coverage. RF-004 is fixed. Read-only probes confirmed the original RF-010 and RF-011 examples are addressed but exposed three remaining advisory defects. All 12 non-ledger paths match allowed_scope. No Owner-only edits or tracked privacy leaks found. No files modified or full suite rerun.",
+  "task_id": "TASK-0221"
+}

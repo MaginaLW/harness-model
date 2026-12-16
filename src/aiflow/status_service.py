@@ -116,6 +116,9 @@ class StatusSummary(_JsonReport):
     committed_scope_oos: tuple[str, ...] | None = field(
         default=(), repr=False, compare=False, kw_only=True
     )
+    sync_ineligible_paths: tuple[str, ...] = field(
+        default=(), repr=False, compare=False, kw_only=True
+    )
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -123,6 +126,7 @@ class StatusSummary(_JsonReport):
         d.pop("worktree_scope_paths", None)
         d.pop("policy_kind", None)
         d.pop("committed_scope_oos", None)
+        d.pop("sync_ineligible_paths", None)
         for k in ("next_events", "missing_conditions", "dirty_paths"):
             d[k] = list(d[k])
         return d
@@ -282,6 +286,7 @@ def _current_facts(
     gov_only = merge_scope = repo_ok = False
     worktree_non_gov = head_ahead_non_gov = subject_non_gov = False
     committed_scope_oos: tuple[str, ...] | None = ()
+    sync_ineligible_paths: tuple[str, ...] = ()
     allowed = task.get("allowed_scope")
     allowed_strs: tuple[str, ...] | None = (
         tuple(allowed)
@@ -311,22 +316,22 @@ def _current_facts(
                 head_commit=observed_head,
                 worktree_paths=getattr(context, "worktree_scope_paths", None),
             )
-            gov_only = scope.assess_governance_only_scope(
+            pending_sc = scope.assess_governance_only_scope(
                 (*paths.attestation, *paths.worktree), task_id=tid, repository_root=root
-            ).passed
+            )
+            gov_only = pending_sc.passed
+            sync_ineligible_paths = (
+                pending_sc.out_of_scope
+                if (
+                    not pending_sc.passed
+                    and not any(not p.startswith(".ai/tasks/") for p in pending_sc.out_of_scope)
+                )
+                else ()
+            )
             att_sc = scope.assess_governance_only_scope(
                 paths.attestation, task_id=tid, repository_root=root
             )
             head_ahead_non_gov = observed_head != subj and not att_sc.passed
-            unsyncable_att = (
-                att_sc.out_of_scope
-                if (
-                    observed_head != subj
-                    and not att_sc.passed
-                    and not any(not p.startswith(".ai/tasks/") for p in att_sc.out_of_scope)
-                )
-                else ()
-            )
             subject_non_gov = (
                 subj != base
                 and not scope.assess_governance_only_scope(
@@ -346,17 +351,17 @@ def _current_facts(
             )
             cand_paths = tuple(dict.fromkeys((*paths.committed, *paths.attestation)))
             if cand_paths:
-                if allowed_strs is None:
-                    committed_scope_oos = None
-                else:
-                    cand_oos = scope.assess_scope(
+                committed_scope_oos = (
+                    scope.assess_scope(
                         cand_paths,
                         allowed_strs,
                         task_id=tid,
                         repository_root=root,
                         cache_patterns=(),
                     ).out_of_scope
-                    committed_scope_oos = tuple(dict.fromkeys((*cand_oos, *unsyncable_att)))
+                    if allowed_strs is not None
+                    else None
+                )
             merge_scope = comm_ok and gov_only
         except errors.AiflowError:
             gov_only = merge_scope = False
@@ -415,6 +420,7 @@ def _current_facts(
         head_ahead_non_gov=head_ahead_non_gov,
         subject_non_gov=subject_non_gov,
         committed_scope_oos=committed_scope_oos,
+        sync_ineligible_paths=sync_ineligible_paths,
     )
     return facts
 
@@ -683,6 +689,8 @@ def summarize_task(repository_root: Path, task_id: str) -> StatusSummary:
     committed_oos: tuple[str, ...] | None = (
         tuple(str(p) for p in raw_committed_oos) if isinstance(raw_committed_oos, tuple) else None
     )
+    raw_sync = current.get("sync_ineligible_paths")
+    sync_ineligible = tuple(str(p) for p in raw_sync) if isinstance(raw_sync, tuple) else ()
     return StatusSummary(
         *(tid, g, rid, st_val, readiness, route, ver_lvl, next_events, missing),
         *(base, subj, ctx.head, ctx.worktree_dirty, ctx.dirty_paths, cls_status, app_status),
@@ -693,6 +701,7 @@ def summarize_task(repository_root: Path, task_id: str) -> StatusSummary:
         worktree_scope_paths=getattr(ctx, "worktree_scope_paths", None),
         policy_kind=str(current.get("policy_kind", "unavailable")),
         committed_scope_oos=committed_oos,
+        sync_ineligible_paths=sync_ineligible,
     )
 
 
