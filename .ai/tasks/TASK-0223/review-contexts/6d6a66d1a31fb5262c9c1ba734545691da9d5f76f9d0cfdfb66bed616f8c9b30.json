@@ -1,0 +1,155 @@
+{
+  "base_commit": "5f54648b2556cd66a881dffb467fa5dcf0ffc375",
+  "branch": "codex/fix-win-py312-stat-ctime",
+  "classification_input_sha256": "f0adf14992611931b42a497c33988bd3ae4302c82edafd85e368b4712c0de8ea",
+  "content": {
+    "allowed_scope": [
+      "src/aiflow/initialization_git.py",
+      "src/aiflow/node_execution.py",
+      "src/aiflow/installed_mutations.py",
+      "tests/unit/test_initialization_git.py",
+      "tests/unit/test_node_v0_outputs.py",
+      "tests/unit/test_installed_mutation_transactions.py"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Fix Windows CPython 3.12+ cross-API lstat/fstat st_ctime_ns false-positives in initialization_git, node_execution, and installed_mutations while preserving fail-closed TOCTOU checks (Issue #319)",
+        "impact_scope": [
+          "src/aiflow/initialization_git.py",
+          "src/aiflow/node_execution.py",
+          "src/aiflow/installed_mutations.py",
+          "tests/unit/test_initialization_git.py",
+          "tests/unit/test_node_v0_outputs.py",
+          "tests/unit/test_installed_mutation_transactions.py"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "diff_summary": {
+      "changed_paths": [
+        "src/aiflow/initialization_git.py",
+        "src/aiflow/installed_mutations.py",
+        "src/aiflow/node_execution.py",
+        "tests/unit/test_initialization_git.py",
+        "tests/unit/test_installed_mutation_transactions.py",
+        "tests/unit/test_node_v0_outputs.py"
+      ],
+      "files": [
+        {
+          "additions": 51,
+          "binary": false,
+          "deletions": 3,
+          "path": "src/aiflow/initialization_git.py"
+        },
+        {
+          "additions": 11,
+          "binary": false,
+          "deletions": 3,
+          "path": "src/aiflow/installed_mutations.py"
+        },
+        {
+          "additions": 63,
+          "binary": false,
+          "deletions": 5,
+          "path": "src/aiflow/node_execution.py"
+        },
+        {
+          "additions": 91,
+          "binary": false,
+          "deletions": 0,
+          "path": "tests/unit/test_initialization_git.py"
+        },
+        {
+          "additions": 80,
+          "binary": false,
+          "deletions": 0,
+          "path": "tests/unit/test_installed_mutation_transactions.py"
+        },
+        {
+          "additions": 90,
+          "binary": false,
+          "deletions": 0,
+          "path": "tests/unit/test_node_v0_outputs.py"
+        }
+      ],
+      "totals": {
+        "additions": 386,
+        "deletions": 11,
+        "files": 6
+      }
+    },
+    "goal": "Fix Windows CPython 3.12+ cross-API lstat/fstat st_ctime_ns false-positives in initialization_git, node_execution, and installed_mutations while preserving fail-closed TOCTOU checks (Issue #319)",
+    "route": "REVIEW",
+    "verification_level": "V1",
+    "verification_summary": {
+      "reproduce_command": [
+        "python",
+        "-m",
+        "aiflow",
+        "verify",
+        "TASK-0223",
+        "--actor",
+        "implementer"
+      ],
+      "required_checks": [
+        {
+          "check_id": "contract",
+          "status": "passed"
+        },
+        {
+          "check_id": "coverage_xml",
+          "status": "passed"
+        },
+        {
+          "check_id": "diff_coverage",
+          "status": "passed"
+        },
+        {
+          "check_id": "mypy",
+          "status": "passed"
+        },
+        {
+          "check_id": "regression_tests",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_format_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "scope",
+          "status": "passed"
+        },
+        {
+          "check_id": "smoke",
+          "status": "passed"
+        },
+        {
+          "check_id": "unit_tests",
+          "status": "passed"
+        }
+      ],
+      "unverified_scenarios": [],
+      "verification_level": "V1"
+    }
+  },
+  "context_sha256": "6d6a66d1a31fb5262c9c1ba734545691da9d5f76f9d0cfdfb66bed616f8c9b30",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "evidence_sha256": "b54835b5b03ac3425f6fac48db7399752244a85829ac9fae34183745c7417c36",
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "implementation",
+  "schema_version": "1.0",
+  "spec_sha256": "87312765d28fe55fa20b13bac1a77689c3628d7cc9665bb775af885290f84710",
+  "subject_commit": "b83fb1a2f25d1ba31984cb0cd46f06706c27eed6",
+  "task_id": "TASK-0223"
+}

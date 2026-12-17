@@ -1,0 +1,30 @@
+{
+  "context_sha256": "3b282095b7f70381a867fedc704496ba646d07f926186b87e2b6cdaa10bab226",
+  "findings": [
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0223/spec.md:15",
+        ".ai/tasks/TASK-0223/spec.md:46",
+        "src/aiflow/installed_mutations.py:299-310",
+        "src/aiflow/node_execution.py:488-497"
+      ],
+      "finding_id": "RF-001",
+      "location": {
+        "line": 12,
+        "path": ".ai/tasks/TASK-0223/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Bind MUT-V2-001 to the identity of the file read for transformation. A replacement after the read but before the current baseline can pass both proposed checks and receive the original file's transformed bytes. Require a regression test proving zero writes on that replacement."
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-17T09:50:40Z",
+  "review_id": "REV-0001",
+  "review_stage": "design",
+  "reviewer": "codex-independent-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "The frozen spec and review context match. The six-file scope covers all three affected modules and excludes #320. Identity and metadata semantics, POSIX strictness, legacy compatibility, Windows birthtime validation, acceptance criteria and Owner-only boundaries are appropriate. The mutation design leaves a gap between reading the source and establishing the write baseline.",
+  "task_id": "TASK-0223"
+}

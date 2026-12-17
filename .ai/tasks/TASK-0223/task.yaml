@@ -1,0 +1,75 @@
+allowed_scope:
+- src/aiflow/initialization_git.py
+- src/aiflow/node_execution.py
+- src/aiflow/installed_mutations.py
+- tests/unit/test_initialization_git.py
+- tests/unit/test_node_v0_outputs.py
+- tests/unit/test_installed_mutation_transactions.py
+base_commit: 5f54648b2556cd66a881dffb467fa5dcf0ffc375
+branch: codex/fix-win-py312-stat-ctime
+created_at: '2026-12-17T09:48:10Z'
+current_state: APPROVED_FOR_MERGE
+decision_units:
+- business_direction_count: 1
+  change_characteristics:
+    behavior_changed: true
+    code_modified: true
+    error_detectability: high
+    interaction_scope: cross_file
+    mechanical: false
+    regression_risk: true
+  controlled_actions: []
+  decision_unit_id: DU-001
+  external_side_effects: []
+  goal: 'Fix Windows CPython 3.12+ cross-API lstat/fstat st_ctime_ns false-positives
+    in initialization_git, node_execution, and installed_mutations while preserving
+    fail-closed TOCTOU checks (Issue #319)'
+  impact:
+    level: medium
+  impact_categories: []
+  impact_scope:
+  - src/aiflow/initialization_git.py
+  - src/aiflow/node_execution.py
+  - src/aiflow/installed_mutations.py
+  - tests/unit/test_initialization_git.py
+  - tests/unit/test_node_v0_outputs.py
+  - tests/unit/test_installed_mutation_transactions.py
+  inputs: []
+  permission_requirements: []
+  planned_actions:
+  - Implement the bounded task objective
+  protections:
+    dry_run: true
+    verified_backup: true
+  reversibility: reversible
+  schema_version: '1.0'
+  scope:
+    clear: true
+  task_id: TASK-0223
+  verification:
+    automatic: true
+    tools_missing: false
+  verification_methods:
+  - Define and run executable verification
+  verification_requirements:
+    acceptance_required: false
+    independent_verifier_required: false
+    integration_required: false
+    targeted_mutation_required: false
+forbidden_actions:
+- deploy
+- delete
+- secret_export
+- paid_external_call
+frozen_spec_sha256: 87312765d28fe55fa20b13bac1a77689c3628d7cc9665bb775af885290f84710
+goal: 'Fix Windows CPython 3.12+ cross-API lstat/fstat st_ctime_ns false-positives
+  in initialization_git, node_execution, and installed_mutations while preserving
+  fail-closed TOCTOU checks (Issue #319)'
+repository_id: b85e5a53-4935-4436-bdbc-c26a241bfae8
+schema_version: '1.0'
+spec_frozen_at: '2026-12-17T09:57:35Z'
+subject_commit: b83fb1a2f25d1ba31984cb0cd46f06706c27eed6
+task_id: TASK-0223
+updated_at: '2026-12-17T10:20:59Z'
+worktree_dirty: false
+worktree_dirty_paths: []
