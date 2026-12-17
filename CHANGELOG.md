@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **CLI 帮助体系加固与 `observe` 非 UTF-8 管道编码安全（`TASK-0226`，`PR #327`）**：在 `src/aiflow/cli.py` 加固 `_add_specs`（`partition(":h=")` 保留冒号帮助、清理退役 `^+` 标记、非法 token 立即抛 `ValueError`），补全全部子命令参数与互斥组英文帮助并严格对齐运行时约束（涵盖 `verify` 退出码 `0` / `--abandon` / `--finalize` / `--check` V2 要求、`start --recover` 中断创建标记与精确冲突清单、`begin --reason` 重试必填与 `init uninstall` `.ai/tasks`+`.ai/mutations` 历史范围），将 `init --help` 推荐命令前置并区分 `resolve` 与 `review resolve`；新增 `_is_utf8_encoding` 与 `_write_compact_json` 使 `observe` 在 UTF-8/`StringIO` 逐字节不变的同时对非 UTF-8 二进制管道直写 RFC 8259 纯 ASCII 字节，并在 `_write_line` 捕获 `LookupError`。经独立跨家族设计/实现复审 `REV-0001..REV-0006 APPROVE`（闭环 `RF-001..RF-013`，0 项未决）、V1 `10/10`（`1,312 passed`，`src/aiflow/cli.py` diff 覆盖率 `100%`，综合覆盖率 `93%`）、`aiflow gate` 与 Linux `ai-quality-gate` 合入（`58f2d3d8`）并完成 `MERGED` 收尾。
+
 ## 0.6.2 - 2026-12-17
 
 - **版本基线升级（`TASK-0225`）**：源码包、`__version__`、`CLI_VERSION`、`uv.lock`、`README.md` 及展示回退标签由 `0.6.1` 升级至 `0.6.2`，收敛纳入 `TASK-0223`（`PR #321` / `#322`、Issues `#319` / `#317`，Windows CPython 3.12+ 跨 `lstat`/`fstat` 文件身份校验修复）与 `TASK-0224`（`PR #323` / `#324`、Issues `#320` / `#318`，`ResourceSdist` 与 `MANIFEST.in` `README.md` 打包修复），`POLICY_VERSION` 保持 `2.6.0`、`BUNDLE_VERSION` 保持 `1.0`，第三方依赖零变更；`v0.6.2` annotated tag 与 GitHub Release 留待合入 `main` 后由项目所有者执行。
