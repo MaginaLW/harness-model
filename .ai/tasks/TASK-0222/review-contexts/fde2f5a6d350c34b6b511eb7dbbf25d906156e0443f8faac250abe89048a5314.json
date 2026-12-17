@@ -1,0 +1,182 @@
+{
+  "base_commit": "4a018abec72849f431e43b420ed7452a7baaa90f",
+  "branch": "codex/release-v0.6.1",
+  "classification_input_sha256": "b1e95d4237089fe2864907b50935db287245691b114ed3dd370f327c404c0121",
+  "content": {
+    "allowed_scope": [
+      "pyproject.toml",
+      "uv.lock",
+      "src/aiflow/__init__.py",
+      "src/aiflow/resource_bundle.py",
+      "tests/unit/test_cli.py",
+      "tests/unit/test_resource_bundle.py",
+      "examples/showcase/build_dashboard.py",
+      "CHANGELOG.md",
+      "README.md"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Bump aiflow release baseline from 0.6.0 to 0.6.1 (consolidating TASK-0220 Codex snapshot/check hardening and TASK-0221 unstarted verification drift detection) without creating git tag or Release",
+        "impact_scope": [
+          "pyproject.toml",
+          "uv.lock",
+          "src/aiflow/__init__.py",
+          "src/aiflow/resource_bundle.py",
+          "tests/unit/test_cli.py",
+          "tests/unit/test_resource_bundle.py",
+          "examples/showcase/build_dashboard.py",
+          "CHANGELOG.md",
+          "README.md"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "diff_summary": {
+      "changed_paths": [
+        "CHANGELOG.md",
+        "README.md",
+        "examples/showcase/build_dashboard.py",
+        "pyproject.toml",
+        "src/aiflow/__init__.py",
+        "src/aiflow/resource_bundle.py",
+        "tests/unit/test_cli.py",
+        "tests/unit/test_resource_bundle.py",
+        "uv.lock"
+      ],
+      "files": [
+        {
+          "additions": 3,
+          "binary": false,
+          "deletions": 0,
+          "path": "CHANGELOG.md"
+        },
+        {
+          "additions": 3,
+          "binary": false,
+          "deletions": 3,
+          "path": "README.md"
+        },
+        {
+          "additions": 1,
+          "binary": false,
+          "deletions": 1,
+          "path": "examples/showcase/build_dashboard.py"
+        },
+        {
+          "additions": 1,
+          "binary": false,
+          "deletions": 1,
+          "path": "pyproject.toml"
+        },
+        {
+          "additions": 1,
+          "binary": false,
+          "deletions": 1,
+          "path": "src/aiflow/__init__.py"
+        },
+        {
+          "additions": 1,
+          "binary": false,
+          "deletions": 1,
+          "path": "src/aiflow/resource_bundle.py"
+        },
+        {
+          "additions": 2,
+          "binary": false,
+          "deletions": 2,
+          "path": "tests/unit/test_cli.py"
+        },
+        {
+          "additions": 2,
+          "binary": false,
+          "deletions": 2,
+          "path": "tests/unit/test_resource_bundle.py"
+        },
+        {
+          "additions": 1,
+          "binary": false,
+          "deletions": 1,
+          "path": "uv.lock"
+        }
+      ],
+      "totals": {
+        "additions": 15,
+        "deletions": 12,
+        "files": 9
+      }
+    },
+    "goal": "Bump aiflow release baseline from 0.6.0 to 0.6.1 (consolidating TASK-0220 Codex snapshot/check hardening and TASK-0221 unstarted verification drift detection) without creating git tag or Release",
+    "route": "REVIEW",
+    "verification_level": "V1",
+    "verification_summary": {
+      "reproduce_command": [
+        "python",
+        "-m",
+        "aiflow",
+        "verify",
+        "TASK-0222",
+        "--actor",
+        "implementer"
+      ],
+      "required_checks": [
+        {
+          "check_id": "contract",
+          "status": "passed"
+        },
+        {
+          "check_id": "coverage_xml",
+          "status": "passed"
+        },
+        {
+          "check_id": "diff_coverage",
+          "status": "passed"
+        },
+        {
+          "check_id": "mypy",
+          "status": "passed"
+        },
+        {
+          "check_id": "regression_tests",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_format_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "scope",
+          "status": "passed"
+        },
+        {
+          "check_id": "smoke",
+          "status": "passed"
+        },
+        {
+          "check_id": "unit_tests",
+          "status": "passed"
+        }
+      ],
+      "unverified_scenarios": [],
+      "verification_level": "V1"
+    }
+  },
+  "context_sha256": "fde2f5a6d350c34b6b511eb7dbbf25d906156e0443f8faac250abe89048a5314",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "evidence_sha256": "4e6ed6eb5e294f79e85326b53ca55bca0f171b0114199e9a7273e6740cff64d3",
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "implementation",
+  "schema_version": "1.0",
+  "spec_sha256": "a974a62e3f292c44f7bb75d8516d0180237a717901502a2d187e1ee55b904be9",
+  "subject_commit": "55de64c5b6f4c5f01cc82dcecd52d7098b62c449",
+  "task_id": "TASK-0222"
+}

@@ -1,0 +1,45 @@
+[
+  {
+    "actor": "project-owner",
+    "approval_type": "spec",
+    "approved_at": "2026-12-16T23:30:47Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "4a018abec72849f431e43b420ed7452a7baaa90f",
+    "decision_unit_id": "DU-001",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权: independent design review REV-0002 APPROVE with 0 open findings for frozen spec a974a62e3f292c44f7bb75d8516d0180237a717901502a2d187e1ee55b904be9 (resolving REV-0001 RF-001 and RF-002); tag/Release remain Owner-only.",
+    "schema_version": "1.0",
+    "spec_sha256": "a974a62e3f292c44f7bb75d8516d0180237a717901502a2d187e1ee55b904be9",
+    "subject_commit": "4a018abec72849f431e43b420ed7452a7baaa90f",
+    "task_id": "TASK-0222"
+  },
+  {
+    "actor": "project-owner",
+    "approval_type": "spec",
+    "approved_at": "2026-12-16T23:58:12Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "4a018abec72849f431e43b420ed7452a7baaa90f",
+    "decision_unit_id": "DU-001",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权: independent design review REV-0004 APPROVE with 0 open findings for refrozen spec 0617cd4982388cf17bab01e521202e91f81b32ddc120cde2b6c1223fc9841b22 addressing REV-0003 RF-001; tag/Release remain Owner-only.",
+    "schema_version": "1.0",
+    "spec_sha256": "0617cd4982388cf17bab01e521202e91f81b32ddc120cde2b6c1223fc9841b22",
+    "subject_commit": "55de64c5b6f4c5f01cc82dcecd52d7098b62c449",
+    "task_id": "TASK-0222"
+  },
+  {
+    "actor": "project-owner",
+    "approval_type": "code",
+    "approved_at": "2026-12-17T00:26:46Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "4a018abec72849f431e43b420ed7452a7baaa90f",
+    "decision_unit_id": "DU-001",
+    "evidence_sha256": "f6217f90b54a286f738ea31c3b2a488b283c17c6a85276299cbe189cd63d3533",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权: independent implementation review REV-0005 APPROVE with 0 open findings for commit 70e32f90513bb0149ee749d9b74fc58e21103f2c and passing V1 10/10 verification (1,290 passed, 12 skipped, 92% combined coverage, diff_coverage passed); tag/Release remain Owner-only.",
+    "schema_version": "1.0",
+    "spec_sha256": "0617cd4982388cf17bab01e521202e91f81b32ddc120cde2b6c1223fc9841b22",
+    "subject_commit": "70e32f90513bb0149ee749d9b74fc58e21103f2c",
+    "task_id": "TASK-0222"
+  }
+]

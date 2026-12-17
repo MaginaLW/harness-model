@@ -1,0 +1,51 @@
+{
+  "base_commit": "4a018abec72849f431e43b420ed7452a7baaa90f",
+  "branch": "codex/release-v0.6.1",
+  "classification_input_sha256": "a829b58567ff9edd0235d758e1acc09c109c29d0a6bd86b1d94a02debc216a77",
+  "content": {
+    "allowed_scope": [
+      "pyproject.toml",
+      "uv.lock",
+      "src/aiflow/__init__.py",
+      "src/aiflow/resource_bundle.py",
+      "tests/unit/test_cli.py",
+      "tests/unit/test_resource_bundle.py",
+      "examples/showcase/build_dashboard.py",
+      "CHANGELOG.md",
+      "README.md"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Bump aiflow release baseline from 0.6.0 to 0.6.1 (consolidating TASK-0220 Codex snapshot/check hardening and TASK-0221 unstarted verification drift detection) without creating git tag or Release",
+        "impact_scope": [
+          "pyproject.toml",
+          "uv.lock",
+          "src/aiflow/__init__.py",
+          "src/aiflow/resource_bundle.py",
+          "tests/unit/test_cli.py",
+          "tests/unit/test_resource_bundle.py",
+          "examples/showcase/build_dashboard.py",
+          "CHANGELOG.md",
+          "README.md"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "goal": "Bump aiflow release baseline from 0.6.0 to 0.6.1 (consolidating TASK-0220 Codex snapshot/check hardening and TASK-0221 unstarted verification drift detection) without creating git tag or Release",
+    "route": "REVIEW",
+    "verification_level": "V1"
+  },
+  "context_sha256": "42c1436e2132a9be6c5f9d0e3e9f3139719d9f8eba678670b60a738e78b7246d",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "design",
+  "schema_version": "1.0",
+  "spec_sha256": "0617cd4982388cf17bab01e521202e91f81b32ddc120cde2b6c1223fc9841b22",
+  "task_id": "TASK-0222"
+}
