@@ -5,7 +5,7 @@ allowed_scope:
 base_commit: 046637d8e0c57e141cd6865ae170db9e41cca668
 branch: codex/cli-p1-help-and-observe-encoding
 created_at: '2026-12-17T15:10:23Z'
-current_state: APPROVED_FOR_MERGE
+current_state: MERGED
 decision_units:
 - business_direction_count: 1
   change_characteristics:
@@ -64,6 +64,6 @@ schema_version: '1.0'
 spec_frozen_at: '2026-12-17T15:18:09Z'
 subject_commit: 46c177eb082f9803590ff5b087468a98a3c22e36
 task_id: TASK-0226
-updated_at: '2026-12-17T16:51:04Z'
+updated_at: '2026-12-17T23:47:41Z'
 worktree_dirty: false
 worktree_dirty_paths: []
