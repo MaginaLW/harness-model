@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import json
 import sys
 from argparse import ArgumentParser, Namespace, RawDescriptionHelpFormatter
@@ -80,75 +81,162 @@ _CHOICES: dict[str, list[str]] = {
 }
 
 _CMD_TABLE = """
-start|create or recover an AI Flow task|--objective|--allow:+:=[]|--forbid-action:+:=[]|\
---allow-detached:*|--recover:m=TASK-ID
-facts|record explicit risk facts before classification|task_id|--decision-unit:!|--input:!:p|\
---actor:!|--dry-run:*
-classify|classify a task using the active Policy|task_id|--actor:!
-freeze|validate and freeze a task specification|task_id|--actor:!
-answer|record an ASK selection and freeze its spec|task_id|--options-file:!:p|--select:!|\
---actor:!|--reason:!
-begin|begin implementation or retry|task_id|--actor:!|--reason
-sync|synchronize an explicitly scoped task subject|task_id|--actor:!
-verify|run controlled verification|task_id|--actor|--reason|--ci:*|--ci-run-dir:p|--output:p|\
+start|create or recover an AI Flow task|\
+--objective:h=task goal (required when creating a new task; mutually exclusive with --recover)|\
+--allow:+:=[]:h=allowed repository path or glob pattern (repeatable)|\
+--forbid-action:+:=[]:h=explicitly forbidden action name (repeatable)|\
+--allow-detached:*:h=allow starting a task on a detached HEAD|\
+--recover:m=TASK-ID:h=resume an existing incomplete task (mutually exclusive with creation flags)
+facts|record explicit risk facts before classification|task_id:h=target task ID|\
+--decision-unit:!:h=decision unit ID (e.g. DU-001)|\
+--input:!:p:h=UTF-8 JSON file containing explicit risk facts|\
+--actor:!:h=actor recording the risk facts|\
+--dry-run:*:h=validate risk facts without modifying task files
+classify|classify a task using the active Policy|task_id:h=target task ID|\
+--actor:!:h=actor recording the classification
+freeze|validate and freeze a task specification|task_id:h=target task ID|\
+--actor:!:h=actor freezing the task specification
+answer|record an ASK selection and freeze its spec|task_id:h=target task ID|\
+--options-file:!:p:h=JSON file listing candidate ASK options|\
+--select:!:h=selected option ID|--actor:!:h=actor recording the ASK decision|\
+--reason:!:h=rationale for the selected option
+begin|begin implementation or retry|task_id:h=target task ID|\
+--actor:!:h=actor starting or retrying implementation|\
+--reason:h=optional reason when retrying after failure
+sync|synchronize an explicitly scoped task subject|task_id:h=target task ID|\
+--actor:!:h=actor synchronizing the subject commit
+verify|run controlled verification|task_id:h=target task ID|\
+--actor:h=actor running local verification (not used with --ci)|\
+--reason:h=reason for --abandon or verification note|\
+--ci:*:h=run read-only CI verification without mutating the task ledger|\
+--ci-run-dir:p:h=directory for CI verification run artifacts|\
+--output:p:h=output path for generated verification evidence JSON|\
 --node-materials:m=SHA256:h=bound Node material selector|\
 --installed-mutations:m=IMUT-ID:h=completed local Node V2 mutation run
-approve|record a version-bound approval|task_id|--type:!:c=atype|--actor:!|--reason:!|\
---action-file:p|--authorization-mode:c=auth:h=explicit authorization mode \
-(direct_human or standing_delegation)
-gate|evaluate the read-only merge gate|task_id|--evidence:p|--format:c=fmt:=text
-close|record an externally completed merge|task_id|--result:!:c=res|--merge-commit:!|--actor:!
-escalate|raise a task's governance route|task_id|--to:!:c=route|--reason-code:!:c=erc|\
---impact:!|--next-step:!|--actor:!|--existing-work:=preserve_and_reassess
-resolve|record evidence for an escalation condition|task_id|--condition:!|--evidence-ref:!:^+|\
---reason:!|--actor:!|--authorize-downgrade:*
-list|list governed tasks without mutating files|--format:c=fmt:=text
-status|show a read-only task summary|task_id|--format:c=fmt:=text
-advise|show a read-only non-scoring advisory report|task_id|--format:c=fmt:=text
-validate|validate governed task artifacts|task_id
-scope|validate the final task Git scope|task_id
+approve|record a version-bound approval|task_id:h=target task ID|\
+--type:!:c=atype:h=approval type to record|--actor:!:h=actor recording the approval|\
+--reason:!:h=justification for the approval|\
+--action-file:p:h=action request JSON file (required for --type action)|\
+--authorization-mode:c=auth:h=explicit authorization mode (direct_human or standing_delegation)
+gate|evaluate the read-only merge gate|task_id:h=target task ID|\
+--evidence:p:h=optional external evidence JSON file (e.g. from CI)|\
+--format:c=fmt:=text:h=output format (default: text)
+close|record an externally completed merge|task_id:h=target task ID|\
+--result:!:c=res:h=externally completed merge outcome|\
+--merge-commit:!:h=40-character merge commit SHA on target branch|\
+--actor:!:h=actor recording the task closeout
+escalate|raise a task's governance route|task_id:h=target task ID|\
+--to:!:c=route:h=target governance route to raise to|\
+--reason-code:!:c=erc:h=structured escalation reason code|\
+--impact:!:h=summary of risk or scope impact|\
+--next-step:!:h=required next action before continuing|\
+--actor:!:h=actor recording the escalation|\
+--existing-work:=preserve_and_reassess:h=disposition of existing work \
+(default: preserve_and_reassess)
+resolve|record evidence for an escalation condition (use 'review resolve' for review findings)|\
+task_id:h=target task ID|--condition:!:h=escalation condition identifier being resolved|\
+--evidence-ref:!:+:h=evidence reference supporting resolution (repeatable)|\
+--reason:!:h=explanation of how the condition was resolved|\
+--actor:!:h=actor recording the resolution|\
+--authorize-downgrade:*:h=explicitly authorize route downgrade when permitted
+list|list governed tasks without mutating files|--format:c=fmt:=text:h=output format (default: text)
+status|show a read-only task summary|task_id:h=target task ID|\
+--format:c=fmt:=text:h=output format (default: text)
+advise|show a read-only non-scoring advisory report|task_id:h=target task ID|\
+--format:c=fmt:=text:h=output format (default: text)
+validate|validate governed task artifacts|task_id:h=target task ID
+scope|validate the final task Git scope|task_id:h=target task ID
 """.strip()
 
 _REVIEW_TABLE = """
-context|build a deterministic minimal review context|task_id|--stage:!:c=stage|--output:p|\
+context|build a deterministic minimal review context|task_id:h=target task ID|\
+--stage:!:c=stage:h=review stage to build context for|\
+--output:p:h=write deterministic review context JSON to file|\
 --sdk-review-enable-once:*:h=explicitly request one supplemental SDK document review once|\
---sdk-review-document:+|--sdk-review-reference-document:+|--sdk-review-question|\
---sdk-review-output:p|--sdk-review-global-instructions-sha256
-record|persist an immutable structured review|task_id|--input:!:p|--actor:!
-resolve|append a finding-resolution revision|task_id|--review:!|--finding:!|--reason:!|--actor:!
-show|show latest structured reviews|task_id|--stage:c=stage|--format:c=fmt:=text
+--sdk-review-document:+:h=changed docs/ file path for supplemental SDK review (repeatable)|\
+--sdk-review-reference-document:+:h=reference document path for \
+supplemental SDK review (repeatable)|\
+--sdk-review-question:h=review question for supplemental SDK review|\
+--sdk-review-output:p:h=output path for supplemental SDK review receipt|\
+--sdk-review-global-instructions-sha256:h=expected SHA-256 of global instructions for SDK review
+record|persist an immutable structured review|task_id:h=target task ID|\
+--input:!:p:h=UTF-8 JSON file containing the structured review record|\
+--actor:!:h=reviewer actor recording the review
+resolve|append a finding-resolution revision to a structured review|task_id:h=target task ID|\
+--review:!:h=review ID containing the finding (e.g. REV-0001)|\
+--finding:!:h=finding ID to mark resolved (e.g. RF-001)|\
+--reason:!:h=explanation of how the finding was resolved|\
+--actor:!:h=actor recording the finding resolution
+show|show latest structured reviews|task_id:h=target task ID|\
+--stage:c=stage:h=optional review stage filter|--format:c=fmt:=text:h=output format (default: text)
 """.strip()
 
 _INIT_TABLE = """
-inspect|inspect repo layout and existing .ai/ state|--target:!:p
-preview|render a read-only initialization preview plan|--target:!:p|--bundle-root:p|\
---policy-candidate-root:p|--profile:=native-python-v1
-migration-plan|plan migration from unmanaged .ai/ files|--target:!:p|--bundle-root:p|\
---policy-candidate-root:p|--profile:=native-python-v1
-apply|apply a reviewed preview and policy-review pair|--target:!:p|--bundle-root:p|\
---policy-candidate-root:p|--preview:!:p|--policy-review:!:p
-render-python-policy|render portable Python coverage/CI policy files|--output-dir:!:p|\
---cov-target:!|--source:!:^+|--bundle-root:p
 install|one-step install of .ai/, AGENTS, CI (recommended)|\
---target:!:p|--bundle-root:p|--policy-candidate-root:p|--cov-target|--source:+|--dry-run:*|\
---profile:=native-python-v1|--reviewer:=self-install|--with-agents:*|--with-ci:*
-upgrade|non-destructively upgrade .ai/ files (recommended)|--target:!:p|\
---bundle-root:p|--policy-candidate-root:p|--cov-target|--source:+|--dry-run:*|\
---profile|--reviewer:=self-upgrade|--force:*
-uninstall|cleanly remove managed aiflow setup (recommended)|--target:!:p|--dry-run:*|\
---force:*
+--target:!:p:h=target repository directory|\
+--bundle-root:p:h=optional custom seed resource bundle root|\
+--policy-candidate-root:p:h=optional candidate policy directory|\
+--cov-target:h=coverage target package name for Python policy|\
+--source:+:h=source directory for Python coverage policy (repeatable)|\
+--dry-run:*:h=preview planned changes without writing files (default writes files)|\
+--profile:=native-python-v1:h=initialization profile name (default: native-python-v1)|\
+--reviewer:=self-install:h=reviewer label recorded in initialization receipt|\
+--with-agents:*:h=also install repository AGENTS guidance file|\
+--with-ci:*:h=also install CI quality-gate workflow
+upgrade|non-destructively upgrade .ai/ files (recommended)|\
+--target:!:p:h=target repository directory|\
+--bundle-root:p:h=optional custom seed resource bundle root|\
+--policy-candidate-root:p:h=optional candidate policy directory|\
+--cov-target:h=coverage target package name for Python policy|\
+--source:+:h=source directory for Python coverage policy (repeatable)|\
+--dry-run:*:h=preview planned changes without writing files (default writes files)|\
+--profile:h=optional initialization profile override|\
+--reviewer:=self-upgrade:h=reviewer label recorded in upgrade receipt|\
+--force:*:h=overwrite modified managed files when upgrading
+uninstall|cleanly remove managed aiflow setup (recommended)|\
+--target:!:p:h=target repository directory|\
+--dry-run:*:h=preview planned removals without writing files (default writes changes)|\
+--force:*:h=remove managed files even if locally modified
+inspect|inspect repo layout and existing .ai/ state|--target:!:p:h=target repository directory
+preview|render a read-only initialization preview plan|--target:!:p:h=target repository directory|\
+--bundle-root:p:h=optional custom seed resource bundle root|\
+--policy-candidate-root:p:h=optional candidate policy directory|\
+--profile:=native-python-v1:h=initialization profile name (default: native-python-v1)
+migration-plan|plan migration from unmanaged .ai/ files|--target:!:p:h=target repository directory|\
+--bundle-root:p:h=optional custom seed resource bundle root|\
+--policy-candidate-root:p:h=optional candidate policy directory|\
+--profile:=native-python-v1:h=initialization profile name (default: native-python-v1)
+apply|apply a reviewed preview and policy-review pair|--target:!:p:h=target repository directory|\
+--bundle-root:p:h=optional custom seed resource bundle root|\
+--policy-candidate-root:p:h=optional candidate policy directory|\
+--preview:!:p:h=reviewed preview JSON file outside the target worktree|\
+--policy-review:!:p:h=policy review JSON file outside the target worktree
+render-python-policy|render portable Python coverage/CI policy files|\
+--output-dir:!:p:h=output directory for rendered Python policy files|\
+--cov-target:!:h=coverage target package name|\
+--source:!:+:h=source directory for Python coverage policy (repeatable)|\
+--bundle-root:p:h=optional custom seed resource bundle root
 """.strip()
 
 _CODEX_TABLE = """
-render|render offline Codex permission profiles and execpolicy rules|--output-dir:p|\
---profile:=aiflow-workspace|--dry-run:*|--format:c=fmt:=json
-check|check a Codex config.toml for conflicts without activating|--config:!:p|\
+render|render offline Codex permission profiles and execpolicy rules|\
+--output-dir:p:h=directory to write rendered Codex bundle files|\
+--profile:=aiflow-workspace:h=default Codex permission profile (default: aiflow-workspace)|\
+--dry-run:*:h=preview planned changes without writing files (default writes files)|\
+--format:c=fmt:=json:h=output format (default: json)
+check|check a Codex config.toml for conflicts without activating|\
+--config:!:p:h=Codex config.toml file to inspect|\
 --user-config:p:h=also check for mixed sandbox settings across user and project layers|\
---format:c=fmt:=json
-activate|plan or apply repo-local Codex permission activation|--profile:=aiflow-workspace|\
---target-dir:p|--apply:*|--format:c=fmt:=json
-rollback|plan or apply atomic rollback of repo-local Codex activation|--target-dir:p|\
---apply:*|--format:c=fmt:=json
+--format:c=fmt:=json:h=output format (default: json)
+activate|plan or apply repo-local Codex permission activation|\
+--profile:=aiflow-workspace:h=default Codex permission profile (default: aiflow-workspace)|\
+--target-dir:p:h=optional target directory for repo-local activation|\
+--apply:*:h=apply changes to disk (default is dry-run preview)|\
+--format:c=fmt:=json:h=output format (default: json)
+rollback|plan or apply atomic rollback of repo-local Codex activation|\
+--target-dir:p:h=optional target directory for repo-local rollback|\
+--apply:*:h=apply rollback changes to disk (default is dry-run preview)|\
+--format:c=fmt:=json:h=output format (default: json)
 """.strip()
 
 
@@ -168,16 +256,44 @@ def _write_line(text: str, *, stream: TextIO | None = None) -> None:
     print(text, file=t)
 
 
+def _is_utf8_encoding(encoding: object) -> bool:
+    if not isinstance(encoding, str) or not encoding:
+        return True
+    try:
+        return codecs.lookup(encoding).name == "utf-8"
+    except LookupError:
+        return False
+
+
+def _write_compact_json(obj: object, *, stream: TextIO | None = None) -> None:
+    """Write compact canonical JSON while keeping non-UTF-8 pipes RFC 8259 valid."""
+    target = sys.stdout if stream is None else stream
+    enc = getattr(target, "encoding", None)
+    if _is_utf8_encoding(enc):
+        text = json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        target.write(text + "\n")
+        return
+    ascii_line = json.dumps(obj, ensure_ascii=True, sort_keys=True, separators=(",", ":")) + "\n"
+    buf = getattr(target, "buffer", None)
+    if buf is not None:
+        target.flush()
+        buf.write(ascii_line.encode("ascii"))
+        buf.flush()
+        return
+    target.write(ascii_line)
+
+
 def _add_specs(target: Any, specs: Sequence[str]) -> None:
     for spec in specs:
-        flag, *parts = spec.split(":")
+        head, has_help, help_text = spec.partition(":h=")
+        flag, *parts = head.split(":")
         kw: dict[str, Any] = {}
         for p in parts:
             if p == "!":
                 kw["required"] = True
             elif p == "p":
                 kw["type"] = Path
-            elif p in {"+", "^+"}:
+            elif p == "+":
                 kw["action"] = "append"
             elif p == "*":
                 kw["action"] = "store_true"
@@ -187,8 +303,12 @@ def _add_specs(target: Any, specs: Sequence[str]) -> None:
                 kw["choices"] = _CHOICES[p[2:]]
             elif p.startswith("n="):
                 kw["nargs"] = p[2:]
-            elif p[:2] in {"m=", "d=", "h="}:
-                kw[{"m": "metavar", "d": "dest", "h": "help"}[p[0]]] = p[2:]
+            elif p[:2] in {"m=", "d="}:
+                kw[{"m": "metavar", "d": "dest"}[p[0]]] = p[2:]
+            else:
+                raise ValueError(f"Unsupported CLI argument spec token: {p!r}")
+        if has_help:
+            kw["help"] = help_text
         target.add_argument(flag, **kw)
 
 
@@ -241,9 +361,20 @@ def build_parser() -> ArgumentParser:
         ),
         usage="aiflow observe TASK-ID --input FILE --mode {apply,dry-run,ci} [--actor ACTOR]",
     )
+    cmds["verify"].description = (
+        "Run controlled verification. Exit code 0 means the command completed "
+        "(recording verification evidence on normal/finalize paths, or recording FAILED "
+        "without creating or updating evidence.json on --abandon); check the reported "
+        "conclusion or run 'aiflow gate' for pass/reject exit status."
+    )
     _add_specs(
         cmds["verify"].add_mutually_exclusive_group(),
-        ("--check:+:=[]", "--finalize:*", "--abandon:*"),
+        (
+            "--check:+:=[]:h=run only the named check ID provisionally (repeatable)",
+            "--finalize:*:h=finalize a provisional verification run",
+            "--abandon:*:h=abandon an interrupted verification run "
+            "(records FAILED without updating evidence.json)",
+        ),
     )
     init = _cmd(sub, "init", "preview or apply reviewed repository resources", ()).add_subparsers(
         dest="init_command", required=True
@@ -255,7 +386,10 @@ def build_parser() -> ArgumentParser:
     }
     _add_specs(
         init_cmds["uninstall"].add_mutually_exclusive_group(),
-        ("--keep-history:*", "--purge-history:*"),
+        (
+            "--keep-history:*:h=retain .ai/tasks history when uninstalling",
+            "--purge-history:*:h=delete .ai/tasks history along with managed files",
+        ),
     )
     codex = _cmd(
         sub, "codex", "prepare offline Codex permission profiles and checks", ()
@@ -611,13 +745,7 @@ def _dispatch(args: Namespace, root: Path) -> int:
         obs = run_observation_file(
             root, args.task_id, args.input, mode=parse_observation_mode(args.mode), actor=args.actor
         )
-        obs_out = json.dumps(
-            serialize_observation_result(obs),
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        )
-        print(obs_out)
+        _write_compact_json(serialize_observation_result(obs))
         return 0 if obs.decision.execution_allowed else 2
     elif cmd == "verify":
         ex = (
