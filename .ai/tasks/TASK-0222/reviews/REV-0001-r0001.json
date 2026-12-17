@@ -1,0 +1,45 @@
+{
+  "context_sha256": "b4b523c58c6c7283f103a60eb93e93eaf6180573f5df36c567c852c0da8498b3",
+  "findings": [
+    {
+      "evidence_refs": [
+        "README.md:9",
+        "git log --first-parent --merges --format=%s 4a018abec72849f431e43b420ed7452a7baaa90f",
+        ".ai/tasks/TASK-0221/spec.md:5"
+      ],
+      "finding_id": "RF-001",
+      "location": {
+        "line": 18,
+        "path": ".ai/tasks/TASK-0222/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Replace the unsupported 315+ PR count with a verified count. The base has 295 distinct first-parent PR merges through #314, and issues share the numbering sequence."
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0221/spec.md:5",
+        "CHANGELOG.md:7-8",
+        "78c43fd3",
+        "4a018abe"
+      ],
+      "finding_id": "RF-002",
+      "location": {
+        "line": 17,
+        "path": ".ai/tasks/TASK-0222/spec.md"
+      },
+      "severity": "low",
+      "status": "open",
+      "title": "Identify #293 as an issue alongside PRs #313 and #314 in the spec. Preserve both Unreleased entries verbatim."
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-16T23:27:00Z",
+  "review_id": "REV-0001",
+  "review_stage": "design",
+  "reviewer": "codex-independent-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "Both hashes match. The spec covers all 11 active references across eight files, preserves historical records, policy and bundle versions, Beta status, dependencies and bootstrap mode, and explicitly prohibits tag creation, tag pushes and GitHub Releases. No local identifiers or absolute paths were found. The release documentation needs two factual corrections.",
+  "task_id": "TASK-0222"
+}

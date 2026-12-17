@@ -1,0 +1,31 @@
+{
+  "context_sha256": "fde2f5a6d350c34b6b511eb7dbbf25d906156e0443f8faac250abe89048a5314",
+  "findings": [
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0222/spec.md:18",
+        "src/aiflow/storage.py:153",
+        "git log --all --full-history -m --name-only --format= --no-renames -- '.ai/tasks/*/task.yaml'",
+        "b2eebdbf:docs/archive/operations/maintenance-status-history.md:31",
+        ".ai/tasks/TASK-0222/task.yaml"
+      ],
+      "finding_id": "RF-001",
+      "location": {
+        "line": 9,
+        "path": "README.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "TASK-0222 is the highest ID. All local Git refs contain 216 distinct historical task.yaml IDs, or 217 including the pending ledger. Supply evidence for 222 tasks or revise and refreeze the spec to say 'through TASK-0222'."
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-16T23:54:47Z",
+  "review_id": "REV-0003",
+  "review_stage": "implementation",
+  "reviewer": "codex-independent-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "All three hashes match. The nine-file 0.6.1 diff follows the frozen spec. Only aiflow changed in uv.lock (+1/-1). Policy, bundle, Beta status and historical content are intact. V1 passed 10/10 at 55de64c5. Verified 30,825 nonblank lines, 1,290 passed tests, 295 distinct PR merges and the TASK-0221 receipt. No Owner-only edits, new tags, Releases or tracked privacy leaks found. The exact task count lacks support.",
+  "task_id": "TASK-0222"
+}
