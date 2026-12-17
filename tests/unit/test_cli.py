@@ -181,8 +181,10 @@ def test_all_subcommand_arguments_have_help_and_init_resolve_discoverability(
     init_help = run_aiflow("init", "--help")
     review_help = run_aiflow("review", "--help")
     start_help = run_aiflow("start", "--help")
+    begin_help = run_aiflow("begin", "--help")
     verify_help = run_aiflow("verify", "--help")
     install_help = run_aiflow("init", "install", "--help")
+    uninstall_help = run_aiflow("init", "uninstall", "--help")
     render_help = run_aiflow("codex", "render", "--help")
     activate_help = run_aiflow("codex", "activate", "--help")
     rollback_help = run_aiflow("codex", "rollback", "--help")
@@ -192,8 +194,10 @@ def test_all_subcommand_arguments_have_help_and_init_resolve_discoverability(
         init_help,
         review_help,
         start_help,
+        begin_help,
         verify_help,
         install_help,
+        uninstall_help,
         render_help,
         activate_help,
         rollback_help,
@@ -209,23 +213,39 @@ def test_all_subcommand_arguments_have_help_and_init_resolve_discoverability(
     norm_root = " ".join(root_help.stdout.split())
     norm_review = " ".join(review_help.stdout.split())
     norm_start = " ".join(start_help.stdout.split())
+    norm_begin = " ".join(begin_help.stdout.split())
     norm_verify = " ".join(verify_help.stdout.split())
     norm_install = " ".join(install_help.stdout.split())
+    norm_uninstall = " ".join(uninstall_help.stdout.split())
     norm_render = " ".join(render_help.stdout.split())
     norm_activate = " ".join(activate_help.stdout.split())
     norm_rollback = " ".join(rollback_help.stdout.split())
 
     assert "use 'review resolve' for review findings" in norm_root
     assert "finding-resolution revision to a structured review" in norm_review
-    assert "mutually exclusive" in norm_start and "repeatable" in norm_start
     assert (
-        "Exit code 0" in norm_verify
-        and "--abandon" in norm_verify
-        and "evidence.json" in norm_verify
-        and "aiflow gate" in norm_verify
+        "conflicts with --objective, --allow, and --forbid-action" in norm_start
+        and "repeatable" in norm_start
+    )
+    assert "required when retrying a FAILED task" in norm_begin
+    assert (
+        "Exit code 0 means the command completed" in norm_verify
+        and "recording FAILED without creating or updating evidence.json on --abandon"
+        in norm_verify
+        and "records FAILED without updating evidence.json" in norm_verify
+        and "check the reported conclusion or run 'aiflow gate' for pass/reject exit status"
+        in norm_verify
+        and "finalize passed V2 verification evidence after an implementation review" in norm_verify
+        and "required for --abandon; ignored otherwise" in norm_verify
+        and "used only with --ci" in norm_verify
+        and "expected V2 verifier when supplied with --ci" in norm_verify
         and "repeatable" in norm_verify
     )
     assert "default writes files" in norm_install
+    assert (
+        "retain .ai/tasks and .ai/mutations history" in norm_uninstall
+        and "delete .ai/tasks and .ai/mutations history" in norm_uninstall
+    )
     assert "default writes files" in norm_render
     assert "default is dry-run preview" in norm_activate
     assert "default is dry-run preview" in norm_rollback

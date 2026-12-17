@@ -470,3 +470,22 @@ def test_write_compact_json_text_only_and_unknown_codec_streams() -> None:
     )
     assert unknown_stream.getvalue() == expected_ascii
     assert json.loads(unknown_stream.getvalue()) == payload
+
+
+def test_observe_missing_args_survives_unknown_stderr_codec(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _UnknownEncodingStringIO(io.StringIO):
+        encoding = "unknown-codec-for-test"
+
+    out_stream = io.StringIO()
+    err_stream = _UnknownEncodingStringIO()
+    monkeypatch.setattr(cli, "resolve_repository_root", lambda _cwd: tmp_path)
+    monkeypatch.setattr("aiflow.initialization.require_initialization_ready", lambda _root: None)
+    monkeypatch.setattr(sys, "stdout", out_stream)
+    monkeypatch.setattr(sys, "stderr", err_stream)
+
+    assert cli.main(["observe"]) == 1
+    assert out_stream.getvalue() == ""
+    assert err_stream.getvalue() == "Observation task, input and mode are required\n"

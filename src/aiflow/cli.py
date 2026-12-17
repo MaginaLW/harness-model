@@ -82,11 +82,12 @@ _CHOICES: dict[str, list[str]] = {
 
 _CMD_TABLE = """
 start|create or recover an AI Flow task|\
---objective:h=task goal (required when creating a new task; mutually exclusive with --recover)|\
+--objective:h=task goal (required when creating a new task; conflicts with --recover)|\
 --allow:+:=[]:h=allowed repository path or glob pattern (repeatable)|\
 --forbid-action:+:=[]:h=explicitly forbidden action name (repeatable)|\
 --allow-detached:*:h=allow starting a task on a detached HEAD|\
---recover:m=TASK-ID:h=resume an existing incomplete task (mutually exclusive with creation flags)
+--recover:m=TASK-ID:h=resume an existing incomplete task \
+(conflicts with --objective, --allow, and --forbid-action)
 facts|record explicit risk facts before classification|task_id:h=target task ID|\
 --decision-unit:!:h=decision unit ID (e.g. DU-001)|\
 --input:!:p:h=UTF-8 JSON file containing explicit risk facts|\
@@ -102,15 +103,15 @@ answer|record an ASK selection and freeze its spec|task_id:h=target task ID|\
 --reason:!:h=rationale for the selected option
 begin|begin implementation or retry|task_id:h=target task ID|\
 --actor:!:h=actor starting or retrying implementation|\
---reason:h=optional reason when retrying after failure
+--reason:h=nonblank retry reason (required when retrying a FAILED task; ignored on initial begin)
 sync|synchronize an explicitly scoped task subject|task_id:h=target task ID|\
 --actor:!:h=actor synchronizing the subject commit
 verify|run controlled verification|task_id:h=target task ID|\
---actor:h=actor running local verification (not used with --ci)|\
---reason:h=reason for --abandon or verification note|\
+--actor:h=actor for local verification (or expected V2 verifier when supplied with --ci)|\
+--reason:h=nonblank reason (required for --abandon; ignored otherwise)|\
 --ci:*:h=run read-only CI verification without mutating the task ledger|\
 --ci-run-dir:p:h=directory for CI verification run artifacts|\
---output:p:h=output path for generated verification evidence JSON|\
+--output:p:h=output path for CI verification evidence JSON (used only with --ci)|\
 --node-materials:m=SHA256:h=bound Node material selector|\
 --installed-mutations:m=IMUT-ID:h=completed local Node V2 mutation run
 approve|record a version-bound approval|task_id:h=target task ID|\
@@ -253,6 +254,8 @@ def _write_line(text: str, *, stream: TextIO | None = None) -> None:
             text.encode(enc)
         except UnicodeEncodeError:
             text = text.encode(enc, errors="backslashreplace").decode(enc)
+        except LookupError:
+            pass
     print(text, file=t)
 
 
@@ -371,7 +374,8 @@ def build_parser() -> ArgumentParser:
         cmds["verify"].add_mutually_exclusive_group(),
         (
             "--check:+:=[]:h=run only the named check ID provisionally (repeatable)",
-            "--finalize:*:h=finalize a provisional verification run",
+            "--finalize:*:h=finalize passed V2 verification evidence "
+            "after an implementation review",
             "--abandon:*:h=abandon an interrupted verification run "
             "(records FAILED without updating evidence.json)",
         ),
@@ -387,8 +391,9 @@ def build_parser() -> ArgumentParser:
     _add_specs(
         init_cmds["uninstall"].add_mutually_exclusive_group(),
         (
-            "--keep-history:*:h=retain .ai/tasks history when uninstalling",
-            "--purge-history:*:h=delete .ai/tasks history along with managed files",
+            "--keep-history:*:h=retain .ai/tasks and .ai/mutations history when uninstalling",
+            "--purge-history:*:h=delete .ai/tasks and .ai/mutations history "
+            "along with managed files",
         ),
     )
     codex = _cmd(
