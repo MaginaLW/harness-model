@@ -20,7 +20,7 @@ import sysconfig
 import tarfile
 import tomllib
 import zipfile
-from email.parser import BytesParser
+from email.parser import BytesParser, Parser
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 
@@ -244,7 +244,10 @@ def _build(source: Path, output: Path, kind: str, cwd: Path) -> Path:
     if source.is_file():
         source = _unpack_sdist(source, output.parent / f"{output.name}-source")
     cmd = [sys.executable, "-I", "-m", "build", "--no-isolation", f"--{kind}", "--outdir"]
-    _run(*cmd, str(output), str(source), cwd=cwd)
+    res = _run_raw(*cmd, str(output), str(source), cwd=cwd)
+    assert res.returncode == 0, f"{cmd!r}\n{res.stdout}\n{res.stderr}"
+    combined = f"{res.stdout}\n{res.stderr}"
+    assert not ("README.md" in combined and "cannot be found" in combined), combined
     files = list(output.glob("*.whl" if kind == "wheel" else "*.tar.gz"))
     assert len(files) == 1
     return files[0]
@@ -284,12 +287,49 @@ def _installed_bundle(
     return json.loads(res.stdout)
 
 
+def _assert_sdist_readme(sdist: Path, source_readme: bytes, *, identity: bytes) -> None:
+    with tarfile.open(sdist, "r:gz") as arc:
+        members = arc.getmembers()
+        prefix: str | None = None
+        for item in members:
+            parts = PurePosixPath(item.name).parts
+            assert parts and not PurePosixPath(item.name).is_absolute() and ".." not in parts
+            prefix = parts[0] if prefix is None else prefix
+            assert parts[0] == prefix
+            if item.isfile():
+                stream = arc.extractfile(item)
+                assert stream is not None and identity not in stream.read()
+        assert prefix is not None
+        top_readmes = [m for m in members if PurePosixPath(m.name).parts == (prefix, "README.md")]
+        all_readmes = [m for m in members if PurePosixPath(m.name).name == "README.md"]
+        assert len(top_readmes) == 1 and len(all_readmes) == 1 and top_readmes[0].isfile()
+        readme_stream = arc.extractfile(top_readmes[0])
+        assert readme_stream is not None and readme_stream.read() == source_readme
+
+
+def _assert_wheel_readme(wheel: Path, expected_readme: str, *, identity: bytes) -> dict[str, bytes]:
+    with zipfile.ZipFile(wheel) as arc:
+        names = arc.namelist()
+        assert all(identity not in arc.read(n) for n in names if not n.endswith("/"))
+        meta_names = [n for n in names if n.endswith(".dist-info/METADATA")]
+        assert len(meta_names) == 1
+        meta = Parser().parsestr(arc.read(meta_names[0]).decode("utf-8"))
+        assert meta["Description-Content-Type"] == "text/markdown"
+        payload = meta.get_payload()
+        assert isinstance(payload, str) and payload.strip() != ""
+        assert payload.replace("\r\n", "\n") == expected_readme
+        return {n.removeprefix(BUNDLE): arc.read(n) for n in names if n.startswith(BUNDLE)}
+
+
 def test_offline_distributions_editable_and_incomplete_sdist(tmp_path: Path) -> None:
     wh = tmp_path / "wh"
     locked = _wheelhouse(wh)
     seed_venv = tmp_path / "seed-venv"
     _run(sys.executable, "-I", "-m", "venv", str(seed_venv), cwd=tmp_path)
     identity = (ROOT / ".ai/repository-id").read_bytes().strip()
+    expected_readme_bytes = (ROOT / "README.md").read_bytes()
+    expected_readme_text = expected_readme_bytes.decode("utf-8").replace("\r\n", "\n")
+    assert expected_readme_text.strip() != ""
     manifests, resources = [], []
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         futs = []
@@ -298,14 +338,11 @@ def test_offline_distributions_editable_and_incomplete_sdist(tmp_path: Path) -> 
             _source(src, crlf=mode == "crlf", identity=identity)
             cwd.mkdir()
             direct = _build(src, tmp_path / f"{mode}-direct", "wheel", cwd)
-            with zipfile.ZipFile(direct) as arc:
-                names = arc.namelist()
-                assert all(identity not in arc.read(n) for n in names if not n.endswith("/"))
-                resources.append(
-                    {n.removeprefix(BUNDLE): arc.read(n) for n in names if n.startswith(BUNDLE)}
-                )
+            resources.append(_assert_wheel_readme(direct, expected_readme_text, identity=identity))
             sdist = _build(src, tmp_path / f"{mode}-sdist", "sdist", cwd)
+            _assert_sdist_readme(sdist, expected_readme_bytes, identity=identity)
             rebuilt = _build(sdist, tmp_path / f"{mode}-rebuilt", "wheel", cwd)
+            resources.append(_assert_wheel_readme(rebuilt, expected_readme_text, identity=identity))
             dw, rw = tmp_path / f"w-{mode}-d", tmp_path / f"w-{mode}-r"
             dw.mkdir()
             rw.mkdir()
@@ -439,3 +476,53 @@ def test_setup_guards_links_and_cleanup(tmp_path: Path, monkeypatch: pytest.Monk
         list((src / "build").glob("aiflow-egg-info-*")) == []
         and sib.read_bytes() == b"preserve-sibling\n"
     )
+
+    missing_readme_src = tmp_path / "missing-readme-src"
+    _source(missing_readme_src, crlf=False, identity=b"synthetic")
+    (missing_readme_src / "README.md").unlink()
+    missing_out = tmp_path / "missing-readme-sdist"
+    missing_out.mkdir()
+    res_missing = _run_raw(
+        sys.executable,
+        "-I",
+        "-m",
+        "build",
+        "--no-isolation",
+        "--sdist",
+        "--outdir",
+        str(missing_out),
+        str(missing_readme_src),
+        cwd=tmp_path,
+    )
+    assert (
+        res_missing.returncode != 0
+        and "resource path is unavailable" in res_missing.stdout + res_missing.stderr
+    )
+
+    dangling_src = tmp_path / "dangling-readme-src"
+    _source(dangling_src, crlf=False, identity=b"synthetic")
+    (dangling_src / "README.md").unlink()
+    try:
+        (dangling_src / "README.md").symlink_to(tmp_path / "nonexistent-readme-target.md")
+    except OSError:
+        pass
+    else:
+        dangling_out = tmp_path / "dangling-readme-sdist"
+        dangling_out.mkdir()
+        res_dangling = _run_raw(
+            sys.executable,
+            "-I",
+            "-m",
+            "build",
+            "--no-isolation",
+            "--sdist",
+            "--outdir",
+            str(dangling_out),
+            str(dangling_src),
+            cwd=tmp_path,
+        )
+        assert (
+            res_dangling.returncode != 0
+            and "resource path contains a link or reparse point"
+            in res_dangling.stdout + res_dangling.stderr
+        )

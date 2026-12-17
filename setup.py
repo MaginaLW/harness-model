@@ -298,7 +298,7 @@ class ResourceSdist(sdist):
         module = resource_module()
         module.build_bundle(_SOURCE_ROOT)
         required = {f".ai/{path}" for path in module.RESOURCE_KINDS}
-        root_files = {"LICENSE", "pyproject.toml", "setup.py", "MANIFEST.in"}
+        root_files = {"LICENSE", "README.md", "pyproject.toml", "setup.py", "MANIFEST.in"}
         selected = [
             name
             for name in files
@@ -306,8 +306,12 @@ class ResourceSdist(sdist):
             or n in root_files
             or (n.startswith("src/aiflow/") and n.endswith(".py"))
         ]
-        if not required.issubset({name.replace("\\", "/") for name in selected}):
+        selected_names = {name.replace("\\", "/") for name in selected}
+        if not required.issubset(selected_names):
             raise ValueError("source distribution omits required seed resources")
+        module._source_file(_SOURCE_ROOT, "README.md")
+        if "README.md" not in selected_names:
+            raise ValueError("source distribution omits README.md")
         for name in selected:
             module._source_file(_SOURCE_ROOT, name.replace("\\", "/"))
         os.mkdir(base_dir)

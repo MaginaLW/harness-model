@@ -18,3 +18,4 @@ include .ai/policy/routing.yaml
 include .ai/policy/verification-levels.yaml
 include .ai/policy/permissions.yaml
 include .ai/templates/spec.md
+include README.md
