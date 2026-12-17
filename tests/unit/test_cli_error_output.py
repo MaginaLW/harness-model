@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -399,3 +400,92 @@ def test_cli_pipe_encodings_preserve_ascii_json_and_escaped_text(
     assert out == b"" and err.decode(encoding, errors="strict").splitlines() == [
         f"Domain failure: {exp}"
     ]
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "cp1252", "gbk", "cp037", "utf-7"])
+@pytest.mark.parametrize("text", [UNICODE_PAYLOAD, "café+1", "中文目标+1"])
+def test_observe_compact_json_encoding_contract(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    encoding: str,
+    text: str,
+) -> None:
+    payload = {"task_id": "TASK-0001", "summary": text}
+    fake_obs = SimpleNamespace(decision=SimpleNamespace(execution_allowed=False))
+    monkeypatch.setattr(cli, "resolve_repository_root", lambda _cwd: tmp_path)
+    monkeypatch.setattr("aiflow.initialization.require_initialization_ready", lambda _root: None)
+    monkeypatch.setattr(cli, "run_observation_file", lambda *_a, **_kw: fake_obs)
+    monkeypatch.setattr(cli, "serialize_observation_result", lambda _obs: payload)
+
+    out_buf, err_buf = io.BytesIO(), io.BytesIO()
+    monkeypatch.setattr(
+        sys,
+        "stdout",
+        io.TextIOWrapper(out_buf, encoding=encoding, newline="\n", write_through=True),
+    )
+    monkeypatch.setattr(
+        sys,
+        "stderr",
+        io.TextIOWrapper(err_buf, encoding=encoding, newline="\n", write_through=True),
+    )
+
+    code = cli.main(["observe", "TASK-0001", "--input", "obs.json", "--mode", "dry-run"])
+    assert code == 2 and err_buf.getvalue() == b""
+    raw = out_buf.getvalue()
+    if encoding == "utf-8":
+        expected = (
+            json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode(
+                "utf-8"
+            )
+            + b"\n"
+        )
+    else:
+        expected = (
+            json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode(
+                "ascii"
+            )
+            + b"\n"
+        )
+        assert raw.isascii()
+    assert raw == expected
+    assert json.loads(raw) == payload
+
+
+def test_write_compact_json_text_only_and_unknown_codec_streams() -> None:
+    payload = {"task_id": "TASK-0001", "summary": UNICODE_PAYLOAD}
+
+    mem = io.StringIO()
+    cli._write_compact_json(payload, stream=mem)
+    assert mem.getvalue() == (
+        json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n"
+    )
+
+    class _UnknownEncodingStringIO(io.StringIO):
+        encoding = "unknown-codec-for-test"
+
+    unknown_stream = _UnknownEncodingStringIO()
+    cli._write_compact_json(payload, stream=unknown_stream)
+    expected_ascii = (
+        json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":")) + "\n"
+    )
+    assert unknown_stream.getvalue() == expected_ascii
+    assert json.loads(unknown_stream.getvalue()) == payload
+
+
+def test_observe_missing_args_survives_unknown_stderr_codec(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _UnknownEncodingStringIO(io.StringIO):
+        encoding = "unknown-codec-for-test"
+
+    out_stream = io.StringIO()
+    err_stream = _UnknownEncodingStringIO()
+    monkeypatch.setattr(cli, "resolve_repository_root", lambda _cwd: tmp_path)
+    monkeypatch.setattr("aiflow.initialization.require_initialization_ready", lambda _root: None)
+    monkeypatch.setattr(sys, "stdout", out_stream)
+    monkeypatch.setattr(sys, "stderr", err_stream)
+
+    assert cli.main(["observe"]) == 1
+    assert out_stream.getvalue() == ""
+    assert err_stream.getvalue() == "Observation task, input and mode are required\n"

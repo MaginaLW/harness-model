@@ -1,0 +1,31 @@
+[
+  {
+    "actor": "project-owner",
+    "approval_type": "spec",
+    "approved_at": "2026-12-17T15:20:48Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "046637d8e0c57e141cd6865ae170db9e41cca668",
+    "decision_unit_id": "DU-001",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权: independent design review REV-0003 APPROVE with 0 open findings for refrozen spec 70dfa39f26c48f2cb4c1255c75c32aa87de12017948102c779b67141e0156660 (resolving REV-0001 RF-001/RF-002 and REV-0002 RF-003/RF-004).",
+    "schema_version": "1.0",
+    "spec_sha256": "70dfa39f26c48f2cb4c1255c75c32aa87de12017948102c779b67141e0156660",
+    "subject_commit": "046637d8e0c57e141cd6865ae170db9e41cca668",
+    "task_id": "TASK-0226"
+  },
+  {
+    "actor": "project-owner",
+    "approval_type": "code",
+    "approved_at": "2026-12-17T16:51:04Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "046637d8e0c57e141cd6865ae170db9e41cca668",
+    "decision_unit_id": "DU-001",
+    "evidence_sha256": "7b929a2a4ddbc648378b272e0b5fab900291bcf26b8e4f98d986545b647060ee",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权: independent implementation review REV-0006 APPROVE with 0 open findings for commit 46c177eb082f9803590ff5b087468a98a3c22e36 (resolving REV-0004 RF-005..RF-011 and REV-0005 RF-012/RF-013) and passing V1 10/10 verification (1,312 passed, 12 skipped, 100% diff coverage on src/aiflow/cli.py, 93% combined coverage).",
+    "schema_version": "1.0",
+    "spec_sha256": "70dfa39f26c48f2cb4c1255c75c32aa87de12017948102c779b67141e0156660",
+    "subject_commit": "46c177eb082f9803590ff5b087468a98a3c22e36",
+    "task_id": "TASK-0226"
+  }
+]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import subprocess
 from collections.abc import Callable
@@ -143,3 +144,116 @@ def test_codex_cli_dispatch_in_process(
 
     assert cli.main(["codex", "rollback", "--apply", "--format", "json"]) == 0
     assert json.loads(capsys.readouterr().out)["activation_status"] == "rolled_back"
+
+
+def test_add_specs_preserves_colons_in_help_and_rejects_unknown_tokens() -> None:
+    parser = argparse.ArgumentParser(prog="sample")
+    cli._add_specs(parser, ("--sample:m=VAL:h=see also: foo:bar",))
+    action = next(a for a in parser._actions if "--sample" in a.option_strings)
+    assert action.metavar == "VAL" and action.help == "see also: foo:bar"
+
+    for invalid in ("--bad:unknown", "--legacy:^+"):
+        with pytest.raises(ValueError, match="Unsupported CLI argument spec token"):
+            cli._add_specs(argparse.ArgumentParser(prog="bad"), (invalid,))
+
+
+def test_all_subcommand_arguments_have_help_and_init_resolve_discoverability(
+    run_aiflow: Callable[..., subprocess.CompletedProcess[str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _walk(parser: argparse.ArgumentParser, prefix: str = "aiflow") -> list[str]:
+        missing: list[str] = []
+        for action in parser._actions:
+            if isinstance(action, argparse._SubParsersAction):
+                for name, subparser in action.choices.items():
+                    missing.extend(_walk(subparser, f"{prefix} {name}"))
+                continue
+            if action.dest == "help" or action.help is argparse.SUPPRESS:
+                continue
+            if not isinstance(action.help, str) or not action.help.strip():
+                missing.append(f"{prefix}:{action.dest}")
+        return missing
+
+    assert _walk(cli.build_parser()) == []
+
+    monkeypatch.setenv("COLUMNS", "80")
+    root_help = run_aiflow("--help")
+    init_help = run_aiflow("init", "--help")
+    monkeypatch.setenv("COLUMNS", "120")
+    review_help = run_aiflow("review", "--help")
+    start_help = run_aiflow("start", "--help")
+    begin_help = run_aiflow("begin", "--help")
+    verify_help = run_aiflow("verify", "--help")
+    install_help = run_aiflow("init", "install", "--help")
+    uninstall_help = run_aiflow("init", "uninstall", "--help")
+    render_help = run_aiflow("codex", "render", "--help")
+    activate_help = run_aiflow("codex", "activate", "--help")
+    rollback_help = run_aiflow("codex", "rollback", "--help")
+
+    for res in (
+        root_help,
+        init_help,
+        review_help,
+        start_help,
+        begin_help,
+        verify_help,
+        install_help,
+        uninstall_help,
+        render_help,
+        activate_help,
+        rollback_help,
+    ):
+        assert res.returncode == 0
+
+    recommended = ("install", "upgrade", "uninstall")
+    plumbing = ("inspect", "preview", "migration-plan", "apply", "render-python-policy")
+    rec_positions = [init_help.stdout.index(f"    {name}") for name in recommended]
+    plumb_positions = [init_help.stdout.index(f"    {name}") for name in plumbing]
+    assert max(rec_positions) < min(plumb_positions)
+
+    norm_root = " ".join(root_help.stdout.split())
+    norm_review = " ".join(review_help.stdout.split())
+    norm_start = " ".join(start_help.stdout.split())
+    norm_begin = " ".join(begin_help.stdout.split())
+    norm_verify = " ".join(verify_help.stdout.split())
+    norm_install = " ".join(install_help.stdout.split())
+    norm_uninstall = " ".join(uninstall_help.stdout.split())
+    norm_render = " ".join(render_help.stdout.split())
+    norm_activate = " ".join(activate_help.stdout.split())
+    norm_rollback = " ".join(rollback_help.stdout.split())
+
+    assert "use 'review resolve' for review findings" in norm_root
+    assert "finding-resolution revision to a structured review" in norm_review
+    assert (
+        "complete an interrupted task creation from its creation marker" in norm_start
+        and "rejects already created tasks" in norm_start
+        and "conflicts with --objective, --allow, and --forbid-action" in norm_start
+        and "repeatable" in norm_start
+    )
+    assert "required when retrying a FAILED task" in norm_begin
+    assert (
+        "Exit code 0 means the command completed" in norm_verify
+        and "recording FAILED without creating or updating evidence.json on --abandon"
+        in norm_verify
+        and "records FAILED without updating evidence.json" in norm_verify
+        and "check the reported conclusion or run 'aiflow gate' for pass/reject exit status"
+        in norm_verify
+        and "finalize passed V2 verification evidence after an implementation review" in norm_verify
+        and "required for --abandon; ignored otherwise" in norm_verify
+        and "used only with --ci" in norm_verify
+        and "expected V2 verifier when supplied with --ci" in norm_verify
+        and (
+            "on V2 tasks, a provisional result also requires selecting and passing "
+            "targeted_mutation or the task moves to FAILED"
+        )
+        in norm_verify
+        and "repeatable" in norm_verify
+    )
+    assert "default writes files" in norm_install
+    assert (
+        "retain .ai/tasks and .ai/mutations history" in norm_uninstall
+        and "delete .ai/tasks and .ai/mutations history" in norm_uninstall
+    )
+    assert "default writes files" in norm_render
+    assert "default is dry-run preview" in norm_activate
+    assert "default is dry-run preview" in norm_rollback

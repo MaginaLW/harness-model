@@ -1,0 +1,128 @@
+{
+  "base_commit": "046637d8e0c57e141cd6865ae170db9e41cca668",
+  "branch": "codex/cli-p1-help-and-observe-encoding",
+  "classification_input_sha256": "b3e51f8cd90c2612d37d3e98e08d4cb3ef1f36097f1f2aa7d35f3e49cd324b8f",
+  "content": {
+    "allowed_scope": [
+      "src/aiflow/cli.py",
+      "tests/unit/test_cli.py",
+      "tests/unit/test_cli_error_output.py"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Complete CLI P1 improvements: harden _add_specs parsing and complete subcommand option help, make observe compact JSON output safe on non-UTF-8 streams, and refine init/resolve help discoverability",
+        "impact_scope": [
+          "src/aiflow/cli.py",
+          "tests/unit/test_cli.py",
+          "tests/unit/test_cli_error_output.py"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "diff_summary": {
+      "changed_paths": [
+        "src/aiflow/cli.py",
+        "tests/unit/test_cli.py",
+        "tests/unit/test_cli_error_output.py"
+      ],
+      "files": [
+        {
+          "additions": 201,
+          "binary": false,
+          "deletions": 68,
+          "path": "src/aiflow/cli.py"
+        },
+        {
+          "additions": 106,
+          "binary": false,
+          "deletions": 0,
+          "path": "tests/unit/test_cli.py"
+        },
+        {
+          "additions": 90,
+          "binary": false,
+          "deletions": 0,
+          "path": "tests/unit/test_cli_error_output.py"
+        }
+      ],
+      "totals": {
+        "additions": 397,
+        "deletions": 68,
+        "files": 3
+      }
+    },
+    "goal": "Complete CLI P1 improvements: harden _add_specs parsing and complete subcommand option help, make observe compact JSON output safe on non-UTF-8 streams, and refine init/resolve help discoverability",
+    "route": "REVIEW",
+    "verification_level": "V1",
+    "verification_summary": {
+      "reproduce_command": [
+        "python",
+        "-m",
+        "aiflow",
+        "verify",
+        "TASK-0226",
+        "--actor",
+        "implementer"
+      ],
+      "required_checks": [
+        {
+          "check_id": "contract",
+          "status": "passed"
+        },
+        {
+          "check_id": "coverage_xml",
+          "status": "passed"
+        },
+        {
+          "check_id": "diff_coverage",
+          "status": "passed"
+        },
+        {
+          "check_id": "mypy",
+          "status": "passed"
+        },
+        {
+          "check_id": "regression_tests",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_format_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "scope",
+          "status": "passed"
+        },
+        {
+          "check_id": "smoke",
+          "status": "passed"
+        },
+        {
+          "check_id": "unit_tests",
+          "status": "passed"
+        }
+      ],
+      "unverified_scenarios": [],
+      "verification_level": "V1"
+    }
+  },
+  "context_sha256": "bc8d02d76db5134c4f7aac898df350bf1d1436a8c817d977b90ffc6a7a3a6f48",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "evidence_sha256": "f728df933ded4a0f2a1a6fbf7900be742af0d7871c286b047bfb8530eea8cac3",
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "implementation",
+  "schema_version": "1.0",
+  "spec_sha256": "70dfa39f26c48f2cb4c1255c75c32aa87de12017948102c779b67141e0156660",
+  "subject_commit": "cec6f3bb3086b7981798b0a00dfa8c24cec73def",
+  "task_id": "TASK-0226"
+}
