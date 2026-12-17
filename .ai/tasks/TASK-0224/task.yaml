@@ -5,7 +5,7 @@ allowed_scope:
 base_commit: 1ea3ef6981c3a8c44369e59830c05624e67e8b96
 branch: codex/fix-sdist-readme
 created_at: '2026-12-17T12:18:48Z'
-current_state: APPROVED_FOR_MERGE
+current_state: MERGED
 decision_units:
 - business_direction_count: 1
   change_characteristics:
@@ -62,6 +62,6 @@ schema_version: '1.0'
 spec_frozen_at: '2026-12-17T12:23:13Z'
 subject_commit: 591d15cddfbbcab617f06eaf67966c971b3d24ab
 task_id: TASK-0224
-updated_at: '2026-12-17T12:46:34Z'
+updated_at: '2026-12-17T12:56:30Z'
 worktree_dirty: false
 worktree_dirty_paths: []

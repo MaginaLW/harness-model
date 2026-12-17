@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- **源码包 `README.md` 白名单与长描述回归修复（`TASK-0224`，`PR #323` / `#320`）**：在 `setup.py` 的 `ResourceSdist.make_release_tree` 将 `"README.md"` 纳入 `root_files` 白名单并在 staging 前无条件执行 `module._source_file(_SOURCE_ROOT, "README.md")` 与规范化 `selected` 成员校验（闭环 `REV-0001 RF-001`，拒绝缺失文件及悬空符号链接），在 `MANIFEST.in` 补充 `include README.md`，并在 `tests/integration/test_resource_bundle_distribution.py` 补充构建零 `README.md cannot be found` 告警、`sdist` 顶层唯一 `README.md` 字节一致性、直接/重建 `wheel` `.dist-info/METADATA` UTF-8 Markdown 长描述一致性及缺失/悬空符号链接负向回归断言。经独立跨家族设计/实现复审 `REV-0001..REV-0003 APPROVE`（0 项未决）、V1 `10/10`（`1,293 passed`，`src/aiflow` 综合覆盖率 `93%`）、独立隔离 `python -m build --no-isolation` 实测、`aiflow gate` 与 Linux `ai-quality-gate` 合入并完成 `MERGED` 收尾。
 - **Windows CPython 3.12+ 跨 `lstat`/`fstat` 文件身份校验修复（`TASK-0223`，`PR #321` / `#319`）**：修复 `src/aiflow/initialization_git.py`（`_file_facts`）、`src/aiflow/node_execution.py`（`_read_with_stat` / `_read` / `_same_identity_across_apis`）与 `src/aiflow/installed_mutations.py`（`MUT-V2-001` `_mutate`）在 Windows `CPython 3.12+`/`3.13+` 上因 `lstat().st_ctime_ns`（CreationTime）与 `fstat().st_ctime_ns`（ChangeTime）语义差异导致的稳定文件误报；保留 `_identity()` / `_metadata_identity()`、同源 `st_ctime_ns` 严格校验、POSIX 严格语义、Python 3.11 / 既有 mock 回退与 `initialization_windows.py:121` 写后端守卫不变，并经 `_read_with_stat` 封闭 `MUT-V2-001` 读后写前替换窗口。经独立跨家族设计/实现复审 `REV-0001..REV-0004 APPROVE`（0 项未决）、V1 `10/10`（`1,293 passed`，`src/aiflow` 综合覆盖率 `93%`）、真实 Windows `CPython 3.11.9` / `3.12.14` / `3.13.15` 端到端实测、`aiflow gate` 与 Linux `ai-quality-gate` 合入并完成 `MERGED` 收尾。
 
 ## 0.6.1 - 2026-12-17
