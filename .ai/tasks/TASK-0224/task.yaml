@@ -1,0 +1,67 @@
+allowed_scope:
+- setup.py
+- MANIFEST.in
+- tests/integration/test_resource_bundle_distribution.py
+base_commit: 1ea3ef6981c3a8c44369e59830c05624e67e8b96
+branch: codex/fix-sdist-readme
+created_at: '2026-12-17T12:18:48Z'
+current_state: APPROVED_FOR_MERGE
+decision_units:
+- business_direction_count: 1
+  change_characteristics:
+    behavior_changed: true
+    code_modified: true
+    error_detectability: high
+    interaction_scope: cross_file
+    mechanical: false
+    regression_risk: true
+  controlled_actions: []
+  decision_unit_id: DU-001
+  external_side_effects: []
+  goal: 'Include README.md in ResourceSdist root_files and MANIFEST.in and add sdist/wheel
+    long-description regression assertions (Issue #320)'
+  impact:
+    level: medium
+  impact_categories: []
+  impact_scope:
+  - setup.py
+  - MANIFEST.in
+  - tests/integration/test_resource_bundle_distribution.py
+  inputs: []
+  permission_requirements: []
+  planned_actions:
+  - Implement the bounded task objective
+  protections:
+    dry_run: true
+    verified_backup: true
+  reversibility: reversible
+  schema_version: '1.0'
+  scope:
+    clear: true
+  task_id: TASK-0224
+  verification:
+    automatic: true
+    tools_missing: false
+  verification_methods:
+  - Define and run executable verification
+  verification_requirements:
+    acceptance_required: false
+    independent_verifier_required: false
+    integration_required: false
+    targeted_mutation_required: false
+forbidden_actions:
+- deploy
+- delete
+- secret_export
+- paid_external_call
+frozen_spec_sha256: aeb1d549cf91c73c3cc178b8142e620244e129690d9a31be87bbc82b6a823143
+goal: 'Include README.md in ResourceSdist root_files and MANIFEST.in and add sdist/wheel
+  long-description regression assertions (Issue #320)'
+repository_id: b85e5a53-4935-4436-bdbc-c26a241bfae8
+schema_version: '1.0'
+spec_frozen_at: '2026-12-17T12:23:13Z'
+subject_commit: 591d15cddfbbcab617f06eaf67966c971b3d24ab
+task_id: TASK-0224
+updated_at: '2026-12-17T12:46:34Z'
+worktree_dirty: false
+worktree_dirty_paths: []

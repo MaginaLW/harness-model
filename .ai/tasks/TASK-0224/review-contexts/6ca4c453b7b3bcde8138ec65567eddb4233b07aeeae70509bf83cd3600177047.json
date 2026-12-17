@@ -1,0 +1,128 @@
+{
+  "base_commit": "1ea3ef6981c3a8c44369e59830c05624e67e8b96",
+  "branch": "codex/fix-sdist-readme",
+  "classification_input_sha256": "77edb0d85f1e9f3c3604cbbb20ea8f1aba696a1f0ac4c2b43207eff984200b09",
+  "content": {
+    "allowed_scope": [
+      "setup.py",
+      "MANIFEST.in",
+      "tests/integration/test_resource_bundle_distribution.py"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Include README.md in ResourceSdist root_files and MANIFEST.in and add sdist/wheel long-description regression assertions (Issue #320)",
+        "impact_scope": [
+          "setup.py",
+          "MANIFEST.in",
+          "tests/integration/test_resource_bundle_distribution.py"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "diff_summary": {
+      "changed_paths": [
+        "MANIFEST.in",
+        "setup.py",
+        "tests/integration/test_resource_bundle_distribution.py"
+      ],
+      "files": [
+        {
+          "additions": 1,
+          "binary": false,
+          "deletions": 0,
+          "path": "MANIFEST.in"
+        },
+        {
+          "additions": 6,
+          "binary": false,
+          "deletions": 2,
+          "path": "setup.py"
+        },
+        {
+          "additions": 95,
+          "binary": false,
+          "deletions": 8,
+          "path": "tests/integration/test_resource_bundle_distribution.py"
+        }
+      ],
+      "totals": {
+        "additions": 102,
+        "deletions": 10,
+        "files": 3
+      }
+    },
+    "goal": "Include README.md in ResourceSdist root_files and MANIFEST.in and add sdist/wheel long-description regression assertions (Issue #320)",
+    "route": "REVIEW",
+    "verification_level": "V1",
+    "verification_summary": {
+      "reproduce_command": [
+        "python",
+        "-m",
+        "aiflow",
+        "verify",
+        "TASK-0224",
+        "--actor",
+        "implementer"
+      ],
+      "required_checks": [
+        {
+          "check_id": "contract",
+          "status": "passed"
+        },
+        {
+          "check_id": "coverage_xml",
+          "status": "passed"
+        },
+        {
+          "check_id": "diff_coverage",
+          "status": "passed"
+        },
+        {
+          "check_id": "mypy",
+          "status": "passed"
+        },
+        {
+          "check_id": "regression_tests",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_format_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "scope",
+          "status": "passed"
+        },
+        {
+          "check_id": "smoke",
+          "status": "passed"
+        },
+        {
+          "check_id": "unit_tests",
+          "status": "passed"
+        }
+      ],
+      "unverified_scenarios": [],
+      "verification_level": "V1"
+    }
+  },
+  "context_sha256": "6ca4c453b7b3bcde8138ec65567eddb4233b07aeeae70509bf83cd3600177047",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "evidence_sha256": "293be0d0ee0d8d84901b097a312840e0b4faab4a8eac4bd170f42296b55e090a",
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "implementation",
+  "schema_version": "1.0",
+  "spec_sha256": "aeb1d549cf91c73c3cc178b8142e620244e129690d9a31be87bbc82b6a823143",
+  "subject_commit": "591d15cddfbbcab617f06eaf67966c971b3d24ab",
+  "task_id": "TASK-0224"
+}

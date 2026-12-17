@@ -1,0 +1,39 @@
+{
+  "base_commit": "1ea3ef6981c3a8c44369e59830c05624e67e8b96",
+  "branch": "codex/fix-sdist-readme",
+  "classification_input_sha256": "77edb0d85f1e9f3c3604cbbb20ea8f1aba696a1f0ac4c2b43207eff984200b09",
+  "content": {
+    "allowed_scope": [
+      "setup.py",
+      "MANIFEST.in",
+      "tests/integration/test_resource_bundle_distribution.py"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Include README.md in ResourceSdist root_files and MANIFEST.in and add sdist/wheel long-description regression assertions (Issue #320)",
+        "impact_scope": [
+          "setup.py",
+          "MANIFEST.in",
+          "tests/integration/test_resource_bundle_distribution.py"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "goal": "Include README.md in ResourceSdist root_files and MANIFEST.in and add sdist/wheel long-description regression assertions (Issue #320)",
+    "route": "REVIEW",
+    "verification_level": "V1"
+  },
+  "context_sha256": "6d01d5d547555bbf7cbf648b252b6e91bc81781b5ddfa6058733d3bb05cd86a2",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "design",
+  "schema_version": "1.0",
+  "spec_sha256": "aeb1d549cf91c73c3cc178b8142e620244e129690d9a31be87bbc82b6a823143",
+  "task_id": "TASK-0224"
+}
