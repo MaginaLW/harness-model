@@ -1,0 +1,182 @@
+{
+  "base_commit": "11e883805900858cb082507c3440e78c50713385",
+  "branch": "codex/release-v0.6.2",
+  "classification_input_sha256": "46067a44aa388d3755849df83d3082d9c6d09fff0ce433ecea0604c26ae87fa0",
+  "content": {
+    "allowed_scope": [
+      "pyproject.toml",
+      "uv.lock",
+      "src/aiflow/__init__.py",
+      "src/aiflow/resource_bundle.py",
+      "tests/unit/test_cli.py",
+      "tests/unit/test_resource_bundle.py",
+      "examples/showcase/build_dashboard.py",
+      "CHANGELOG.md",
+      "README.md"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Bump aiflow release baseline from 0.6.1 to 0.6.2 (consolidating TASK-0223 Windows CPython 3.12+ stat identity fix and TASK-0224 ResourceSdist README packaging fix) without creating git tag or Release",
+        "impact_scope": [
+          "pyproject.toml",
+          "uv.lock",
+          "src/aiflow/__init__.py",
+          "src/aiflow/resource_bundle.py",
+          "tests/unit/test_cli.py",
+          "tests/unit/test_resource_bundle.py",
+          "examples/showcase/build_dashboard.py",
+          "CHANGELOG.md",
+          "README.md"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "diff_summary": {
+      "changed_paths": [
+        "CHANGELOG.md",
+        "README.md",
+        "examples/showcase/build_dashboard.py",
+        "pyproject.toml",
+        "src/aiflow/__init__.py",
+        "src/aiflow/resource_bundle.py",
+        "tests/unit/test_cli.py",
+        "tests/unit/test_resource_bundle.py",
+        "uv.lock"
+      ],
+      "files": [
+        {
+          "additions": 3,
+          "binary": false,
+          "deletions": 0,
+          "path": "CHANGELOG.md"
+        },
+        {
+          "additions": 4,
+          "binary": false,
+          "deletions": 4,
+          "path": "README.md"
+        },
+        {
+          "additions": 1,
+          "binary": false,
+          "deletions": 1,
+          "path": "examples/showcase/build_dashboard.py"
+        },
+        {
+          "additions": 1,
+          "binary": false,
+          "deletions": 1,
+          "path": "pyproject.toml"
+        },
+        {
+          "additions": 1,
+          "binary": false,
+          "deletions": 1,
+          "path": "src/aiflow/__init__.py"
+        },
+        {
+          "additions": 1,
+          "binary": false,
+          "deletions": 1,
+          "path": "src/aiflow/resource_bundle.py"
+        },
+        {
+          "additions": 2,
+          "binary": false,
+          "deletions": 2,
+          "path": "tests/unit/test_cli.py"
+        },
+        {
+          "additions": 2,
+          "binary": false,
+          "deletions": 2,
+          "path": "tests/unit/test_resource_bundle.py"
+        },
+        {
+          "additions": 1,
+          "binary": false,
+          "deletions": 1,
+          "path": "uv.lock"
+        }
+      ],
+      "totals": {
+        "additions": 16,
+        "deletions": 13,
+        "files": 9
+      }
+    },
+    "goal": "Bump aiflow release baseline from 0.6.1 to 0.6.2 (consolidating TASK-0223 Windows CPython 3.12+ stat identity fix and TASK-0224 ResourceSdist README packaging fix) without creating git tag or Release",
+    "route": "REVIEW",
+    "verification_level": "V1",
+    "verification_summary": {
+      "reproduce_command": [
+        "python",
+        "-m",
+        "aiflow",
+        "verify",
+        "TASK-0225",
+        "--actor",
+        "implementer"
+      ],
+      "required_checks": [
+        {
+          "check_id": "contract",
+          "status": "passed"
+        },
+        {
+          "check_id": "coverage_xml",
+          "status": "passed"
+        },
+        {
+          "check_id": "diff_coverage",
+          "status": "passed"
+        },
+        {
+          "check_id": "mypy",
+          "status": "passed"
+        },
+        {
+          "check_id": "regression_tests",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_format_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "scope",
+          "status": "passed"
+        },
+        {
+          "check_id": "smoke",
+          "status": "passed"
+        },
+        {
+          "check_id": "unit_tests",
+          "status": "passed"
+        }
+      ],
+      "unverified_scenarios": [],
+      "verification_level": "V1"
+    }
+  },
+  "context_sha256": "ee87e951cf893515695b492b99f9388c1fcb7f913f7a0d9b74491ecb8a6340d2",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "evidence_sha256": "43d67ebcf8b717cb9d1eec15dc7a37fb86f2d378ba93d3b5241ff5c44cd508b8",
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "implementation",
+  "schema_version": "1.0",
+  "spec_sha256": "980d11d314824a6c7be9bac12569029096ac17bb56b6dcd0a370cb5459d47ad0",
+  "subject_commit": "871b614a3543be6bccbb51a238d14d7ba99d4494",
+  "task_id": "TASK-0225"
+}
