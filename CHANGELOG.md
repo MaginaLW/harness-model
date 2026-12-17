@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **Windows CPython 3.12+ 跨 `lstat`/`fstat` 文件身份校验修复（`TASK-0223`，`PR #321` / `#319`）**：修复 `src/aiflow/initialization_git.py`（`_file_facts`）、`src/aiflow/node_execution.py`（`_read_with_stat` / `_read` / `_same_identity_across_apis`）与 `src/aiflow/installed_mutations.py`（`MUT-V2-001` `_mutate`）在 Windows `CPython 3.12+`/`3.13+` 上因 `lstat().st_ctime_ns`（CreationTime）与 `fstat().st_ctime_ns`（ChangeTime）语义差异导致的稳定文件误报；保留 `_identity()` / `_metadata_identity()`、同源 `st_ctime_ns` 严格校验、POSIX 严格语义、Python 3.11 / 既有 mock 回退与 `initialization_windows.py:121` 写后端守卫不变，并经 `_read_with_stat` 封闭 `MUT-V2-001` 读后写前替换窗口。经独立跨家族设计/实现复审 `REV-0001..REV-0004 APPROVE`（0 项未决）、V1 `10/10`（`1,293 passed`，`src/aiflow` 综合覆盖率 `93%`）、真实 Windows `CPython 3.11.9` / `3.12.14` / `3.13.15` 端到端实测、`aiflow gate` 与 Linux `ai-quality-gate` 合入并完成 `MERGED` 收尾。
+
 ## 0.6.1 - 2026-12-17
 
 - **版本基线升级（`TASK-0222`）**：源码包、`__version__`、`CLI_VERSION`、`uv.lock`、`README.md` 及展示回退标签由 `0.6.0` 升级至 `0.6.1`，收敛纳入 `TASK-0220`（Codex 切档首次快照保留与跨层诊断）与 `TASK-0221`（未启动验证漂移检测原语与 `REC-12`），`POLICY_VERSION` 保持 `2.6.0`、`BUNDLE_VERSION` 保持 `1.0`，第三方依赖零变更；`v0.6.1` annotated tag 与 GitHub Release 留待合入 `main` 后由项目所有者执行。
