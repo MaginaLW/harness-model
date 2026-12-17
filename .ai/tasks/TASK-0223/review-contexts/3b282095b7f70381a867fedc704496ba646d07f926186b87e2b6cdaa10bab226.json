@@ -1,0 +1,45 @@
+{
+  "base_commit": "5f54648b2556cd66a881dffb467fa5dcf0ffc375",
+  "branch": "codex/fix-win-py312-stat-ctime",
+  "classification_input_sha256": "f0adf14992611931b42a497c33988bd3ae4302c82edafd85e368b4712c0de8ea",
+  "content": {
+    "allowed_scope": [
+      "src/aiflow/initialization_git.py",
+      "src/aiflow/node_execution.py",
+      "src/aiflow/installed_mutations.py",
+      "tests/unit/test_initialization_git.py",
+      "tests/unit/test_node_v0_outputs.py",
+      "tests/unit/test_installed_mutation_transactions.py"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Fix Windows CPython 3.12+ cross-API lstat/fstat st_ctime_ns false-positives in initialization_git, node_execution, and installed_mutations while preserving fail-closed TOCTOU checks (Issue #319)",
+        "impact_scope": [
+          "src/aiflow/initialization_git.py",
+          "src/aiflow/node_execution.py",
+          "src/aiflow/installed_mutations.py",
+          "tests/unit/test_initialization_git.py",
+          "tests/unit/test_node_v0_outputs.py",
+          "tests/unit/test_installed_mutation_transactions.py"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "goal": "Fix Windows CPython 3.12+ cross-API lstat/fstat st_ctime_ns false-positives in initialization_git, node_execution, and installed_mutations while preserving fail-closed TOCTOU checks (Issue #319)",
+    "route": "REVIEW",
+    "verification_level": "V1"
+  },
+  "context_sha256": "3b282095b7f70381a867fedc704496ba646d07f926186b87e2b6cdaa10bab226",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "design",
+  "schema_version": "1.0",
+  "spec_sha256": "6b53a132c0df9ca2d5ab444b5d9e2cd4ac7e2561978ade038962fa8100e974b3",
+  "task_id": "TASK-0223"
+}

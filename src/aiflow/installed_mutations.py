@@ -296,17 +296,25 @@ def _mutate(mutation_id: str, path: Path) -> None:
     if mutation_id not in _TARGETS:
         raise _error("Unknown installed mutation", "INSTALLED_MUTATION_UNKNOWN")
     _ok(isinstance(path, Path) and path.name == _TARGETS[mutation_id][0], "Wrong target", _E_OP)
-    expected = _transformed(mutation_id, node.read_material_bytes(path))
     if mutation_id != "MUT-V2-001":
+        expected = _transformed(mutation_id, node.read_material_bytes(path))
         try:
             operators._apply_mutation(_decl_for(mutation_id), path)
         except (operators._RunFailure, OSError) as err:
             raise _error("Operator failed", _E_OP) from err
         _ok(node.read_material_bytes(path) == expected, "Native operator differs")
         return
-    before = node._safe_info(path)
+    source_bytes, read_info = node._read_with_stat(path)
+    expected = _transformed(mutation_id, source_bytes)
     with path.open("r+b") as stream:
-        _ok(node._identity(os.fstat(stream.fileno())) == node._identity(before), "Identity changed")
+        opened = os.fstat(stream.fileno())
+        _ok(node._same_identity_across_apis(read_info, opened), "Identity changed")
+        current = node._safe_info(path)
+        _ok(
+            node._identity(current) == node._identity(read_info)
+            and node._same_api_birthtime_matches(read_info, current),
+            "Identity changed",
+        )
         stream.write(expected)
         stream.truncate()
         stream.flush()

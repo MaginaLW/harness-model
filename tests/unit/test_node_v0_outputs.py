@@ -936,3 +936,93 @@ def test_native_metadata_same_handle_and_uncertainty(
         assert state.closed == ([] if fault == "open_none" else [HANDLE])
         if fault == "information_unavailable":
             assert state.basic == []
+
+
+def test_read_cross_api_windows_and_posix_identity_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import stat
+
+    from aiflow.errors import ContractError
+
+    target = tmp_path / "material.txt"
+    payload = b"verified-material\n"
+    target.write_bytes(payload)
+    real = target.lstat()
+    birth_ns = 1_700_000_000_000_000_000
+    change_ns = birth_ns + 5_000_000
+
+    def mkstat(*, ctime_ns: int, birth: object = "OMIT", **overrides: object) -> SimpleNamespace:
+        data: dict[str, object] = {
+            "st_mode": stat.S_IFREG | 0o644,
+            "st_dev": real.st_dev,
+            "st_ino": real.st_ino or 202,
+            "st_nlink": 1,
+            "st_size": len(payload),
+            "st_mtime_ns": real.st_mtime_ns,
+            "st_ctime_ns": ctime_ns,
+            "st_file_attributes": 0,
+        }
+        if birth != "OMIT":
+            data["st_birthtime_ns"] = birth
+        data.update(overrides)
+        return SimpleNamespace(**data)
+
+    def run_read(
+        lstats: list[SimpleNamespace], fstats: list[SimpleNamespace], *, is_windows: bool
+    ) -> bytes:
+        l_iter, f_iter = iter(lstats), iter(fstats)
+        orig_safe = runtime._safe_info
+        with monkeypatch.context() as mp:
+            mp.setattr(runtime, "_is_windows", lambda: is_windows)
+            mp.setattr(
+                runtime,
+                "_safe_info",
+                lambda p, *, directory=False, os_role=None: (
+                    next(l_iter)
+                    if (p == target and not directory)
+                    else orig_safe(p, directory=directory, os_role=os_role)
+                ),
+            )
+            mp.setattr(runtime.os, "fstat", lambda _fd: next(f_iter))
+            return runtime._read(target)
+
+    win_ls = mkstat(ctime_ns=birth_ns, birth=birth_ns)
+    win_fs = mkstat(ctime_ns=change_ns, birth=birth_ns)
+    assert run_read([win_ls, win_ls], [win_fs, win_fs], is_windows=True) == payload
+
+    # Legacy Python 3.11 / SimpleNamespace without st_birthtime_ns
+    leg_same = mkstat(ctime_ns=birth_ns)
+    leg_diff = mkstat(ctime_ns=change_ns)
+    assert run_read([leg_same, leg_same], [leg_same, leg_same], is_windows=True) == payload
+    with pytest.raises(ContractError, match="changed while opening"):
+        run_read([leg_same, leg_same], [leg_diff, leg_diff], is_windows=True)
+
+    # Opening rejections on Windows and POSIX
+    open_bad = [
+        ([win_ls, win_ls], [mkstat(ctime_ns=change_ns, birth=birth_ns + 1)] * 2, True),
+        ([win_ls, win_ls], [mkstat(ctime_ns=change_ns)] * 2, True),
+        ([win_ls, win_ls], [mkstat(ctime_ns=change_ns, birth=0)] * 2, True),
+        ([win_ls, win_ls], [mkstat(ctime_ns=change_ns, birth=True)] * 2, True),
+        ([win_ls, win_ls], [mkstat(ctime_ns=change_ns, birth=None)] * 2, True),
+        ([win_ls, win_ls], [win_fs, win_fs], False),
+    ]
+    for lstats, fstats, is_win in open_bad:
+        with pytest.raises(ContractError, match="changed while opening"):
+            run_read(lstats, fstats, is_windows=is_win)
+
+    # Reading rejections (same-API fstat drift & same-API lstat drift)
+    read_bad = [
+        ([win_ls, win_ls], [win_fs, mkstat(ctime_ns=change_ns + 1, birth=birth_ns)], True),
+        ([win_ls, win_ls], [win_fs, mkstat(ctime_ns=change_ns, birth=birth_ns + 1)], True),
+        ([win_ls, win_ls], [win_fs, mkstat(ctime_ns=change_ns)], True),
+        ([win_ls, mkstat(ctime_ns=birth_ns + 1, birth=birth_ns)], [win_fs, win_fs], True),
+        ([win_ls, mkstat(ctime_ns=birth_ns, birth=birth_ns + 1)], [win_fs, win_fs], True),
+        ([win_ls, mkstat(ctime_ns=birth_ns)], [win_fs, win_fs], True),
+    ]
+    for lstats, fstats, is_win in read_bad:
+        with pytest.raises(ContractError, match="changed while reading"):
+            run_read(lstats, fstats, is_windows=is_win)
+
+    # POSIX accepts matching st_ctime_ns
+    assert run_read([win_ls, win_ls], [win_ls, win_ls], is_windows=False) == payload

@@ -315,6 +315,53 @@ def _records(data: bytes, *, allow_initialization: bool = False) -> list[bytes]:
     return records
 
 
+_MISSING_STAT_ATTR = object()
+_SAME_API_STAT_ATTRS = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns", "st_nlink")
+_CROSS_API_STAT_ATTRS = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_nlink")
+
+
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+def _valid_birthtime_ns(value: object) -> bool:
+    return type(value) is int and value > 0
+
+
+def _same_api_birthtime_matches(first: os.stat_result, second: os.stat_result) -> bool:
+    b1: object = getattr(first, "st_birthtime_ns", _MISSING_STAT_ATTR)
+    b2: object = getattr(second, "st_birthtime_ns", _MISSING_STAT_ATTR)
+    if b1 is _MISSING_STAT_ATTR and b2 is _MISSING_STAT_ATTR:
+        return True
+    if b1 is _MISSING_STAT_ATTR or b2 is _MISSING_STAT_ATTR:
+        return False
+    return _valid_birthtime_ns(b1) and _valid_birthtime_ns(b2) and b1 == b2
+
+
+def _cross_api_time_matches(first: os.stat_result, second: os.stat_result) -> bool:
+    if not _is_windows():
+        return first.st_ctime_ns == second.st_ctime_ns
+    b1: object = getattr(first, "st_birthtime_ns", _MISSING_STAT_ATTR)
+    b2: object = getattr(second, "st_birthtime_ns", _MISSING_STAT_ATTR)
+    if b1 is _MISSING_STAT_ATTR and b2 is _MISSING_STAT_ATTR:
+        return first.st_ctime_ns == second.st_ctime_ns
+    if b1 is _MISSING_STAT_ATTR or b2 is _MISSING_STAT_ATTR:
+        return False
+    return _valid_birthtime_ns(b1) and _valid_birthtime_ns(b2) and b1 == b2
+
+
+def _same_api_stat_matches(first: os.stat_result, second: os.stat_result) -> bool:
+    return all(
+        getattr(first, attr) == getattr(second, attr) for attr in _SAME_API_STAT_ATTRS
+    ) and _same_api_birthtime_matches(first, second)
+
+
+def _cross_api_stat_matches(first: os.stat_result, second: os.stat_result) -> bool:
+    return all(
+        getattr(first, attr) == getattr(second, attr) for attr in _CROSS_API_STAT_ATTRS
+    ) and _cross_api_time_matches(first, second)
+
+
 def _file_facts(
     path: Path,
     limit: int,
@@ -384,9 +431,10 @@ def _file_facts(
                     _content.extend(data)
             after = os.fstat(stream.fileno())
         current = path.lstat()
-        attrs = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns", "st_nlink")
-        if any(
-            getattr(before, a) != getattr(o, a) for a in attrs for o in (opened, after, current)
+        if not (
+            _same_api_stat_matches(before, current)
+            and _same_api_stat_matches(opened, after)
+            and _cross_api_stat_matches(before, opened)
         ):
             raise _fail("INIT_GIT_CHANGED")
         return digest.hexdigest(), size, stat.S_IMODE(before.st_mode)

@@ -380,3 +380,94 @@ def test_git_protocol_paths_linked_worktree_and_tool_validation(
     monkeypatch.setattr(helper.shutil, "which", lambda _n: str(alias / "git.exe"))
     with pytest.raises(AiflowError):
         helper.resolve_initialization_root(repository)
+
+
+def test_file_facts_cross_api_windows_and_posix_identity_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+    import stat
+    from time import monotonic
+    from types import SimpleNamespace
+
+    target = tmp_path / "tracked.txt"
+    payload = b"stable-content\n"
+    target.write_bytes(payload)
+    real = target.lstat()
+    birth_ns = 1_700_000_000_000_000_000
+    change_ns = birth_ns + 5_000_000
+
+    def mkstat(*, ctime_ns: int, birth: object = "OMIT", **overrides: object) -> SimpleNamespace:
+        data: dict[str, object] = {
+            "st_mode": stat.S_IFREG | 0o644,
+            "st_dev": real.st_dev,
+            "st_ino": real.st_ino or 101,
+            "st_nlink": 1,
+            "st_size": len(payload),
+            "st_mtime_ns": real.st_mtime_ns,
+            "st_ctime_ns": ctime_ns,
+            "st_file_attributes": 0,
+        }
+        if birth != "OMIT":
+            data["st_birthtime_ns"] = birth
+        data.update(overrides)
+        return SimpleNamespace(**data)
+
+    def run_facts(
+        lstats: list[SimpleNamespace], fstats: list[SimpleNamespace], *, is_windows: bool
+    ) -> tuple[str, int, int]:
+        l_iter, f_iter = iter(lstats), iter(fstats)
+        orig_lstat = Path.lstat
+        with monkeypatch.context() as mp:
+            mp.setattr(helper, "_is_windows", lambda: is_windows)
+            mp.setattr(
+                Path,
+                "lstat",
+                lambda self, *a, **kw: (
+                    next(l_iter) if self == target else orig_lstat(self, *a, **kw)
+                ),
+            )
+            mp.setattr(helper.os, "fstat", lambda _fd: next(f_iter))
+            return helper._file_facts(target, 1024, monotonic() + 30.0)
+
+    # Windows Py3.12+: lstat ctime=CreationTime, fstat ctime=ChangeTime, birthtime matches
+    win_ls = mkstat(ctime_ns=birth_ns, birth=birth_ns)
+    win_fs = mkstat(ctime_ns=change_ns, birth=birth_ns)
+    digest, size, _mode = run_facts([win_ls, win_ls], [win_fs, win_fs], is_windows=True)
+    assert digest == hashlib.sha256(payload).hexdigest() and size == len(payload)
+
+    # Windows Python 3.11 / legacy mock without st_birthtime_ns
+    leg_same = mkstat(ctime_ns=birth_ns)
+    leg_diff = mkstat(ctime_ns=change_ns)
+    assert run_facts([leg_same, leg_same], [leg_same, leg_same], is_windows=True)[1] == len(payload)
+    with pytest.raises(AiflowError) as err:
+        run_facts([leg_same, leg_same], [leg_diff, leg_diff], is_windows=True)
+    assert err.value.code == "INIT_GIT_CHANGED"
+
+    # Same-API ctime drift, birthtime drift/missing/invalid, and mtime drift must reject
+    bad_cases = [
+        ([win_ls, win_ls], [win_fs, mkstat(ctime_ns=change_ns + 1, birth=birth_ns)], True),
+        ([win_ls, mkstat(ctime_ns=birth_ns + 1, birth=birth_ns)], [win_fs, win_fs], True),
+        ([win_ls, win_ls], [mkstat(ctime_ns=change_ns, birth=birth_ns + 1)] * 2, True),
+        ([win_ls, win_ls], [mkstat(ctime_ns=change_ns)] * 2, True),
+        ([win_ls, mkstat(ctime_ns=birth_ns)], [win_fs, win_fs], True),
+        ([win_ls, win_ls], [win_fs, mkstat(ctime_ns=change_ns)], True),
+        ([win_ls, win_ls], [mkstat(ctime_ns=change_ns, birth=0)] * 2, True),
+        ([win_ls, win_ls], [mkstat(ctime_ns=change_ns, birth=-1)] * 2, True),
+        ([win_ls, win_ls], [mkstat(ctime_ns=change_ns, birth=True)] * 2, True),
+        ([win_ls, win_ls], [mkstat(ctime_ns=change_ns, birth=None)] * 2, True),
+        (
+            [win_ls, win_ls],
+            [mkstat(ctime_ns=change_ns, birth=birth_ns, st_mtime_ns=real.st_mtime_ns + 1)] * 2,
+            True,
+        ),
+        # POSIX must reject diverging st_ctime_ns even when st_birthtime_ns matches
+        ([win_ls, win_ls], [win_fs, win_fs], False),
+    ]
+    for lstats, fstats, is_win in bad_cases:
+        with pytest.raises(AiflowError) as err:
+            run_facts(lstats, fstats, is_windows=is_win)
+        assert err.value.code == "INIT_GIT_CHANGED"
+
+    # POSIX accepts matching st_ctime_ns
+    assert run_facts([win_ls, win_ls], [win_ls, win_ls], is_windows=False)[1] == len(payload)

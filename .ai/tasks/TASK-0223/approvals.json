@@ -1,0 +1,45 @@
+[
+  {
+    "actor": "project-owner",
+    "approval_type": "spec",
+    "approved_at": "2026-12-17T09:52:41Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "5f54648b2556cd66a881dffb467fa5dcf0ffc375",
+    "decision_unit_id": "DU-001",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权: independent design review REV-0002 APPROVE with 0 open findings for refrozen spec 2cb8614a22c5405949920d50db9ec050d26a511f74592798abb2159e2ab2b6d0 (resolving REV-0001 RF-001).",
+    "schema_version": "1.0",
+    "spec_sha256": "2cb8614a22c5405949920d50db9ec050d26a511f74592798abb2159e2ab2b6d0",
+    "subject_commit": "5f54648b2556cd66a881dffb467fa5dcf0ffc375",
+    "task_id": "TASK-0223"
+  },
+  {
+    "actor": "project-owner",
+    "approval_type": "spec",
+    "approved_at": "2026-12-17T09:59:11Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "5f54648b2556cd66a881dffb467fa5dcf0ffc375",
+    "decision_unit_id": "DU-001",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权: independent design review REV-0003 APPROVE with 0 open findings for refrozen spec 87312765d28fe55fa20b13bac1a77689c3628d7cc9665bb775af885290f84710 aligning AC #2 with existing initialization_windows.py:121 CPython 3.11 guard.",
+    "schema_version": "1.0",
+    "spec_sha256": "87312765d28fe55fa20b13bac1a77689c3628d7cc9665bb775af885290f84710",
+    "subject_commit": "5f54648b2556cd66a881dffb467fa5dcf0ffc375",
+    "task_id": "TASK-0223"
+  },
+  {
+    "actor": "project-owner",
+    "approval_type": "code",
+    "approved_at": "2026-12-17T10:20:59Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "5f54648b2556cd66a881dffb467fa5dcf0ffc375",
+    "decision_unit_id": "DU-001",
+    "evidence_sha256": "b54835b5b03ac3425f6fac48db7399752244a85829ac9fae34183745c7417c36",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权: independent implementation review REV-0004 APPROVE with 0 open findings for commit b83fb1a2f25d1ba31984cb0cd46f06706c27eed6 and passing V1 10/10 verification (1,293 passed, 12 skipped, 93% combined coverage, diff_coverage passed) plus real Windows CPython 3.11/3.12/3.13 verification.",
+    "schema_version": "1.0",
+    "spec_sha256": "87312765d28fe55fa20b13bac1a77689c3628d7cc9665bb775af885290f84710",
+    "subject_commit": "b83fb1a2f25d1ba31984cb0cd46f06706c27eed6",
+    "task_id": "TASK-0223"
+  }
+]
