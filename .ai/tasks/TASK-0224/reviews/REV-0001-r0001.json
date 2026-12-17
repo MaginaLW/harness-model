@@ -1,0 +1,31 @@
+{
+  "context_sha256": "11a9dfb94930f0ae92402c57363d1c547277b86e8b6a91c16b39c6173035e25a",
+  "findings": [
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0224/spec.md:40-41",
+        "setup.py:300-314",
+        "src/aiflow/resource_bundle.py:105-135",
+        "setuptools 84.2.1 command/egg_info.py:514-549,591,633-639",
+        "setuptools 84.2.1 command/sdist.py:62-73,171-177"
+      ],
+      "finding_id": "RF-001",
+      "location": {
+        "line": 10,
+        "path": ".ai/tasks/TASK-0224/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Require README.md in the selected files before staging and test rejection when setuptools filters out a dangling symlink. Otherwise _source_file never checks it and the sdist can succeed without the README."
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-17T12:19:59Z",
+  "review_id": "REV-0001",
+  "review_stage": "design",
+  "reviewer": "codex-independent-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "Both hashes match. The three files cover Issue #320, including its optional manifest declaration. The design preserves the seed allowlist, identity checks and helper signatures. UTF-8 parsing matched the README with LF and CRLF in memory. Selected files undergo link checks, but setuptools can omit a dangling README.md symlink before validation.",
+  "task_id": "TASK-0224"
+}
