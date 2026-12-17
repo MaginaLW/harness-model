@@ -179,6 +179,7 @@ def test_all_subcommand_arguments_have_help_and_init_resolve_discoverability(
     monkeypatch.setenv("COLUMNS", "80")
     root_help = run_aiflow("--help")
     init_help = run_aiflow("init", "--help")
+    monkeypatch.setenv("COLUMNS", "120")
     review_help = run_aiflow("review", "--help")
     start_help = run_aiflow("start", "--help")
     begin_help = run_aiflow("begin", "--help")
@@ -224,7 +225,9 @@ def test_all_subcommand_arguments_have_help_and_init_resolve_discoverability(
     assert "use 'review resolve' for review findings" in norm_root
     assert "finding-resolution revision to a structured review" in norm_review
     assert (
-        "conflicts with --objective, --allow, and --forbid-action" in norm_start
+        "complete an interrupted task creation from its creation marker" in norm_start
+        and "rejects already created tasks" in norm_start
+        and "conflicts with --objective, --allow, and --forbid-action" in norm_start
         and "repeatable" in norm_start
     )
     assert "required when retrying a FAILED task" in norm_begin
@@ -239,6 +242,11 @@ def test_all_subcommand_arguments_have_help_and_init_resolve_discoverability(
         and "required for --abandon; ignored otherwise" in norm_verify
         and "used only with --ci" in norm_verify
         and "expected V2 verifier when supplied with --ci" in norm_verify
+        and (
+            "on V2 tasks, a provisional result also requires selecting and passing "
+            "targeted_mutation or the task moves to FAILED"
+        )
+        in norm_verify
         and "repeatable" in norm_verify
     )
     assert "default writes files" in norm_install

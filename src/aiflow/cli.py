@@ -86,8 +86,8 @@ start|create or recover an AI Flow task|\
 --allow:+:=[]:h=allowed repository path or glob pattern (repeatable)|\
 --forbid-action:+:=[]:h=explicitly forbidden action name (repeatable)|\
 --allow-detached:*:h=allow starting a task on a detached HEAD|\
---recover:m=TASK-ID:h=resume an existing incomplete task \
-(conflicts with --objective, --allow, and --forbid-action)
+--recover:m=TASK-ID:h=complete an interrupted task creation from its creation marker \
+(rejects already created tasks; conflicts with --objective, --allow, and --forbid-action)
 facts|record explicit risk facts before classification|task_id:h=target task ID|\
 --decision-unit:!:h=decision unit ID (e.g. DU-001)|\
 --input:!:p:h=UTF-8 JSON file containing explicit risk facts|\
@@ -373,7 +373,9 @@ def build_parser() -> ArgumentParser:
     _add_specs(
         cmds["verify"].add_mutually_exclusive_group(),
         (
-            "--check:+:=[]:h=run only the named check ID provisionally (repeatable)",
+            "--check:+:=[]:h=run only the named check ID provisionally "
+            "(repeatable; on V2 tasks, a provisional result also requires "
+            "selecting and passing targeted_mutation or the task moves to FAILED)",
             "--finalize:*:h=finalize passed V2 verification evidence "
             "after an implementation review",
             "--abandon:*:h=abandon an interrupted verification run "
