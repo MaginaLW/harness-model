@@ -1,0 +1,13 @@
+{
+  "context_sha256": "108f375217cbbcb6c213f86582e175cc566b3f0d4a6579fd169b7a345e5e7e57",
+  "findings": [],
+  "outcome": "APPROVE",
+  "recorded_at": "2026-12-17T13:40:06Z",
+  "review_id": "REV-0002",
+  "review_stage": "design",
+  "reviewer": "codex-independent-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "Both hashes match. The REVIEW/V1 scope covers all 11 active version references and preserves policy 2.6.0, bundle 1.0, Beta status, dependencies, bootstrap mode and history. REV-0001 RF-001 through RF-003 are resolved. Post-merge rollback requires a new governed task limited to the nine release files and preserves the audit ledger. Separate checks cover git diff --check and the 85% branch threshold. Core Combined Coverage correctly labels 93% versus 86.71% branch coverage. Verified all requested README metrics, both V1 receipts, changelog structure, verbatim moves and PR/issue mappings. Tag creation, tag pushes and GitHub Releases are explicitly prohibited. No remaining design defects, scope leaks or privacy violations found.",
+  "task_id": "TASK-0225"
+}

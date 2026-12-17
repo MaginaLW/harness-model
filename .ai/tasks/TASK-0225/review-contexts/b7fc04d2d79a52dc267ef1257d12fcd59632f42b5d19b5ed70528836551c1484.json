@@ -1,0 +1,51 @@
+{
+  "base_commit": "11e883805900858cb082507c3440e78c50713385",
+  "branch": "codex/release-v0.6.2",
+  "classification_input_sha256": "46067a44aa388d3755849df83d3082d9c6d09fff0ce433ecea0604c26ae87fa0",
+  "content": {
+    "allowed_scope": [
+      "pyproject.toml",
+      "uv.lock",
+      "src/aiflow/__init__.py",
+      "src/aiflow/resource_bundle.py",
+      "tests/unit/test_cli.py",
+      "tests/unit/test_resource_bundle.py",
+      "examples/showcase/build_dashboard.py",
+      "CHANGELOG.md",
+      "README.md"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Bump aiflow release baseline from 0.6.1 to 0.6.2 (consolidating TASK-0223 Windows CPython 3.12+ stat identity fix and TASK-0224 ResourceSdist README packaging fix) without creating git tag or Release",
+        "impact_scope": [
+          "pyproject.toml",
+          "uv.lock",
+          "src/aiflow/__init__.py",
+          "src/aiflow/resource_bundle.py",
+          "tests/unit/test_cli.py",
+          "tests/unit/test_resource_bundle.py",
+          "examples/showcase/build_dashboard.py",
+          "CHANGELOG.md",
+          "README.md"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "goal": "Bump aiflow release baseline from 0.6.1 to 0.6.2 (consolidating TASK-0223 Windows CPython 3.12+ stat identity fix and TASK-0224 ResourceSdist README packaging fix) without creating git tag or Release",
+    "route": "REVIEW",
+    "verification_level": "V1"
+  },
+  "context_sha256": "b7fc04d2d79a52dc267ef1257d12fcd59632f42b5d19b5ed70528836551c1484",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "design",
+  "schema_version": "1.0",
+  "spec_sha256": "664afbaf29c391ab089abc7cac43753f64e3e75d2913d4db073b3593ba2729f9",
+  "task_id": "TASK-0225"
+}

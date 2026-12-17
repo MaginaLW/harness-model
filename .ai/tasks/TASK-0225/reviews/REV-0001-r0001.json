@@ -1,0 +1,65 @@
+{
+  "context_sha256": "b7fc04d2d79a52dc267ef1257d12fcd59632f42b5d19b5ed70528836551c1484",
+  "findings": [
+    {
+      "evidence_refs": [
+        "AGENTS.md:7",
+        "AGENTS.md:14",
+        "git diff --name-status 5340ed28^1 5340ed28 -- .ai/tasks/TASK-0222",
+        "git diff --name-status 5340ed28 5f54648b -- .ai/tasks/TASK-0222",
+        "tools/ci/resolve_task.py:191-203"
+      ],
+      "finding_id": "RF-001",
+      "location": {
+        "line": 48,
+        "path": ".ai/tasks/TASK-0225/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Replace the whole-merge revert with a governed rollback of the nine release files. As in TASK-0222, reverting the implementation merge would also remove the new task ledger or conflict with its subsequent closeout. Preserve all audit records."
+    },
+    {
+      "evidence_refs": [
+        ".ai/policy/verification-levels.yaml:48-131",
+        "src/aiflow/verification.py:19-20",
+        "src/aiflow/coverage_check.py:98-115",
+        ".github/workflows/ai-quality-gate.yml:113-114",
+        "AGENTS.md:7"
+      ],
+      "finding_id": "RF-002",
+      "location": {
+        "line": 31,
+        "path": ".ai/tasks/TASK-0225/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Require git diff --check over the base-to-subject range separately from Python V1. Its ten checks omit whitespace validation. The coverage gate checks 85% combined and 90% diff, so verify the required 85% branch rate independently from coverage-core.xml."
+    },
+    {
+      "evidence_refs": [
+        "README.md:7-9",
+        ".ai/tasks/TASK-0223/review-package.md:36",
+        ".ai/tasks/TASK-0224/review-package.md:35",
+        ".ai/tasks/TASK-0223/logs/run-20261217T095957016363Z/coverage-core.xml:2",
+        ".ai/tasks/TASK-0224/logs/run-20261217T122716386751Z/coverage-core.xml:2"
+      ],
+      "finding_id": "RF-003",
+      "location": {
+        "line": 18,
+        "path": ".ai/tasks/TASK-0225/spec.md"
+      },
+      "severity": "low",
+      "status": "open",
+      "title": "Include the README column heading in the edit. Rename Core Branch Coverage to Core Combined Coverage so the proposed 93% matches the heading. Both V1 runs measured 4,365 of 5,034 branches covered (86.71%)."
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-17T13:34:29Z",
+  "review_id": "REV-0001",
+  "review_stage": "design",
+  "reviewer": "codex-independent-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "Both hashes match. REVIEW/V1 and the nine-file scope cover all 11 active references while preserving policy 2.6.0, bundle 1.0, Beta status, dependencies and bootstrap mode. Verified 61 modules, 30,911 nonblank lines, 1,293 passing tests, 93% combined coverage, TASK-0225 as the highest ID, 301 distinct PR merges and both V1 receipts. The changelog structure, verbatim moves and PR/issue mappings are correct. Tag creation, tag pushes and GitHub Releases are explicitly prohibited. No privacy leaks found. Revise rollback, verification and coverage labeling.",
+  "task_id": "TASK-0225"
+}

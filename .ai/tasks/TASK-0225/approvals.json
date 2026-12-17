@@ -1,0 +1,31 @@
+[
+  {
+    "actor": "project-owner",
+    "approval_type": "spec",
+    "approved_at": "2026-12-17T13:43:43Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "11e883805900858cb082507c3440e78c50713385",
+    "decision_unit_id": "DU-001",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权: independent design review REV-0002 APPROVE with 0 open findings for refrozen spec 980d11d314824a6c7be9bac12569029096ac17bb56b6dcd0a370cb5459d47ad0 (resolving REV-0001 RF-001..RF-003).",
+    "schema_version": "1.0",
+    "spec_sha256": "980d11d314824a6c7be9bac12569029096ac17bb56b6dcd0a370cb5459d47ad0",
+    "subject_commit": "11e883805900858cb082507c3440e78c50713385",
+    "task_id": "TASK-0225"
+  },
+  {
+    "actor": "project-owner",
+    "approval_type": "code",
+    "approved_at": "2026-12-17T14:07:01Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "11e883805900858cb082507c3440e78c50713385",
+    "decision_unit_id": "DU-001",
+    "evidence_sha256": "43d67ebcf8b717cb9d1eec15dc7a37fb86f2d378ba93d3b5241ff5c44cd508b8",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权: independent implementation review REV-0003 APPROVE with 0 open findings for commit 871b614a3543be6bccbb51a238d14d7ba99d4494 and passing V1 10/10 verification (1,293 passed, 12 skipped, 93% combined coverage, 86.71% branch coverage, 100% diff coverage, git diff --check clean); tag/Release remain Owner-only.",
+    "schema_version": "1.0",
+    "spec_sha256": "980d11d314824a6c7be9bac12569029096ac17bb56b6dcd0a370cb5459d47ad0",
+    "subject_commit": "871b614a3543be6bccbb51a238d14d7ba99d4494",
+    "task_id": "TASK-0225"
+  }
+]
