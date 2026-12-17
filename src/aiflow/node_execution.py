@@ -394,6 +394,39 @@ def _json_bytes(data: bytes) -> Any:
         raise _error("Invalid bounded UTF-8 JSON") from error
 
 
+_MISSING_STAT_ATTR = object()
+
+
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+def _valid_birthtime_ns(value: object) -> bool:
+    return type(value) is int and value > 0
+
+
+def _same_api_birthtime_matches(first: os.stat_result, second: os.stat_result) -> bool:
+    b1: object = getattr(first, "st_birthtime_ns", _MISSING_STAT_ATTR)
+    b2: object = getattr(second, "st_birthtime_ns", _MISSING_STAT_ATTR)
+    if b1 is _MISSING_STAT_ATTR and b2 is _MISSING_STAT_ATTR:
+        return True
+    if b1 is _MISSING_STAT_ATTR or b2 is _MISSING_STAT_ATTR:
+        return False
+    return _valid_birthtime_ns(b1) and _valid_birthtime_ns(b2) and b1 == b2
+
+
+def _cross_api_time_matches(first: os.stat_result, second: os.stat_result) -> bool:
+    if not _is_windows():
+        return first.st_ctime_ns == second.st_ctime_ns
+    b1: object = getattr(first, "st_birthtime_ns", _MISSING_STAT_ATTR)
+    b2: object = getattr(second, "st_birthtime_ns", _MISSING_STAT_ATTR)
+    if b1 is _MISSING_STAT_ATTR and b2 is _MISSING_STAT_ATTR:
+        return first.st_ctime_ns == second.st_ctime_ns
+    if b1 is _MISSING_STAT_ATTR or b2 is _MISSING_STAT_ATTR:
+        return False
+    return _valid_birthtime_ns(b1) and _valid_birthtime_ns(b2) and b1 == b2
+
+
 def _identity(info: os.stat_result) -> dict[str, int]:
     return {
         "device": info.st_dev,
@@ -407,6 +440,14 @@ def _identity(info: os.stat_result) -> dict[str, int]:
         "mode": info.st_mode & ~0o111 if os.name == "nt" else info.st_mode,
         "attributes": getattr(info, "st_file_attributes", 0),
     }
+
+
+def _same_identity_across_apis(path_info: os.stat_result, handle_info: os.stat_result) -> bool:
+    path_identity = _identity(path_info)
+    handle_identity = _identity(handle_info)
+    return all(
+        path_identity[key] == handle_identity[key] for key in path_identity if key != "ctime_ns"
+    ) and _cross_api_time_matches(path_info, handle_info)
 
 
 def _windows_root() -> Path:
@@ -465,7 +506,9 @@ def _ancestors(path: Path) -> None:
         _safe_info(ancestor, directory=True)
 
 
-def _read(path: Path, *, limit: int = MAX_FILE_BYTES, os_role: str | None = None) -> bytes:
+def _read_with_stat(
+    path: Path, *, limit: int = MAX_FILE_BYTES, os_role: str | None = None
+) -> tuple[bytes, os.stat_result]:
     _ancestors(path.parent)
     before = _safe_info(path, os_role=os_role)
     if before.st_size > limit:
@@ -474,20 +517,35 @@ def _read(path: Path, *, limit: int = MAX_FILE_BYTES, os_role: str | None = None
     total = 0
     try:
         with path.open("rb") as stream:
-            if _identity(os.fstat(stream.fileno())) != _identity(before):
+            opened = os.fstat(stream.fileno())
+            if not _same_identity_across_apis(before, opened):
                 raise _error("Material file changed while opening")
             while chunk := stream.read(min(1024 * 1024, limit + 1 - total)):
                 total += len(chunk)
                 if total > limit:
                     raise _error("Material file exceeds its byte limit")
                 chunks.append(chunk)
-            if _identity(os.fstat(stream.fileno())) != _identity(before):
+            after = os.fstat(stream.fileno())
+            if (
+                _identity(after) != _identity(opened)
+                or not _same_api_birthtime_matches(opened, after)
+                or not _same_identity_across_apis(before, after)
+            ):
                 raise _error("Material file changed while reading")
     except OSError as error:
         raise _error("Material file could not be read") from error
-    if _identity(_safe_info(path, os_role=os_role)) != _identity(before) or total != before.st_size:
+    current = _safe_info(path, os_role=os_role)
+    if (
+        _identity(current) != _identity(before)
+        or not _same_api_birthtime_matches(before, current)
+        or total != before.st_size
+    ):
         raise _error("Material file changed while reading")
-    return b"".join(chunks)
+    return b"".join(chunks), before
+
+
+def _read(path: Path, *, limit: int = MAX_FILE_BYTES, os_role: str | None = None) -> bytes:
+    return _read_with_stat(path, limit=limit, os_role=os_role)[0]
 
 
 def _json(path: Path, *, limit: int = MAX_JSON_BYTES) -> Any:

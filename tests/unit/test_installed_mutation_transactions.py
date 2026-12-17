@@ -1578,3 +1578,83 @@ def test_node_run_children_and_pending_snapshot_contracts(
         _assert_err(
             runtime._validate_run_children, root, bad_ref, match="belongs to a different task"
         )
+
+
+def test_mutate_001_windows_cross_api_and_replacement_guards(
+    copied_policy: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original_bytes = copied_policy.read_bytes()
+    real = copied_policy.lstat()
+    birth_ns = 1_700_000_000_000_000_000
+    change_ns = birth_ns + 5_000_000
+
+    def mkstat(*, ctime_ns: int, birth: object = "OMIT", **overrides: object) -> SimpleNamespace:
+        data: dict[str, object] = {
+            "st_mode": stat.S_IFREG | 0o644,
+            "st_dev": real.st_dev,
+            "st_ino": real.st_ino or 303,
+            "st_nlink": 1,
+            "st_size": len(original_bytes),
+            "st_mtime_ns": real.st_mtime_ns,
+            "st_ctime_ns": ctime_ns,
+            "st_file_attributes": 0,
+        }
+        if birth != "OMIT":
+            data["st_birthtime_ns"] = birth
+        data.update(overrides)
+        return SimpleNamespace(**data)
+
+    win_ls = mkstat(ctime_ns=birth_ns, birth=birth_ns)
+    win_fs = mkstat(ctime_ns=change_ns, birth=birth_ns)
+
+    # 1. Replacement AFTER source read and BEFORE write handle open -> zero writes to replacement
+    replacement_bytes = b"# replaced target must not be overwritten\n"
+    orig_read_with_stat = node._read_with_stat
+
+    def read_then_replace(path: Path, **kw: Any) -> tuple[bytes, os.stat_result]:
+        data, info = orig_read_with_stat(path, **kw)
+        if path == copied_policy:
+            replaced = copied_policy.with_name("policy-replaced.py")
+            replaced.write_bytes(replacement_bytes)
+            replaced.replace(copied_policy)
+        return data, info
+
+    with monkeypatch.context() as mp:
+        mp.setattr(node, "_read_with_stat", read_then_replace)
+        _assert_err(
+            runtime._mutate,
+            "MUT-V2-001",
+            copied_policy,
+            exc=ContractError,
+            match="Identity changed",
+        )
+    assert copied_policy.read_bytes() == replacement_bytes
+
+    # Restore original content for remaining checks
+    copied_policy.write_bytes(original_bytes)
+
+    # 2. Post-open pre-write path drift -> zero writes
+    drifted_ls = mkstat(ctime_ns=birth_ns + 1, birth=birth_ns)
+    with monkeypatch.context() as mp:
+        mp.setattr(node, "_is_windows", lambda: True)
+        mp.setattr(node, "_read_with_stat", lambda _p: (original_bytes, win_ls))
+        mp.setattr(runtime.os, "fstat", lambda _fd: win_fs)
+        mp.setattr(node, "_safe_info", lambda _p: drifted_ls)
+        _assert_err(
+            runtime._mutate,
+            "MUT-V2-001",
+            copied_policy,
+            exc=ContractError,
+            match="Identity changed",
+        )
+    assert copied_policy.read_bytes() == original_bytes
+
+    # 3. Stable file on Windows Python 3.12+ (diverging ctime_ns, matching birthtime_ns) succeeds
+    with monkeypatch.context() as mp:
+        mp.setattr(node, "_is_windows", lambda: True)
+        mp.setattr(node, "_read_with_stat", lambda _p: (original_bytes, win_ls))
+        mp.setattr(runtime.os, "fstat", lambda _fd: win_fs)
+        mp.setattr(node, "_safe_info", lambda _p: win_ls)
+        runtime._mutate("MUT-V2-001", copied_policy)
+    assert copied_policy.read_bytes() != original_bytes
+    assert ast.parse(copied_policy.read_bytes()) is not None
