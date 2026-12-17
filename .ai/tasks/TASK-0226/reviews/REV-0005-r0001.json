@@ -1,0 +1,46 @@
+{
+  "context_sha256": "bc8d02d76db5134c4f7aac898df350bf1d1436a8c817d977b90ffc6a7a3a6f48",
+  "findings": [
+    {
+      "evidence_refs": [
+        "src/aiflow/verification_service.py:125-129",
+        "src/aiflow/verification_service.py:350-365",
+        "src/aiflow/verification_service.py:955-961",
+        "tests/integration/test_verify_command.py:1142-1167",
+        "tests/unit/test_cli.py:231-243"
+      ],
+      "finding_id": "RF-012",
+      "location": {
+        "line": 376,
+        "path": "src/aiflow/cli.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Clarify the V2 failure condition in verify --check help. Selecting acceptance or integration alone moves the task to FAILED even when the selected check passes. A provisional V2 result requires explicitly selecting and passing targeted_mutation as well. Cover this warning in the help test."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/task_service.py:243-261",
+        "tests/integration/test_start_command.py:152-188",
+        "tests/unit/test_cli.py:226-229"
+      ],
+      "finding_id": "RF-013",
+      "location": {
+        "line": 89,
+        "path": "src/aiflow/cli.py"
+      },
+      "severity": "low",
+      "status": "open",
+      "title": "Narrow start --recover help to interrupted task creation. Recovery requires the creation marker and returns 1 for an already created task even in NEW state. Preserve the corrected conflict list and test this distinction."
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-17T16:27:09Z",
+  "review_id": "REV-0005",
+  "review_stage": "implementation",
+  "reviewer": "codex-independent-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "RF-005 through RF-011 are resolved and covered by passing regression tests. All three hashes match. Both commits changed only the three authorized files. All 10 required V1 checks passed and bind to cec6f3bb3086b7981798b0a00dfa8c24cec73def. No new privacy leaks were found in tracked changes or commit messages. Two help entries still misstate runtime behavior.",
+  "task_id": "TASK-0226"
+}

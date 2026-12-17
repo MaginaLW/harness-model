@@ -1,0 +1,39 @@
+{
+  "base_commit": "046637d8e0c57e141cd6865ae170db9e41cca668",
+  "branch": "codex/cli-p1-help-and-observe-encoding",
+  "classification_input_sha256": "b3e51f8cd90c2612d37d3e98e08d4cb3ef1f36097f1f2aa7d35f3e49cd324b8f",
+  "content": {
+    "allowed_scope": [
+      "src/aiflow/cli.py",
+      "tests/unit/test_cli.py",
+      "tests/unit/test_cli_error_output.py"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Complete CLI P1 improvements: harden _add_specs parsing and complete subcommand option help, make observe compact JSON output safe on non-UTF-8 streams, and refine init/resolve help discoverability",
+        "impact_scope": [
+          "src/aiflow/cli.py",
+          "tests/unit/test_cli.py",
+          "tests/unit/test_cli_error_output.py"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "goal": "Complete CLI P1 improvements: harden _add_specs parsing and complete subcommand option help, make observe compact JSON output safe on non-UTF-8 streams, and refine init/resolve help discoverability",
+    "route": "REVIEW",
+    "verification_level": "V1"
+  },
+  "context_sha256": "391bdaec5a85080529ab927d1c764a4e7a7922d9aed4cef9f863cf9dffd9db32",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "design",
+  "schema_version": "1.0",
+  "spec_sha256": "70dfa39f26c48f2cb4c1255c75c32aa87de12017948102c779b67141e0156660",
+  "task_id": "TASK-0226"
+}
