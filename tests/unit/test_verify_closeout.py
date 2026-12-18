@@ -341,6 +341,67 @@ def test_strict_closeout_rejects_outside_paths_crisscross_gitlink_and_preserves_
     with pytest.raises(ValueError, match="task.yaml is invalid"):
         closeout_check.verify_closeout(root, merge, utf16_head, TASK, reject_other_paths=True)
 
+    # RF-032: strict closeout normalizes replay, nonexistent merge, and nested JSON RecursionError.
+    epath = root / f".ai/tasks/{TASK}/events.jsonl"
+    orig_ev_bytes = run_git(root, "show", f"{head}:.ai/tasks/{TASK}/events.jsonl").encode("utf-8")
+    ev_lines = orig_ev_bytes.splitlines()
+    last_ev = json.loads(ev_lines[-1])
+
+    # 1) Invalid event transition -> StateTransitionError normalized to ValueError in strict mode.
+    run_git(root, "switch", "--detach", head)
+    bad_seq = dict(last_ev, from_state="IMPLEMENTING")
+    epath.write_bytes(b"\n".join([*ev_lines[:-1], json.dumps(bad_seq).encode()]) + b"\n")
+    commit_all(root, "bad event sequence")
+    bad_seq_h = run_git(root, "rev-parse", "HEAD")
+    with pytest.raises(ValueError, match="closeout verification failed"):
+        closeout_check.verify_closeout(root, merge, bad_seq_h, TASK, reject_other_paths=True)
+    res_seq = _cli_sub(
+        root, "--base", merge, "--head", bad_seq_h, "--task", TASK, "--reject-other-paths"
+    )
+    assert res_seq.returncode == 1 and "Traceback" not in res_seq.stderr
+
+    # 2) Nonexistent merge commit -> ContractError normalized to ValueError in strict mode.
+    run_git(root, "switch", "--detach", head)
+    bad_merge = dict(last_ev, payload={"result": "merged", "merge_commit": "0" * 40})
+    epath.write_bytes(b"\n".join([*ev_lines[:-1], json.dumps(bad_merge).encode()]) + b"\n")
+    commit_all(root, "nonexistent merge commit")
+    bad_merge_h = run_git(root, "rev-parse", "HEAD")
+    with pytest.raises(ValueError, match="closeout verification failed"):
+        closeout_check.verify_closeout(root, merge, bad_merge_h, TASK, reject_other_paths=True)
+    res_mg = _cli_sub(
+        root, "--base", merge, "--head", bad_merge_h, "--task", TASK, "--reject-other-paths"
+    )
+    assert res_mg.returncode == 1 and "Traceback" not in res_mg.stderr
+
+    # 3) Deeply nested JSON event -> RecursionError normalized to ValueError in strict mode.
+    run_git(root, "switch", "--detach", head)
+    nested_ev = b"[" * 1200 + b"]" * 1200
+    epath.write_bytes(b"\n".join([*ev_lines[:-1], nested_ev]) + b"\n")
+    commit_all(root, "nested json event")
+    bad_nest_h = run_git(root, "rev-parse", "HEAD")
+    with pytest.raises(ValueError, match="closeout verification failed"):
+        closeout_check.verify_closeout(root, merge, bad_nest_h, TASK, reject_other_paths=True)
+    res_nest = _cli_sub(
+        root, "--base", merge, "--head", bad_nest_h, "--task", TASK, "--reject-other-paths"
+    )
+    assert res_nest.returncode == 1 and "Traceback" not in res_nest.stderr
+
+
+def test_retained_compatibility_with_utf16_and_ignored_gitlink(
+    failed: tuple[Path, str, str],
+) -> None:
+    """RF-018 / RF-037: verify_retained preserves compatibility with UTF-16 task and ignored sub."""
+    froot, fbefore, fhead = failed
+    tpath = froot / f".ai/tasks/{TASK}/task.yaml"
+    run_git(froot, "switch", "--detach", fhead)
+    tpath.write_bytes(tpath.read_text("utf-8").encode("utf-16"))
+    commit_all(froot, "utf16 retained task")
+    verify_retained(froot, fbefore, run_git(froot, "rev-parse", "HEAD"), TASK)
+
+    run_git(froot, "switch", "--detach", fhead)
+    sub_head = _add_ignored_gitlink(froot, "submod", fbefore, "ignored gitlink on retained")
+    verify_retained(froot, fbefore, sub_head, TASK)
+
 
 def _make_impl_repo(
     tmp_path: Path,
@@ -447,7 +508,7 @@ def test_implementation_range_valid_reverts_preceding_submodules_backslashes_and
             root, target_adv, run_git(root, "rev-parse", "HEAD"), TASK
         )
 
-    # Pre-base_commit injected change -> REJECT.
+    # Pre-base_commit injected change -> REJECT (both ordinary file and hidden ignore=all gitlink).
     r2 = create_repository(tmp_path / "preceding")
     base2 = run_git(r2, "rev-parse", "HEAD")
     run_git(r2, "switch", "-c", "feat/pre", base2)
@@ -465,6 +526,27 @@ def test_implementation_range_valid_reverts_preceding_submodules_backslashes_and
     with pytest.raises(ValueError, match="PR changes precede task base: injected.py"):
         closeout_check.verify_implementation_range(
             r2, base2, run_git(r2, "rev-parse", "HEAD"), TASK
+        )
+
+    # RF-037: hidden preceding ignore=all gitlink omitted by plain git diff, rejected by range.
+    run_git(r2, "switch", "-c", "pre-sub-base", base2)
+    base2_sub = _add_ignored_gitlink(r2, "pre_sub", base2, "seed ignored pre gitlink")
+    run_git(r2, "switch", "-c", "pre-sub-feat", base2_sub)
+    pre_sub_upd = _add_ignored_gitlink(r2, "pre_sub", s2, "update ignored gitlink before task")
+    assert "pre_sub" not in run_git(r2, "diff", "--name-only", base2_sub, pre_sub_upd)
+    assert aiflow(["start", "--objective", "late sub start", "--allow", "ok.py"]) == 0
+    tid_pre = "TASK-0002"
+    (r2 / "ok.py").write_text("ok = 2\n", encoding="utf-8")
+    commit_all(r2, "allowed change after pre sub")
+    s2_sub = run_git(r2, "rev-parse", "HEAD")
+    td_pre = r2 / f".ai/tasks/{tid_pre}/task.yaml"
+    t_pre = yaml.safe_load(td_pre.read_bytes())
+    t_pre["subject_commit"] = s2_sub
+    atomic_write_yaml(td_pre, t_pre)
+    commit_all(r2, "sync pre sub subject")
+    with pytest.raises(ValueError, match="PR changes precede task base: pre_sub"):
+        closeout_check.verify_implementation_range(
+            r2, base2_sub, run_git(r2, "rev-parse", "HEAD"), tid_pre
         )
 
     # RF-002: criss-cross merge bases rejected.
@@ -507,6 +589,7 @@ def test_implementation_range_valid_reverts_preceding_submodules_backslashes_and
     atomic_write_yaml(td3, t3)
     commit_all(r3, "sync clean subject")
     h_post = _add_ignored_gitlink(r3, "submod", h3, "post-subject gitlink")
+    assert "submod" not in run_git(r3, "diff", "--name-only", s_clean, h_post)
     with pytest.raises(ValueError, match="must remain governance-only: submod"):
         closeout_check.verify_implementation_range(r3, b3_sub, h_post, tid3)
 
@@ -579,6 +662,26 @@ def test_implementation_range_valid_reverts_preceding_submodules_backslashes_and
     run_git(ra, *_GIT_ID, "commit", "-m", "cover cache-named gitlink in unit scope")
     closeout_check.verify_implementation_range(ra, ba_sub, run_git(ra, "rev-parse", "HEAD"), tid_a)
 
+    # RF-037: ordinary file outside AUTO unit scope rejected, then accepted when covered.
+    (ra / "vendor").mkdir(exist_ok=True)
+    (ra / "vendor/plain.py").write_text("y = 1\n", encoding="utf-8")
+    run_git(ra, "add", "vendor/plain.py")
+    run_git(ra, *_GIT_ID, "commit", "-m", "add ordinary vendor file")
+    s_auto_plain = run_git(ra, "rev-parse", "HEAD")
+    ta["subject_commit"] = s_auto_plain
+    atomic_write_yaml(tda, ta)
+    run_git(ra, "add", f".ai/tasks/{tid_a}/task.yaml")
+    run_git(ra, *_GIT_ID, "commit", "-m", "sync ordinary vendor file subject")
+    with pytest.raises(ValueError, match="AUTO unit scope: vendor/plain.py"):
+        closeout_check.verify_implementation_range(
+            ra, ba_sub, run_git(ra, "rev-parse", "HEAD"), tid_a
+        )
+    ta["decision_units"][0]["impact_scope"] = ["app/**", "vendor/third.pyc", "vendor/plain.py"]
+    atomic_write_yaml(tda, ta)
+    run_git(ra, "add", f".ai/tasks/{tid_a}/task.yaml")
+    run_git(ra, *_GIT_ID, "commit", "-m", "cover ordinary vendor file in unit scope")
+    closeout_check.verify_implementation_range(ra, ba_sub, run_git(ra, "rev-parse", "HEAD"), tid_a)
+
 
 def test_strict_yaml_errors_unresolvable_and_cli_mode_conflicts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -608,6 +711,10 @@ def test_strict_yaml_errors_unresolvable_and_cli_mode_conflicts(
         ("overflow", re.sub(r"goal: .*", lambda _: 'goal: "\\UFFFFFFFF"', raw_valid).encode()),
         ("recursion", b"[" * 600 + b"]" * 600 + b"\n"),
         ("base_null", re.sub(r"base_commit: .*", "base_commit: null", raw_valid).encode()),
+        (
+            "base_nonhex",
+            re.sub(r"base_commit: .*", "base_commit: not-a-hex-sha", raw_valid).encode(),
+        ),
         ("subj_null", re.sub(r"subject_commit: .*", "subject_commit: null", raw_valid).encode()),
     ]
     for name, payload in bad_payloads:
@@ -622,26 +729,42 @@ def test_strict_yaml_errors_unresolvable_and_cli_mode_conflicts(
         )
         assert cli_res.returncode == 1 and "Traceback" not in cli_res.stderr, (name, cli_res.stderr)
 
-    # RF-029: missing decision-unit.schema.json -> Unresolvable normalized to ValueError & CLI 1.
+    # RF-029 / RF-033: missing schema files & malformed tagged policy YAML -> ValueError & CLI 1.
     run_git(root, "switch", "--detach", head)
-    schema_du = root / ".ai/schemas/decision-unit.schema.json"
-    saved_du = schema_du.read_bytes()
-    schema_du.unlink()
+    for rel_schema in (".ai/schemas/decision-unit.schema.json", ".ai/schemas/task.schema.json"):
+        sp = root / rel_schema
+        saved_s = sp.read_bytes()
+        sp.unlink()
+        try:
+            with pytest.raises(ValueError, match="task.yaml is invalid"):
+                closeout_check.verify_implementation_range(root, base, head, TASK)
+            cli_u = _cli_sub(
+                root, "--implementation-range", "--base", base, "--head", head, "--task", TASK
+            )
+            assert cli_u.returncode == 1 and "Traceback" not in cli_u.stderr
+        finally:
+            sp.write_bytes(saved_s)
+
+    routing_p = root / ".ai/policy/routing.yaml"
+    saved_rt = routing_p.read_bytes()
     try:
-        with pytest.raises(ValueError, match="task.yaml is invalid"):
+        routing_p.write_text("schema_version: !!int ''\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="scope or policy check failed"):
             closeout_check.verify_implementation_range(root, base, head, TASK)
-        cli_u = _cli_sub(
+        cli_pol = _cli_sub(
             root, "--implementation-range", "--base", base, "--head", head, "--task", TASK
         )
-        assert cli_u.returncode == 1 and "Traceback" not in cli_u.stderr
+        assert cli_pol.returncode == 1 and "Traceback" not in cli_pol.stderr
     finally:
-        schema_du.write_bytes(saved_du)
+        routing_p.write_bytes(saved_rt)
 
-    # S-09: every conflicting CLI mode pair exits 1 (not argparse 2), while --help exits 0.
+    # S-09 / RF-038: every conflicting/incomplete CLI invocation exits 1, while --help exits 0.
     assert _cli_sub(root, "--help").returncode == 0
     ev_dummy = tmp_path / "ev.json"
     ev_dummy.write_text("{}\n", encoding="utf-8")
     conflict_cases = [
+        ["--retained", "--implementation-range"],
+        ["--verify-evidence", "--task", TASK, "--evidence"],
         ["--retained", "--implementation-range", "--base", base, "--head", head, "--task", TASK],
         ["--retained", "--verify-evidence", "--task", TASK, "--evidence", str(ev_dummy)],
         [
@@ -857,3 +980,24 @@ def test_verify_ci_evidence_plan_checks_and_policy_blockers(
         assert cli_idx.returncode == 1 and "Traceback" not in cli_idx.stderr
     finally:
         pol_path.write_bytes(saved_pol)
+
+    # RF-033: deeply nested evidence JSON (RecursionError) & non-object evidence schema (TypeError).
+    nested_ev_file = tmp_path / "nested-ev.json"
+    nested_ev_file.write_bytes(b"[" * 1200 + b"]" * 1200)
+    with pytest.raises(ValueError, match="CI evidence is invalid"):
+        closeout_check.verify_ci_evidence(root, TASK, nested_ev_file)
+    cli_nest = _cli_sub(
+        root, "--verify-evidence", "--task", TASK, "--evidence", str(nested_ev_file)
+    )
+    assert cli_nest.returncode == 1 and "Traceback" not in cli_nest.stderr
+
+    ev_schema_p = root / ".ai/schemas/evidence.schema.json"
+    saved_ev_schema = ev_schema_p.read_bytes()
+    try:
+        ev_schema_p.write_text("[]\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="CI evidence is invalid"):
+            closeout_check.verify_ci_evidence(root, TASK, ev_file)
+        cli_sch = _cli_sub(root, "--verify-evidence", "--task", TASK, "--evidence", str(ev_file))
+        assert cli_sch.returncode == 1 and "Traceback" not in cli_sch.stderr
+    finally:
+        ev_schema_p.write_bytes(saved_ev_schema)

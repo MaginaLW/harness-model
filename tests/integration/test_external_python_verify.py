@@ -18,6 +18,8 @@ from typing import Any
 import pytest
 import yaml
 
+from aiflow.initialization_manage import EXTERNAL_PYTHON_CI_BODY
+
 ROOT = Path(__file__).resolve().parents[2]
 REPOSITORY_ID = "123e4567-e89b-42d3-a456-426614174000"
 GIT_ID = ["-c", "user.name=External Repo", "-c", "user.email=external@example.invalid"]
@@ -588,74 +590,79 @@ def test_built_wheel_external_repo_ci_list_and_closeout(
             env=env,
         )
         _run(["git", "switch", "--detach", pr_head_sha], cwd=clone_dir, env=env)
-        _run(
-            ["git", "switch", "--force-create", "feat/external-change", pr_head_sha],
-            cwd=clone_dir,
-            env=env,
-        )
     clean_runner_temp = (tmp_path / "clean-runner-temp").resolve()
     clean_runner_temp.mkdir()
+    job3_runner_temp = (tmp_path / "job3-runner-temp").resolve()
+    job3_runner_temp.mkdir()
     unrelated_temp = (tmp_path / "unrelated-temp").resolve()
     unrelated_temp.mkdir()
-    job2_run_dir = clean_runner_temp / "aiflow"
-    job2_run_dir.mkdir()
-    job2_env = {
-        **_clean_env(),
-        "TMPDIR": str(clean_runner_temp),
-        "TEMP": str(clean_runner_temp),
-        "TMP": str(clean_runner_temp),
-    }
-    job2_ev = job2_run_dir / "evidence.json"
-    _cli(
-        py,
-        job2_checkout,
-        "verify",
-        tid,
-        "--ci",
-        "--ci-run-dir",
-        str(job2_run_dir),
-        "--output",
-        str(job2_ev),
-        env=job2_env,
+
+    parsed_ci = yaml.safe_load(EXTERNAL_PYTHON_CI_BODY)
+    v_steps = parsed_ci["jobs"]["ai-flow-verify"]["steps"]
+    g_steps = parsed_ci["jobs"]["ai-flow-gate"]["steps"]
+    bash = (
+        r"C:\Program Files\Git\bin\bash.exe"
+        if os.name == "nt" and Path(r"C:\Program Files\Git\bin\bash.exe").is_file()
+        else shutil.which("bash")
     )
-    job3_art = tmp_path / "job3-artifact"
+    assert bash is not None, "bash is required for rendered external CI integration test"
+    base_clean = _clean_env()
+    # RF-011 / RF-015 / RF-034 / S-07: execute actual rendered Job 2 steps on detached clone.
+    _run(
+        [bash, "-c", v_steps[2]["run"]],
+        cwd=job2_checkout,
+        env={
+            **base_clean,
+            "HEAD_SHA": pr_head_sha,
+            "PR_HEAD_REF": "feat/external-change",
+            "TMPDIR": str(unrelated_temp),
+            "TEMP": str(unrelated_temp),
+            "TMP": str(unrelated_temp),
+        },
+    )
+    _run(
+        [bash, "-c", v_steps[4]["run"]],
+        cwd=job2_checkout,
+        env={
+            **base_clean,
+            "PATH": f"{Path(py).parent}{os.pathsep}{base_clean.get('PATH', '')}",
+            "TASK_ID": tid,
+            "RUNNER_TEMP": clean_runner_temp.as_posix(),
+            "TMPDIR": clean_runner_temp.as_posix(),
+            "TEMP": str(unrelated_temp),
+            "TMP": str(unrelated_temp),
+        },
+    )
+    job2_ev = clean_runner_temp / "aiflow" / "evidence.json"
+    assert job2_ev.is_file()
+
+    # Transfer artifact to rendered Job 3 destination; mutate Job 2 checkout to prove isolation.
+    job3_art = job3_runner_temp / "aiflow-artifact"
     job3_art.mkdir()
     transferred_ev = job3_art / "evidence.json"
     shutil.copyfile(job2_ev, transferred_ev)
+    (job2_checkout / ".ai/repository-id").write_text("tampered-in-job2\n", encoding="utf-8")
+    (job2_checkout / "aiflow").mkdir()
+    (job2_checkout / "aiflow/__init__.py").write_text(
+        "raise RuntimeError('job2 decoy')\n", encoding="utf-8"
+    )
+
+    # Execute actual rendered Job 3 steps on independent detached clone.
     job3_env = {
-        **_clean_env(),
+        **base_clean,
+        "HEAD_SHA": pr_head_sha,
+        "PR_HEAD_REF": "feat/external-change",
+        "AIFLOW_PYTHON": Path(py).as_posix(),
+        "TASK_ID": tid,
+        "RUNNER_TEMP": job3_runner_temp.as_posix(),
         "TMPDIR": str(unrelated_temp),
         "TEMP": str(unrelated_temp),
         "TMP": str(unrelated_temp),
     }
-    _run(
-        [
-            py,
-            "-m",
-            "aiflow.closeout_check",
-            "--verify-evidence",
-            "--task",
-            tid,
-            "--evidence",
-            str(transferred_ev),
-        ],
-        cwd=job3_checkout,
-        env=job3_env,
-    )
-    assert (
-        _cli_json(
-            py,
-            job3_checkout,
-            "gate",
-            tid,
-            "--evidence",
-            str(transferred_ev),
-            "--format",
-            "json",
-            env=job3_env,
-        )["passed"]
-        is True
-    )
+    _run([bash, "-c", g_steps[3]["run"]], cwd=job3_checkout, env=job3_env)
+    gate_res = _run([bash, "-c", g_steps[6]["run"]], cwd=job3_checkout, env=job3_env)
+    gate_json = json.loads(gate_res.stdout[gate_res.stdout.index("{") :])
+    assert gate_json["passed"] is True
 
     _run(["git", "switch", "main"], cwd=repo, env=env)
     _run(

@@ -10,7 +10,7 @@ import subprocess
 import sys
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal, NoReturn, cast
 
 import yaml
 from referencing.exceptions import Unresolvable
@@ -31,9 +31,11 @@ from aiflow.task_service import COMMIT_PATTERN, is_subject_sync_staged_patch, re
 from aiflow.verification import VerificationContext, parse_verification_plan
 from aiflow.verification_level import verification_for_task
 
-_STRICT_YAML_ERRORS = (
+_STRICT_ERRORS = (
     yaml.YAMLError,
+    json.JSONDecodeError,
     AiflowError,
+    OSError,
     UnicodeDecodeError,
     AttributeError,
     KeyError,
@@ -43,6 +45,11 @@ _STRICT_YAML_ERRORS = (
     RecursionError,
     Unresolvable,
 )
+
+
+class _NormalizedArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        raise ValueError(message)
 
 
 def _req(ok: bool, msg: str) -> None:
@@ -125,7 +132,7 @@ def _parse_task_yaml_strict(raw: bytes, label: str) -> dict[str, Any]:
         text = raw.decode("utf-8")
         task = yaml.safe_load(text)
         require_valid_contract("task", task)
-    except _STRICT_YAML_ERRORS as err:
+    except _STRICT_ERRORS as err:
         raise ValueError(f"{label} is invalid: {err}") from err
     if not isinstance(task, dict):
         raise ValueError(f"{label} must be a mapping")
@@ -189,7 +196,13 @@ def verify_closeout(
                 f"{task_id}: closeout must update only task.yaml and events.jsonl",
             )
             orig, cur = _load_task(root, fork, d), _load_task(root, head, d)
-        ident = _git_text(root, "show", f"{base}:.ai/repository-id")
+        if reject_other_paths:
+            try:
+                ident = _git_text(root, "show", f"{base}:.ai/repository-id")
+            except _STRICT_ERRORS as err:
+                raise ValueError(f"{task_id}: closeout verification failed: {err}") from err
+        else:
+            ident = _git_text(root, "show", f"{base}:.ai/repository-id")
         ok_o = (orig["task_id"], orig["repository_id"], orig["current_state"]) == (
             task_id,
             ident,
@@ -204,36 +217,52 @@ def verify_closeout(
             hist.startswith(prev) and len(hist[len(prev) :].splitlines()) == 1,
             f"{task_id}: expected exactly one appended merge event",
         )
-        events = [json.loads(ln) for ln in hist.splitlines()]
-        _req(
-            replay_events(events, task_id=task_id) == "MERGED",
-            f"{task_id}: closeout history did not reach MERGED",
-        )
-        last = events[-1]
-        ok_l = last["event_type"] == "merge_recorded" and last["from_state"] == "APPROVED_FOR_MERGE"
-        ok_c = cur == {**orig, "current_state": "MERGED", "updated_at": last["occurred_at"]}
-        _req(ok_l and ok_c, f"{task_id}: expected the native close transition")
-        merge = last["payload"].get("merge_commit")
-        _req(
-            isinstance(merge, str)
-            and last["payload"] == {"result": "merged", "merge_commit": merge},
-            f"{task_id}: expected the native merge event payload",
-        )
-        require_merge_commit(
-            root, merge, base_commit=orig["base_commit"], subject_commit=orig["subject_commit"]
-        )
-        _req(
-            _git_text(root, "merge-base", merge, base, encoding="ascii") == merge,
-            f"{task_id}: recorded merge is not in the target branch history",
-        )
+
+        def _verify_events_and_merge() -> None:
+            events = [json.loads(ln) for ln in hist.splitlines()]
+            _req(
+                replay_events(events, task_id=task_id) == "MERGED",
+                f"{task_id}: closeout history did not reach MERGED",
+            )
+            last = events[-1]
+            ok_l = (
+                last["event_type"] == "merge_recorded"
+                and last["from_state"] == "APPROVED_FOR_MERGE"
+            )
+            ok_c = cur == {**orig, "current_state": "MERGED", "updated_at": last["occurred_at"]}
+            _req(ok_l and ok_c, f"{task_id}: expected the native close transition")
+            merge = last["payload"].get("merge_commit")
+            _req(
+                isinstance(merge, str)
+                and last["payload"] == {"result": "merged", "merge_commit": merge},
+                f"{task_id}: expected the native merge event payload",
+            )
+            require_merge_commit(
+                root, merge, base_commit=orig["base_commit"], subject_commit=orig["subject_commit"]
+            )
+            _req(
+                _git_text(root, "merge-base", merge, base, encoding="ascii") == merge,
+                f"{task_id}: recorded merge is not in the target branch history",
+            )
+
+        if reject_other_paths:
+            try:
+                _verify_events_and_merge()
+            except _STRICT_ERRORS as err:
+                raise ValueError(f"{task_id}: closeout verification failed: {err}") from err
+        else:
+            _verify_events_and_merge()
 
 
 def verify_implementation_range(root: Path, base: str, head: str, task_id: str) -> None:
     """Verify an implementation PR's complete Git range against its governed task bounds."""
-    d = _task_dir(task_id)
     with schema_directory_context(root / SCHEMA_RELATIVE_DIRECTORY):
+        d = _task_dir(task_id)
         task = _load_task_strict(root, head, d)
-        ident = _git_text(root, "show", f"{base}:.ai/repository-id")
+        try:
+            ident = _git_text(root, "show", f"{base}:.ai/repository-id")
+        except _STRICT_ERRORS as err:
+            raise ValueError(f"{task_id}: repository-id check failed: {err}") from err
         _req(
             (task["task_id"], task["repository_id"]) == (task_id, ident),
             f"{task_id}: task must belong to this repository",
@@ -279,7 +308,7 @@ def verify_implementation_range(root: Path, base: str, head: str, task_id: str) 
             policy = load_policy_bundle(root)
             task_route = route_task(task, policy)
             units = parse_decision_units(task) if task_route.effective_route == "AUTO" else ()
-        except (AiflowError, Unresolvable) as err:
+        except _STRICT_ERRORS as err:
             raise ValueError(f"{task_id}: scope or policy check failed: {err}") from err
         _req(
             comm_sc.passed,
@@ -308,7 +337,7 @@ def verify_implementation_range(root: Path, base: str, head: str, task_id: str) 
                     repository_root=root,
                     cache_patterns=(),
                 )
-            except (AiflowError, Unresolvable) as err:
+            except _STRICT_ERRORS as err:
                 raise ValueError(f"{task_id}: AUTO unit scope check failed: {err}") from err
             _req(
                 unit_sc.passed,
@@ -325,16 +354,16 @@ def verify_implementation_range(root: Path, base: str, head: str, task_id: str) 
 
 def verify_ci_evidence(root: Path, task_id: str, evidence_path: Path) -> None:
     """Verify untrusted CI evidence against the task's authoritative verification plan."""
-    d = _task_dir(task_id)
-    _req(
-        not evidence_path.is_symlink() and evidence_path.is_file(),
-        f"{task_id}: CI evidence must be an existing regular file",
-    )
     with schema_directory_context(root / SCHEMA_RELATIVE_DIRECTORY):
+        d = _task_dir(task_id)
+        _req(
+            not evidence_path.is_symlink() and evidence_path.is_file(),
+            f"{task_id}: CI evidence must be an existing regular file",
+        )
         try:
             ev = json.loads(evidence_path.read_bytes().decode("utf-8"))
             require_valid_contract("evidence", ev)
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError, AiflowError, Unresolvable) as e:
+        except _STRICT_ERRORS as e:
             raise ValueError(f"{task_id}: CI evidence is invalid: {e}") from e
         _req(isinstance(ev, dict), f"{task_id}: CI evidence must be a JSON object")
         _req(ev.get("task_id") == task_id, f"{task_id}: CI evidence task_id mismatch")
@@ -350,10 +379,10 @@ def verify_ci_evidence(root: Path, task_id: str, evidence_path: Path) -> None:
             cls = read_task_json(
                 root, task_id, "classification.json", contract_name="classification"
             )
-        except (AiflowError, Unresolvable) as err:
+            task_verif = verification_for_task(task, policy)
+        except _STRICT_ERRORS as err:
             raise ValueError(f"{task_id}: policy or classification is invalid: {err}") from err
         _req(cls.get("task_id") == task_id, f"{task_id}: classification.json task_id mismatch")
-        task_verif = verification_for_task(task, policy)
         _req(
             not task_verif.blocking_reasons,
             f"{task_id}: task verification decision is blocked: "
@@ -390,7 +419,7 @@ def verify_ci_evidence(root: Path, task_id: str, evidence_path: Path) -> None:
                 level=cast(Literal["V0", "V1", "V2"], expected_level),
                 tool_available=lambda _argv: True,
             )
-        except (AiflowError, Unresolvable, IndexError, KeyError, TypeError) as err:
+        except _STRICT_ERRORS as err:
             raise ValueError(f"{task_id}: verification plan is invalid: {err}") from err
         _req(plan.valid and not plan.blocking_reasons, f"{task_id}: verification plan is blocked")
         expected_checks = {chk.check_id: chk.required for chk in plan.checks}
@@ -514,10 +543,10 @@ def verify_retained(root: Path, base: str, head: str, task_id: str) -> None:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point for closeout, retained, implementation-range, and CI evidence checks."""
-    p = argparse.ArgumentParser(description=__doc__)
+    p = _NormalizedArgumentParser(description=__doc__)
     p.add_argument("--base", help="target branch commit SHA")
     p.add_argument("--head", help="PR head commit SHA")
-    p.add_argument("--task", required=True, help="governed task ID")
+    p.add_argument("--task", help="governed task ID")
     p.add_argument("--evidence", type=Path, help="CI evidence JSON path (--verify-evidence mode)")
     p.add_argument(
         "--retained", action="store_true", help="validate a retained FAILED/BLOCKED record"
@@ -537,8 +566,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="reject PR changes outside task.yaml and events.jsonl (closeout mode only)",
     )
-    args = p.parse_args(argv)
     try:
+        args = p.parse_args(argv)
         modes = [
             flag
             for flag, enabled in (
@@ -550,6 +579,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         ]
         if len(modes) > 1:
             raise ValueError(f"conflicting verification modes: {', '.join(modes)}")
+        if not args.task:
+            raise ValueError("--task is required")
         if args.verify_evidence:
             if args.reject_other_paths:
                 raise ValueError("--reject-other-paths is only supported for closeout verification")

@@ -101,7 +101,7 @@ jobs:
           set -euo pipefail
           spec=$(python -I -c 'import os, re
           from pathlib import Path
-          raw = os.environ.get("AIFLOW_WHEEL_PATH", "").strip()
+          raw = os.environ.get("AIFLOW_WHEEL_PATH", "")
           if not raw:
               print("aiflow")
               raise SystemExit(0)
@@ -366,7 +366,7 @@ jobs:
           set -euo pipefail
           spec=$(python -I -c 'import os, re
           from pathlib import Path
-          raw = os.environ.get("AIFLOW_WHEEL_PATH", "").strip()
+          raw = os.environ.get("AIFLOW_WHEEL_PATH", "")
           if not raw:
               print("aiflow")
               raise SystemExit(0)
