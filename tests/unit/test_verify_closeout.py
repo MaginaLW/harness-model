@@ -588,58 +588,6 @@ def test_strict_schema_and_git_error_normalization(
     finally:
         ev_schema_p.write_bytes(saved_ev_schema)
 
-    # RF-047: symlink loop ELOOP (Python 3.11 Path.resolve() RuntimeError) normalized to ValueError.
-    orig_resolve = Path.resolve
-
-    def _eloop_resolve(self: Path, strict: bool = False) -> Path:
-        if self.name in {"classification.json", "logs"} or self.suffix == ".py":
-            raise RuntimeError(f"Symlink loop from {self}")
-        return orig_resolve(self, strict=strict)
-
-    monkeypatch.setattr(Path, "resolve", _eloop_resolve)
-    with pytest.raises(ValueError):
-        closeout_check.verify_implementation_range(root, merge, head, TASK)
-    monkeypatch.chdir(root)
-    assert (
-        closeout_check.main(
-            ["--implementation-range", "--base", merge, "--head", head, "--task", TASK]
-        )
-        == 1
-    )
-    with pytest.raises(ValueError):
-        closeout_check.verify_ci_evidence(root, TASK, ev_num_file)
-    assert (
-        closeout_check.main(["--verify-evidence", "--task", TASK, "--evidence", str(ev_num_file)])
-        == 1
-    )
-    monkeypatch.undo()
-
-    # Real 2-node symlink loop on classification.json when OS permits symlinks.
-    cls_p = root / f".ai/tasks/{TASK}/classification.json"
-    saved_cls = cls_p.read_bytes()
-    loop_b = root / f".ai/tasks/{TASK}/.loop-b.json"
-    try:
-        cls_p.unlink()
-        cls_p.symlink_to(loop_b)
-        loop_b.symlink_to(cls_p)
-    except OSError:
-        if not cls_p.exists():
-            cls_p.write_bytes(saved_cls)
-    else:
-        try:
-            with pytest.raises(ValueError):
-                closeout_check.verify_ci_evidence(root, TASK, ev_num_file)
-            cli_loop = _cli_sub(
-                root, "--verify-evidence", "--task", TASK, "--evidence", str(ev_num_file)
-            )
-            assert cli_loop.returncode == 1 and "Traceback" not in cli_loop.stderr
-        finally:
-            if cls_p.is_symlink() or cls_p.exists():
-                cls_p.unlink()
-            if loop_b.is_symlink() or loop_b.exists():
-                loop_b.unlink()
-            cls_p.write_bytes(saved_cls)
-
 
 def _make_impl_repo(
     tmp_path: Path,
@@ -1239,3 +1187,76 @@ def test_verify_ci_evidence_plan_checks_and_policy_blockers(
         assert cli_sch.returncode == 1 and "Traceback" not in cli_sch.stderr
     finally:
         ev_schema_p.write_bytes(saved_ev_schema)
+
+    # RF-047 / RF-049: symlink loop ELOOP (Python 3.11 Path.resolve() RuntimeError) against
+    # verified passing implementation-range and V1 CI evidence fixtures.
+    closeout_check.verify_implementation_range(root, base, head, TASK)
+    closeout_check.verify_ci_evidence(root, TASK, ev_file)
+    orig_resolve = Path.resolve
+
+    def _eloop_for(target_name: str) -> Any:
+        def _fake_resolve(self: Path, strict: bool = False) -> Path:
+            if self.name == target_name:
+                raise RuntimeError(f"Symlink loop from {self}")
+            return orig_resolve(self, strict=strict)
+
+        return _fake_resolve
+
+    # Case A: changed-path ELOOP in verify_implementation_range.
+    monkeypatch.setattr(Path, "resolve", _eloop_for("mod.py"))
+    with pytest.raises(ValueError, match="Symlink loop"):
+        closeout_check.verify_implementation_range(root, base, head, TASK)
+    monkeypatch.chdir(root)
+    assert (
+        closeout_check.main(
+            ["--implementation-range", "--base", base, "--head", head, "--task", TASK]
+        )
+        == 1
+    )
+
+    # Case B: classification.json ELOOP in verify_ci_evidence.
+    monkeypatch.setattr(Path, "resolve", _eloop_for("classification.json"))
+    with pytest.raises(ValueError, match="Symlink loop"):
+        closeout_check.verify_ci_evidence(root, TASK, ev_file)
+    assert (
+        closeout_check.main(["--verify-evidence", "--task", TASK, "--evidence", str(ev_file)]) == 1
+    )
+
+    # Case C: logs directory ELOOP in verify_ci_evidence.
+    monkeypatch.setattr(Path, "resolve", _eloop_for("logs"))
+    with pytest.raises(ValueError, match="Symlink loop"):
+        closeout_check.verify_ci_evidence(root, TASK, ev_file)
+    assert (
+        closeout_check.main(["--verify-evidence", "--task", TASK, "--evidence", str(ev_file)]) == 1
+    )
+    monkeypatch.setattr(Path, "resolve", orig_resolve)
+
+    # Case D: real 2-node symlink loop on classification.json using the passing V1 CI ev_file.
+    cls_p = d / "classification.json"
+    saved_cls_loop = cls_p.read_bytes()
+    loop_b = d / ".loop-b.json"
+    try:
+        cls_p.unlink()
+        cls_p.symlink_to(loop_b)
+        loop_b.symlink_to(cls_p)
+    except OSError:
+        if not cls_p.exists():
+            cls_p.write_bytes(saved_cls_loop)
+    else:
+        try:
+            with pytest.raises(ValueError, match="policy or classification is invalid"):
+                closeout_check.verify_ci_evidence(root, TASK, ev_file)
+            cli_loop = _cli_sub(
+                root, "--verify-evidence", "--task", TASK, "--evidence", str(ev_file)
+            )
+            assert (
+                cli_loop.returncode == 1
+                and "Traceback" not in cli_loop.stderr
+                and "policy or classification is invalid" in cli_loop.stderr
+            )
+        finally:
+            if cls_p.is_symlink() or cls_p.exists():
+                cls_p.unlink()
+            if loop_b.is_symlink() or loop_b.exists():
+                loop_b.unlink()
+            cls_p.write_bytes(saved_cls_loop)
