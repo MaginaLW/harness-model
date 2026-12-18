@@ -955,3 +955,164 @@ def test_rev0008_hardening_scandir_r2_tamper_bool_context_wildcard_and_multi_res
     assert vc_err.value.code == "REVIEW_CONTEXT_HASH_INVALID"
     assert _snapshot(repo) == before
     ctx_path.write_bytes(ctx_orig)
+
+
+def test_rev0009_case_aliases_swapped_resolutions_and_lone_surrogate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _setup_task_repo(tmp_path)
+    task_dir = repo / ".ai/tasks/TASK-0001"
+    ctx = build_review_context(repo, "TASK-0001", "design")
+    digest = str(ctx["context_sha256"])
+
+    # Record REV-0001 (APPROVE) with two open low findings + one already-resolved low finding
+    p1 = _make_review_payload(
+        ctx,
+        rid="REV-0001",
+        outcome="APPROVE",
+        findings=[
+            _finding("RF-001", "low"),
+            _finding("RF-002", "low"),
+            _finding("RF-003", "low", resolved=True),
+        ],
+    )
+    record_review(repo, "TASK-0001", input_path=p1, actor="reviewer")
+
+    # REV-0009 RF-001: simulated Windows case-alias listing REV-0008-r0001.JSON blocks writes
+    # and assessment instead of being skipped by case-sensitive filtering.
+    pending_path = task_dir / "reviews/REV-0008-r0001.json"
+    atomic_write_json(
+        pending_path,
+        _make_review_payload(
+            ctx, rid="REV-0008", outcome="REQUEST_CHANGES", findings=[_finding("RF-001", "high")]
+        ),
+    )
+    before = _snapshot(repo)
+    real_scandir = review_service.os.scandir
+
+    class _AliasScandir:
+        def __init__(self, target: Path, from_name: str, to_name: str) -> None:
+            self._inner = real_scandir(target)
+            self._from = from_name
+            self._to = to_name
+
+        def __enter__(self) -> list[Any]:
+            entries = self._inner.__enter__()
+            return [
+                type("E", (), {"name": self._to if e.name == self._from else e.name})()
+                for e in entries
+            ]
+
+        def __exit__(self, *args: object) -> None:
+            self._inner.__exit__(*args)
+
+    def _alias_reviews(path: os.PathLike[str] | str) -> Any:
+        if Path(path) == task_dir / "reviews":
+            return _AliasScandir(Path(path), "REV-0008-r0001.json", "REV-0008-r0001.JSON")
+        return real_scandir(path)
+
+    monkeypatch.setattr(review_service.os, "scandir", _alias_reviews)
+    for fn in (
+        lambda: record_review(
+            repo,
+            "TASK-0001",
+            input_path=_make_review_payload(ctx, rid="REV-0008", outcome="APPROVE"),
+            actor="reviewer",
+        ),
+        lambda: record_review(
+            repo,
+            "TASK-0001",
+            input_path=_make_review_payload(ctx, rid="REV-0009", outcome="APPROVE"),
+            actor="reviewer",
+        ),
+        lambda: latest_review_assessment(repo, "TASK-0001", "design"),
+        lambda: list_review_records(repo, "TASK-0001"),
+        lambda: validate_review_artifacts(repo, "TASK-0001"),
+    ):
+        with pytest.raises(ContractError) as alias_err:
+            fn()
+        assert alias_err.value.code == "REVIEW_RECORD_INVALID"
+    monkeypatch.undo()
+    assert _snapshot(repo) == before
+    pending_path.unlink()
+
+    # Context case alias <digest>.JSON is also rejected before reuse/read
+    def _alias_ctx(path: os.PathLike[str] | str) -> Any:
+        if Path(path) == task_dir / "review-contexts":
+            return _AliasScandir(Path(path), f"{digest}.json", f"{digest}.JSON")
+        return real_scandir(path)
+
+    before = _snapshot(repo)
+    monkeypatch.setattr(review_service.os, "scandir", _alias_ctx)
+    with pytest.raises(ContractError) as ctx_alias_err:
+        record_review(
+            repo,
+            "TASK-0001",
+            input_path=_make_review_payload(ctx, rid="REV-0009", outcome="APPROVE"),
+            actor="reviewer",
+        )
+    assert ctx_alias_err.value.code == "REVIEW_CONTEXT_HASH_INVALID"
+    with pytest.raises(ContractError) as ctx_assess_err:
+        latest_review_assessment(repo, "TASK-0001", "design")
+    assert ctx_assess_err.value.code == "REVIEW_CONTEXT_HASH_INVALID"
+    monkeypatch.undo()
+    assert _snapshot(repo) == before
+
+    # REV-0009 RF-002: swapping logged finding_ids between r2 and r3 makes exact retry return
+    # REVIEW_IMMUTABLE_CONFLICT (spec.md line 72), while global checks still return INVALID.
+    resolve_review_finding(
+        repo, "TASK-0001", review_id="REV-0001", finding_id="RF-001", reason="fix1", actor="dev"
+    )
+    resolve_review_finding(
+        repo, "TASK-0001", review_id="REV-0001", finding_id="RF-002", reason="fix2", actor="dev"
+    )
+    ev_path = task_dir / "events.jsonl"
+    ev_orig = ev_path.read_bytes()
+    swapped_lines: list[str] = []
+    for raw_line in ev_orig.decode("utf-8").splitlines():
+        ev = json.loads(raw_line)
+        if ev.get("event_type") == "review_finding_resolved":
+            pl = ev["payload"]
+            if pl.get("revision") == 2:
+                pl["finding_id"] = "RF-002"
+            elif pl.get("revision") == 3:
+                pl["finding_id"] = "RF-001"
+        swapped_lines.append(json.dumps(ev, sort_keys=True))
+    ev_path.write_text("\n".join(swapped_lines) + "\n", encoding="utf-8")
+    before = _snapshot(repo)
+    with pytest.raises(ContractError) as swap_retry:
+        resolve_review_finding(
+            repo, "TASK-0001", review_id="REV-0001", finding_id="RF-001", reason="fix1", actor="dev"
+        )
+    assert swap_retry.value.code == "REVIEW_IMMUTABLE_CONFLICT"
+    with pytest.raises(ContractError) as swap_r1:
+        resolve_review_finding(
+            repo,
+            "TASK-0001",
+            review_id="REV-0001",
+            finding_id="RF-003",
+            reason="verified fixed",
+            actor="resolver",
+        )
+    assert swap_r1.value.code == "REVIEW_RECORD_INVALID"
+    with pytest.raises(ContractError) as swap_assess:
+        latest_review_assessment(repo, "TASK-0001", "design")
+    assert swap_assess.value.code == "REVIEW_RECORD_INVALID"
+    assert _snapshot(repo) == before
+    ev_path.write_bytes(ev_orig)
+
+    # REV-0009 RF-003: escaped lone surrogate in existing r1 summary maps to REVIEW_STORAGE_INVALID
+    r1_path = task_dir / "reviews/REV-0001-r0001.json"
+    r1_orig = r1_path.read_bytes()
+    orig_summary = json.loads(r1_orig.decode("utf-8"))["summary"]
+    r1_text = r1_orig.decode("utf-8").replace(
+        f'"summary": {json.dumps(orig_summary)}', '"summary": "bad\\ud800"'
+    )
+    assert "\\ud800" in r1_text
+    r1_path.write_text(r1_text, encoding="utf-8")
+    before = _snapshot(repo)
+    with pytest.raises(ContractError) as sur_err:
+        record_review(repo, "TASK-0001", input_path=p1, actor="reviewer")
+    assert sur_err.value.code == "REVIEW_STORAGE_INVALID"
+    assert _snapshot(repo) == before
+    r1_path.write_bytes(r1_orig)

@@ -705,8 +705,12 @@ def test_inspect_commits_ancestry_and_operational_errors(
         ("rc_mb", "GIT_ANCESTRY_FAILED"),
         ("timeout_mb", "GIT_COMMAND_TIMEOUT"),
     ):
+        seen: list[str] = []
 
-        def fake_run(a: list[str], m: str = mode, **_kw: Any) -> subprocess.CompletedProcess[bytes]:
+        def fake_run(
+            a: list[str], m: str = mode, s: list[str] = seen, **_kw: Any
+        ) -> subprocess.CompletedProcess[bytes]:
+            s.append(a[1])
             if a[1] == "cat-file":
                 if m == "timeout_cat":
                     raise subprocess.TimeoutExpired(a, GIT_TIMEOUT_SECONDS)
@@ -737,6 +741,17 @@ def test_inspect_commits_ancestry_and_operational_errors(
                 repo, base_commit=c1, subject_commit=c1, head_commit=c2
             )
         assert caught.value.code == exc_code
+        if mode not in {"rc_mb", "timeout_mb"}:
+            assert seen == ["cat-file"]
+
+    monkeypatch.setattr(
+        git_context.subprocess,
+        "run",
+        lambda a, **_kw: subprocess.CompletedProcess(
+            a, 0, stdout=b"commit\x0bcommit\n", stderr=b""
+        ),
+    )
+    _err(git_context._inspect_commits, repo, (c1, c2), code="GIT_ANCESTRY_FAILED")
 
 
 def test_evaluate_verification_git_context_hardening_edges(

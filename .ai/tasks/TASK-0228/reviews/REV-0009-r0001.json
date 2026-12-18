@@ -1,0 +1,75 @@
+{
+  "context_sha256": "8bf3d3ab58d46cdf1c61973fc142359aef2f4b3e91a43e5febc62ed517822d0a",
+  "findings": [
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0228/spec.md",
+        ".ai/tasks/TASK-0228/reviews/REV-0008-r0001.json",
+        "src/aiflow/review_service.py",
+        "tests/unit/test_review_records.py"
+      ],
+      "finding_id": "RF-001",
+      "location": {
+        "line": 490,
+        "path": "src/aiflow/review_service.py"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "On case-insensitive Windows, fnmatchcase skips a pending r1 listed as REV-0008-r0001.JSON even though the canonical path opens the same file. Simulating this listing changed REVIEW_IMMUTABLE_CONFLICT into two file writes and a review_recorded event, all intercepted. Assessment also accepted an approval with a pending rejection. Detect case aliases before filtering and reject noncanonical names before any write or approval."
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0228/spec.md",
+        "src/aiflow/review_service.py",
+        "tests/unit/test_review_records.py"
+      ],
+      "finding_id": "RF-002",
+      "location": {
+        "line": 701,
+        "path": "src/aiflow/review_service.py"
+      },
+      "severity": "low",
+      "status": "open",
+      "title": "Swapping the logged finding IDs for r2 and r3 makes an exact retry return REVIEW_RECORD_INVALID. The global check runs before the target-specific check at line 958. Preserve full chain validation and return REVIEW_IMMUTABLE_CONFLICT for this retry as required by spec.md line 72."
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0228/spec.md",
+        "src/aiflow/review_service.py",
+        "src/aiflow/storage.py"
+      ],
+      "finding_id": "RF-003",
+      "location": {
+        "line": 510,
+        "path": "src/aiflow/review_service.py"
+      },
+      "severity": "low",
+      "status": "open",
+      "title": "An escaped lone surrogate in an existing r1 summary survives JSON parsing and causes canonical_json_bytes to raise a bare UnicodeEncodeError on replay. Map this corrupt immutable target to REVIEW_STORAGE_INVALID before writing."
+    },
+    {
+      "evidence_refs": [
+        "tests/unit/test_git_context.py",
+        "src/aiflow/git_context.py",
+        ".ai/tasks/TASK-0228/reviews/REV-0008-r0001.json"
+      ],
+      "finding_id": "RF-004",
+      "location": {
+        "line": 732,
+        "path": "tests/unit/test_git_context.py"
+      },
+      "severity": "low",
+      "status": "open",
+      "title": "The vertical-tab regression test passes on 20be7e15 because the merge-base stub returns 128 and produces the same GIT_ANCESTRY_FAILED as the corrected parser. Assert that malformed cat-file output stops before merge-base or test _inspect_commits directly."
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-18T19:32:48Z",
+  "review_id": "REV-0009",
+  "review_stage": "implementation",
+  "reviewer": "codex-independent-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "5d67d2d4 addresses all ten original REV-0008 cases, including exact tail recovery and missing-r1 replay precedence. A Windows filename regression still permits competing registration. All four hashes, the 11-file scope and production import boundaries match. Working-tree V1 logs confirm 10/10 checks, 1,333 tests passed, 12 skipped, 93% total, 86.96% branch and 97% diff coverage. Read-only probes intercepted writes. Record validated against .ai/schemas/review-record.schema.json.",
+  "task_id": "TASK-0228"
+}

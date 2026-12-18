@@ -104,7 +104,10 @@ def _preflight_ledger_files(root: Path, tid: str, *, allow_missing_ledger: bool)
 
 
 def _context_digest(context: Mapping[str, object]) -> str:
-    return canonical_sha256({k: v for k, v in context.items() if k != "context_sha256"})
+    try:
+        return canonical_sha256({k: v for k, v in context.items() if k != "context_sha256"})
+    except UnicodeEncodeError as exc:
+        raise ContractError("Unreadable review context", code="REVIEW_STORAGE_INVALID") from exc
 
 
 def _stage(stage: str) -> ReviewStage:
@@ -481,33 +484,61 @@ def _record_path(root: Path, tid: str, rid: str, rev: int) -> Path:
     )
 
 
-def _list_matching_files(directory: Path, pattern: str) -> list[Path]:
+def _list_directory_names(directory: Path) -> list[str]:
     try:
         with os.scandir(directory) as entries:
-            matched = [
-                directory / entry.name
-                for entry in entries
-                if fnmatch.fnmatchcase(entry.name, pattern)
-            ]
+            return [entry.name for entry in entries]
     except OSError as exc:
         raise ContractError(
             "Could not enumerate review directory",
             code="REVIEW_STORAGE_INVALID",
         ) from exc
+
+
+def _list_matching_files(directory: Path, pattern: str) -> list[Path]:
+    pat_folded = pattern.casefold()
+    matched = [
+        directory / name
+        for name in _list_directory_names(directory)
+        if fnmatch.fnmatchcase(name.casefold(), pat_folded)
+    ]
     return sorted(matched)
+
+
+def _assert_no_case_alias(path: Path, *, message: str, code: str) -> None:
+    if not path.parent.is_dir():
+        return
+    target_folded = path.name.casefold()
+    for name in _list_directory_names(path.parent):
+        if name.casefold() == target_folded and name != path.name:
+            raise ContractError(message, code=code)
+
+
+def _canonical_bytes_strict(value: Mapping[str, object], *, code: str) -> bytes:
+    try:
+        return storage.canonical_json_bytes(dict(value))
+    except (TypeError, ValueError, UnicodeEncodeError) as exc:
+        raise ContractError("Unreadable review", code=code) from exc
 
 
 def _preflight_immutable_target(
     path: Path, value: Mapping[str, object], *, validate_context: bool = False
 ) -> bool:
+    _assert_no_case_alias(
+        path,
+        message="Invalid context filename" if validate_context else "Invalid review filename",
+        code="REVIEW_CONTEXT_HASH_INVALID" if validate_context else "REVIEW_RECORD_INVALID",
+    )
     if path.is_file():
         existing = storage.read_json_object(
             path, message="Unreadable review", code="REVIEW_STORAGE_INVALID"
         )
+        existing_bytes = _canonical_bytes_strict(existing, code="REVIEW_STORAGE_INVALID")
         if validate_context:
             validate_review_context(existing)
+        expected_bytes = _canonical_bytes_strict(value, code="REVIEW_RECORD_INVALID")
         _need(
-            storage.canonical_json_bytes(existing) == storage.canonical_json_bytes(dict(value)),
+            existing_bytes == expected_bytes,
             "Immutable review conflict",
             "REVIEW_IMMUTABLE_CONFLICT",
         )
@@ -578,6 +609,9 @@ def _read_ctx(
         f"{digest}.json",
         allow_missing=True,
         require_single_link=True,
+    )
+    _assert_no_case_alias(
+        ctx_path, message="Invalid context filename", code="REVIEW_CONTEXT_HASH_INVALID"
     )
     _need(ctx_path.is_file(), "Missing review context", code)
     return read_task_dict(
@@ -675,7 +709,11 @@ def _validate_review_chain(
 
 
 def _verify_recorded_reviews_against_disk(
-    root: Path, tid: str, ev_state: _ReviewEventState
+    root: Path,
+    tid: str,
+    ev_state: _ReviewEventState,
+    *,
+    defer_resolution_mismatch_for: str | None = None,
 ) -> None:
     scope.validate_task_governance_path(root, tid, "reviews", allow_missing=True, expect_dir=True)
     scope.validate_task_governance_path(
@@ -698,14 +736,19 @@ def _verify_recorded_reviews_against_disk(
         logged_latest = ev_state.latest_rev[rid]
         disk_latest = int(latest_rec["revision"])
         _need(
-            disk_latest >= logged_latest
-            and all(
-                resolved_by_rev.get(rev_num) == fid
-                for rev_num, fid in ev_state.resolutions[rid].items()
-            ),
+            disk_latest >= logged_latest,
             "Review revision state mismatch",
             "REVIEW_RECORD_INVALID",
         )
+        if rid != defer_resolution_mismatch_for:
+            _need(
+                all(
+                    resolved_by_rev.get(rev_num) == fid
+                    for rev_num, fid in ev_state.resolutions[rid].items()
+                ),
+                "Review revision state mismatch",
+                "REVIEW_RECORD_INVALID",
+            )
 
 
 def _pending_unregistered_reviews(
@@ -917,7 +960,9 @@ def resolve_review_finding(
     _preflight_ledger_files(root, tid, allow_missing_ledger=False)
     task_rec = read_task_record_strict(root, tid)
     ev_state = _inspect_review_events(task_rec.events, code="REVIEW_RECORD_INVALID")
-    _verify_recorded_reviews_against_disk(root, tid, ev_state)
+    _verify_recorded_reviews_against_disk(
+        root, tid, ev_state, defer_resolution_mismatch_for=review_id
+    )
     pending, _ = _pending_unregistered_reviews(root, tid, ev_state)
     _need(
         review_id in ev_state.bindings,
@@ -952,12 +997,28 @@ def resolve_review_finding(
                 (rv for rv, fid in resolved_by_rev.items() if fid == finding_id), None
             )
             if resolved_rev is None:
+                _need(
+                    all(
+                        resolved_by_rev.get(rv) == f_id
+                        for rv, f_id in ev_state.resolutions[review_id].items()
+                    ),
+                    "Review revision state mismatch",
+                    "REVIEW_RECORD_INVALID",
+                )
                 return ReviewResult(ctx, prev, False)
             if finding_id in ev_state.resolved_findings[review_id]:
                 _need(
                     ev_state.resolved_findings[review_id][finding_id] == resolved_rev,
                     "Immutable review conflict",
                     "REVIEW_IMMUTABLE_CONFLICT",
+                )
+                _need(
+                    all(
+                        resolved_by_rev.get(rv) == f_id
+                        for rv, f_id in ev_state.resolutions[review_id].items()
+                    ),
+                    "Review revision state mismatch",
+                    "REVIEW_RECORD_INVALID",
                 )
                 return ReviewResult(ctx, prev, False)
             _need(
@@ -1060,7 +1121,8 @@ def latest_review_assessment(
     )
     _need(fresh_ok, "Review record is stale", "REVIEW_RECORD_STALE")
     _need(
-        storage.canonical_json_bytes(saved_ctx) == storage.canonical_json_bytes(dict(expected)),
+        _canonical_bytes_strict(saved_ctx, code="REVIEW_STORAGE_INVALID")
+        == _canonical_bytes_strict(expected, code="REVIEW_STORAGE_INVALID"),
         "Review context mismatch",
         "REVIEW_CONTEXT_MISMATCH",
     )
