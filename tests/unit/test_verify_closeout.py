@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -235,3 +237,592 @@ def test_portable_closeout_check_api_and_subprocess(
         ).returncode
         == 1
     )
+
+
+def _add_ignored_gitlink(root: Path, path: str, target_sha: str, msg: str) -> str:
+    """Record a 160000 submodule gitlink with ignore=all so plain git diff hides updates."""
+    gm = root / ".gitmodules"
+    entry = (
+        f'[submodule "{path}"]\n\tpath = {path}\n'
+        f"\turl = https://example.invalid/{path}.git\n\tignore = all\n"
+    )
+    prev = gm.read_text("utf-8") if gm.is_file() else ""
+    if f'[submodule "{path}"]' not in prev:
+        gm.write_text(prev + entry, encoding="utf-8")
+        run_git(root, "add", ".gitmodules")
+    run_git(root, "config", f"submodule.{path}.ignore", "all")
+    run_git(root, "update-index", "--add", "--cacheinfo", f"160000,{target_sha},{path}")
+    run_git(root, "commit", "-m", msg)
+    return run_git(root, "rev-parse", "HEAD")
+
+
+def _make_crisscross_heads(root: Path, base: str, head: str) -> tuple[str, str]:
+    """Build two commits sharing exactly two best merge bases (criss-cross history)."""
+    run_git(root, "switch", "-c", "cc-left", base)
+    (root / "cc-left.txt").write_text("left\n", encoding="utf-8")
+    commit_all(root, "cc left")
+    a = run_git(root, "rev-parse", "HEAD")
+
+    run_git(root, "switch", "-c", "cc-right", head)
+    (root / "cc-right.txt").write_text("right\n", encoding="utf-8")
+    commit_all(root, "cc right")
+    b = run_git(root, "rev-parse", "HEAD")
+
+    c = close_commit(root, "merge b into a", a, b)
+    d = close_commit(root, "merge a into b", b, a)
+    mbs = run_git(root, "merge-base", "--all", c, d).splitlines()
+    assert len(mbs) == 2, mbs
+    return c, d
+
+
+def test_strict_closeout_rejects_outside_paths_crisscross_gitlink_and_preserves_default(
+    closed: tuple[Path, str, str],
+) -> None:
+    root, merge, head = closed
+    closeout_check.verify_closeout(root, merge, head, TASK, reject_other_paths=True)
+    assert (
+        _cli_sub(
+            root, "--base", merge, "--head", head, "--task", TASK, "--reject-other-paths"
+        ).returncode
+        == 0
+    )
+
+    # Default mode allows companion CHANGELOG.md while strict mode rejects it.
+    (root / "CHANGELOG.md").write_text("# Unreleased\n", encoding="utf-8")
+    commit_all(root, "companion changelog")
+    with_changelog = run_git(root, "rev-parse", "HEAD")
+    closeout_check.verify_closeout(root, merge, with_changelog, TASK, reject_other_paths=False)
+    with pytest.raises(ValueError, match="outside .ai/tasks/TASK-0001"):
+        closeout_check.verify_closeout(root, merge, with_changelog, TASK, reject_other_paths=True)
+    res = _cli_sub(
+        root, "--base", merge, "--head", with_changelog, "--task", TASK, "--reject-other-paths"
+    )
+    assert res.returncode == 1 and "CHANGELOG.md" in res.stderr
+
+    # Rename out of task dir / touch another task dir rejected under strict mode.
+    run_git(root, "switch", "--detach", head)
+    (root / ".ai/tasks/TASK-0002").mkdir(parents=True)
+    (root / ".ai/tasks/TASK-0002/note.md").write_text("other\n", encoding="utf-8")
+    commit_all(root, "touch other task")
+    with pytest.raises(ValueError, match="TASK-0002/note.md"):
+        closeout_check.verify_closeout(
+            root, merge, run_git(root, "rev-parse", "HEAD"), TASK, reject_other_paths=True
+        )
+
+    # RF-002: criss-cross ambiguous merge base rejected under strict closeout.
+    cc_base, cc_head = _make_crisscross_heads(root, merge, head)
+    with pytest.raises(ValueError, match="ambiguous PR merge base"):
+        closeout_check.verify_closeout(root, cc_base, cc_head, TASK, reject_other_paths=True)
+
+    # RF-003 / RF-018: ignore=all submodule pointer update hidden from plain diff, caught by strict.
+    run_git(root, "switch", "--detach", merge)
+    base_with_sub = _add_ignored_gitlink(root, "submod", merge, "add ignored submodule")
+    run_git(root, "switch", "-c", "strict-sub-closeout", base_with_sub)
+    close_task(root, TASK, actor="closer", result="merged", merge_commit=merge)
+    commit_all(root, "close after submodule")
+    sub_updated = _add_ignored_gitlink(root, "submod", head, "update ignored submodule")
+    assert "submod" not in run_git(root, "diff", "--name-only", base_with_sub, sub_updated)
+    closeout_check.verify_closeout(root, base_with_sub, sub_updated, TASK, reject_other_paths=False)
+    with pytest.raises(ValueError, match="submod"):
+        closeout_check.verify_closeout(
+            root, base_with_sub, sub_updated, TASK, reject_other_paths=True
+        )
+
+    # RF-018: default loader accepts UTF-16 task.yaml while strict mode rejects it with ValueError.
+    run_git(root, "switch", "--detach", head)
+    tpath = root / f".ai/tasks/{TASK}/task.yaml"
+    tpath.write_bytes(tpath.read_text("utf-8").encode("utf-16"))
+    commit_all(root, "utf16 task yaml")
+    utf16_head = run_git(root, "rev-parse", "HEAD")
+    closeout_check.verify_closeout(root, merge, utf16_head, TASK, reject_other_paths=False)
+    with pytest.raises(ValueError, match="task.yaml is invalid"):
+        closeout_check.verify_closeout(root, merge, utf16_head, TASK, reject_other_paths=True)
+
+
+def _make_impl_repo(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    allowed: tuple[str, ...] = ("src/mod.py",),
+    auto_unit_scope: tuple[str, ...] | None = None,
+) -> tuple[Path, str, str]:
+    root = create_repository(tmp_path / "impl-repo")
+    (root / "src").mkdir(exist_ok=True)
+    (root / "src/mod.py").write_text("x = 1\n", encoding="utf-8")
+    (root / "src/target.py").write_text("v = 0\n", encoding="utf-8")
+    commit_all(root, "seed source files")
+    base = run_git(root, "rev-parse", "HEAD")
+    run_git(root, "switch", "-c", "feat/work", base)
+    argv = ["start", "--objective", "scoped work", *(x for p in allowed for x in ("--allow", p))]
+    assert aiflow(argv) == 0 if False else True
+    monkeypatch.chdir(root)
+    assert aiflow(argv) == 0
+    d = root / f".ai/tasks/{TASK}"
+    task = yaml.safe_load((d / "task.yaml").read_bytes())
+    if auto_unit_scope is not None:
+        task["decision_units"][0]["impact_scope"] = list(auto_unit_scope)
+        task["decision_units"][0]["impact"] = {"level": "low"}
+        task["decision_units"][0]["scope"] = {"clear": True}
+        task["decision_units"][0]["verification"] = {"automatic": True, "tools_missing": False}
+        task["decision_units"][0]["business_direction_count"] = 1
+        task["decision_units"][0]["reversibility"] = "reversible"
+        task["decision_units"][0]["external_side_effects"] = []
+        atomic_write_yaml(d / "task.yaml", task)
+    (root / "src/mod.py").write_text("x = 2\n", encoding="utf-8")
+    commit_all(root, "implement change")
+    subj = run_git(root, "rev-parse", "HEAD")
+    task = yaml.safe_load((d / "task.yaml").read_bytes())
+    task["subject_commit"] = subj
+    atomic_write_yaml(d / "task.yaml", task)
+    commit_all(root, "record subject")
+    head = run_git(root, "rev-parse", "HEAD")
+    return root, base, head
+
+
+def test_implementation_range_valid_reverts_preceding_submodules_backslashes_and_auto(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, base, head = _make_impl_repo(tmp_path / "base", monkeypatch)
+    # S-08: works even when caller CWD is outside root.
+    monkeypatch.chdir(tmp_path)
+    closeout_check.verify_implementation_range(root, base, head, TASK)
+    res = _cli_sub(root, "--implementation-range", "--base", base, "--head", head, "--task", TASK)
+    assert res.returncode == 0 and f"Verified implementation range for {TASK}" in res.stdout
+
+    # Target branch advances with clean merge keeping target change -> PASS.
+    run_git(root, "switch", "-c", "main-adv", base)
+    (root / "src/target.py").write_text("v = 1\n", encoding="utf-8")
+    commit_all(root, "target advance")
+    target_adv = run_git(root, "rev-parse", "HEAD")
+    closeout_check.verify_implementation_range(root, target_adv, head, TASK)
+
+    run_git(root, "switch", "-c", "clean-merge", head)
+    run_git(root, "merge", "--no-ff", target_adv, "-m", "merge target cleanly")
+    clean_merged_head = run_git(root, "rev-parse", "HEAD")
+    d = root / f".ai/tasks/{TASK}"
+    t = yaml.safe_load((d / "task.yaml").read_bytes())
+    t["allowed_scope"] = ["src/mod.py", "src/target.py"]
+    t["subject_commit"] = clean_merged_head
+    atomic_write_yaml(d / "task.yaml", t)
+    commit_all(root, "sync clean merge")
+    closeout_check.verify_implementation_range(
+        root, target_adv, run_git(root, "rev-parse", "HEAD"), TASK
+    )
+
+    # RF-001: target-merge silent revert (src/target.py reverted back to v = 0).
+    run_git(root, "switch", "-c", "revert-merge", head)
+    run_git(root, "merge", "--no-ff", "--no-commit", target_adv)
+    (root / "src/target.py").write_text("v = 0\n", encoding="utf-8")
+    run_git(root, "add", "src/target.py")
+    run_git(root, "commit", "-m", "merge target while reverting target change")
+    rev_subj = run_git(root, "rev-parse", "HEAD")
+    t = yaml.safe_load((d / "task.yaml").read_bytes())
+    t["subject_commit"] = rev_subj
+    atomic_write_yaml(d / "task.yaml", t)
+    commit_all(root, "sync reverted merge")
+    with pytest.raises(ValueError, match="missing from reviewed task range: src/target.py"):
+        closeout_check.verify_implementation_range(
+            root, target_adv, run_git(root, "rev-parse", "HEAD"), TASK
+        )
+
+    # Pre-base_commit injected change -> REJECT.
+    r2 = create_repository(tmp_path / "preceding")
+    base2 = run_git(r2, "rev-parse", "HEAD")
+    run_git(r2, "switch", "-c", "feat/pre", base2)
+    (r2 / "injected.py").write_text("evil = 1\n", encoding="utf-8")
+    commit_all(r2, "pre-base change")
+    monkeypatch.chdir(r2)
+    assert aiflow(["start", "--objective", "late start", "--allow", "ok.py"]) == 0
+    (r2 / "ok.py").write_text("ok = 1\n", encoding="utf-8")
+    commit_all(r2, "allowed change")
+    s2 = run_git(r2, "rev-parse", "HEAD")
+    t2 = yaml.safe_load((r2 / f".ai/tasks/{TASK}/task.yaml").read_bytes())
+    t2["subject_commit"] = s2
+    atomic_write_yaml(r2 / f".ai/tasks/{TASK}/task.yaml", t2)
+    commit_all(r2, "sync subject")
+    with pytest.raises(ValueError, match="PR changes precede task base: injected.py"):
+        closeout_check.verify_implementation_range(
+            r2, base2, run_git(r2, "rev-parse", "HEAD"), TASK
+        )
+
+    # RF-002: criss-cross merge bases rejected.
+    cc_b, cc_h = _make_crisscross_heads(root, base, head)
+    with pytest.raises(ValueError, match="ambiguous PR merge base"):
+        closeout_check.verify_implementation_range(root, cc_b, cc_h, TASK)
+
+    # RF-003 / RF-008: ignore=all gitlink in committed (out of scope) and post-subject rejected.
+    r3, b3, h3 = _make_impl_repo(tmp_path / "submod", monkeypatch)
+    run_git(r3, "switch", "-c", "sub-base", b3)
+    b3_sub = _add_ignored_gitlink(r3, "submod", b3, "seed ignored gitlink")
+    run_git(r3, "switch", "-c", "sub-feat", b3_sub)
+    monkeypatch.chdir(r3)
+    assert aiflow(["start", "--objective", "sub test", "--allow", "src/mod.py"]) == 0
+    tid2 = "TASK-0002"
+    (r3 / "src/mod.py").write_text("x = 9\n", encoding="utf-8")
+    commit_all(r3, "allowed edit")
+    s_oos = _add_ignored_gitlink(r3, "submod", h3, "oos gitlink in committed")
+    assert "submod" not in run_git(r3, "diff", "--name-only", b3_sub, s_oos)
+    td2 = r3 / f".ai/tasks/{tid2}/task.yaml"
+    t_sub = yaml.safe_load(td2.read_bytes())
+    t_sub["subject_commit"] = s_oos
+    atomic_write_yaml(td2, t_sub)
+    commit_all(r3, "sync oos gitlink")
+    with pytest.raises(ValueError, match="exceed allowed scope: submod"):
+        closeout_check.verify_implementation_range(
+            r3, b3_sub, run_git(r3, "rev-parse", "HEAD"), tid2
+        )
+
+    # Post-subject gitlink pointer change rejected as non-governance.
+    run_git(r3, "switch", "-c", "sub-post", b3_sub)
+    assert aiflow(["start", "--objective", "post sub", "--allow", "src/mod.py"]) == 0
+    tid3 = "TASK-0003"
+    (r3 / "src/mod.py").write_text("x = 10\n", encoding="utf-8")
+    commit_all(r3, "clean committed")
+    s_clean = run_git(r3, "rev-parse", "HEAD")
+    td3 = r3 / f".ai/tasks/{tid3}/task.yaml"
+    t3 = yaml.safe_load(td3.read_bytes())
+    t3["subject_commit"] = s_clean
+    atomic_write_yaml(td3, t3)
+    commit_all(r3, "sync clean subject")
+    h_post = _add_ignored_gitlink(r3, "submod", h3, "post-subject gitlink")
+    with pytest.raises(ValueError, match="must remain governance-only: submod"):
+        closeout_check.verify_implementation_range(r3, b3_sub, h_post, tid3)
+
+    # RF-010: literal backslash in raw NUL-delimited Git path bytes rejected.
+    with pytest.raises(ValueError, match="ambiguous backslash"):
+        closeout_check._parse_nul_paths(
+            b".ai\\tasks\\TASK-0001\\other.txt\0", reject_backslashes=True
+        )
+    orig_git_bytes = closeout_check._git_bytes
+
+    def _inject_backslash(r: Path, *args: str) -> bytes:
+        if len(args) >= 7 and args[0] == "diff" and args[5] != args[6] and args[6] == head:
+            return b".ai\\tasks\\TASK-0001\\other.txt\0"
+        return orig_git_bytes(r, *args)
+
+    monkeypatch.setattr(closeout_check, "_git_bytes", _inject_backslash)
+    with pytest.raises(ValueError, match="ambiguous backslash"):
+        closeout_check.verify_implementation_range(root, base, head, TASK)
+    monkeypatch.setattr(closeout_check, "_git_bytes", orig_git_bytes)
+
+    # RF-016 / S-01: AUTO unit scope rejects cache-named gitlink outside unit scope, allows covered.
+    ra, ba, _ha = _make_impl_repo(
+        tmp_path / "auto-scope",
+        monkeypatch,
+        allowed=("vendor/**", "app/**"),
+        auto_unit_scope=("app/**",),
+    )
+    run_git(ra, "switch", "-c", "auto-bad", ba)
+    ba_sub = _add_ignored_gitlink(ra, "vendor/third.pyc", ba, "seed cache-named gitlink")
+    run_git(ra, "switch", "-c", "auto-work", ba_sub)
+    monkeypatch.chdir(ra)
+    assert (
+        aiflow(
+            ["start", "--objective", "auto unit test", "--allow", "vendor/**", "--allow", "app/**"]
+        )
+        == 0
+    )
+    tid_a = "TASK-0002"
+    tda = ra / f".ai/tasks/{tid_a}/task.yaml"
+    ta = yaml.safe_load(tda.read_bytes())
+    ta["decision_units"][0].update(
+        {
+            "impact_scope": ["app/**"],
+            "impact": {"level": "low"},
+            "impact_categories": [],
+            "controlled_actions": [],
+            "permission_requirements": [],
+            "scope": {"clear": True},
+            "verification": {"automatic": True, "tools_missing": False},
+            "business_direction_count": 1,
+            "reversibility": "reversible",
+            "external_side_effects": [],
+        }
+    )
+    atomic_write_yaml(tda, ta)
+    run_git(ra, "add", f".ai/tasks/{tid_a}/task.yaml")
+    s_auto = _add_ignored_gitlink(ra, "vendor/third.pyc", _ha, "update cache-named gitlink")
+    ta["subject_commit"] = s_auto
+    atomic_write_yaml(tda, ta)
+    run_git(ra, "add", f".ai/tasks/{tid_a}/task.yaml")
+    run_git(ra, "commit", "-m", "sync auto task")
+    with pytest.raises(ValueError, match="AUTO unit scope: vendor/third.pyc"):
+        closeout_check.verify_implementation_range(
+            ra, ba_sub, run_git(ra, "rev-parse", "HEAD"), tid_a
+        )
+    # Covering vendor/third.pyc in AUTO unit impact_scope passes.
+    ta["decision_units"][0]["impact_scope"] = ["app/**", "vendor/third.pyc"]
+    atomic_write_yaml(tda, ta)
+    run_git(ra, "add", f".ai/tasks/{tid_a}/task.yaml")
+    run_git(ra, "commit", "-m", "cover cache-named gitlink in unit scope")
+    closeout_check.verify_implementation_range(ra, ba_sub, run_git(ra, "rev-parse", "HEAD"), tid_a)
+
+
+def test_strict_yaml_errors_unresolvable_and_cli_mode_conflicts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, base, head = _make_impl_repo(tmp_path / "yaml-errs", monkeypatch)
+    d = root / f".ai/tasks/{TASK}"
+    raw_valid = (d / "task.yaml").read_text("utf-8")
+
+    bad_payloads: list[tuple[str, bytes]] = [
+        ("utf16", raw_valid.encode("utf-16")),
+        ("malformed", b": [unclosed\n"),
+        (
+            "timestamp_null",
+            re.sub(r"created_at: .*", "created_at: !!timestamp null", raw_valid).encode(),
+        ),
+        (
+            "bool_bad",
+            re.sub(
+                r"worktree_dirty: .*", "worktree_dirty: !!bool no_such_value", raw_valid
+            ).encode(),
+        ),
+        ("int_empty", re.sub(r"base_commit: .*", "base_commit: !!int ''", raw_valid).encode()),
+        (
+            "float_bad",
+            re.sub(r"subject_commit: .*", "subject_commit: !!float _", raw_valid).encode(),
+        ),
+        ("overflow", re.sub(r"goal: .*", lambda _: 'goal: "\\UFFFFFFFF"', raw_valid).encode()),
+        ("recursion", b"[" * 600 + b"]" * 600 + b"\n"),
+        ("base_null", re.sub(r"base_commit: .*", "base_commit: null", raw_valid).encode()),
+        ("subj_null", re.sub(r"subject_commit: .*", "subject_commit: null", raw_valid).encode()),
+    ]
+    for name, payload in bad_payloads:
+        run_git(root, "switch", "-c", f"bad-{name}", head)
+        (d / "task.yaml").write_bytes(payload)
+        commit_all(root, f"bad yaml {name}")
+        bad_h = run_git(root, "rev-parse", "HEAD")
+        with pytest.raises(ValueError):
+            closeout_check.verify_implementation_range(root, base, bad_h, TASK)
+        cli_res = _cli_sub(
+            root, "--implementation-range", "--base", base, "--head", bad_h, "--task", TASK
+        )
+        assert cli_res.returncode == 1 and "Traceback" not in cli_res.stderr, (name, cli_res.stderr)
+
+    # RF-029: missing decision-unit.schema.json -> Unresolvable normalized to ValueError & CLI 1.
+    run_git(root, "switch", "--detach", head)
+    schema_du = root / ".ai/schemas/decision-unit.schema.json"
+    saved_du = schema_du.read_bytes()
+    schema_du.unlink()
+    try:
+        with pytest.raises(ValueError, match="task.yaml is invalid"):
+            closeout_check.verify_implementation_range(root, base, head, TASK)
+        cli_u = _cli_sub(
+            root, "--implementation-range", "--base", base, "--head", head, "--task", TASK
+        )
+        assert cli_u.returncode == 1 and "Traceback" not in cli_u.stderr
+    finally:
+        schema_du.write_bytes(saved_du)
+
+    # S-09: every conflicting CLI mode pair exits 1 (not argparse 2), while --help exits 0.
+    assert _cli_sub(root, "--help").returncode == 0
+    ev_dummy = tmp_path / "ev.json"
+    ev_dummy.write_text("{}\n", encoding="utf-8")
+    conflict_cases = [
+        ["--retained", "--implementation-range", "--base", base, "--head", head, "--task", TASK],
+        ["--retained", "--verify-evidence", "--task", TASK, "--evidence", str(ev_dummy)],
+        [
+            "--implementation-range",
+            "--verify-evidence",
+            "--task",
+            TASK,
+            "--evidence",
+            str(ev_dummy),
+        ],
+        ["--retained", "--reject-other-paths", "--base", base, "--head", head, "--task", TASK],
+        [
+            "--implementation-range",
+            "--reject-other-paths",
+            "--base",
+            base,
+            "--head",
+            head,
+            "--task",
+            TASK,
+        ],
+        ["--verify-evidence", "--reject-other-paths", "--task", TASK, "--evidence", str(ev_dummy)],
+        ["--verify-evidence", "--base", base, "--task", TASK, "--evidence", str(ev_dummy)],
+        ["--verify-evidence", "--task", TASK],
+        ["--base", base, "--head", head, "--task", TASK, "--evidence", str(ev_dummy)],
+        ["--task", TASK],
+    ]
+    for argv in conflict_cases:
+        out = _cli_sub(root, *argv)
+        assert out.returncode == 1 and "Ledger verification failed:" in out.stderr, (
+            argv,
+            out.stderr,
+        )
+
+
+def test_verify_ci_evidence_plan_checks_and_policy_blockers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, base, head = _make_impl_repo(tmp_path / "ci-ev", monkeypatch)
+    d = root / f".ai/tasks/{TASK}"
+    task = yaml.safe_load((d / "task.yaml").read_bytes())
+    task["decision_units"][0]["change_characteristics"] = {
+        "mechanical": False,
+        "behavior_changed": True,
+        "code_modified": True,
+        "interaction_scope": "cross_file",
+        "regression_risk": True,
+        "error_detectability": "high",
+    }
+    atomic_write_yaml(d / "task.yaml", task)
+    cls = json.loads((FIXTURES / "classification.json").read_bytes())
+    cls["task_id"] = TASK
+    cls["base_commit"] = task["base_commit"]
+    cls["subject_commit"] = task["subject_commit"]
+    cls["effective_verification_level"] = "V1"
+    (d / "classification.json").write_text(json.dumps(cls), encoding="utf-8")
+
+    # Build a valid V1 CI evidence document matching all 10 planned checks.
+    v1_ids = (
+        "contract",
+        "scope",
+        "ruff_check",
+        "ruff_format_check",
+        "smoke",
+        "unit_tests",
+        "regression_tests",
+        "mypy",
+        "coverage_xml",
+        "diff_coverage",
+    )
+    base_ev = json.loads((FIXTURES / "evidence.json").read_bytes())
+    tmpl_chk = dict(base_ev["checks"][0])
+    base_ev["task_id"] = TASK
+    base_ev["mode"] = "ci"
+    base_ev["conclusion"] = "passed"
+    base_ev["verification_level"] = "V1"
+    base_ev["attestation_governance_only"] = True
+    base_ev["attestation_head"] = head
+    base_ev["checks"] = [
+        {
+            **tmpl_chk,
+            "check_id": cid,
+            "category": cid,
+            "required": True,
+            "status": "passed",
+            "exit_code": 0,
+            "timed_out": False,
+            "duration_ms": 10,
+            "command_summary": f"python -m {cid}",
+        }
+        for cid in v1_ids
+    ]
+    ev_file = tmp_path / "valid-evidence.json"
+    ev_file.write_text(json.dumps(base_ev), encoding="utf-8")
+
+    closeout_check.verify_ci_evidence(root, TASK, ev_file)
+    ok_cli = _cli_sub(root, "--verify-evidence", "--task", TASK, "--evidence", str(ev_file))
+    assert ok_cli.returncode == 0 and f"Verified CI evidence for {TASK}" in ok_cli.stdout
+
+    # Separate malformed evidence cases (RF-014, S-03, S-04).
+    def _write_mut(name: str, mutate: Any) -> Path:
+        obj = json.loads(json.dumps(base_ev))
+        mutate(obj)
+        p = tmp_path / f"ev-{name}.json"
+        p.write_text(json.dumps(obj), encoding="utf-8")
+        return p
+
+    cases = [
+        ("one_check", lambda o: o.__setitem__("checks", o["checks"][:1]), "do not match planned"),
+        (
+            "duplicate",
+            lambda o: o["checks"].__setitem__(1, dict(o["checks"][0])),
+            "duplicate or invalid",
+        ),
+        ("wrong_task", lambda o: o.__setitem__("task_id", "TASK-9999"), "task_id mismatch"),
+        ("req_false", lambda o: o["checks"][0].__setitem__("required", False), "required flag"),
+        (
+            "failed_chk",
+            lambda o: o["checks"][0].__setitem__("status", "failed"),
+            "incomplete required check|did not pass",
+        ),
+        ("exit_nonzero", lambda o: o["checks"][0].__setitem__("exit_code", 1), "contradictory"),
+        ("exit_null", lambda o: o["checks"][0].__setitem__("exit_code", None), "contradictory"),
+        ("timed_out", lambda o: o["checks"][0].__setitem__("timed_out", True), "contradictory"),
+        (
+            "local_mode",
+            lambda o: (
+                o.__setitem__("mode", "local"),
+                o.pop("attestation_head", None),
+                o.pop("attestation_governance_only", None),
+            ),
+            "mode must be 'ci'",
+        ),
+        ("failed_conc", lambda o: o.__setitem__("conclusion", "failed"), "conclusion must be"),
+    ]
+    for name, fn, pat in cases:
+        ep = _write_mut(name, fn)
+        with pytest.raises(ValueError, match=pat):
+            closeout_check.verify_ci_evidence(root, TASK, ep)
+        cli_bad = _cli_sub(root, "--verify-evidence", "--task", TASK, "--evidence", str(ep))
+        assert cli_bad.returncode == 1
+
+    # Symlink evidence file rejected.
+    sym = tmp_path / "sym-evidence.json"
+    try:
+        sym.symlink_to(ev_file)
+    except OSError:
+        pass
+    else:
+        with pytest.raises(ValueError, match="existing regular file"):
+            closeout_check.verify_ci_evidence(root, TASK, sym)
+
+    # S-04: classification.json-only task_id mismatch rejected.
+    saved_cls = (d / "classification.json").read_bytes()
+    bad_cls = json.loads(saved_cls)
+    bad_cls["task_id"] = "TASK-9999"
+    (d / "classification.json").write_text(json.dumps(bad_cls), encoding="utf-8")
+    with pytest.raises(ValueError, match="classification.json task_id mismatch"):
+        closeout_check.verify_ci_evidence(root, TASK, ev_file)
+    (d / "classification.json").write_bytes(saved_cls)
+
+    # S-02 / RF-021 / RF-029: reduced V1 policy, optional contract blocker, and 1-arg unit_tests.
+    pol_path = root / ".ai/policy/verification-levels.yaml"
+    saved_pol = pol_path.read_bytes()
+    try:
+        # Missing diff_coverage in V1/V2.
+        pol_doc = yaml.safe_load(saved_pol)
+        for lv in pol_doc["levels"]:
+            lv["checks"] = [c for c in lv["checks"] if c["id"] != "diff_coverage"]
+        atomic_write_yaml(pol_path, pol_doc)
+        with pytest.raises(ValueError, match="verification plan is invalid"):
+            closeout_check.verify_ci_evidence(root, TASK, ev_file)
+
+        # diff_coverage set required: false -> rejected by parse_verification_plan (S-02).
+        pol_doc = yaml.safe_load(saved_pol)
+        for lv in pol_doc["levels"]:
+            for c in lv["checks"]:
+                if c["id"] == "diff_coverage":
+                    c["required"] = False
+        atomic_write_yaml(pol_path, pol_doc)
+        with pytest.raises(ValueError, match="verification plan is invalid"):
+            closeout_check.verify_ci_evidence(root, TASK, ev_file)
+
+        # Contract optional -> verification_for_task.blocking_reasons non-empty (RF-021).
+        pol_doc = yaml.safe_load(saved_pol)
+        for lv in pol_doc["levels"]:
+            for c in lv["checks"]:
+                if c["id"] == "contract":
+                    c["required"] = False
+        atomic_write_yaml(pol_path, pol_doc)
+        with pytest.raises(ValueError, match="task verification decision is blocked"):
+            closeout_check.verify_ci_evidence(root, TASK, ev_file)
+
+        # unit_tests command with only ["{python}"] -> IndexError normalized to ValueError (RF-029).
+        pol_doc = yaml.safe_load(saved_pol)
+        for lv in pol_doc["levels"]:
+            for c in lv["checks"]:
+                if c["id"] == "unit_tests":
+                    c["command"] = ["{python}"]
+        atomic_write_yaml(pol_path, pol_doc)
+        with pytest.raises(ValueError, match="verification plan is invalid"):
+            closeout_check.verify_ci_evidence(root, TASK, ev_file)
+        cli_idx = _cli_sub(root, "--verify-evidence", "--task", TASK, "--evidence", str(ev_file))
+        assert cli_idx.returncode == 1 and "Traceback" not in cli_idx.stderr
+    finally:
+        pol_path.write_bytes(saved_pol)

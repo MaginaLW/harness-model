@@ -1,0 +1,45 @@
+{
+  "base_commit": "07b795651f64eee7347a619616aca1fa9fb416d3",
+  "branch": "codex/external-ci-pr-scope-hardening",
+  "classification_input_sha256": "c2c40aa2720a7803e6a22faa9faf8cb3a60ebb49cc371bd931a2b388226d539d",
+  "content": {
+    "allowed_scope": [
+      "src/aiflow/closeout_check.py",
+      "src/aiflow/initialization_manage.py",
+      "examples/adoption/external-python-ci.yml",
+      "tests/unit/test_verify_closeout.py",
+      "tests/unit/test_initialization_manage.py",
+      "tests/integration/test_external_python_verify.py"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Harden portable external Python CI PR scope verification: add opt-in closeout whole-PR scope check and portable implementation-range check in closeout_check, and update managed external-python-ci workflow with --reject-other-paths, --implementation-range, --no-renames -z task resolution, and AIFLOW_WHEEL_PATH env mapping",
+        "impact_scope": [
+          "src/aiflow/closeout_check.py",
+          "src/aiflow/initialization_manage.py",
+          "examples/adoption/external-python-ci.yml",
+          "tests/unit/test_verify_closeout.py",
+          "tests/unit/test_initialization_manage.py",
+          "tests/integration/test_external_python_verify.py"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "goal": "Harden portable external Python CI PR scope verification: add opt-in closeout whole-PR scope check and portable implementation-range check in closeout_check, and update managed external-python-ci workflow with --reject-other-paths, --implementation-range, --no-renames -z task resolution, and AIFLOW_WHEEL_PATH env mapping",
+    "route": "REVIEW",
+    "verification_level": "V1"
+  },
+  "context_sha256": "dfeedf48d9ede3256207b3bba677d516c2da3b1d8c79533da2388b3e7e17d33b",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "design",
+  "schema_version": "1.0",
+  "spec_sha256": "ef70e715e8b538fea66777dc0efdd24d311c252717873fb6c6761e751fe607b6",
+  "task_id": "TASK-0227"
+}

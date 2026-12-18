@@ -1,0 +1,63 @@
+{
+  "context_sha256": "9612f21c7886ef7fb2b7ce26c7dc3966bd5111ec49c2faba02e55b287bf78673",
+  "findings": [
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0227/spec.md:30,44-48,91-92",
+        "src/aiflow/initialization_manage.py:112-113,120,128",
+        "RF-004 requires isolated imports. The spec binds AIFLOW_PYTHON but only explicitly isolates pip in Job 1. Python 3.11.9 included the checkout in the module search path with -m and excluded it with -I -m. A checkout-local aiflow package could therefore supply status and closeout on the MERGED route, where Job 3 skips Gate.",
+        "Require isolated Python for bootstrap, resolver helpers, status, validate and both scope checks. Test the rendered commands with a same-named package in the checkout."
+      ],
+      "finding_id": "RF-027",
+      "location": {
+        "line": 45,
+        "path": ".ai/tasks/TASK-0227/spec.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "Job 1 does not require isolated imports for every trusted Python invocation"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0227/spec.md:39,45-49,57-60,92",
+        "The resolver can publish MERGED before strict closeout fails. Job 2 then skips and the always-running Job 3 skips every step after the guard. The spec names the guard and its inputs but gives no expected verdict for this case.",
+        "Require preflight success in every case. Accept skipped verification only for MERGED and require successful verification for a valid non-MERGED state. Test both success paths and reject failed, cancelled, missing or unexpected results."
+      ],
+      "finding_id": "RF-028",
+      "location": {
+        "line": 59,
+        "path": ".ai/tasks/TASK-0227/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "The final job lacks explicit pass conditions for skipped or failed dependencies"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0227/spec.md:75-78,87-88,116-117",
+        "src/aiflow/contracts.py:101-104,130-144",
+        "src/aiflow/verification.py:219-223,263-265,492",
+        "src/aiflow/closeout_check.py:211-220",
+        "In memory, omitting decision-unit.schema.json raised referencing.exceptions.Unresolvable while validating the unchanged task. A V1/V2 unit_tests command containing only {python} passed policy validation with no task blockers but raised IndexError during plan parsing. The YAML handler cannot catch that later failure.",
+        "Normalize these errors to ValueError at the affected strict API boundaries. Test each API and CLI for a handled failure with exit 1 and no traceback, preserving the default loaders."
+      ],
+      "finding_id": "RF-029",
+      "location": {
+        "line": 78,
+        "path": ".ai/tasks/TASK-0227/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Strict error handling omits schema resolution and verification plan failures outside YAML parsing"
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-18T01:19:41Z",
+  "review_id": "REV-0005",
+  "review_stage": "design",
+  "reviewer": "codex-independent-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "The raw and frozen spec SHA-256 match 1f56310a5320ea716026edb184f54bbb05f65712d276afd71429aeb4f3147498. The independently rebuilt design context matches context_sha256. RF-020 through RF-026 are addressed. Rechecking RF-001 through RF-019 exposed remaining gaps in preflight isolation, upstream verdict handling and strict error handling. All fixes fit the six declared files. No live Actions run was performed.",
+  "task_id": "TASK-0227"
+}

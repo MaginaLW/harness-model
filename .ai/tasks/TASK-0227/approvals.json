@@ -1,0 +1,16 @@
+[
+  {
+    "actor": "project-owner",
+    "approval_type": "spec",
+    "approved_at": "2026-12-18T01:24:18Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "07b795651f64eee7347a619616aca1fa9fb416d3",
+    "decision_unit_id": "DU-001",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权: independent design review REV-0006 APPROVE with 0 open findings for frozen spec 94f50cceda921f8c14a30a20f435bdcb6f3f90e7cab830d952c8cf11bc3f7f0e (resolving REV-0001..REV-0005 RF-001..RF-029).",
+    "schema_version": "1.0",
+    "spec_sha256": "94f50cceda921f8c14a30a20f435bdcb6f3f90e7cab830d952c8cf11bc3f7f0e",
+    "subject_commit": "07b795651f64eee7347a619616aca1fa9fb416d3",
+    "task_id": "TASK-0227"
+  }
+]

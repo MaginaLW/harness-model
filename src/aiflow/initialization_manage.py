@@ -58,7 +58,13 @@ MANAGED_AGENTS_BODY = (
     "credential export, or paid external actions.\n"
 )
 
-EXTERNAL_PYTHON_CI_BODY = """name: ai-flow-python-gate
+EXTERNAL_PYTHON_CI_BODY = r"""name: ai-flow-python-gate
+
+# Trust prerequisites (enforce independently in repository or organization settings):
+# 1. Protect .github/workflows/** (e.g., Rulesets, CODEOWNERS, or required maintainer review)
+#    so pull requests cannot modify this workflow definition before merge.
+# 2. Configure vars.AIFLOW_WHEEL_PATH to a trusted package spec, https:// wheel URL, or
+#    external absolute .whl/.tar.gz path outside the PR checkout (unset falls back to "aiflow").
 
 on:
   pull_request:
@@ -68,9 +74,13 @@ permissions:
   contents: read
 
 jobs:
-  ai-flow-gate:
+  ai-flow-preflight:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
+    outputs:
+      task_id: ${{ steps.task.outputs.task_id }}
+      task_state: ${{ steps.task.outputs.task_state }}
+      aiflow_spec: ${{ steps.verifier.outputs.spec }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -81,16 +91,62 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install target repository and aiflow dependencies
+      - name: Install trusted aiflow verifier
+        id: verifier
+        env:
+          AIFLOW_WHEEL_PATH: ${{ vars.AIFLOW_WHEEL_PATH }}
+          WORKSPACE_ROOT: ${{ github.workspace }}
+        shell: bash
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install -e ".[dev]"
-          python -m pip install "${AIFLOW_WHEEL_PATH:-aiflow}"
+          set -euo pipefail
+          spec=$(python -I -c 'import os, re
+          from pathlib import Path
+          raw = os.environ.get("AIFLOW_WHEEL_PATH", "").strip()
+          if not raw:
+              print("aiflow")
+              raise SystemExit(0)
+          if any(ch.isspace() for ch in raw) or raw.startswith("-") or "file:" in raw.lower():
+              raise SystemExit(
+                  "AIFLOW_WHEEL_PATH must be a trusted spec, https URL, or external archive"
+              )
+          if raw.startswith("https://"):
+              print(raw)
+              raise SystemExit(0)
+          pkg_re = re.compile(
+              r"^[A-Za-z0-9][A-Za-z0-9._-]*(\[[A-Za-z0-9._,-]+\])?"
+              r"([=<>!~]=?[A-Za-z0-9._*+-]+(,[=<>!~]=?[A-Za-z0-9._*+-]+)*)?$"
+          )
+          if pkg_re.fullmatch(raw) and not raw.endswith((".whl", ".tar.gz", ".zip")):
+              print(raw)
+              raise SystemExit(0)
+          cand = Path(raw)
+          if not cand.is_absolute():
+              raise SystemExit("AIFLOW_WHEEL_PATH local path must be absolute and external")
+          resolved = cand.resolve(strict=True)
+          ws = Path(os.environ["WORKSPACE_ROOT"]).resolve()
+          bad_local = (
+              not resolved.is_file()
+              or not resolved.name.endswith((".whl", ".tar.gz"))
+              or resolved.is_relative_to(ws)
+          )
+          if bad_local:
+              raise SystemExit("AIFLOW_WHEEL_PATH must point to an external .whl or .tar.gz")
+          print(str(resolved))')
+          venv_dir="$RUNNER_TEMP/aiflow-venv"
+          python -I -m venv "$venv_dir"
+          (
+            cd "$RUNNER_TEMP"
+            "$venv_dir/bin/python" -I -m pip install --upgrade pip
+            "$venv_dir/bin/python" -I -m pip install -- "$spec"
+          )
+          echo "spec=$spec" >> "$GITHUB_OUTPUT"
+          echo "python=$venv_dir/bin/python" >> "$GITHUB_OUTPUT"
 
       - name: Resolve task and attach PR head branch
         id: task
         env:
           AI_FLOW_TASK_ID: ${{ vars.AI_FLOW_TASK_ID }}
+          AIFLOW_PYTHON: ${{ steps.verifier.outputs.python }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PR_HEAD_REF: ${{ github.head_ref }}
@@ -103,49 +159,278 @@ jobs:
           git switch --force-create "$PR_HEAD_REF" "$HEAD_SHA"
           test "$(git symbolic-ref --quiet --short HEAD)" = "$PR_HEAD_REF"
           test "$(git rev-parse HEAD)" = "$HEAD_SHA"
-          task_id="$AI_FLOW_TASK_ID"
-          if [ -z "$task_id" ]; then
-            task_id=$(git diff --name-only "$BASE_SHA...$HEAD_SHA" -- .ai/tasks/ \\
-              | awk -F/ 'NF>=3 && $3 ~ /^TASK-/ {print $3}' | sort -u)
-          fi
-          test "$(printf '%s\\n' "$task_id" | grep -c '^TASK-')" -eq 1
-          task_state=$(python -m aiflow status "$task_id" --format json \\
-            | python -c 'import json, sys; print(json.load(sys.stdin)["current_state"])')
+          merge_bases=$(git merge-base --all "$BASE_SHA" "$HEAD_SHA")
+          test "$(printf '%s\n' "$merge_bases" | grep -Ec '^[0-9a-f]{40}$')" -eq 1
+          test "$(printf '%s\n' "$merge_bases" | wc -l)" -eq 1
+          fork_sha="$merge_bases"
+          task_id=$(git diff --no-renames --ignore-submodules=none \
+            --name-only -z "$fork_sha" "$HEAD_SHA" -- .ai/tasks/ \
+            | "$AIFLOW_PYTHON" -I -c 'import os, re, sys
+          pat = re.compile(r"^TASK-[0-9]{4,}$")
+          found_set = set()
+          for p in sys.stdin.buffer.read().decode("utf-8").split(chr(0)):
+              if not p:
+                  continue
+              if chr(92) in p:
+                  raise SystemExit("Ambiguous backslash in Git path")
+              parts = p.split("/")
+              bad_part = (
+                  len(parts) < 3
+                  or parts[0] != ".ai"
+                  or parts[1] != "tasks"
+                  or not pat.fullmatch(parts[2])
+              )
+              if bad_part:
+                  raise SystemExit("Unexpected path under .ai/tasks/")
+              found_set.add(parts[2])
+          found = sorted(found_set)
+          explicit = os.environ.get("AI_FLOW_TASK_ID", "").strip()
+          if explicit:
+              if not pat.fullmatch(explicit):
+                  raise SystemExit("AI_FLOW_TASK_ID is invalid")
+              if found and set(found) != {explicit}:
+                  raise SystemExit("AI_FLOW_TASK_ID conflicts with changed task directories")
+              print(explicit)
+          elif len(found) == 1:
+              print(found[0])
+          else:
+              raise SystemExit("PR must identify exactly one task directory")')
+          task_state=$("$AIFLOW_PYTHON" -I -m aiflow status "$task_id" --format json \
+            | "$AIFLOW_PYTHON" -I -c \
+              'import json, sys; print(json.load(sys.stdin)["current_state"])')
           echo "task_id=$task_id" >> "$GITHUB_OUTPUT"
           echo "task_state=$task_state" >> "$GITHUB_OUTPUT"
 
       - name: Validate task artifacts
         env:
+          AIFLOW_PYTHON: ${{ steps.verifier.outputs.python }}
           TASK_ID: ${{ steps.task.outputs.task_id }}
-        run: python -m aiflow validate "$TASK_ID"
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$AIFLOW_PYTHON" -I -m aiflow validate "$TASK_ID"
 
       - name: Verify post-merge task closeout
         if: steps.task.outputs.task_state == 'MERGED'
         env:
+          AIFLOW_PYTHON: ${{ steps.verifier.outputs.python }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           TASK_ID: ${{ steps.task.outputs.task_id }}
-        run: python -m aiflow.closeout_check --base "$BASE_SHA" --head "$HEAD_SHA" --task "$TASK_ID"
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$AIFLOW_PYTHON" -I -m aiflow.closeout_check \
+            --base "$BASE_SHA" \
+            --head "$HEAD_SHA" \
+            --task "$TASK_ID" \
+            --reject-other-paths
+
+      - name: Verify PR implementation range
+        if: steps.task.outputs.task_state != 'MERGED'
+        env:
+          AIFLOW_PYTHON: ${{ steps.verifier.outputs.python }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          TASK_ID: ${{ steps.task.outputs.task_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$AIFLOW_PYTHON" -I -m aiflow.closeout_check \
+            --implementation-range \
+            --base "$BASE_SHA" \
+            --head "$HEAD_SHA" \
+            --task "$TASK_ID"
+
+  ai-flow-verify:
+    needs: ai-flow-preflight
+    if: needs.ai-flow-preflight.outputs.task_state != 'MERGED'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: Attach PR head branch
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_HEAD_REF: ${{ github.head_ref }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$PR_HEAD_REF"
+          git check-ref-format --branch "$PR_HEAD_REF"
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          git switch --force-create "$PR_HEAD_REF" "$HEAD_SHA"
+          test "$(git symbolic-ref --quiet --short HEAD)" = "$PR_HEAD_REF"
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+
+      - name: Install target repository dependencies
+        env:
+          AIFLOW_INSTALL_SPEC: ${{ needs.ai-flow-preflight.outputs.aiflow_spec }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+          (
+            cd "$RUNNER_TEMP"
+            python -m pip install -- "$AIFLOW_INSTALL_SPEC"
+          )
 
       - name: Run portable CI verification
-        if: steps.task.outputs.task_state != 'MERGED'
         env:
-          TASK_ID: ${{ steps.task.outputs.task_id }}
+          TASK_ID: ${{ needs.ai-flow-preflight.outputs.task_id }}
           TMPDIR: ${{ runner.temp }}
+        shell: bash
         run: |
+          set -euo pipefail
           mkdir -p "$RUNNER_TEMP/aiflow"
-          python -m aiflow verify "$TASK_ID" \\
-            --ci \\
-            --ci-run-dir "$RUNNER_TEMP/aiflow" \\
+          python -I -m aiflow verify "$TASK_ID" \
+            --ci \
+            --ci-run-dir "$RUNNER_TEMP/aiflow" \
             --output "$RUNNER_TEMP/aiflow/evidence.json"
 
-      - name: Evaluate AI Flow merge gate
-        if: steps.task.outputs.task_state != 'MERGED'
+      - name: Upload CI verification evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: aiflow-ci-evidence
+          path: ${{ runner.temp }}/aiflow/evidence.json
+          if-no-files-found: error
+          retention-days: 1
+
+  ai-flow-gate:
+    needs:
+      - ai-flow-preflight
+      - ai-flow-verify
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Enforce upstream job verdicts
         env:
-          TASK_ID: ${{ steps.task.outputs.task_id }}
+          PREFLIGHT_RESULT: ${{ needs.ai-flow-preflight.result }}
+          VERIFY_RESULT: ${{ needs.ai-flow-verify.result }}
+          TASK_STATE: ${{ needs.ai-flow-preflight.outputs.task_state }}
+        shell: bash
         run: |
-          python -m aiflow gate "$TASK_ID" \\
-            --evidence "$RUNNER_TEMP/aiflow/evidence.json" \\
+          set -euo pipefail
+          test "$PREFLIGHT_RESULT" = "success"
+          test -n "$TASK_STATE"
+          if [ "$TASK_STATE" = "MERGED" ]; then
+            test "$VERIFY_RESULT" = "skipped"
+          else
+            test "$VERIFY_RESULT" = "success"
+          fi
+
+      - uses: actions/checkout@v7
+        if: needs.ai-flow-preflight.outputs.task_state != 'MERGED'
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - uses: actions/setup-python@v7
+        if: needs.ai-flow-preflight.outputs.task_state != 'MERGED'
+        with:
+          python-version: "3.11"
+
+      - name: Attach PR head branch
+        if: needs.ai-flow-preflight.outputs.task_state != 'MERGED'
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_HEAD_REF: ${{ github.head_ref }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$PR_HEAD_REF"
+          git check-ref-format --branch "$PR_HEAD_REF"
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          git switch --force-create "$PR_HEAD_REF" "$HEAD_SHA"
+          test "$(git symbolic-ref --quiet --short HEAD)" = "$PR_HEAD_REF"
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+
+      - name: Install trusted aiflow verifier
+        id: verifier
+        if: needs.ai-flow-preflight.outputs.task_state != 'MERGED'
+        env:
+          AIFLOW_WHEEL_PATH: ${{ vars.AIFLOW_WHEEL_PATH }}
+          WORKSPACE_ROOT: ${{ github.workspace }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          spec=$(python -I -c 'import os, re
+          from pathlib import Path
+          raw = os.environ.get("AIFLOW_WHEEL_PATH", "").strip()
+          if not raw:
+              print("aiflow")
+              raise SystemExit(0)
+          if any(ch.isspace() for ch in raw) or raw.startswith("-") or "file:" in raw.lower():
+              raise SystemExit(
+                  "AIFLOW_WHEEL_PATH must be a trusted spec, https URL, or external archive"
+              )
+          if raw.startswith("https://"):
+              print(raw)
+              raise SystemExit(0)
+          pkg_re = re.compile(
+              r"^[A-Za-z0-9][A-Za-z0-9._-]*(\[[A-Za-z0-9._,-]+\])?"
+              r"([=<>!~]=?[A-Za-z0-9._*+-]+(,[=<>!~]=?[A-Za-z0-9._*+-]+)*)?$"
+          )
+          if pkg_re.fullmatch(raw) and not raw.endswith((".whl", ".tar.gz", ".zip")):
+              print(raw)
+              raise SystemExit(0)
+          cand = Path(raw)
+          if not cand.is_absolute():
+              raise SystemExit("AIFLOW_WHEEL_PATH local path must be absolute and external")
+          resolved = cand.resolve(strict=True)
+          ws = Path(os.environ["WORKSPACE_ROOT"]).resolve()
+          bad_local = (
+              not resolved.is_file()
+              or not resolved.name.endswith((".whl", ".tar.gz"))
+              or resolved.is_relative_to(ws)
+          )
+          if bad_local:
+              raise SystemExit("AIFLOW_WHEEL_PATH must point to an external .whl or .tar.gz")
+          print(str(resolved))')
+          venv_dir="$RUNNER_TEMP/aiflow-venv"
+          python -I -m venv "$venv_dir"
+          (
+            cd "$RUNNER_TEMP"
+            "$venv_dir/bin/python" -I -m pip install --upgrade pip
+            "$venv_dir/bin/python" -I -m pip install -- "$spec"
+          )
+          echo "spec=$spec" >> "$GITHUB_OUTPUT"
+          echo "python=$venv_dir/bin/python" >> "$GITHUB_OUTPUT"
+
+      - name: Download CI verification evidence
+        if: needs.ai-flow-preflight.outputs.task_state != 'MERGED'
+        uses: actions/download-artifact@v4
+        with:
+          name: aiflow-ci-evidence
+          path: ${{ runner.temp }}/aiflow-artifact
+
+      - name: Evaluate AI Flow merge gate
+        if: needs.ai-flow-preflight.outputs.task_state != 'MERGED'
+        env:
+          AIFLOW_PYTHON: ${{ steps.verifier.outputs.python }}
+          TASK_ID: ${{ needs.ai-flow-preflight.outputs.task_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ev="$RUNNER_TEMP/aiflow-artifact/evidence.json"
+          test -f "$ev"
+          test ! -L "$ev"
+          "$AIFLOW_PYTHON" -I -m aiflow.closeout_check \
+            --verify-evidence \
+            --task "$TASK_ID" \
+            --evidence "$ev"
+          "$AIFLOW_PYTHON" -I -m aiflow gate "$TASK_ID" \
+            --evidence "$ev" \
             --format json
 """
 

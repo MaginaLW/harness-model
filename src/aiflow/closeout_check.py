@@ -10,19 +10,39 @@ import subprocess
 import sys
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, cast
 
 import yaml
+from referencing.exceptions import Unresolvable
 
 from aiflow.contracts import (
     SCHEMA_RELATIVE_DIRECTORY,
     require_valid_contract,
     schema_directory_context,
 )
-from aiflow.decision_units import apply_risk_facts
+from aiflow.decision_units import apply_risk_facts, parse_decision_units
 from aiflow.errors import AiflowError
+from aiflow.policy import load_policy_bundle
+from aiflow.routing import route_task
+from aiflow.scope import assess_governance_only_scope, assess_scope
 from aiflow.state import replay_events
-from aiflow.task_service import is_subject_sync_staged_patch, require_merge_commit
+from aiflow.storage import read_task_json
+from aiflow.task_service import COMMIT_PATTERN, is_subject_sync_staged_patch, require_merge_commit
+from aiflow.verification import VerificationContext, parse_verification_plan
+from aiflow.verification_level import verification_for_task
+
+_STRICT_YAML_ERRORS = (
+    yaml.YAMLError,
+    AiflowError,
+    UnicodeDecodeError,
+    AttributeError,
+    KeyError,
+    TypeError,
+    IndexError,
+    OverflowError,
+    RecursionError,
+    Unresolvable,
+)
 
 
 def _req(ok: bool, msg: str) -> None:
@@ -44,10 +64,91 @@ def _git_text(root: Path, *args: str, encoding: str = "utf-8") -> str:
     return _git_bytes(root, *args).decode(encoding).strip()
 
 
+def _is_ancestor(root: Path, ancestor: str, descendant: str) -> bool:
+    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+    res = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", ancestor, descendant],
+        cwd=root,
+        capture_output=True,
+        check=False,
+        timeout=20,
+        env=env,
+    )
+    if res.returncode == 0:
+        return True
+    if res.returncode == 1:
+        return False
+    raise ValueError(res.stderr.decode("utf-8", errors="replace").strip() or "Git check failed")
+
+
+def _merge_bases(root: Path, left: str, right: str) -> list[str]:
+    return [
+        ln
+        for ln in _git_text(root, "merge-base", "--all", left, right, encoding="ascii").splitlines()
+        if ln
+    ]
+
+
+def _parse_nul_paths(raw: bytes, *, reject_backslashes: bool = False) -> set[str]:
+    paths = set(filter(None, raw.decode("utf-8").split("\0")))
+    if reject_backslashes:
+        bad = sorted(p for p in paths if "\\" in p)
+        _req(not bad, f"ambiguous backslash in Git path: {', '.join(bad)}")
+    return paths
+
+
+def _diff_paths(
+    root: Path, left: str, right: str, *pathspecs: str, reject_backslashes: bool = False
+) -> set[str]:
+    args = (
+        "diff",
+        "--no-renames",
+        "--ignore-submodules=none",
+        "--name-only",
+        "-z",
+        left,
+        right,
+        "--",
+        *pathspecs,
+    )
+    return _parse_nul_paths(_git_bytes(root, *args), reject_backslashes=reject_backslashes)
+
+
 def _load_task(root: Path, rev: str, d: str) -> dict[str, Any]:
     task: dict[str, Any] = yaml.safe_load(_git_bytes(root, "show", f"{rev}:{d}/task.yaml"))
     require_valid_contract("task", task)
     return task
+
+
+def _parse_task_yaml_strict(raw: bytes, label: str) -> dict[str, Any]:
+    try:
+        text = raw.decode("utf-8")
+        task = yaml.safe_load(text)
+        require_valid_contract("task", task)
+    except _STRICT_YAML_ERRORS as err:
+        raise ValueError(f"{label} is invalid: {err}") from err
+    if not isinstance(task, dict):
+        raise ValueError(f"{label} must be a mapping")
+    return task
+
+
+def _load_task_strict(root: Path, rev: str, d: str) -> dict[str, Any]:
+    return _parse_task_yaml_strict(
+        _git_bytes(root, "show", f"{rev}:{d}/task.yaml"), f"{d}/task.yaml"
+    )
+
+
+def _load_worktree_task_strict(root: Path, d: str) -> dict[str, Any]:
+    path = root / d / "task.yaml"
+    _req(
+        not path.is_symlink() and path.is_file(),
+        f"{d}/task.yaml is missing or not a regular file",
+    )
+    try:
+        raw = path.read_bytes()
+    except OSError as err:
+        raise ValueError(f"{d}/task.yaml could not be read: {err}") from err
+    return _parse_task_yaml_strict(raw, f"{d}/task.yaml")
 
 
 def _task_dir(task_id: str) -> str:
@@ -55,18 +156,39 @@ def _task_dir(task_id: str) -> str:
     return f".ai/tasks/{task_id}"
 
 
-def verify_closeout(root: Path, base: str, head: str, task_id: str) -> None:
+def verify_closeout(
+    root: Path, base: str, head: str, task_id: str, *, reject_other_paths: bool = False
+) -> None:
     """Verify a post-merge task closeout against the exact PR Git snapshots."""
     d = _task_dir(task_id)
+    expected_paths = {f"{d}/task.yaml", f"{d}/events.jsonl"}
     with schema_directory_context(root / SCHEMA_RELATIVE_DIRECTORY):
-        fork = _git_text(root, "merge-base", base, head, encoding="ascii")
-        raw = _git_bytes(root, "diff", "--no-renames", "--name-only", "-z", fork, head, "--", d)
-        changed = set(filter(None, raw.decode("utf-8").split("\0")))
-        _req(
-            changed == {f"{d}/task.yaml", f"{d}/events.jsonl"},
-            f"{task_id}: closeout must update only task.yaml and events.jsonl",
-        )
-        orig, cur = _load_task(root, fork, d), _load_task(root, head, d)
+        if reject_other_paths:
+            forks = _merge_bases(root, base, head)
+            _req(len(forks) == 1, f"{task_id}: ambiguous PR merge base between target and head")
+            fork = forks[0]
+            changed = _diff_paths(root, fork, head, d, reject_backslashes=True)
+            _req(
+                changed == expected_paths,
+                f"{task_id}: closeout must update only task.yaml and events.jsonl",
+            )
+            outside = sorted(
+                _diff_paths(root, fork, head, reject_backslashes=True) - expected_paths
+            )
+            _req(
+                not outside,
+                f"{task_id}: closeout PR must not modify paths outside {d}: {', '.join(outside)}",
+            )
+            orig, cur = _load_task_strict(root, fork, d), _load_task_strict(root, head, d)
+        else:
+            fork = _git_text(root, "merge-base", base, head, encoding="ascii")
+            raw = _git_bytes(root, "diff", "--no-renames", "--name-only", "-z", fork, head, "--", d)
+            changed = set(filter(None, raw.decode("utf-8").split("\0")))
+            _req(
+                changed == expected_paths,
+                f"{task_id}: closeout must update only task.yaml and events.jsonl",
+            )
+            orig, cur = _load_task(root, fork, d), _load_task(root, head, d)
         ident = _git_text(root, "show", f"{base}:.ai/repository-id")
         ok_o = (orig["task_id"], orig["repository_id"], orig["current_state"]) == (
             task_id,
@@ -104,6 +226,201 @@ def verify_closeout(root: Path, base: str, head: str, task_id: str) -> None:
             _git_text(root, "merge-base", merge, base, encoding="ascii") == merge,
             f"{task_id}: recorded merge is not in the target branch history",
         )
+
+
+def verify_implementation_range(root: Path, base: str, head: str, task_id: str) -> None:
+    """Verify an implementation PR's complete Git range against its governed task bounds."""
+    d = _task_dir(task_id)
+    with schema_directory_context(root / SCHEMA_RELATIVE_DIRECTORY):
+        task = _load_task_strict(root, head, d)
+        ident = _git_text(root, "show", f"{base}:.ai/repository-id")
+        _req(
+            (task["task_id"], task["repository_id"]) == (task_id, ident),
+            f"{task_id}: task must belong to this repository",
+        )
+        tbase, subj = task.get("base_commit"), task.get("subject_commit")
+        _req(
+            isinstance(tbase, str) and COMMIT_PATTERN.fullmatch(tbase) is not None,
+            f"{task_id}: invalid recorded base commit",
+        )
+        _req(
+            isinstance(subj, str) and COMMIT_PATTERN.fullmatch(subj) is not None,
+            f"{task_id}: invalid recorded subject commit",
+        )
+        assert isinstance(tbase, str) and isinstance(subj, str)
+        _req(
+            _is_ancestor(root, tbase, subj) and _is_ancestor(root, subj, head),
+            f"{task_id}: recorded task commits are not ancestral to PR head",
+        )
+        pr_forks = _merge_bases(root, base, head)
+        _req(len(pr_forks) == 1, f"{task_id}: ambiguous PR merge base between target and head")
+        base_forks = _merge_bases(root, base, tbase)
+        _req(len(base_forks) == 1, f"{task_id}: ambiguous merge base between target and task base")
+        preceding = sorted(_diff_paths(root, base_forks[0], tbase, reject_backslashes=True))
+        _req(not preceding, f"{task_id}: PR changes precede task base: {', '.join(preceding)}")
+        committed = _diff_paths(root, tbase, subj, reject_backslashes=True)
+        attestation = _diff_paths(root, subj, head, reject_backslashes=True)
+        allowed_raw = task.get("allowed_scope")
+        _req(
+            isinstance(allowed_raw, list)
+            and bool(allowed_raw)
+            and all(isinstance(p, str) for p in allowed_raw),
+            f"{task_id}: invalid allowed_scope",
+        )
+        assert isinstance(allowed_raw, list)
+        allowed = tuple(str(p) for p in allowed_raw)
+        try:
+            comm_sc = assess_scope(
+                sorted(committed), allowed, task_id=task_id, repository_root=root, cache_patterns=()
+            )
+            att_sc = assess_governance_only_scope(
+                sorted(attestation), task_id=task_id, repository_root=root
+            )
+            policy = load_policy_bundle(root)
+            task_route = route_task(task, policy)
+            units = parse_decision_units(task) if task_route.effective_route == "AUTO" else ()
+        except (AiflowError, Unresolvable) as err:
+            raise ValueError(f"{task_id}: scope or policy check failed: {err}") from err
+        _req(
+            comm_sc.passed,
+            f"{task_id}: committed PR paths exceed allowed scope: "
+            f"{', '.join(comm_sc.out_of_scope)}",
+        )
+        _req(
+            att_sc.passed,
+            f"{task_id}: post-subject PR paths must remain governance-only: "
+            f"{', '.join(att_sc.out_of_scope)}",
+        )
+        if task_route.effective_route == "AUTO":
+            unf = [u for u in units if u.get("completed") is not True]
+            r_by = {d_u.decision_unit_id: d_u.effective_route for d_u in task_route.unit_decisions}
+            unit_patterns = tuple(
+                str(p)
+                for u in unf
+                if r_by.get(str(u["decision_unit_id"])) == "AUTO"
+                for p in u.get("impact_scope", [])
+            )
+            try:
+                unit_sc = assess_scope(
+                    sorted(committed),
+                    unit_patterns,
+                    task_id=task_id,
+                    repository_root=root,
+                    cache_patterns=(),
+                )
+            except (AiflowError, Unresolvable) as err:
+                raise ValueError(f"{task_id}: AUTO unit scope check failed: {err}") from err
+            _req(
+                unit_sc.passed,
+                f"{task_id}: committed PR paths exceed AUTO unit scope: "
+                f"{', '.join(unit_sc.out_of_scope)}",
+            )
+        pr_changed = _diff_paths(root, pr_forks[0], head, reject_backslashes=True)
+        uncovered = sorted(pr_changed - (committed | attestation))
+        _req(
+            not uncovered,
+            f"{task_id}: PR changes are missing from reviewed task range: {', '.join(uncovered)}",
+        )
+
+
+def verify_ci_evidence(root: Path, task_id: str, evidence_path: Path) -> None:
+    """Verify untrusted CI evidence against the task's authoritative verification plan."""
+    d = _task_dir(task_id)
+    _req(
+        not evidence_path.is_symlink() and evidence_path.is_file(),
+        f"{task_id}: CI evidence must be an existing regular file",
+    )
+    with schema_directory_context(root / SCHEMA_RELATIVE_DIRECTORY):
+        try:
+            ev = json.loads(evidence_path.read_bytes().decode("utf-8"))
+            require_valid_contract("evidence", ev)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, AiflowError, Unresolvable) as e:
+            raise ValueError(f"{task_id}: CI evidence is invalid: {e}") from e
+        _req(isinstance(ev, dict), f"{task_id}: CI evidence must be a JSON object")
+        _req(ev.get("task_id") == task_id, f"{task_id}: CI evidence task_id mismatch")
+        _req(ev.get("mode") == "ci", f"{task_id}: CI evidence mode must be 'ci'")
+        _req(
+            ev.get("conclusion") == "passed",
+            f"{task_id}: CI evidence conclusion must be 'passed'",
+        )
+        task = _load_worktree_task_strict(root, d)
+        _req(task.get("task_id") == task_id, f"{task_id}: task.yaml task_id mismatch")
+        try:
+            policy = load_policy_bundle(root)
+            cls = read_task_json(
+                root, task_id, "classification.json", contract_name="classification"
+            )
+        except (AiflowError, Unresolvable) as err:
+            raise ValueError(f"{task_id}: policy or classification is invalid: {err}") from err
+        _req(cls.get("task_id") == task_id, f"{task_id}: classification.json task_id mismatch")
+        task_verif = verification_for_task(task, policy)
+        _req(
+            not task_verif.blocking_reasons,
+            f"{task_id}: task verification decision is blocked: "
+            f"{', '.join(task_verif.blocking_reasons)}",
+        )
+        expected_level = cls.get("effective_verification_level")
+        _req(
+            expected_level in {"V0", "V1", "V2"}
+            and expected_level == task_verif.verification_level
+            and ev.get("verification_level") == expected_level,
+            f"{task_id}: CI evidence verification level mismatch",
+        )
+        tbase, subj = task.get("base_commit"), task.get("subject_commit")
+        _req(
+            isinstance(tbase, str) and COMMIT_PATTERN.fullmatch(tbase) is not None,
+            f"{task_id}: invalid recorded base commit",
+        )
+        _req(
+            isinstance(subj, str) and COMMIT_PATTERN.fullmatch(subj) is not None,
+            f"{task_id}: invalid recorded subject commit",
+        )
+        assert isinstance(tbase, str) and isinstance(subj, str)
+        try:
+            plan = parse_verification_plan(
+                policy,
+                VerificationContext(
+                    repository_root=root,
+                    task_id=task_id,
+                    base_commit=tbase,
+                    subject_commit=subj,
+                    python=sys.executable,
+                    run_id="ci-evidence-check",
+                ),
+                level=cast(Literal["V0", "V1", "V2"], expected_level),
+                tool_available=lambda _argv: True,
+            )
+        except (AiflowError, Unresolvable, IndexError, KeyError, TypeError) as err:
+            raise ValueError(f"{task_id}: verification plan is invalid: {err}") from err
+        _req(plan.valid and not plan.blocking_reasons, f"{task_id}: verification plan is blocked")
+        expected_checks = {chk.check_id: chk.required for chk in plan.checks}
+        checks = ev.get("checks")
+        _req(isinstance(checks, list), f"{task_id}: CI evidence checks must be a list")
+        assert isinstance(checks, list)
+        raw_ids = [
+            str(c["check_id"])
+            for c in checks
+            if isinstance(c, dict) and isinstance(c.get("check_id"), str)
+        ]
+        _req(
+            len(raw_ids) == len(checks) and len(raw_ids) == len(set(raw_ids)),
+            f"{task_id}: CI evidence contains duplicate or invalid check_id entries",
+        )
+        _req(
+            set(raw_ids) == set(expected_checks),
+            f"{task_id}: CI evidence checks do not match planned checks",
+        )
+        for c in checks:
+            cid = str(c["check_id"])
+            exp_req = expected_checks[cid]
+            _req(c.get("required") is exp_req, f"{task_id}: check {cid} required flag mismatch")
+            if exp_req:
+                _req(c.get("status") == "passed", f"{task_id}: required check {cid} did not pass")
+            if c.get("status") == "passed":
+                _req(
+                    c.get("exit_code") == 0 and c.get("timed_out") is False,
+                    f"{task_id}: passed check {cid} has contradictory process outcome",
+                )
 
 
 def verify_retained(root: Path, base: str, head: str, task_id: str) -> None:
@@ -196,18 +513,74 @@ def verify_retained(root: Path, base: str, head: str, task_id: str) -> None:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entry point for closeout and retained task ledger verification."""
+    """CLI entry point for closeout, retained, implementation-range, and CI evidence checks."""
     p = argparse.ArgumentParser(description=__doc__)
-    for opt in ("--base", "--head", "--task"):
-        p.add_argument(opt, required=True)
+    p.add_argument("--base", help="target branch commit SHA")
+    p.add_argument("--head", help="PR head commit SHA")
+    p.add_argument("--task", required=True, help="governed task ID")
+    p.add_argument("--evidence", type=Path, help="CI evidence JSON path (--verify-evidence mode)")
     p.add_argument(
         "--retained", action="store_true", help="validate a retained FAILED/BLOCKED record"
     )
+    p.add_argument(
+        "--implementation-range",
+        action="store_true",
+        help="validate an implementation PR's complete Git range against its task bounds",
+    )
+    p.add_argument(
+        "--verify-evidence",
+        action="store_true",
+        help="validate untrusted CI evidence against the task's authoritative verification plan",
+    )
+    p.add_argument(
+        "--reject-other-paths",
+        action="store_true",
+        help="reject PR changes outside task.yaml and events.jsonl (closeout mode only)",
+    )
     args = p.parse_args(argv)
     try:
-        (verify_retained if args.retained else verify_closeout)(
-            Path.cwd(), args.base, args.head, args.task
-        )
+        modes = [
+            flag
+            for flag, enabled in (
+                ("--retained", args.retained),
+                ("--implementation-range", args.implementation_range),
+                ("--verify-evidence", args.verify_evidence),
+            )
+            if enabled
+        ]
+        if len(modes) > 1:
+            raise ValueError(f"conflicting verification modes: {', '.join(modes)}")
+        if args.verify_evidence:
+            if args.reject_other_paths:
+                raise ValueError("--reject-other-paths is only supported for closeout verification")
+            if args.base is not None or args.head is not None:
+                raise ValueError("--base and --head are not supported with --verify-evidence")
+            if args.evidence is None:
+                raise ValueError("--evidence is required with --verify-evidence")
+            verify_ci_evidence(Path.cwd(), args.task, args.evidence)
+            label = "CI evidence"
+        else:
+            if args.evidence is not None:
+                raise ValueError("--evidence is only supported with --verify-evidence")
+            if args.base is None or args.head is None:
+                raise ValueError("--base and --head are required for Git snapshot verification")
+            if args.reject_other_paths and (args.retained or args.implementation_range):
+                raise ValueError("--reject-other-paths is only supported for closeout verification")
+            if args.retained:
+                verify_retained(Path.cwd(), args.base, args.head, args.task)
+                label = "retained record"
+            elif args.implementation_range:
+                verify_implementation_range(Path.cwd(), args.base, args.head, args.task)
+                label = "implementation range"
+            else:
+                verify_closeout(
+                    Path.cwd(),
+                    args.base,
+                    args.head,
+                    args.task,
+                    reject_other_paths=args.reject_other_paths,
+                )
+                label = "closeout"
     except (
         ValueError,
         AiflowError,
@@ -218,7 +591,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ) as err:
         print(f"Ledger verification failed: {err}", file=sys.stderr)
         return 1
-    print(f"Verified {'retained record' if args.retained else 'closeout'} for {args.task}")
+    print(f"Verified {label} for {args.task}")
     return 0
 
 

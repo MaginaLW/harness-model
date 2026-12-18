@@ -558,6 +558,105 @@ def test_built_wheel_external_repo_ci_list_and_closeout(
 
     _git_commit(repo, "record approved task ledger", ".ai", env=env)
     assert _run(["git", "status", "--porcelain"], cwd=repo, env=env).stdout.strip() == ""
+    pr_head_sha = _run(["git", "rev-parse", "HEAD"], cwd=repo, env=env).stdout.strip()
+    main_base_sha = _run(["git", "rev-parse", "main"], cwd=repo, env=env).stdout.strip()
+
+    # Implementation-range passes on valid PR and works across two detached checkouts
+    # (Job 2 ai-flow-verify with clean RUNNER_TEMP & Job 3 ai-flow-gate, RF-011/015/S-07).
+    _run(
+        [
+            py,
+            "-m",
+            "aiflow.closeout_check",
+            "--implementation-range",
+            "--base",
+            main_base_sha,
+            "--head",
+            pr_head_sha,
+            "--task",
+            tid,
+        ],
+        cwd=repo,
+        env=env,
+    )
+    job2_checkout = tmp_path / "job2-detached"
+    job3_checkout = tmp_path / "job3-detached"
+    for clone_dir in (job2_checkout, job3_checkout):
+        _run(
+            ["git", "clone", "-c", "core.autocrlf=false", str(repo), str(clone_dir)],
+            cwd=tmp_path,
+            env=env,
+        )
+        _run(["git", "switch", "--detach", pr_head_sha], cwd=clone_dir, env=env)
+        _run(
+            ["git", "switch", "--force-create", "feat/external-change", pr_head_sha],
+            cwd=clone_dir,
+            env=env,
+        )
+    clean_runner_temp = (tmp_path / "clean-runner-temp").resolve()
+    clean_runner_temp.mkdir()
+    unrelated_temp = (tmp_path / "unrelated-temp").resolve()
+    unrelated_temp.mkdir()
+    job2_run_dir = clean_runner_temp / "aiflow"
+    job2_run_dir.mkdir()
+    job2_env = {
+        **_clean_env(),
+        "TMPDIR": str(clean_runner_temp),
+        "TEMP": str(clean_runner_temp),
+        "TMP": str(clean_runner_temp),
+    }
+    job2_ev = job2_run_dir / "evidence.json"
+    _cli(
+        py,
+        job2_checkout,
+        "verify",
+        tid,
+        "--ci",
+        "--ci-run-dir",
+        str(job2_run_dir),
+        "--output",
+        str(job2_ev),
+        env=job2_env,
+    )
+    job3_art = tmp_path / "job3-artifact"
+    job3_art.mkdir()
+    transferred_ev = job3_art / "evidence.json"
+    shutil.copyfile(job2_ev, transferred_ev)
+    job3_env = {
+        **_clean_env(),
+        "TMPDIR": str(unrelated_temp),
+        "TEMP": str(unrelated_temp),
+        "TMP": str(unrelated_temp),
+    }
+    _run(
+        [
+            py,
+            "-m",
+            "aiflow.closeout_check",
+            "--verify-evidence",
+            "--task",
+            tid,
+            "--evidence",
+            str(transferred_ev),
+        ],
+        cwd=job3_checkout,
+        env=job3_env,
+    )
+    assert (
+        _cli_json(
+            py,
+            job3_checkout,
+            "gate",
+            tid,
+            "--evidence",
+            str(transferred_ev),
+            "--format",
+            "json",
+            env=job3_env,
+        )["passed"]
+        is True
+    )
+
     _run(["git", "switch", "main"], cwd=repo, env=env)
     _run(
         ["git", *GIT_ID, "merge", "--no-ff", "feat/external-change", "-m", "merge external"],
@@ -602,10 +701,37 @@ def test_built_wheel_external_repo_ci_list_and_closeout(
             closeout_head,
             "--task",
             tid,
+            "--reject-other-paths",
         ],
         cwd=repo,
         env=env,
     )
+
+    # Piggybacked source modification during closeout rejected by --reject-other-paths.
+    pkg_init = repo / "src/sample_pkg/__init__.py"
+    saved_pkg = pkg_init.read_text("utf-8")
+    pkg_init.write_text(saved_pkg + "\n# piggybacked\n", encoding="utf-8")
+    _git_commit(repo, "piggyback source edit on closeout", "src/sample_pkg/__init__.py", env=env)
+    piggy_head = _run(["git", "rev-parse", "HEAD"], cwd=repo, env=env).stdout.strip()
+    piggy = _run(
+        [
+            py,
+            "-m",
+            "aiflow.closeout_check",
+            "--base",
+            merge_sha,
+            "--head",
+            piggy_head,
+            "--task",
+            tid,
+            "--reject-other-paths",
+        ],
+        cwd=repo,
+        env=env,
+        expected=1,
+    )
+    assert "src/sample_pkg/__init__.py" in piggy.stderr
+    _run(["git", "switch", "--detach", closeout_head], cwd=repo, env=env)
 
     spec_p = repo / f".ai/tasks/{tid}/spec.md"
     spec_p.write_text(spec_p.read_text("utf-8") + "\nTampered.\n", encoding="utf-8")

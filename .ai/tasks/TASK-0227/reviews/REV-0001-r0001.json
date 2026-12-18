@@ -1,0 +1,120 @@
+{
+  "context_sha256": "dfeedf48d9ede3256207b3bba677d516c2da3b1d8c79533da2388b3e7e17d33b",
+  "findings": [
+    {
+      "evidence_refs": [
+        "src/aiflow/scope.py:307-325",
+        "src/aiflow/gate.py:400-420",
+        "If the target changes a file after task start and the PR merges that target while retaining the old file, the PR reverts the target change. The proposed predecessor diff is empty and the file is unchanged from task base to subject and subject to head. Require coverage of every fork-to-head path and test this case."
+      ],
+      "finding_id": "RF-001",
+      "location": {
+        "line": 24,
+        "path": ".ai/tasks/TASK-0227/spec.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "Check the actual PR diff for paths missing from the reviewed range after a target merge"
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/closeout_check.py:62-69",
+        ".ai/tasks/TASK-0227/spec.md:32",
+        "git-merge-base(1) and git-diff(1) specify that a three-dot diff uses one merge base whose selection is unspecified in a criss-cross history. One base can show only the ledger pair while another exposes a source change. Require a unique PR fork or check every best base, with a regression test."
+      ],
+      "finding_id": "RF-002",
+      "location": {
+        "line": 19,
+        "path": ".ai/tasks/TASK-0227/spec.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "Reject ambiguous merge bases for strict closeout and task discovery"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0227/spec.md:24",
+        "gitmodules(5) submodule.<name>.ignore and git-diff(1) --ignore-submodules",
+        "An existing ignore=all setting can suppress a changed gitlink in both whole-tree diffs. Require --ignore-submodules=none and test a pointer update under that setting."
+      ],
+      "finding_id": "RF-003",
+      "location": {
+        "line": 19,
+        "path": ".ai/tasks/TASK-0227/spec.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "Force Git to include changed submodule pointers in scope checks"
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/initialization_manage.py:75-90",
+        "examples/adoption/external-python-ci.yml:39-43",
+        "The editable build runs before any range check. A repository-relative wheel path also selects bytes from the PR checkout. Run scope checks with an independently trusted wheel and isolated imports before installing the editable project."
+      ],
+      "finding_id": "RF-004",
+      "location": {
+        "line": 31,
+        "path": ".ai/tasks/TASK-0227/spec.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "Establish a trusted verifier before installing PR-controlled code"
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/initialization_manage.py:90-96,122-134",
+        ".ai/tasks/TASK-0227/spec.md:43",
+        "BASE_SHA, HEAD_SHA and TASK_ID are step-local. The proposed command cannot inherit them. Require the PR base SHA, PR head SHA and resolved task output on the new step and assert both mutually exclusive routes and their ordering."
+      ],
+      "finding_id": "RF-005",
+      "location": {
+        "line": 34,
+        "path": ".ai/tasks/TASK-0227/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Bind and test all three inputs on the new implementation step"
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/initialization_manage.py:97-115",
+        "tests/unit/test_initialization_manage.py:617-636",
+        "tests/integration/test_external_python_verify.py:504-620",
+        "YAML substring checks and direct wheel calls miss quoting errors and incorrect task selection. Test detached checkout, cross-task renames, non-ASCII and newline filenames, zero or multiple candidates, and valid, malformed or conflicting AI_FLOW_TASK_ID overrides."
+      ],
+      "finding_id": "RF-006",
+      "location": {
+        "line": 43,
+        "path": ".ai/tasks/TASK-0227/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Exercise the rendered Bash and Python resolver with real NUL-delimited input"
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/closeout_check.py:47-50,211-220",
+        "src/aiflow/contracts.py:254-257",
+        "In-memory probes of _load_task raised yaml.ParserError for malformed YAML and ContractValidationError for null or nonhex base_commit. Neither is a ValueError. Test the API exception separately from CLI exit 1."
+      ],
+      "finding_id": "RF-007",
+      "location": {
+        "line": 68,
+        "path": ".ai/tasks/TASK-0227/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Normalize invalid task data to the promised ValueError at the new API boundary"
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-18T00:40:42Z",
+  "review_id": "REV-0001",
+  "review_stage": "design",
+  "reviewer": "codex-independent-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "The raw spec SHA-256 and independently rebuilt design context SHA-256 match both supplied values. The six-file scope preserves policy and the v1 upgrade format. The current wrapper accepted TASK-0226 with CHANGELOG.md. The proposed checks can still miss PR changes. The 90% diff coverage gate is specified but unmeasured at design stage.",
+  "task_id": "TASK-0227"
+}
