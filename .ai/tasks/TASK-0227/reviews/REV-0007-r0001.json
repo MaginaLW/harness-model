@@ -1,0 +1,179 @@
+{
+  "context_sha256": "746896b83ebfa539604565fa73f25085afb20cfdc156bfc2ce46e12bb28ca987",
+  "findings": [
+    {
+      "evidence_refs": [
+        "tests/unit/test_initialization_manage.py:1-1258; tests/unit/test_verify_closeout.py:1-859",
+        "Both committed test files changed from LF to CRLF. Running git diff --check 07b795651f64eee7347a619616aca1fa9fb416d3..588d9d62ec8b4b9ba74c5535d4aede9eeffd8f36 returns exit code 2 with 2,117 trailing-whitespace diagnostics. This violates acceptance criterion 2 and the repository CI check at .github/workflows/ai-quality-gate.yml:114. The recorded V1 checks do not include this committed-range check.",
+        "Recommendation: Restore LF in both committed blobs, verify the exact base-to-candidate diff with git diff --check, and regenerate verification evidence and review context against the corrected subject commit."
+      ],
+      "finding_id": "RF-030",
+      "location": {
+        "line": 1,
+        "path": "tests/unit/test_initialization_manage.py"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "verification: Both committed test files changed from LF to CRLF"
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/initialization_manage.py:104-108,369-373; examples/adoption/external-python-ci.yml:65-69,330-334",
+        "Both trusted installer validators call strip() before checking whitespace. Independent execution confirmed that a whitespace-only value silently selects aiflow, while leading spaces and trailing newlines on a package specification are accepted. S-06 requires rejecting any whitespace and permits fallback only for an unset or empty value.",
+        "Recommendation: Validate the original environment value without stripping it. Apply fallback only when the raw value is empty. Update both workflow copies and add executable regressions for whitespace-only, leading, trailing and embedded whitespace."
+      ],
+      "finding_id": "RF-031",
+      "location": {
+        "line": 104,
+        "path": "src/aiflow/initialization_manage.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "trusted-install-source: Both trusted installer validators call strip() before checking whitespace"
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/closeout_check.py:207-224,584-593",
+        "Strict closeout leaves event replay and merge validation outside the promised ValueError boundary. An otherwise valid historical closeout reproduced StateTransitionError for an invalid event sequence and ContractError for a nonexistent merge commit. A deeply nested final JSON event leaked RecursionError through both the API and main(), producing an unhandled CLI failure. This violates the strict error contract in spec.md:116-117.",
+        "Recommendation: Normalize event decoding, replay, schema and merge-validation failures to ValueError specifically on the strict closeout path. Preserve the default closeout and retained behavior. Add independent API and subprocess assertions for these cases."
+      ],
+      "finding_id": "RF-032",
+      "location": {
+        "line": 207,
+        "path": "src/aiflow/closeout_check.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "error-normalization: Strict closeout leaves event replay and merge validation outside the promised ValueError boundary"
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/closeout_check.py:123-132,272-283,334-356,379-394",
+        "The strict range and evidence boundaries handle only subsets of the required failures. In-memory probes reproduced IndexError from malformed tagged policy YAML during implementation-range validation, TypeError from a non-object evidence schema, and RecursionError from deeply nested evidence JSON. These exceptions escape main(). A missing task.schema.json also leaks FileNotFoundError from the range API. RF-029 and the strict error contract require normalized failures.",
+        "Recommendation: Wrap schema loading, policy loading, verification decisions and evidence decoding at the affected strict API boundaries. Normalize the relevant parsing, schema-resolution and I/O exceptions to ValueError and test that each API raises ValueError and each CLI exits 1 without a traceback."
+      ],
+      "finding_id": "RF-033",
+      "location": {
+        "line": 123,
+        "path": "src/aiflow/closeout_check.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "error-normalization: The strict range and evidence boundaries handle only subsets of the required failures"
+    },
+    {
+      "evidence_refs": [
+        "tests/integration/test_external_python_verify.py:582-658",
+        "The required rendered Job 2 and Job 3 integration path is absent. The test manually attaches both branches, creates the verification directory in advance, sets all three Job 2 temporary-directory variables to the intended directory, invokes Python directly without the rendered -I commands, and transfers evidence to a separately chosen path. Consequently it cannot detect regressions in the rendered branch attachment, TMPDIR binding, mkdir command or artifact path. This leaves RF-011, RF-015 and S-07 incompletely verified.",
+        "Recommendation: Execute the actual rendered Bash steps from the managed workflow against the two detached clones. Start with unrelated TEMP, TMP and TMPDIR values and an empty RUNNER_TEMP. Apply the rendered step environments, transfer the artifact to the rendered destination, and assert successful verification and Gate evaluation."
+      ],
+      "finding_id": "RF-034",
+      "location": {
+        "line": 582,
+        "path": "tests/integration/test_external_python_verify.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "integration-test-coverage: The required rendered Job 2 and Job 3 integration path is absent"
+    },
+    {
+      "evidence_refs": [
+        "tests/unit/test_initialization_manage.py:898-985,1021-1029",
+        "The rendered resolver test intercepts the status invocation in a shell shim and returns fabricated JSON before Python can import the checkout-local decoy package. The separate direct -I import probe would still pass if isolation were removed from the rendered status invocation. The Git fixture contains a non-ASCII filename but no embedded-newline filename. The RF-009 isolation assertion only demonstrates that two shutil.copytree destinations are independent. These tests do not establish the requested RF-009, RF-024 and RF-027 behavior.",
+        "Recommendation: Run the rendered resolver with a real trusted isolated interpreter and valid task artifacts while the decoy package is present. Exercise an embedded-newline Git path on a supporting platform. Verify that changes to the Job 2 checkout or verifier cannot affect the independently executed Job 3 verification."
+      ],
+      "finding_id": "RF-035",
+      "location": {
+        "line": 898,
+        "path": "tests/unit/test_initialization_manage.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "workflow-isolation-tests: The rendered resolver test intercepts the status invocation in a shell shim and returns fabricated JSON before Python can import the checkout-local decoy package"
+    },
+    {
+      "evidence_refs": [
+        "tests/unit/test_initialization_manage.py:646-752,777-821,883-896,1015-1020",
+        "RF-020 requires exercising the rendered Job 2 installation arguments for both configured and fallback sources. The test checks a command substring and environment expression without executing that installation step or observing its arguments. The structural assertions also omit the exact validation-step and Job 3 attachment environments, several trusted -I invocations and artifact configuration values. The verdict regression omits unexpected result values despite RF-028 explicitly requiring them.",
+        "Recommendation: Capture the rendered installation command arguments with a harmless recording executable for both source configurations. Assert the remaining exact environment mappings, isolation flags, checkout references and artifact options. Add missing, skipped and unexpected upstream-result cases to the executable guard regression."
+      ],
+      "finding_id": "RF-036",
+      "location": {
+        "line": 646,
+        "path": "tests/unit/test_initialization_manage.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "workflow-contract-tests: RF-020 requires exercising the rendered Job 2 installation arguments for both configured and fallback sources"
+    },
+    {
+      "evidence_refs": [
+        "tests/unit/test_verify_closeout.py:156-183,320-342,450-511,530-580,590-612",
+        "The mandatory edge-case matrix is incomplete. The preceding-range test uses an ordinary injected file instead of an ignore=all gitlink. The post-subject gitlink test omits the assertion that ordinary Git diff hides the pointer. AUTO scope is exercised only with the cache-named gitlink. The malformed-task matrix omits a nonhex base_commit, and retained compatibility lacks the requested UTF-16 and ignored-gitlink cases. These omissions leave RF-003, RF-008, RF-016, RF-018, RF-025 and S-01 incompletely covered.",
+        "Recommendation: Add separate regressions for the hidden preceding gitlink, ordinary-diff omission after subject, ordinary and cache-named AUTO scope rejection and acceptance, nonhex base_commit with API and CLI assertions, and retained-mode compatibility with the specified legacy inputs."
+      ],
+      "finding_id": "RF-037",
+      "location": {
+        "line": 156,
+        "path": "tests/unit/test_verify_closeout.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "scope-regression-tests: The mandatory edge-case matrix is incomplete"
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/closeout_check.py:517-541",
+        "Argument parsing occurs before the error-handling block and --task remains argparse-required. Independently executed --retained --implementation-range without --task and --verify-evidence --task TASK-0227 --evidence both exit 2. S-09 requires invalid mode and argument combinations to return 1. Existing conflict tests always supply a complete --task argument.",
+        "Recommendation: Route missing required values and argument-pairing failures through the normalized CLI error path, preserving --help exit 0. Add subprocess regressions for incomplete conflicting invocations and missing option values."
+      ],
+      "finding_id": "RF-038",
+      "location": {
+        "line": 517,
+        "path": "src/aiflow/closeout_check.py"
+      },
+      "severity": "low",
+      "status": "open",
+      "title": "cli-contract: Argument parsing occurs before the error-handling block and --task remains argparse-required"
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/closeout_check.py:231-235,326-333",
+        "S-08 explicitly requires the entire implementation-range function body to execute inside schema_directory_context. The task-directory validation currently precedes that context. The evidence function likewise performs its task-directory and evidence-file preconditions before entering the specified context. Current schema-dependent calls are correctly bound, so no working-directory regression was observed.",
+        "Recommendation: Move the preliminary task-directory and evidence-file validations inside their respective schema_directory_context blocks to satisfy the frozen structural contract."
+      ],
+      "finding_id": "RF-039",
+      "location": {
+        "line": 231,
+        "path": "src/aiflow/closeout_check.py"
+      },
+      "severity": "low",
+      "status": "open",
+      "title": "specification-compliance: S-08 explicitly requires the entire implementation-range function body to execute inside schema_directory_context"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0227/review-package.md:41,75",
+        "The review package claims the embedded trust prerequisites explicitly require ai-flow-gate as a required status check, but the installed comments contain only workflow protection and verifier-source requirements. It also overstates artifact integrity by claiming prevention of forged results. Job 3 validates evidence consistency and bindings, while Job 2 remains the producer of the reported execution outcomes. The unconditional compliance recommendation also overlooks the failing committed-range whitespace check.",
+        "Recommendation: Correct the review package to describe the actual installed prerequisites, distinguish evidence consistency from execution provenance, and record the committed-range check and remaining verification gaps accurately before requesting another implementation review."
+      ],
+      "finding_id": "RF-040",
+      "location": {
+        "line": 41,
+        "path": ".ai/tasks/TASK-0227/review-package.md"
+      },
+      "severity": "low",
+      "status": "open",
+      "title": "review-evidence-accuracy: The review package claims the embedded trust prerequisites explicitly require ai-flow-gate as a required status check, but the installed comments contain only workflow protection and verifier-source requirements"
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-18T02:32:11Z",
+  "review_id": "REV-0007",
+  "review_stage": "implementation",
+  "reviewer": "codex-independent-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "Independently verified the frozen specification, rebuilt the matching implementation context, inspected all six allowed files and confirmed scope compliance, default loader and retained-verifier compatibility, workflow byte parity, and fresh V1 evidence with 10/10 passed checks. Recorded logs confirm 1,317 passed, 12 skipped and 94% diff coverage. All 108 exercised verdict combinations passed. The committed diff fails git diff --check. Additional error-normalization, source-validation and mandatory regression-test gaps remain. The local Gate is pending implementation approval. No files were modified or live Actions runs performed.",
+  "task_id": "TASK-0227"
+}

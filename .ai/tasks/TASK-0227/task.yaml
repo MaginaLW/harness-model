@@ -8,7 +8,7 @@ allowed_scope:
 base_commit: 07b795651f64eee7347a619616aca1fa9fb416d3
 branch: codex/external-ci-pr-scope-hardening
 created_at: '2026-12-18T00:35:47Z'
-current_state: IMPLEMENTING
+current_state: APPROVED_FOR_MERGE
 decision_units:
 - business_direction_count: 1
   change_characteristics:
@@ -71,8 +71,8 @@ goal: 'Harden portable external Python CI PR scope verification: add opt-in clos
 repository_id: b85e5a53-4935-4436-bdbc-c26a241bfae8
 schema_version: '1.0'
 spec_frozen_at: '2026-12-18T01:20:59Z'
-subject_commit: 07b795651f64eee7347a619616aca1fa9fb416d3
+subject_commit: 9667629b61d0b9a50add74456a1770b333ed498e
 task_id: TASK-0227
-updated_at: '2026-12-18T01:24:19Z'
+updated_at: '2026-12-18T04:30:52Z'
 worktree_dirty: false
 worktree_dirty_paths: []

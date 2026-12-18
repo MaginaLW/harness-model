@@ -1,0 +1,32 @@
+{
+  "context_sha256": "f89fdd9cce69a3d37248d69dca7119ae417dc33ade1036f3957e6413e93faf8e",
+  "findings": [
+    {
+      "evidence_refs": [
+        "tests/unit/test_verify_closeout.py:576-589,594-615,617-635",
+        "tests/fixtures/contracts/valid/evidence.json:1",
+        "src/aiflow/closeout_check.py:393,402-407,432-446",
+        "tests/unit/test_verify_closeout.py:1065-1109",
+        "The reused ev_num_file retains mode=local. Both the mocked and real-loop evidence cases fail the mode check before resolving classification.json or logs. With RuntimeError handling removed in memory, the fixture still raised ValueError and returned CLI exit 1 with zero calls to either target. Valid CI evidence exposed the uncaught RuntimeError for each target independently.",
+        "Reuse the passing V1 CI fixture, confirm it succeeds before injecting faults, and exercise classification.json and logs separately. Assert the corresponding ValueError cause or diagnostic and subprocess exit 1 without a traceback. Use the same valid fixture for the real symlink loop."
+      ],
+      "finding_id": "RF-049",
+      "location": {
+        "line": 609,
+        "path": "tests/unit/test_verify_closeout.py"
+      },
+      "severity": "low",
+      "status": "open",
+      "title": "RF-047 evidence tests fail before reaching either symlink loop"
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-18T03:58:25Z",
+  "review_id": "REV-0010",
+  "review_stage": "implementation",
+  "reviewer": "codex-independent-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "Verified the frozen spec, review context, task ledger, six allowed files, workflow byte parity and committed-range git diff --check. Fresh local V1 evidence for 873e5ff6303e11fd363d474afeef63c9daad2fab passed 10/10 required checks. Logs show 1,319 passed, 12 skipped, 94.37% line coverage, 86.74% branch coverage and 95% diff coverage. Independent probes confirmed the RF-046 and RF-047 production fixes and the RF-048 resolver regression. One RF-047 evidence test gap remains. Local Gate awaits review and code approval. Used review-record.schema.json because review.schema.json is absent. No files were modified or live Actions runs performed.",
+  "task_id": "TASK-0227"
+}
