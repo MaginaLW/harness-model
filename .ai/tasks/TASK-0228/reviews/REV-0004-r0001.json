@@ -1,0 +1,93 @@
+{
+  "context_sha256": "5bb3267fa27e838016275f18d44fcb26bb8ef5a53023b6f292cbb1e1aadd4687",
+  "findings": [
+    {
+      "evidence_refs": [
+        "src/aiflow/review_service.py",
+        "src/aiflow/approval.py",
+        "tests/integration/test_review_command.py",
+        "tests/unit/test_review_records.py"
+      ],
+      "finding_id": "RF-001",
+      "location": {
+        "line": 66,
+        "path": ".ai/tasks/TASK-0228/spec.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "Deduplicate retries by the revision that resolved the finding. After two low findings on an APPROVE were resolved in r2 and r3, retrying the first appended another event at r3. This displaced a newer REQUEST_CHANGES with an open high finding. Require zero appends for an existing resolution and repair only a verified missing event."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/review_service.py",
+        "src/aiflow/approval.py",
+        ".ai/schemas/review-record.schema.json",
+        "tests/unit/test_review_records.py"
+      ],
+      "finding_id": "RF-002",
+      "location": {
+        "line": 67,
+        "path": ".ai/tasks/TASK-0228/spec.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "Require r1 and compare resolution revisions with it before resolution or approval. Changing only r2's outcome from REQUEST_CHANGES to APPROVE after resolving a high finding passed assessment with the original stage and digest. With r1 absent, resolving another finding still requested r3 and an event. Reject missing history and changes to the original verdict."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/review_service.py",
+        "src/aiflow/state.py",
+        ".ai/schemas/event.schema.json",
+        "src/aiflow/approval.py",
+        "tests/integration/test_review_command.py"
+      ],
+      "finding_id": "RF-003",
+      "location": {
+        "line": 67,
+        "path": ".ai/tasks/TASK-0228/spec.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "Validate review events before selecting the latest review. A newer REQUEST_CHANGES event with revision encoded as the string \"1\" passed task replay. The selector skipped it and returned an older APPROVE whose binding was valid. Require strict event selection and reject malformed entries without falling back."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/verifier_service.py",
+        "src/aiflow/task_service.py",
+        "src/aiflow/storage.py",
+        "tests/unit/test_verifier_service.py"
+      ],
+      "finding_id": "RF-004",
+      "location": {
+        "line": 70,
+        "path": ".ai/tasks/TASK-0228/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Preflight the lexical task.yaml.next in build_verifier_context before read_task_record_strict. Resolving it before checking existence hides a dangling link to a missing in-task target. An escaping link raises STORAGE_PATH_ESCAPE instead of the specified governance error. Apply the same staged-file check as the review builder."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/git_context.py",
+        "tests/unit/test_git_context.py"
+      ],
+      "finding_id": "RF-005",
+      "location": {
+        "line": 111,
+        "path": ".ai/tasks/TASK-0228/spec.md"
+      },
+      "severity": "low",
+      "status": "open",
+      "title": "Preserve field-specific diagnostics when status succeeds. An invalid branch.oid requires GIT_HEAD_INVALID, a missing or initial HEAD requires GIT_HEAD_UNAVAILABLE, and invalid branch.head requires GIT_BRANCH_UNAVAILABLE. Exempt these from the blanket GIT_STATUS_INVALID rule for malformed headers."
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-18T14:40:40Z",
+  "review_id": "REV-0004",
+  "review_stage": "design",
+  "reviewer": "codex-independent-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "Both hashes, REVIEW/V1 and the ten-file scope match. The design retains the REV-0001 and REV-0002 safeguards and addresses the four reported REV-0003 cases. Read-only probes with mocked writes exposed three approval failures. The fixes fit B1 and preserve the import, CLI and inverse retry contracts without B2 or B3 changes.",
+  "task_id": "TASK-0228"
+}

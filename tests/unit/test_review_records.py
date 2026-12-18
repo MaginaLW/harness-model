@@ -4,27 +4,43 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import shutil
+import stat
 import subprocess
+from collections.abc import Mapping
 from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from aiflow import review_service
+from aiflow import scope as scope_mod
 from aiflow.contracts import validate_contract
-from aiflow.errors import ContractError
+from aiflow.errors import ContractError, StateTransitionError, StorageError
+from aiflow.policy import load_policy_bundle
 from aiflow.review_service import (
     _committed_diff_summary,
     _stage,
+    build_review_context,
+    latest_review_assessment,
+    latest_review_event_from_log,
+    list_review_records,
+    record_review,
+    resolve_review_finding,
     review_is_approvable,
+    validate_review_artifacts,
     validate_review_context,
     validate_review_record,
 )
+from aiflow.storage import atomic_write_json, atomic_write_yaml
 from tests._support import run_git
 from tests.e2e.scenario_support import commit_git
 
 HASH, COMMIT = "a" * 64, "b" * 40
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _digest(d: dict[str, Any]) -> str:
@@ -131,15 +147,28 @@ def test_committed_diff_summary_numstat_and_failures(
     base = commit_git(repo, "base", "alpha.txt")
     (repo / "alpha.txt").write_text("one\nthree\n", encoding="utf-8")
     (repo / "beta.txt").write_text("new\n", encoding="utf-8")
-    subj = commit_git(repo, "subject", "alpha.txt", "beta.txt")
+    (repo / "中文.txt").write_text("unicode\n", encoding="utf-8")
+    subj = commit_git(repo, "subject", "alpha.txt", "beta.txt", "中文.txt")
     assert _committed_diff_summary(repo, base, subj) == {
-        "changed_paths": ["alpha.txt", "beta.txt"],
+        "changed_paths": ["alpha.txt", "beta.txt", "中文.txt"],
         "files": [
             {"path": "alpha.txt", "additions": 1, "deletions": 1, "binary": False},
             {"path": "beta.txt", "additions": 1, "deletions": 0, "binary": False},
+            {"path": "中文.txt", "additions": 1, "deletions": 0, "binary": False},
         ],
-        "totals": {"files": 2, "additions": 2, "deletions": 1},
+        "totals": {"files": 3, "additions": 3, "deletions": 1},
     }
+    assert _committed_diff_summary(repo, subj, subj) == {
+        "changed_paths": [],
+        "files": [],
+        "totals": {"files": 0, "additions": 0, "deletions": 0},
+    }
+
+    for bad_base, bad_subj in (("not-a-sha", COMMIT), (COMMIT, f"{COMMIT}\n")):
+        with pytest.raises(ContractError) as err:
+            _committed_diff_summary(tmp_path, bad_base, bad_subj)
+        assert err.value.code == "REVIEW_DIFF_INVALID"
+
     for exc, code in [
         (subprocess.TimeoutExpired(["git"], 10), "REVIEW_DIFF_TIMEOUT"),
         (OSError("unavail"), "REVIEW_DIFF_FAILED"),
@@ -152,9 +181,13 @@ def test_committed_diff_summary_numstat_and_failures(
         assert err.value.code == code
     for out_b, rc, code in [
         (b"", 1, "REVIEW_DIFF_FAILED"),
-        (b"\xff", 0, "REVIEW_DIFF_INVALID"),
-        (b"malformed\n", 0, "REVIEW_DIFF_INVALID"),
-        (b"x\t1\tbad.txt\n", 0, "REVIEW_DIFF_INVALID"),
+        (b"\xff\x00", 0, "REVIEW_DIFF_INVALID"),
+        (b"1\t0\tno-nul.txt", 0, "REVIEW_DIFF_INVALID"),
+        (b"1\t0\ta.txt\x00\x00", 0, "REVIEW_DIFF_INVALID"),
+        (b"malformed\x00", 0, "REVIEW_DIFF_INVALID"),
+        (b"1\t0\tdir\\bad.txt\x00", 0, "REVIEW_DIFF_INVALID"),
+        (b"1\t0\t../escape.txt\x00", 0, "REVIEW_DIFF_INVALID"),
+        (b"x\t1\tbad.txt\x00", 0, "REVIEW_DIFF_INVALID"),
     ]:
         monkeypatch.setattr(
             review_service.subprocess,
@@ -164,14 +197,25 @@ def test_committed_diff_summary_numstat_and_failures(
         with pytest.raises(ContractError) as err:
             _committed_diff_summary(tmp_path, COMMIT, COMMIT)
         assert err.value.code == code
-    monkeypatch.setattr(
-        review_service.subprocess,
-        "run",
-        lambda *_a, **_k: subprocess.CompletedProcess(["git"], 0, b"-\t-\tasset.bin\n", b""),
-    )
+
+    seen: dict[str, object] = {}
+
+    def _capture_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        seen["cmd"] = cmd
+        seen["env"] = kwargs.get("env")
+        return subprocess.CompletedProcess(["git"], 0, b"-\t-\tasset.bin\x00", b"")
+
+    monkeypatch.setattr(review_service.subprocess, "run", _capture_run)
     assert _committed_diff_summary(tmp_path, COMMIT, COMMIT)["files"] == [
         {"path": "asset.bin", "additions": None, "deletions": None, "binary": True}
     ]
+    cmd, env = seen["cmd"], seen["env"]
+    assert isinstance(cmd, list) and "-z" in cmd and "--ignore-submodules=none" in cmd
+    assert cmd[-1] == "--"
+    assert isinstance(env, dict)
+    assert env["GIT_OPTIONAL_LOCKS"] == "0"
+    assert env["GIT_NO_REPLACE_OBJECTS"] == "1"
+    assert env["GIT_NO_LAZY_FETCH"] == "1"
 
 
 def test_record_findings_bindings_actor_and_outcomes(tmp_path: Path) -> None:
@@ -205,3 +249,583 @@ def test_record_findings_bindings_actor_and_outcomes(tmp_path: Path) -> None:
     rc = record(outcome="REQUEST_CHANGES")
     validate_review_record(rc, cur)
     assert not review_is_approvable(rc)
+
+    # Trailing newline rejection in validate_review_context & validate_review_record
+    bad_ctx = deepcopy(cur)
+    bad_ctx["context_sha256"] = f"{cur['context_sha256']}\n"
+    with pytest.raises(ContractError) as err_ctx:
+        validate_review_context(bad_ctx)
+    assert err_ctx.value.code == "REVIEW_RECORD_INVALID"
+
+    bad_rid = {**record(), "review_id": "REV-0001\n"}
+    with pytest.raises(ContractError) as err_rid:
+        validate_review_record(bad_rid, cur)
+    assert err_rid.value.code == "REVIEW_RECORD_INVALID"
+
+    bad_fid = {**record(), "findings": [_finding("RF-001\n", "low")]}
+    with pytest.raises(ContractError) as err_fid:
+        validate_review_record(bad_fid, cur)
+    assert err_fid.value.code == "REVIEW_RECORD_INVALID"
+
+
+def _setup_task_repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    ai_dir = repo / ".ai"
+    shutil.copytree(REPO_ROOT / ".ai/policy", ai_dir / "policy")
+    task_dir = ai_dir / "tasks/TASK-0001"
+    task_dir.mkdir(parents=True)
+    (task_dir / "spec.md").write_text("# Spec\n\n## 验收条件\n\n- pass\n", encoding="utf-8")
+    pol = load_policy_bundle(repo)
+    fixtures_dir = Path(__file__).resolve().parents[1] / "fixtures/contracts/valid"
+    task_doc: dict[str, Any] = json.loads((fixtures_dir / "task.json").read_text(encoding="utf-8"))
+    atomic_write_yaml(task_dir / "task.yaml", task_doc)
+    init_ev = {
+        "schema_version": "1.0",
+        "task_id": "TASK-0001",
+        "sequence": 1,
+        "from_state": "NEW",
+        "to_state": "NEW",
+        "event_type": "task_created",
+        "actor": "tester",
+        "occurred_at": task_doc["created_at"],
+        "payload": {},
+    }
+    (task_dir / "events.jsonl").write_text(
+        json.dumps(init_ev, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    from aiflow.classification_service import _stable_input
+    from aiflow.decision_units import parse_decision_units
+
+    cls_doc: dict[str, Any] = json.loads(
+        (fixtures_dir / "classification.json").read_text(encoding="utf-8")
+    )
+    cls_doc.update(
+        policy_version=pol.policy_version,
+        policy_sha256=pol.sha256,
+        base_commit=task_doc["base_commit"],
+        subject_commit=task_doc["base_commit"],
+        classification_input_sha256=_stable_input(task_doc, parse_decision_units(task_doc)),
+    )
+    for item in cls_doc["classifications"]:
+        item["policy_version"] = pol.policy_version
+        item["policy_sha256"] = pol.sha256
+    atomic_write_json(task_dir / "classification.json", cls_doc)
+    return repo
+
+
+def _snapshot(root: Path) -> dict[Path, bytes]:
+    return {p.relative_to(root): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+def _make_review_payload(
+    ctx: Mapping[str, Any],
+    *,
+    rid: str = "REV-0001",
+    outcome: str = "APPROVE",
+    findings: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    return {
+        "schema_version": "1.0",
+        "review_id": rid,
+        "revision": 1,
+        "task_id": "TASK-0001",
+        "review_stage": ctx["review_stage"],
+        "reviewer": "reviewer",
+        "recorded_at": "2026-08-22T12:00:00Z",
+        "context_sha256": ctx["context_sha256"],
+        "outcome": outcome,
+        "summary": "review summary",
+        "findings": findings if findings is not None else [],
+    }
+
+
+def _fake_reparse_lstat(target_name: str):
+    real_lstat = os.lstat
+
+    def _lstat(p: os.PathLike[str] | str) -> object:
+        if Path(p).name == target_name:
+            return SimpleNamespace(
+                st_mode=stat.S_IFLNK | 0o777,
+                st_nlink=1,
+                st_file_attributes=0,
+                st_reparse_tag=0,
+            )
+        return real_lstat(p)
+
+    return _lstat
+
+
+def test_review_ledger_hardlink_symlink_and_task_next_zero_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _setup_task_repo(tmp_path)
+    task_dir = repo / ".ai/tasks/TASK-0001"
+    ctx = build_review_context(repo, "TASK-0001", "design")
+    p1 = _make_review_payload(ctx, rid="REV-0001", findings=[_finding("RF-001", "low")])
+
+    # Hardlinked spec.md rejected by build_review_context
+    spec_alias = tmp_path / "spec-alias.md"
+    os.link(task_dir / "spec.md", spec_alias)
+    with pytest.raises(ContractError) as err:
+        build_review_context(repo, "TASK-0001", "design")
+    assert err.value.code == "SCOPE_PATH_ESCAPE"
+    spec_alias.unlink()
+
+    # Symlinked governance directory rejected by build_review_context
+    real_lstat = os.lstat
+    monkeypatch.setattr(scope_mod.os, "lstat", _fake_reparse_lstat("TASK-0001"))
+    with pytest.raises(ContractError) as err:
+        build_review_context(repo, "TASK-0001", "design")
+    assert err.value.code == "SCOPE_PATH_ESCAPE"
+    monkeypatch.setattr(scope_mod.os, "lstat", real_lstat)
+
+    # Hardlinked events.jsonl rejected by record_review with zero writes to both aliases
+    ev_alias = tmp_path / "events-alias.jsonl"
+    os.link(task_dir / "events.jsonl", ev_alias)
+    before_repo = _snapshot(repo)
+    before_alias = ev_alias.read_bytes()
+    with pytest.raises(ContractError) as err:
+        record_review(repo, "TASK-0001", input_path=p1, actor="reviewer")
+    assert err.value.code == "SCOPE_PATH_ESCAPE"
+    assert _snapshot(repo) == before_repo and ev_alias.read_bytes() == before_alias
+    ev_alias.unlink()
+
+    # Pending regular task.yaml.next rejected by record_review with STATE_MATERIALIZATION_MISMATCH
+    next_file = task_dir / "task.yaml.next"
+    next_file.write_text("pending: true\n", encoding="utf-8")
+    before_repo = _snapshot(repo)
+    with pytest.raises(StateTransitionError) as serr:
+        record_review(repo, "TASK-0001", input_path=p1, actor="reviewer")
+    assert serr.value.code == "STATE_MATERIALIZATION_MISMATCH"
+    assert _snapshot(repo) == before_repo
+
+    # Symlink task.yaml.next rejected by record_review with SCOPE_PATH_ESCAPE
+    monkeypatch.setattr(scope_mod.os, "lstat", _fake_reparse_lstat("task.yaml.next"))
+    with pytest.raises(ContractError) as err:
+        record_review(repo, "TASK-0001", input_path=p1, actor="reviewer")
+    assert err.value.code == "SCOPE_PATH_ESCAPE"
+    assert _snapshot(repo) == before_repo
+    monkeypatch.setattr(scope_mod.os, "lstat", real_lstat)
+    next_file.unlink()
+
+    # Record REV-0001 cleanly, then test resolve_review_finding ledger preflights
+    res = record_review(repo, "TASK-0001", input_path=p1, actor="reviewer")
+    assert res.event_recorded is True
+
+    os.link(task_dir / "events.jsonl", ev_alias)
+    before_repo = _snapshot(repo)
+    before_alias = ev_alias.read_bytes()
+    with pytest.raises(ContractError) as err:
+        resolve_review_finding(
+            repo,
+            "TASK-0001",
+            review_id="REV-0001",
+            finding_id="RF-001",
+            reason="fixed",
+            actor="dev",
+        )
+    assert err.value.code == "SCOPE_PATH_ESCAPE"
+    assert _snapshot(repo) == before_repo and ev_alias.read_bytes() == before_alias
+    ev_alias.unlink()
+
+    next_file.write_text("pending: true\n", encoding="utf-8")
+    before_repo = _snapshot(repo)
+    with pytest.raises(StateTransitionError) as serr:
+        resolve_review_finding(
+            repo,
+            "TASK-0001",
+            review_id="REV-0001",
+            finding_id="RF-001",
+            reason="fixed",
+            actor="dev",
+        )
+    assert serr.value.code == "STATE_MATERIALIZATION_MISMATCH"
+    assert _snapshot(repo) == before_repo
+    monkeypatch.setattr(scope_mod.os, "lstat", _fake_reparse_lstat("task.yaml.next"))
+    with pytest.raises(ContractError) as err:
+        resolve_review_finding(
+            repo,
+            "TASK-0001",
+            review_id="REV-0001",
+            finding_id="RF-001",
+            reason="fixed",
+            actor="dev",
+        )
+    assert err.value.code == "SCOPE_PATH_ESCAPE"
+    assert _snapshot(repo) == before_repo
+
+
+def test_review_superseded_resolution_pending_and_cross_stage_tampering(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _setup_task_repo(tmp_path)
+    task_dir = repo / ".ai/tasks/TASK-0001"
+    ctx = build_review_context(repo, "TASK-0001", "design")
+
+    # REV-0005 RF-001: A (APPROVE + open low) then B (REQUEST_CHANGES + open high)
+    rec_a = _make_review_payload(
+        ctx, rid="REV-0001", outcome="APPROVE", findings=[_finding("RF-001", "low")]
+    )
+    rec_b = _make_review_payload(
+        ctx, rid="REV-0002", outcome="REQUEST_CHANGES", findings=[_finding("RF-002", "high")]
+    )
+    record_review(repo, "TASK-0001", input_path=rec_a, actor="reviewer")
+    record_review(repo, "TASK-0001", input_path=rec_b, actor="reviewer")
+
+    # Attempting to resolve open finding on superseded A fails with REVIEW_RECORD_STALE (zero write)
+    before = _snapshot(repo)
+    with pytest.raises(ContractError) as err:
+        resolve_review_finding(
+            repo, "TASK-0001", review_id="REV-0001", finding_id="RF-001", reason="fix", actor="dev"
+        )
+    assert err.value.code == "REVIEW_RECORD_STALE"
+    assert _snapshot(repo) == before
+
+    # latest_review_event_from_log & latest_review_assessment select B (REQUEST_CHANGES)
+    events = [
+        json.loads(line)
+        for line in (task_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert latest_review_event_from_log(events, "design") == ("REV-0002", 1)
+    # Historical TASK-0028 pattern: resolution on older A after B does not displace B
+    hist_events = [
+        *events,
+        {
+            "event_type": "review_finding_resolved",
+            "payload": {"review_id": "REV-0001", "revision": 2, "finding_id": "RF-001"},
+        },
+    ]
+    assert latest_review_event_from_log(hist_events, "design") == ("REV-0002", 1)
+    with pytest.raises(ContractError) as err:
+        latest_review_assessment(repo, "TASK-0001", "design")
+    assert err.value.code == "REVIEW_OUTCOME_NOT_APPROVABLE"
+
+    # REV-0005 RF-003: tampering B's event review_stage fails before stage filtering
+    ev_path = task_dir / "events.jsonl"
+    orig_ev_bytes = ev_path.read_bytes()
+    tampered_events = deepcopy(events)
+    tampered_events[-1]["payload"]["review_stage"] = "implementation"
+    ev_path.write_text(
+        "\n".join(json.dumps(e, sort_keys=True) for e in tampered_events) + "\n", encoding="utf-8"
+    )
+    with pytest.raises(ContractError) as err:
+        latest_review_assessment(repo, "TASK-0001", "design")
+    assert err.value.code == "REVIEW_CONTEXT_MISMATCH"
+    ev_path.write_bytes(orig_ev_bytes)
+
+    # REV-0005 RF-002: pending unregistered r1 blocks competing ops until exact retry
+    rec_c = _make_review_payload(ctx, rid="REV-0003", outcome="APPROVE", findings=[])
+    orig_record_ev = review_service.record_task_event
+    monkeypatch.setattr(
+        review_service,
+        "record_task_event",
+        lambda *_a, **_k: (_ for _ in ()).throw(StorageError("boom", code="STORAGE_WRITE_FAILED")),
+    )
+    with pytest.raises(StorageError):
+        record_review(repo, "TASK-0001", input_path=rec_c, actor="reviewer")
+    monkeypatch.setattr(review_service, "record_task_event", orig_record_ev)
+
+    before = _snapshot(repo)
+    rec_d = _make_review_payload(ctx, rid="REV-0004", outcome="APPROVE", findings=[])
+    with pytest.raises(ContractError) as err:
+        record_review(repo, "TASK-0001", input_path=rec_d, actor="reviewer")
+    assert err.value.code == "REVIEW_IMMUTABLE_CONFLICT"
+    assert _snapshot(repo) == before
+
+    with pytest.raises(ContractError) as err:
+        resolve_review_finding(
+            repo, "TASK-0001", review_id="REV-0002", finding_id="RF-002", reason="fix", actor="dev"
+        )
+    assert err.value.code == "REVIEW_IMMUTABLE_CONFLICT"
+    assert _snapshot(repo) == before
+
+    with pytest.raises(ContractError) as err:
+        latest_review_assessment(repo, "TASK-0001", "design")
+    assert err.value.code == "REVIEW_IMMUTABLE_CONFLICT"
+
+    # Exact retry recovers REV-0003
+    recovered = record_review(repo, "TASK-0001", input_path=rec_c, actor="reviewer")
+    assert recovered.event_recorded is True
+    assert latest_review_assessment(repo, "TASK-0001", "design").record["review_id"] == "REV-0003"
+
+
+def test_review_id_regex_replay_missing_r1_and_dual_target_preflight(tmp_path: Path) -> None:
+    repo = _setup_task_repo(tmp_path)
+    task_dir = repo / ".ai/tasks/TASK-0001"
+    ctx = build_review_context(repo, "TASK-0001", "design")
+    digest = str(ctx["context_sha256"])
+
+    # REV-0002 RF-006 & REV-0005 RF-004: wildcards & trailing newlines rejected with zero writes
+    before = _snapshot(repo)
+    for bad_payload in (
+        _make_review_payload(ctx, rid="REV-*"),
+        _make_review_payload(ctx, rid="REV-0001\n"),
+        _make_review_payload(ctx, rid="REV-0001", findings=[_finding("RF-001\n", "low")]),
+    ):
+        with pytest.raises(ContractError) as err:
+            record_review(repo, "TASK-0001", input_path=bad_payload, actor="reviewer")
+        assert err.value.code == "REVIEW_RECORD_INVALID"
+        assert _snapshot(repo) == before
+
+    for bad_rid, bad_fid in (
+        ("REV-*", "RF-001"),
+        ("REV-0001\n", "RF-001"),
+        ("REV-0001", "RF-001\n"),
+    ):
+        with pytest.raises(ContractError) as err:
+            resolve_review_finding(
+                repo, "TASK-0001", review_id=bad_rid, finding_id=bad_fid, reason="r", actor="dev"
+            )
+        assert err.value.code == "REVIEW_RECORD_INVALID"
+        assert _snapshot(repo) == before
+
+    # REV-0002 RF-004: dual-target preflight rejects conflict/corrupt rev without writing ctx
+    p1 = _make_review_payload(ctx, rid="REV-0001")
+    rev_file = task_dir / "reviews/REV-0001-r0001.json"
+    rev_file.parent.mkdir(parents=True, exist_ok=True)
+    rev_file.write_text("{corrupt", encoding="utf-8")
+    with pytest.raises(StorageError) as serr:
+        record_review(repo, "TASK-0001", input_path=p1, actor="reviewer")
+    assert serr.value.code == "REVIEW_STORAGE_INVALID"
+    assert not (task_dir / "review-contexts" / f"{digest}.json").exists()
+
+    atomic_write_json(rev_file, {**p1, "summary": "different"})
+    with pytest.raises(ContractError) as err:
+        record_review(repo, "TASK-0001", input_path=p1, actor="reviewer")
+    assert err.value.code == "REVIEW_IMMUTABLE_CONFLICT"
+    assert not (task_dir / "review-contexts" / f"{digest}.json").exists()
+    rev_file.unlink()
+
+    # Record cleanly, then exact replay is idempotent
+    res1 = record_review(repo, "TASK-0001", input_path=p1, actor="reviewer")
+    assert res1.event_recorded is True
+    res2 = record_review(repo, "TASK-0001", input_path=p1, actor="reviewer")
+    assert res2.event_recorded is False
+
+    # REV-0006 RF-001 & REV-0003 RF-001: replay with missing r1/ctx -> REVIEW_IMMUTABLE_CONFLICT
+    r1_bytes = rev_file.read_bytes()
+    rev_file.unlink()
+    before = _snapshot(repo)
+    with pytest.raises(ContractError) as err:
+        record_review(repo, "TASK-0001", input_path=p1, actor="reviewer")
+    assert err.value.code == "REVIEW_IMMUTABLE_CONFLICT"
+    assert _snapshot(repo) == before
+    rev_file.write_bytes(r1_bytes)
+
+    ctx_file = task_dir / "review-contexts" / f"{digest}.json"
+    ctx_bytes = ctx_file.read_bytes()
+    ctx_file.unlink()
+    before = _snapshot(repo)
+    with pytest.raises(ContractError) as err:
+        record_review(repo, "TASK-0001", input_path=p1, actor="reviewer")
+    assert err.value.code == "REVIEW_IMMUTABLE_CONFLICT"
+    assert _snapshot(repo) == before
+    ctx_file.write_bytes(ctx_bytes)
+
+
+def test_review_chain_resolution_dedup_malformed_events_and_artifacts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _setup_task_repo(tmp_path)
+    task_dir = repo / ".ai/tasks/TASK-0001"
+    ctx = build_review_context(repo, "TASK-0001", "design")
+    digest = str(ctx["context_sha256"])
+
+    # Record review with one open low finding and one already-resolved low finding
+    p1 = _make_review_payload(
+        ctx,
+        rid="REV-0001",
+        outcome="APPROVE",
+        findings=[_finding("RF-001", "low"), _finding("RF-002", "low", resolved=True)],
+    )
+    record_review(repo, "TASK-0001", input_path=p1, actor="reviewer")
+
+    # Unregistered review_id in resolve_review_finding -> REVIEW_CONTEXT_MISMATCH
+    with pytest.raises(ContractError) as err:
+        resolve_review_finding(
+            repo, "TASK-0001", review_id="REV-9999", finding_id="RF-001", reason="fix", actor="dev"
+        )
+    assert err.value.code == "REVIEW_CONTEXT_MISMATCH"
+
+    # Retrying finding resolved in r1 appends zero events
+    before = _snapshot(repo)
+    res_r1 = resolve_review_finding(
+        repo,
+        "TASK-0001",
+        review_id="REV-0001",
+        finding_id="RF-002",
+        reason="verified fixed",
+        actor="resolver",
+    )
+    assert res_r1.event_recorded is False and _snapshot(repo) == before
+
+    # Resolve RF-001 -> r2, then retry -> zero event appends (REV-0004 RF-001)
+    res_open = resolve_review_finding(
+        repo, "TASK-0001", review_id="REV-0001", finding_id="RF-001", reason="fixed", actor="dev"
+    )
+    assert res_open.event_recorded is True and res_open.record["revision"] == 2
+    before = _snapshot(repo)
+    res_dup = resolve_review_finding(
+        repo, "TASK-0001", review_id="REV-0001", finding_id="RF-001", reason="fixed", actor="dev"
+    )
+    assert res_dup.event_recorded is False and _snapshot(repo) == before
+
+    # Tail-only missing-event repair succeeds when event was lost
+    ev_path = task_dir / "events.jsonl"
+    ev_lines = ev_path.read_text(encoding="utf-8").splitlines()
+    ev_path.write_text("\n".join(ev_lines[:-1]) + "\n", encoding="utf-8")
+    # While r2 is unlogged, competing same-stage record_review is blocked
+    with pytest.raises(ContractError) as err:
+        record_review(
+            repo,
+            "TASK-0001",
+            input_path=_make_review_payload(ctx, rid="REV-0002"),
+            actor="reviewer",
+        )
+    assert err.value.code == "REVIEW_IMMUTABLE_CONFLICT"
+    repaired = resolve_review_finding(
+        repo, "TASK-0001", review_id="REV-0001", finding_id="RF-001", reason="fixed", actor="dev"
+    )
+    assert repaired.event_recorded is True
+
+    # Validate artifacts & list_review_records pass on clean chain
+    validate_review_artifacts(repo, "TASK-0001")
+    assert len(list_review_records(repo, "TASK-0001", stage="design")) == 1
+
+    # REV-0004 RF-002: tampering r2 outcome or summary or missing r1 -> REVIEW_RECORD_INVALID
+    r2_path = task_dir / "reviews/REV-0001-r0002.json"
+    r2_orig = r2_path.read_bytes()
+    r2_doc = json.loads(r2_orig.decode("utf-8"))
+    r2_doc["outcome"] = "REQUEST_CHANGES"
+    atomic_write_json(r2_path, r2_doc)
+    for fn in (
+        lambda: list_review_records(repo, "TASK-0001"),
+        lambda: validate_review_artifacts(repo, "TASK-0001"),
+        lambda: latest_review_assessment(repo, "TASK-0001", "design"),
+        lambda: resolve_review_finding(
+            repo,
+            "TASK-0001",
+            review_id="REV-0001",
+            finding_id="RF-001",
+            reason="fixed",
+            actor="dev",
+        ),
+    ):
+        with pytest.raises(ContractError) as err:
+            fn()
+        assert err.value.code == "REVIEW_RECORD_INVALID"
+    r2_path.write_bytes(r2_orig)
+
+    # Missing r1 -> REVIEW_RECORD_INVALID
+    r1_path = task_dir / "reviews/REV-0001-r0001.json"
+    r1_orig = r1_path.read_bytes()
+    r1_path.unlink()
+    with pytest.raises(ContractError) as err:
+        list_review_records(repo, "TASK-0001")
+    assert err.value.code == "REVIEW_RECORD_INVALID"
+    with pytest.raises(ContractError) as err:
+        validate_review_artifacts(repo, "TASK-0001")
+    assert err.value.code == "REVIEW_RECORD_INVALID"
+    r1_path.write_bytes(r1_orig)
+
+    # REV-0002 RF-003: tampered context content -> REVIEW_CONTEXT_HASH_INVALID
+    ctx_path = task_dir / "review-contexts" / f"{digest}.json"
+    ctx_orig = ctx_path.read_bytes()
+    tampered_ctx = json.loads(ctx_orig.decode("utf-8"))
+    tampered_ctx["content"]["goal"] = "tampered"
+    atomic_write_json(ctx_path, tampered_ctx)
+    with pytest.raises(ContractError) as err:
+        latest_review_assessment(repo, "TASK-0001", "design")
+    assert err.value.code == "REVIEW_CONTEXT_HASH_INVALID"
+    ctx_path.write_bytes(ctx_orig)
+
+    # Hardlinked review file rejected by list_review_records
+    r1_alias = tmp_path / "r1-alias.json"
+    os.link(r1_path, r1_alias)
+    with pytest.raises(ContractError) as err:
+        list_review_records(repo, "TASK-0001")
+    assert err.value.code == "SCOPE_PATH_ESCAPE"
+    r1_alias.unlink()
+
+    # Wrong task_id or filename rejected by list_review_records
+    bad_name = task_dir / "reviews/REV-0001-r0099.json"
+    bad_name.write_bytes(r1_orig)
+    with pytest.raises(ContractError) as err:
+        list_review_records(repo, "TASK-0001")
+    assert err.value.code == "REVIEW_RECORD_INVALID"
+    bad_name.unlink()
+
+    # REV-0004 RF-003: malformed events rejected strictly (preserving custom strict_code)
+    valid_rec_ev = {
+        "event_type": "review_recorded",
+        "payload": {
+            "review_id": "REV-0001",
+            "revision": 1,
+            "review_stage": "design",
+            "context_sha256": HASH,
+        },
+    }
+    bad_logs = [
+        [
+            valid_rec_ev,
+            {
+                "event_type": "review_recorded",
+                "payload": {
+                    "review_id": "REV-0002",
+                    "revision": "1",
+                    "review_stage": "design",
+                    "context_sha256": HASH,
+                },
+            },
+        ],
+        [
+            valid_rec_ev,
+            {
+                "event_type": "review_recorded",
+                "payload": {
+                    "review_id": "REV-0001",
+                    "revision": 1,
+                    "review_stage": "design",
+                    "context_sha256": HASH,
+                },
+            },
+        ],
+        [
+            {
+                "event_type": "review_finding_resolved",
+                "payload": {"review_id": "REV-0001", "revision": 2, "finding_id": "RF-001"},
+            }
+        ],
+        [
+            valid_rec_ev,
+            {
+                "event_type": "review_finding_resolved",
+                "payload": {"review_id": "REV-0001", "revision": 3, "finding_id": "RF-001"},
+            },
+        ],
+        [
+            valid_rec_ev,
+            {
+                "event_type": "review_finding_resolved",
+                "payload": {"review_id": "REV-0001", "revision": 2, "finding_id": "RF-001\n"},
+            },
+        ],
+        [
+            valid_rec_ev,
+            {
+                "event_type": "review_finding_resolved",
+                "payload": {"review_id": "REV-0001", "revision": 2, "finding_id": "RF-001"},
+            },
+            {
+                "event_type": "review_finding_resolved",
+                "payload": {"review_id": "REV-0001", "revision": 3, "finding_id": "RF-001"},
+            },
+        ],
+    ]
+    for bad_log in bad_logs:
+        with pytest.raises(ContractError) as err:
+            latest_review_event_from_log(bad_log, "design")
+        assert err.value.code == "REVIEW_RECORD_INVALID"
+        with pytest.raises(ContractError) as err_strict:
+            latest_review_event_from_log(bad_log, "design", strict_code="APPROVAL_RECOVERY_INVALID")
+        assert err_strict.value.code == "APPROVAL_RECOVERY_INVALID"

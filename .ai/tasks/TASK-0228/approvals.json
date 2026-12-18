@@ -1,0 +1,16 @@
+[
+  {
+    "actor": "project-owner",
+    "approval_type": "spec",
+    "approved_at": "2026-12-18T15:15:17Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "af4f4b154ca88de1e6e8e534b3fcbc77d60a09e5",
+    "decision_unit_id": "DU-001",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权: independent design review REV-0006 APPROVE with 0 open critical/high findings for frozen B1 spec b158fb9e7623421cb2aaacc94007716fd7693b8b2f67f212ca6a177b6f5ef8b4.",
+    "schema_version": "1.0",
+    "spec_sha256": "b158fb9e7623421cb2aaacc94007716fd7693b8b2f67f212ca6a177b6f5ef8b4",
+    "subject_commit": "af4f4b154ca88de1e6e8e534b3fcbc77d60a09e5",
+    "task_id": "TASK-0228"
+  }
+]

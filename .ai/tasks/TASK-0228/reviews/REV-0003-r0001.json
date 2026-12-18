@@ -1,0 +1,77 @@
+{
+  "context_sha256": "a1782292a6fae45e957ae71f48a1cafd805ab8fdf225813f2beef53d5b91398d",
+  "findings": [
+    {
+      "evidence_refs": [
+        "src/aiflow/review_service.py",
+        "src/aiflow/approval.py",
+        ".ai/tasks/TASK-0228/events.jsonl",
+        ".ai/tasks/TASK-0228/reviews/REV-0002-r0001.json",
+        "tests/integration/test_review_command.py",
+        "tests/unit/test_review_records.py"
+      ],
+      "finding_id": "RF-001",
+      "location": {
+        "line": 64,
+        "path": ".ai/tasks/TASK-0228/spec.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "Reject a missing first revision if review_recorded already exists for that ID. With the original context and actor unchanged, a mocked replay replaced a missing REQUEST_CHANGES record with APPROVE and passed assessment without a new event. Test zero writes and preserve the inverse retry where both files exist but the event is missing."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/review_service.py",
+        ".ai/tasks/TASK-0228/events.jsonl",
+        "tests/unit/test_review_records.py"
+      ],
+      "finding_id": "RF-002",
+      "location": {
+        "line": 66,
+        "path": ".ai/tasks/TASK-0228/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Check the original review_recorded stage and digest before resolving or replaying a finding. A previous record pointing to another valid saved design context passed validate_review_record and requested both a revision and an event. Line 67 checks the binding only at approval."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/review_service.py",
+        "src/aiflow/task_service.py",
+        "src/aiflow/storage.py",
+        "tests/unit/test_review_records.py"
+      ],
+      "finding_id": "RF-003",
+      "location": {
+        "line": 61,
+        "path": ".ai/tasks/TASK-0228/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Preflight the lexical task.yaml.next path and call read_task_record_strict before writing a resolution. A simulated escaping staged path raised STORAGE_PATH_ESCAPE only after the revision write was requested. Test unsafe and pending staged files with an unchanged ledger."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/git_context.py",
+        "tests/unit/test_git_context.py"
+      ],
+      "finding_id": "RF-004",
+      "location": {
+        "line": 111,
+        "path": ".ai/tasks/TASK-0228/spec.md"
+      },
+      "severity": "low",
+      "status": "open",
+      "title": "Limit GIT_STATUS_INVALID to malformed decoded records and tags. Preserve GIT_OUTPUT_INVALID for non-UTF-8 status bytes and the existing HEAD and branch error priority when status fails."
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-18T14:30:32Z",
+  "review_id": "REV-0003",
+  "review_stage": "design",
+  "reviewer": "codex-independent-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "Both hashes and REVIEW/V1 match. The design preserves all ten REV-0001 requirements and addresses the six REV-0002 cases. Read-only probes with mocked writes exposed a blocking gap in immutable review replay. The fixes fit the ten-file scope, preserve the read-only test contracts and require no B2 or B3 changes.",
+  "task_id": "TASK-0228"
+}

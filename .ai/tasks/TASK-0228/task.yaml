@@ -1,0 +1,81 @@
+allowed_scope:
+- src/aiflow/scope.py
+- src/aiflow/git_context.py
+- src/aiflow/review_service.py
+- src/aiflow/verifier_service.py
+- tests/unit/test_scope.py
+- tests/unit/test_git_context.py
+- tests/integration/test_verification_git_scope.py
+- tests/unit/test_review_records.py
+- tests/unit/test_verifier_service.py
+- tests/integration/test_advise_command.py
+base_commit: af4f4b154ca88de1e6e8e534b3fcbc77d60a09e5
+branch: codex/task-b1-git-scope-path-hardening
+created_at: '2026-12-18T14:07:34Z'
+current_state: IMPLEMENTING
+decision_units:
+- business_direction_count: 1
+  change_characteristics:
+    behavior_changed: true
+    code_modified: true
+    error_detectability: high
+    interaction_scope: cross_module
+    mechanical: false
+    regression_risk: true
+  controlled_actions: []
+  decision_unit_id: DU-001
+  external_side_effects: []
+  goal: Harden Git context observation, path/scope containment, and review/verifier
+    diff summary consistency (Task B1)
+  impact:
+    level: medium
+  impact_categories: []
+  impact_scope:
+  - src/aiflow/scope.py
+  - src/aiflow/git_context.py
+  - src/aiflow/review_service.py
+  - src/aiflow/verifier_service.py
+  - tests/unit/test_scope.py
+  - tests/unit/test_git_context.py
+  - tests/integration/test_verification_git_scope.py
+  - tests/unit/test_review_records.py
+  - tests/unit/test_verifier_service.py
+  - tests/integration/test_advise_command.py
+  inputs: []
+  permission_requirements: []
+  planned_actions:
+  - Implement the bounded task objective
+  protections:
+    dry_run: true
+    verified_backup: true
+  reversibility: reversible
+  schema_version: '1.0'
+  scope:
+    clear: true
+  task_id: TASK-0228
+  verification:
+    automatic: true
+    tools_missing: false
+  verification_methods:
+  - Define and run executable verification
+  verification_requirements:
+    acceptance_required: false
+    independent_verifier_required: false
+    integration_required: false
+    targeted_mutation_required: false
+forbidden_actions:
+- deploy
+- delete
+- secret_export
+- paid_external_call
+frozen_spec_sha256: b158fb9e7623421cb2aaacc94007716fd7693b8b2f67f212ca6a177b6f5ef8b4
+goal: Harden Git context observation, path/scope containment, and review/verifier
+  diff summary consistency (Task B1)
+repository_id: b85e5a53-4935-4436-bdbc-c26a241bfae8
+schema_version: '1.0'
+spec_frozen_at: '2026-12-18T15:09:51Z'
+subject_commit: af4f4b154ca88de1e6e8e534b3fcbc77d60a09e5
+task_id: TASK-0228
+updated_at: '2026-12-18T15:22:13Z'
+worktree_dirty: false
+worktree_dirty_paths: []

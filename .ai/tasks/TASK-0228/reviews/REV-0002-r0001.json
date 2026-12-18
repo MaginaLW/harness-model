@@ -1,0 +1,108 @@
+{
+  "context_sha256": "cd0654b293ceb958ee57aab091e44d426c5d9ca3da5796afbd6eda9beda96fc3",
+  "findings": [
+    {
+      "evidence_refs": [
+        "src/aiflow/review_service.py",
+        "src/aiflow/task_service.py",
+        "src/aiflow/storage.py",
+        "tests/unit/test_review_records.py"
+      ],
+      "finding_id": "RF-001",
+      "location": {
+        "line": 63,
+        "path": ".ai/tasks/TASK-0228/spec.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "Preflight events.jsonl before either review writer reads metadata or writes artifacts. Both writers reach an in-place O_APPEND through record_task_event. A valid hard-linked log passes the directory and artifact checks and the append modifies its other name outside the task. Require a single-link regular log and test that both names and the ledger stay unchanged."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/review_service.py",
+        "src/aiflow/approval.py",
+        ".ai/tasks/TASK-0228/events.jsonl",
+        "tests/unit/test_review_records.py"
+      ],
+      "finding_id": "RF-002",
+      "location": {
+        "line": 64,
+        "path": ".ai/tasks/TASK-0228/spec.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "Bind latest_review_assessment to the saved context and the original review_recorded digest. It selects by ID and revision and validates against a rebuilt context. A schema-valid record rebound to the refrozen hash can therefore support approval with a different event digest and no saved context. Check the original binding across revisions and load the selected artifact through _read_ctx before returning approval."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/review_service.py",
+        "tests/integration/test_review_command.py",
+        "tests/unit/test_review_records.py"
+      ],
+      "finding_id": "RF-003",
+      "location": {
+        "line": 64,
+        "path": ".ai/tasks/TASK-0228/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Validate the previous record against its context before replaying a resolved finding. A schema-valid context with changed content and an unchanged digest reached the mocked event append on retry. The existing validation runs after the early return. Require REVIEW_CONTEXT_HASH_INVALID with no event or revision written."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/review_service.py",
+        ".ai/tasks/TASK-0228/reviews/REV-0001-r0001.json",
+        "tests/unit/test_review_records.py",
+        "tests/integration/test_review_command.py"
+      ],
+      "finding_id": "RF-004",
+      "location": {
+        "line": 63,
+        "path": ".ai/tasks/TASK-0228/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Check existing immutable contents at both destinations before writing either file. Reusing REV-0001 after refreezing passes the proposed path checks and requested a new context write before REVIEW_IMMUTABLE_CONFLICT in a mocked-write probe. Test conflicting and unreadable second files alongside exact replay."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/scope.py",
+        "tests/unit/test_git_context.py",
+        "tests/unit/test_review_records.py",
+        "tests/unit/test_verifier_service.py"
+      ],
+      "finding_id": "RF-005",
+      "location": {
+        "line": 101,
+        "path": ".ai/tasks/TASK-0228/spec.md"
+      },
+      "severity": "low",
+      "status": "open",
+      "title": "Qualify the Git failure mapping in the error contract. The GIT_COMMAND_TIMEOUT and GIT_ANCESTRY_FAILED pair describes object and ancestry checks. Line 45 specifies GIT_STATUS_UNAVAILABLE for ls-files failures, and the diff tests require separate review and verifier timeout and failure codes. Preserve those contracts explicitly."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/review_service.py",
+        ".ai/schemas/review-record.schema.json",
+        "tests/unit/test_review_records.py"
+      ],
+      "finding_id": "RF-006",
+      "location": {
+        "line": 62,
+        "path": ".ai/tasks/TASK-0228/spec.md"
+      },
+      "severity": "low",
+      "status": "open",
+      "title": "Apply the review ID full match in record_review before schema validation to guarantee REVIEW_RECORD_INVALID as specified on line 101. REV-* currently fails first with CONTRACT_VALIDATION_FAILED, and the schema accepts a trailing newline that the proposed path check would reject with a different code."
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-18T14:21:16Z",
+  "review_id": "REV-0002",
+  "review_stage": "design",
+  "reviewer": "codex-independent-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "The frozen spec, context hash, ten-file scope and REVIEW/V1 classification match. RF-001, RF-002 and RF-006 through RF-010 are addressed. RF-003 and RF-004 cover the original path and wildcard cases, and RF-005 assigns command enforcement to B3. The public import strategy is compatible. Review writes and approval still have gaps in ledger containment and context binding. Static review and read-only probes used mocked writes. All fixes fit the existing scope.",
+  "task_id": "TASK-0228"
+}

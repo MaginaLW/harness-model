@@ -1220,22 +1220,29 @@ def test_advise_issue_293_unstarted_verification_drift_and_rec11_contrast(
             (r_rev15 / "link.txt").write_text("tracked.txt", encoding="utf-8")
         capsys.readouterr()
         l_rep = _assert_advise(r_rev15, capsys, state)
-        assert [i["condition"] for i in l_rep["advice_items"]] == ["verification_not_started"]
-        l_step = l_rep["advice_items"][0]["suggested_next_step"]
-        assert (
-            "aiflow status TASK-0001" in l_step
-            and "aiflow advise TASK-0001" in l_step
-            and "aiflow sync" not in l_step
-            and "aiflow begin" not in l_step
-            and "aiflow verify" not in l_step
-        )
         if real_symlink:
+            l_pairs = [(i["category"], i["condition"]) for i in l_rep["advice_items"]]
+            assert ("stop_out_of_scope", "worktree_dirty_out_of_scope") in l_pairs and all(
+                cat == "stop_out_of_scope" for cat, _ in l_pairs
+            )
             run_git(r_rev15, "add", "link.txt")
             capsys.readouterr()
             l_staged = _assert_advise(r_rev15, capsys, state)
-            assert [(i["category"], i["condition"]) for i in l_staged["advice_items"]] == [
-                ("repair_in_scope", "subject_sync_ineligible")
-            ]
+            ls_pairs = [(i["category"], i["condition"]) for i in l_staged["advice_items"]]
+            assert ("stop_out_of_scope", "worktree_dirty_out_of_scope") in ls_pairs and all(
+                cond not in {"verification_not_started", "implementation_result"}
+                for _, cond in ls_pairs
+            )
+        else:
+            assert [i["condition"] for i in l_rep["advice_items"]] == ["verification_not_started"]
+            l_step = l_rep["advice_items"][0]["suggested_next_step"]
+            assert (
+                "aiflow status TASK-0001" in l_step
+                and "aiflow advise TASK-0001" in l_step
+                and "aiflow sync" not in l_step
+                and "aiflow begin" not in l_step
+                and "aiflow verify" not in l_step
+            )
         run_git(r_rev15, "reset", "--hard", "HEAD~1")
         if oth.exists():
             oth.unlink()
