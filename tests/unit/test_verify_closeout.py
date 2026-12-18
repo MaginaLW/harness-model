@@ -538,6 +538,107 @@ def test_strict_schema_and_git_error_normalization(
         closeout_check.verify_closeout(root, merge, head, TASK, reject_other_paths=True)
     with pytest.raises(ValueError):
         closeout_check.verify_implementation_range(root, merge, head, TASK)
+    monkeypatch.undo()
+
+    # RF-046: malformed numeric schema constraint (multipleOf: 0 -> ZeroDivisionError).
+    run_git(root, "switch", "--detach", head)
+    tpath_num = root / f".ai/tasks/{TASK}/task.yaml"
+    t_num = yaml.safe_load(tpath_num.read_bytes())
+    t_num["decision_units"][0]["business_direction_count"] = 1
+    atomic_write_yaml(tpath_num, t_num)
+    commit_all(root, "add business_direction_count for multipleOf test")
+    num_head = run_git(root, "rev-parse", "HEAD")
+
+    du_schema_p = root / ".ai/schemas/decision-unit.schema.json"
+    saved_du_schema = du_schema_p.read_bytes()
+    du_mut = json.loads(saved_du_schema)
+    du_mut["properties"]["business_direction_count"]["multipleOf"] = 0
+    try:
+        du_schema_p.write_text(json.dumps(du_mut), encoding="utf-8")
+        with pytest.raises(ValueError, match="task.yaml is invalid"):
+            closeout_check.verify_closeout(root, merge, num_head, TASK, reject_other_paths=True)
+        cli_du_cl = _cli_sub(
+            root, "--base", merge, "--head", num_head, "--task", TASK, "--reject-other-paths"
+        )
+        assert cli_du_cl.returncode == 1 and "Traceback" not in cli_du_cl.stderr
+        with pytest.raises(ValueError, match="task.yaml is invalid"):
+            closeout_check.verify_implementation_range(root, merge, num_head, TASK)
+        cli_du_rg = _cli_sub(
+            root, "--implementation-range", "--base", merge, "--head", num_head, "--task", TASK
+        )
+        assert cli_du_rg.returncode == 1 and "Traceback" not in cli_du_rg.stderr
+    finally:
+        du_schema_p.write_bytes(saved_du_schema)
+        run_git(root, "switch", "--detach", head)
+
+    ev_mut = json.loads(saved_ev_schema)
+    ev_mut["$defs"]["check"]["properties"]["duration_ms"]["multipleOf"] = 0
+    ev_valid_shape = json.loads((FIXTURES / "evidence.json").read_bytes())
+    ev_valid_shape["task_id"] = TASK
+    ev_num_file = tmp_path / "ev-rf046.json"
+    ev_num_file.write_text(json.dumps(ev_valid_shape), encoding="utf-8")
+    try:
+        ev_schema_p.write_text(json.dumps(ev_mut), encoding="utf-8")
+        with pytest.raises(ValueError):
+            closeout_check.verify_ci_evidence(root, TASK, ev_num_file)
+        cli_ev_num = _cli_sub(
+            root, "--verify-evidence", "--task", TASK, "--evidence", str(ev_num_file)
+        )
+        assert cli_ev_num.returncode == 1 and "Traceback" not in cli_ev_num.stderr
+    finally:
+        ev_schema_p.write_bytes(saved_ev_schema)
+
+    # RF-047: symlink loop ELOOP (Python 3.11 Path.resolve() RuntimeError) normalized to ValueError.
+    orig_resolve = Path.resolve
+
+    def _eloop_resolve(self: Path, strict: bool = False) -> Path:
+        if self.name in {"classification.json", "logs"} or self.suffix == ".py":
+            raise RuntimeError(f"Symlink loop from {self}")
+        return orig_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", _eloop_resolve)
+    with pytest.raises(ValueError):
+        closeout_check.verify_implementation_range(root, merge, head, TASK)
+    monkeypatch.chdir(root)
+    assert (
+        closeout_check.main(
+            ["--implementation-range", "--base", merge, "--head", head, "--task", TASK]
+        )
+        == 1
+    )
+    with pytest.raises(ValueError):
+        closeout_check.verify_ci_evidence(root, TASK, ev_num_file)
+    assert (
+        closeout_check.main(["--verify-evidence", "--task", TASK, "--evidence", str(ev_num_file)])
+        == 1
+    )
+    monkeypatch.undo()
+
+    # Real 2-node symlink loop on classification.json when OS permits symlinks.
+    cls_p = root / f".ai/tasks/{TASK}/classification.json"
+    saved_cls = cls_p.read_bytes()
+    loop_b = root / f".ai/tasks/{TASK}/.loop-b.json"
+    try:
+        cls_p.unlink()
+        cls_p.symlink_to(loop_b)
+        loop_b.symlink_to(cls_p)
+    except OSError:
+        if not cls_p.exists():
+            cls_p.write_bytes(saved_cls)
+    else:
+        try:
+            with pytest.raises(ValueError):
+                closeout_check.verify_ci_evidence(root, TASK, ev_num_file)
+            cli_loop = _cli_sub(
+                root, "--verify-evidence", "--task", TASK, "--evidence", str(ev_num_file)
+            )
+            assert cli_loop.returncode == 1 and "Traceback" not in cli_loop.stderr
+        finally:
+            if cls_p.is_symlink() or cls_p.exists():
+                cls_p.unlink()
+            if loop_b.is_symlink() or loop_b.exists():
+                loop_b.unlink()
+            cls_p.write_bytes(saved_cls)
 
 
 def _make_impl_repo(

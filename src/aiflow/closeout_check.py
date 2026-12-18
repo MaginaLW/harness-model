@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import decimal
 import json
 import os
 import re
@@ -39,13 +40,13 @@ _STRICT_ERRORS = (
     AiflowError,
     OSError,
     subprocess.TimeoutExpired,
-    UnicodeDecodeError,
+    UnicodeError,
+    LookupError,
+    ArithmeticError,
+    decimal.DecimalException,
+    RuntimeError,
     AttributeError,
-    KeyError,
     TypeError,
-    IndexError,
-    OverflowError,
-    RecursionError,
     re.error,
     referencing_exceptions.CannotDetermineSpecification,
     referencing_exceptions.NoInternalID,

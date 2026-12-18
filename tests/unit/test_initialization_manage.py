@@ -926,6 +926,10 @@ def test_rendered_external_ci_scripts_wheel_resolver_verdicts_and_isolation(
         (b"", "TASK-0001\nTASK-0002"),
     ):
         assert _run_resolver(raw_bad, exp_bad).returncode != 0, (raw_bad, exp_bad)
+    # RF-048: valid .ai/tasks/TASK-0001/ prefix with literal backslash inside filename.
+    bs_res = _run_resolver(b".ai/tasks/TASK-0001/foo\\bar.md\0")
+    assert bs_res.returncode != 0
+    assert "Ambiguous backslash" in bs_res.stderr.decode("utf-8", errors="replace")
 
     # 3. Live execution of Job 3 upstream verdict guard & rendered Bash resolver (RF-024/027/028).
     bash = _find_bash()
