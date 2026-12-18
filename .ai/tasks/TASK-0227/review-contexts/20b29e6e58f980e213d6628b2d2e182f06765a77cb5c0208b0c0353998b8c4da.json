@@ -1,0 +1,274 @@
+{
+  "base_commit": "07b795651f64eee7347a619616aca1fa9fb416d3",
+  "branch": "codex/external-ci-pr-scope-hardening",
+  "classification_input_sha256": "c2c40aa2720a7803e6a22faa9faf8cb3a60ebb49cc371bd931a2b388226d539d",
+  "content": {
+    "allowed_scope": [
+      "src/aiflow/closeout_check.py",
+      "src/aiflow/initialization_manage.py",
+      "examples/adoption/external-python-ci.yml",
+      "tests/unit/test_verify_closeout.py",
+      "tests/unit/test_initialization_manage.py",
+      "tests/integration/test_external_python_verify.py"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Harden portable external Python CI PR scope verification: add opt-in closeout whole-PR scope check and portable implementation-range check in closeout_check, and update managed external-python-ci workflow with --reject-other-paths, --implementation-range, --no-renames -z task resolution, and AIFLOW_WHEEL_PATH env mapping",
+        "impact_scope": [
+          "src/aiflow/closeout_check.py",
+          "src/aiflow/initialization_manage.py",
+          "examples/adoption/external-python-ci.yml",
+          "tests/unit/test_verify_closeout.py",
+          "tests/unit/test_initialization_manage.py",
+          "tests/integration/test_external_python_verify.py"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "diff_summary": {
+      "changed_paths": [
+        ".ai/tasks/TASK-0227/approvals.json",
+        ".ai/tasks/TASK-0227/classification.json",
+        ".ai/tasks/TASK-0227/events.jsonl",
+        ".ai/tasks/TASK-0227/review-contexts/74e00c7491402afb172375137b18431210caedc32a110326c785ac484cc507f8.json",
+        ".ai/tasks/TASK-0227/review-contexts/9612f21c7886ef7fb2b7ce26c7dc3966bd5111ec49c2faba02e55b287bf78673.json",
+        ".ai/tasks/TASK-0227/review-contexts/a9919112ad8f40f585e8a03e9c072368f12ea09238a52b36e9473088533a440e.json",
+        ".ai/tasks/TASK-0227/review-contexts/c33666e978a738256f87b21dc46566563e289431bd92186d8945d491de9606a7.json",
+        ".ai/tasks/TASK-0227/review-contexts/df1ccb312ba76c1bc93ad862aec35102a6e531d8c91d273ad23e15d609cbfabb.json",
+        ".ai/tasks/TASK-0227/review-contexts/dfeedf48d9ede3256207b3bba677d516c2da3b1d8c79533da2388b3e7e17d33b.json",
+        ".ai/tasks/TASK-0227/reviews/REV-0001-r0001.json",
+        ".ai/tasks/TASK-0227/reviews/REV-0002-r0001.json",
+        ".ai/tasks/TASK-0227/reviews/REV-0003-r0001.json",
+        ".ai/tasks/TASK-0227/reviews/REV-0004-r0001.json",
+        ".ai/tasks/TASK-0227/reviews/REV-0005-r0001.json",
+        ".ai/tasks/TASK-0227/reviews/REV-0006-r0001.json",
+        ".ai/tasks/TASK-0227/spec.md",
+        ".ai/tasks/TASK-0227/task.yaml",
+        "examples/adoption/external-python-ci.yml",
+        "src/aiflow/closeout_check.py",
+        "src/aiflow/initialization_manage.py",
+        "tests/integration/test_external_python_verify.py",
+        "tests/unit/test_initialization_manage.py",
+        "tests/unit/test_verify_closeout.py"
+      ],
+      "files": [
+        {
+          "additions": 16,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0227/approvals.json"
+        },
+        {
+          "additions": 64,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0227/classification.json"
+        },
+        {
+          "additions": 19,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0227/events.jsonl"
+        },
+        {
+          "additions": 45,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0227/review-contexts/74e00c7491402afb172375137b18431210caedc32a110326c785ac484cc507f8.json"
+        },
+        {
+          "additions": 45,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0227/review-contexts/9612f21c7886ef7fb2b7ce26c7dc3966bd5111ec49c2faba02e55b287bf78673.json"
+        },
+        {
+          "additions": 45,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0227/review-contexts/a9919112ad8f40f585e8a03e9c072368f12ea09238a52b36e9473088533a440e.json"
+        },
+        {
+          "additions": 45,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0227/review-contexts/c33666e978a738256f87b21dc46566563e289431bd92186d8945d491de9606a7.json"
+        },
+        {
+          "additions": 45,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0227/review-contexts/df1ccb312ba76c1bc93ad862aec35102a6e531d8c91d273ad23e15d609cbfabb.json"
+        },
+        {
+          "additions": 45,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0227/review-contexts/dfeedf48d9ede3256207b3bba677d516c2da3b1d8c79533da2388b3e7e17d33b.json"
+        },
+        {
+          "additions": 120,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0227/reviews/REV-0001-r0001.json"
+        },
+        {
+          "additions": 119,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0227/reviews/REV-0002-r0001.json"
+        },
+        {
+          "additions": 116,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0227/reviews/REV-0003-r0001.json"
+        },
+        {
+          "additions": 123,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0227/reviews/REV-0004-r0001.json"
+        },
+        {
+          "additions": 63,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0227/reviews/REV-0005-r0001.json"
+        },
+        {
+          "additions": 13,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0227/reviews/REV-0006-r0001.json"
+        },
+        {
+          "additions": 122,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0227/spec.md"
+        },
+        {
+          "additions": 78,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0227/task.yaml"
+        },
+        {
+          "additions": 315,
+          "binary": false,
+          "deletions": 24,
+          "path": "examples/adoption/external-python-ci.yml"
+        },
+        {
+          "additions": 441,
+          "binary": false,
+          "deletions": 37,
+          "path": "src/aiflow/closeout_check.py"
+        },
+        {
+          "additions": 310,
+          "binary": false,
+          "deletions": 25,
+          "path": "src/aiflow/initialization_manage.py"
+        },
+        {
+          "additions": 133,
+          "binary": false,
+          "deletions": 0,
+          "path": "tests/integration/test_external_python_verify.py"
+        },
+        {
+          "additions": 479,
+          "binary": false,
+          "deletions": 1,
+          "path": "tests/unit/test_initialization_manage.py"
+        },
+        {
+          "additions": 766,
+          "binary": false,
+          "deletions": 0,
+          "path": "tests/unit/test_verify_closeout.py"
+        }
+      ],
+      "totals": {
+        "additions": 3567,
+        "deletions": 87,
+        "files": 23
+      }
+    },
+    "goal": "Harden portable external Python CI PR scope verification: add opt-in closeout whole-PR scope check and portable implementation-range check in closeout_check, and update managed external-python-ci workflow with --reject-other-paths, --implementation-range, --no-renames -z task resolution, and AIFLOW_WHEEL_PATH env mapping",
+    "route": "REVIEW",
+    "verification_level": "V1",
+    "verification_summary": {
+      "reproduce_command": [
+        "python",
+        "-m",
+        "aiflow",
+        "verify",
+        "TASK-0227",
+        "--actor",
+        "implementer"
+      ],
+      "required_checks": [
+        {
+          "check_id": "contract",
+          "status": "passed"
+        },
+        {
+          "check_id": "coverage_xml",
+          "status": "passed"
+        },
+        {
+          "check_id": "diff_coverage",
+          "status": "passed"
+        },
+        {
+          "check_id": "mypy",
+          "status": "passed"
+        },
+        {
+          "check_id": "regression_tests",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_format_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "scope",
+          "status": "passed"
+        },
+        {
+          "check_id": "smoke",
+          "status": "passed"
+        },
+        {
+          "check_id": "unit_tests",
+          "status": "passed"
+        }
+      ],
+      "unverified_scenarios": [],
+      "verification_level": "V1"
+    }
+  },
+  "context_sha256": "20b29e6e58f980e213d6628b2d2e182f06765a77cb5c0208b0c0353998b8c4da",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "evidence_sha256": "63371c6b4ff8ba30593e32430773821d3c80b872e0a911c98182dff0aec2f78f",
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "implementation",
+  "schema_version": "1.0",
+  "spec_sha256": "94f50cceda921f8c14a30a20f435bdcb6f3f90e7cab830d952c8cf11bc3f7f0e",
+  "subject_commit": "70bf47d91becc89850770cc40bbbcf42ffbe17e7",
+  "task_id": "TASK-0227"
+}

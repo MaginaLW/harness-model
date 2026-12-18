@@ -1,0 +1,123 @@
+{
+  "context_sha256": "a9919112ad8f40f585e8a03e9c072368f12ea09238a52b36e9473088533a440e",
+  "findings": [
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0227/spec.md:21-28,59-62",
+        "Only Jobs 1 and 3 bind the wheel source. Job 2 starts on a fresh VM. Its quoted unset variable expands to an empty requirement, which pip 24.0 rejected locally. The planned integration test skips installation.",
+        "Bind AIFLOW_INSTALL_SPEC on the installation step from vars.AIFLOW_WHEEL_PATH with the aiflow fallback. Test the rendered arguments with and without a configured source."
+      ],
+      "finding_id": "RF-020",
+      "location": {
+        "line": 28,
+        "path": ".ai/tasks/TASK-0227/spec.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "Job 2 installs from an undefined AIFLOW_INSTALL_SPEC"
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/classification_service.py:448-451",
+        "src/aiflow/verification_level.py:211-232",
+        "src/aiflow/gate.py:298-320",
+        "An in-memory probe making contract optional across the shared policy prefix produced a valid V1 plan with nine required checks and no plan blockers. verification_for_task returned VERIFICATION-V0-POLICY-INCOMPLETE. Native classification requires BLOCK, yet classification_matches_policy accepted the REVIEW classification with updated policy hashes.",
+        "Reject nonempty verification_for_task(...).blocking_reasons independently of plan.blocking_reasons. Add a regression covering this discrepancy before Gate."
+      ],
+      "finding_id": "RF-021",
+      "location": {
+        "line": 17,
+        "path": ".ai/tasks/TASK-0227/spec.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "A valid verification plan can accompany a blocked task verification decision"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0227/spec.md:27-31,59",
+        "examples/adoption/external-python-ci.yml:46-50,69-83",
+        "The existing resolver writes step outputs. Job 2 consumes a job output. The spec lists variable names without defining the job output mapping or the exact sources for the new range step and final Gate.",
+        "Publish task_id and task_state from steps.task.outputs. Bind BASE_SHA and HEAD_SHA to the PR event SHAs, TASK_ID to the resolver or preflight output as appropriate, and AIFLOW_PYTHON to each clean job's runner.temp/aiflow-venv/bin/python. Assert the rendered values."
+      ],
+      "finding_id": "RF-022",
+      "location": {
+        "line": 27,
+        "path": ".ai/tasks/TASK-0227/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "The workflow omits exact preflight output and step input mappings"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0227/spec.md:55,84-85",
+        "src/aiflow/closeout_check.py:211-220",
+        "PyYAML 6.0.3 raised OverflowError for goal: \"\\UFFFFFFFF\" and RecursionError for a 600-level nested sequence. Both escape the proposed exception tuple.",
+        "Normalize both exceptions at the strict boundary and test API ValueError and CLI exit 1 without a traceback. Keep the default loader unchanged."
+      ],
+      "finding_id": "RF-023",
+      "location": {
+        "line": 41,
+        "path": ".ai/tasks/TASK-0227/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Strict YAML parsing still leaks OverflowError and RecursionError"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0227/reviews/REV-0001-r0001.json#RF-006",
+        "examples/adoption/external-python-ci.yml:61-70",
+        "The current override bypasses discovery. The revision lists conflicting overrides, zero or multiple candidates and cross-task renames without defining when an override may select a task.",
+        "Specify expected selections and rejections, and exercise both non-ASCII and newline paths in the rendered Bash step."
+      ],
+      "finding_id": "RF-024",
+      "location": {
+        "line": 60,
+        "path": ".ai/tasks/TASK-0227/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "The resolver tests omit the RF-006 non-ASCII case and leave override outcomes undefined"
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/closeout_check.py:63,126-131",
+        "tests/unit/test_verify_closeout.py:154-183",
+        "Default closeout uses --name-only. Retained verification consumes --name-status pairs to protect existing records. State both formats separately to preserve RF-018."
+      ],
+      "finding_id": "RF-025",
+      "location": {
+        "line": 6,
+        "path": ".ai/tasks/TASK-0227/spec.md"
+      },
+      "severity": "low",
+      "status": "open",
+      "title": "The compatibility description assigns the wrong diff format to verify_retained"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0227/events.jsonl:10-12",
+        "The last recorded review is REV-0003. The spec already labels supplemental requirements REV-0004 RF-020 through RF-028. Give those requirements separate identifiers so they cannot be confused with this record's findings."
+      ],
+      "finding_id": "RF-026",
+      "location": {
+        "line": 5,
+        "path": ".ai/tasks/TASK-0227/spec.md"
+      },
+      "severity": "low",
+      "status": "open",
+      "title": "The frozen spec attributes unrecorded findings to this review"
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-18T01:12:56Z",
+  "review_id": "REV-0004",
+  "review_stage": "design",
+  "reviewer": "codex-independent-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "The raw and frozen spec SHA-256 match 4501582ea2fa0e532e5621a5fcf7760e8f80a2ee5318a26181fbe519d72b4492. The independently rebuilt design context matches context_sha256. Rechecked RF-001 through RF-019 and the additional contracts. The design stays within six files and preserves the v1 managed header. Local probes exposed remaining CI binding, verification decision and error-handling gaps. No live Actions run was performed.",
+  "task_id": "TASK-0227"
+}

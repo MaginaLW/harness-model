@@ -1,0 +1,116 @@
+{
+  "context_sha256": "c33666e978a738256f87b21dc46566563e289431bd92186d8945d491de9606a7",
+  "findings": [
+    {
+      "evidence_refs": [
+        "src/aiflow/contracts.py:211-224",
+        "src/aiflow/freshness.py:95-121",
+        "src/aiflow/gate.py:436-448,524-543",
+        "src/aiflow/verification.py:19-23,475-492",
+        "In a local evaluate_gate replay of TASK-0226 at f85e61b2 with simulated checkout and CI inputs, Gate separately accepted one of ten checks, a duplicate replacing a required check, and task_id TASK-9999. A wrong attestation head was rejected.",
+        "Before invoking Gate, require Job 3 to match the resolved task ID and compare unique check IDs, required flags and required results against the classified verification plan. Test each malformed artifact separately."
+      ],
+      "finding_id": "RF-014",
+      "location": {
+        "line": 13,
+        "path": ".ai/tasks/TASK-0227/spec.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "Gate accepts incomplete or misbound V1 evidence from Job 2"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0227/spec.md:10-13,47-48,66-69",
+        "examples/adoption/external-python-ci.yml:30-33,51-60",
+        "src/aiflow/git_context.py:143-151,495-501",
+        "src/aiflow/verification_service.py:235-246",
+        "src/aiflow/gate.py:524-528",
+        "Job 1's branch attachment does not persist across VMs. A SHA checkout is detached. Verify rejects the branch mismatch, and the Gate replay returned GATE_REPOSITORY_CHANGED with otherwise valid evidence.",
+        "Require full history and exact PR head checkout in both jobs. Validate and attach github.head_ref and recheck the SHA in each. Exercise the rendered success path from two independent detached checkouts."
+      ],
+      "finding_id": "RF-015",
+      "location": {
+        "line": 10,
+        "path": ".ai/tasks/TASK-0227/spec.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "Fresh verification and Gate jobs lose the PR branch binding"
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/classification_service.py:44-56,403-407",
+        "src/aiflow/scope.py:179-199,317-320",
+        "src/aiflow/gate.py:351-365,500-501,553",
+        "A schema-valid AUTO probe allowed src/sample_pkg/** at task level and only src/sample_pkg/__init__.py at unit level. Adding src/sample_pkg/vendor passed assess_scope. AUTO preflight rejected the full set but passed when the vendor pointer was omitted, as can happen under ignore=all.",
+        "Apply the Gate's unfinished AUTO unit scope rules to the complete committed diff. Test a pointer inside task scope but outside unit scope and a covered pointer."
+      ],
+      "finding_id": "RF-016",
+      "location": {
+        "line": 39,
+        "path": ".ai/tasks/TASK-0227/spec.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "An ignored gitlink can still exceed the AUTO decision unit's scope"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0227/spec.md:58,91,93",
+        "src/aiflow/closeout_check.py:211-220",
+        "PyYAML 6.0.3 raised AttributeError for 'created_at: !!timestamp null' and KeyError for 'worktree_dirty: !!bool no_such_value' before schema validation. Neither is covered by the proposed exception tuple.",
+        "Normalize these constructor failures around safe_load. Assert API ValueError and a handled CLI exit 1 without a traceback."
+      ],
+      "finding_id": "RF-017",
+      "location": {
+        "line": 22,
+        "path": ".ai/tasks/TASK-0227/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Malformed tagged YAML escapes the promised ValueError boundary"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0227/spec.md:22,26,29-31,74,91",
+        "src/aiflow/closeout_check.py:47-50,62-69,109-114",
+        "The existing default verifier accepted TASK-0226 with the head task YAML transcoded to UTF-16 in memory. The proposed shared UTF-8 decoder rejects it. The unconditional submodule flag also changes the default task-directory diff for ignored gitlinks.",
+        "Keep stricter decoding and diff behavior on opt-in paths, or explicitly reconcile the compatibility promise with the intended changes. Test the default and strict paths separately."
+      ],
+      "finding_id": "RF-018",
+      "location": {
+        "line": 30,
+        "path": ".ai/tasks/TASK-0227/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Shared loader and diff changes conflict with default closeout compatibility"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0227/spec.md:8-14,51",
+        "examples/adoption/external-python-ci.yml:18-27",
+        "The pull_request workflow can be changed by the PR. A required check named ai-flow-gate does not establish that the reviewed job definition ran. Separate VMs isolate Job 2 processes only while the workflow is trusted.",
+        "Document an independently enforced workflow protection prerequisite for adopters and qualify the trust guarantee accordingly. Keep repository settings outside this task."
+      ],
+      "finding_id": "RF-019",
+      "location": {
+        "line": 14,
+        "path": ".ai/tasks/TASK-0227/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "The trust claim leaves the workflow definition itself unprotected"
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-18T00:56:24Z",
+  "review_id": "REV-0003",
+  "review_stage": "design",
+  "reviewer": "codex-independent-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "The raw and frozen spec SHA-256 match b2663a9c915190eff4ba658c77109bac7db3bdfb235372162379b94b09cb16a9. The rebuilt design context matches context_sha256. Rechecked RF-001 through RF-013. RF-010 through RF-013 address their reported cases. RF-008 misses AUTO unit scope. RF-009 isolates jobs but leaves evidence and checkout gaps. RF-007 still has uncaught YAML errors. Verification used local probes without a live Actions run.",
+  "task_id": "TASK-0227"
+}

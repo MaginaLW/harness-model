@@ -18,6 +18,8 @@ from typing import Any
 import pytest
 import yaml
 
+from aiflow.initialization_manage import EXTERNAL_PYTHON_CI_BODY
+
 ROOT = Path(__file__).resolve().parents[2]
 REPOSITORY_ID = "123e4567-e89b-42d3-a456-426614174000"
 GIT_ID = ["-c", "user.name=External Repo", "-c", "user.email=external@example.invalid"]
@@ -558,6 +560,110 @@ def test_built_wheel_external_repo_ci_list_and_closeout(
 
     _git_commit(repo, "record approved task ledger", ".ai", env=env)
     assert _run(["git", "status", "--porcelain"], cwd=repo, env=env).stdout.strip() == ""
+    pr_head_sha = _run(["git", "rev-parse", "HEAD"], cwd=repo, env=env).stdout.strip()
+    main_base_sha = _run(["git", "rev-parse", "main"], cwd=repo, env=env).stdout.strip()
+
+    # Implementation-range passes on valid PR and works across two detached checkouts
+    # (Job 2 ai-flow-verify with clean RUNNER_TEMP & Job 3 ai-flow-gate, RF-011/015/S-07).
+    _run(
+        [
+            py,
+            "-m",
+            "aiflow.closeout_check",
+            "--implementation-range",
+            "--base",
+            main_base_sha,
+            "--head",
+            pr_head_sha,
+            "--task",
+            tid,
+        ],
+        cwd=repo,
+        env=env,
+    )
+    job2_checkout = tmp_path / "job2-detached"
+    job3_checkout = tmp_path / "job3-detached"
+    for clone_dir in (job2_checkout, job3_checkout):
+        _run(
+            ["git", "clone", "-c", "core.autocrlf=false", str(repo), str(clone_dir)],
+            cwd=tmp_path,
+            env=env,
+        )
+        _run(["git", "switch", "--detach", pr_head_sha], cwd=clone_dir, env=env)
+    clean_runner_temp = (tmp_path / "clean-runner-temp").resolve()
+    clean_runner_temp.mkdir()
+    job3_runner_temp = (tmp_path / "job3-runner-temp").resolve()
+    job3_runner_temp.mkdir()
+    unrelated_temp = (tmp_path / "unrelated-temp").resolve()
+    unrelated_temp.mkdir()
+
+    parsed_ci = yaml.safe_load(EXTERNAL_PYTHON_CI_BODY)
+    v_steps = parsed_ci["jobs"]["ai-flow-verify"]["steps"]
+    g_steps = parsed_ci["jobs"]["ai-flow-gate"]["steps"]
+    bash = (
+        r"C:\Program Files\Git\bin\bash.exe"
+        if os.name == "nt" and Path(r"C:\Program Files\Git\bin\bash.exe").is_file()
+        else shutil.which("bash")
+    )
+    assert bash is not None, "bash is required for rendered external CI integration test"
+    base_clean = _clean_env()
+    # RF-011 / RF-015 / RF-034 / S-07: execute actual rendered Job 2 steps on detached clone.
+    _run(
+        [bash, "-c", v_steps[2]["run"]],
+        cwd=job2_checkout,
+        env={
+            **base_clean,
+            "HEAD_SHA": pr_head_sha,
+            "PR_HEAD_REF": "feat/external-change",
+            "TMPDIR": str(unrelated_temp),
+            "TEMP": str(unrelated_temp),
+            "TMP": str(unrelated_temp),
+        },
+    )
+    _run(
+        [bash, "-c", v_steps[4]["run"]],
+        cwd=job2_checkout,
+        env={
+            **base_clean,
+            "PATH": f"{Path(py).parent}{os.pathsep}{base_clean.get('PATH', '')}",
+            "TASK_ID": tid,
+            "RUNNER_TEMP": clean_runner_temp.as_posix(),
+            "TMPDIR": clean_runner_temp.as_posix(),
+            "TEMP": str(unrelated_temp),
+            "TMP": str(unrelated_temp),
+        },
+    )
+    job2_ev = clean_runner_temp / "aiflow" / "evidence.json"
+    assert job2_ev.is_file()
+
+    # Transfer artifact to rendered Job 3 destination; mutate Job 2 checkout to prove isolation.
+    job3_art = job3_runner_temp / "aiflow-artifact"
+    job3_art.mkdir()
+    transferred_ev = job3_art / "evidence.json"
+    shutil.copyfile(job2_ev, transferred_ev)
+    (job2_checkout / ".ai/repository-id").write_text("tampered-in-job2\n", encoding="utf-8")
+    (job2_checkout / "aiflow").mkdir()
+    (job2_checkout / "aiflow/__init__.py").write_text(
+        "raise RuntimeError('job2 decoy')\n", encoding="utf-8"
+    )
+
+    # Execute actual rendered Job 3 steps on independent detached clone.
+    job3_env = {
+        **base_clean,
+        "HEAD_SHA": pr_head_sha,
+        "PR_HEAD_REF": "feat/external-change",
+        "AIFLOW_PYTHON": Path(py).as_posix(),
+        "TASK_ID": tid,
+        "RUNNER_TEMP": job3_runner_temp.as_posix(),
+        "TMPDIR": str(unrelated_temp),
+        "TEMP": str(unrelated_temp),
+        "TMP": str(unrelated_temp),
+    }
+    _run([bash, "-c", g_steps[3]["run"]], cwd=job3_checkout, env=job3_env)
+    gate_res = _run([bash, "-c", g_steps[6]["run"]], cwd=job3_checkout, env=job3_env)
+    gate_json = json.loads(gate_res.stdout[gate_res.stdout.index("{") :])
+    assert gate_json["passed"] is True
+
     _run(["git", "switch", "main"], cwd=repo, env=env)
     _run(
         ["git", *GIT_ID, "merge", "--no-ff", "feat/external-change", "-m", "merge external"],
@@ -602,10 +708,37 @@ def test_built_wheel_external_repo_ci_list_and_closeout(
             closeout_head,
             "--task",
             tid,
+            "--reject-other-paths",
         ],
         cwd=repo,
         env=env,
     )
+
+    # Piggybacked source modification during closeout rejected by --reject-other-paths.
+    pkg_init = repo / "src/sample_pkg/__init__.py"
+    saved_pkg = pkg_init.read_text("utf-8")
+    pkg_init.write_text(saved_pkg + "\n# piggybacked\n", encoding="utf-8")
+    _git_commit(repo, "piggyback source edit on closeout", "src/sample_pkg/__init__.py", env=env)
+    piggy_head = _run(["git", "rev-parse", "HEAD"], cwd=repo, env=env).stdout.strip()
+    piggy = _run(
+        [
+            py,
+            "-m",
+            "aiflow.closeout_check",
+            "--base",
+            merge_sha,
+            "--head",
+            piggy_head,
+            "--task",
+            tid,
+            "--reject-other-paths",
+        ],
+        cwd=repo,
+        env=env,
+        expected=1,
+    )
+    assert "src/sample_pkg/__init__.py" in piggy.stderr
+    _run(["git", "switch", "--detach", closeout_head], cwd=repo, env=env)
 
     spec_p = repo / f".ai/tasks/{tid}/spec.md"
     spec_p.write_text(spec_p.read_text("utf-8") + "\nTampered.\n", encoding="utf-8")

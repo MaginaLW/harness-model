@@ -1,0 +1,119 @@
+{
+  "context_sha256": "74e00c7491402afb172375137b18431210caedc32a110326c785ac484cc507f8",
+  "findings": [
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0227/spec.md:22,34,57,93",
+        "src/aiflow/scope.py:307-325",
+        "src/aiflow/git_context.py:504-516",
+        "src/aiflow/gate.py:411-420",
+        "A gitlink changed between subject and head appears in both pr_changed and reviewed when --ignore-submodules=none is used. The subset check succeeds even though the attestation contains a business change. Existing verification and Gate collect their own diffs without that flag and can omit the pointer under ignore=all.",
+        "Require the portable checker to enforce allowed scope on the committed path set and governance-only scope on the attestation path set using its complete diffs. Test out-of-scope committed pointers and post-subject pointer changes separately from preceding changes."
+      ],
+      "finding_id": "RF-008",
+      "location": {
+        "line": 34,
+        "path": ".ai/tasks/TASK-0227/spec.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "Implementation-range membership does not enforce scope for ignored submodule changes"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0227/spec.md:9-11,43,48-50",
+        "src/aiflow/gate.py:378-420",
+        "The verifier environment, checkout and evidence remain writable by the same runner identity executing the editable build and repository checks. Python -I provides import isolation but does not protect those files or the runner environment from modification.",
+        "Define an enforceable trust boundary for the final Gate, such as a fresh job with an independently installed verifier and exact head checkout. Treat transferred evidence as untrusted input and specify which integrity guarantees are actually established. Add a regression covering attempted verifier or checkout modification."
+      ],
+      "finding_id": "RF-009",
+      "location": {
+        "line": 50,
+        "path": ".ai/tasks/TASK-0227/spec.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "The final trusted Gate shares writable state with PR-controlled installation and verification"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0227/spec.md:22,34,44",
+        "src/aiflow/scope.py:83-94,221-251,338-349",
+        "src/aiflow/gate.py:412-420",
+        "An in-memory probe confirmed that the literal POSIX filename .ai\\tasks\\TASK-0227\\other.txt is normalized to .ai/tasks/TASK-0227/other.txt and accepted by assess_governance_only_scope. The proposed raw path subset check also accepts it when introduced after subject.",
+        "Reject ambiguous literal backslashes before downstream normalization in the portable implementation-range checker. Add a regression using raw NUL-delimited Git path bytes."
+      ],
+      "finding_id": "RF-010",
+      "location": {
+        "line": 34,
+        "path": ".ai/tasks/TASK-0227/spec.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "Literal backslashes in Git filenames can be misclassified as task governance paths"
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/initialization_manage.py:134-140",
+        "src/aiflow/verification_service.py:223-231,882-885",
+        "src/aiflow/verification.py:147-149",
+        "tests/integration/test_external_python_verify.py:523-536",
+        "The existing workflow explicitly creates $RUNNER_TEMP/aiflow. The revised ten-step contract creates aiflow-venv but does not specify creation of the separate evidence directory. A direct _ci_paths probe confirmed that an absent directory raises CI_OUTPUT_INVALID.",
+        "Retain explicit directory creation before verify and exercise the rendered verification step with a clean runner temporary directory."
+      ],
+      "finding_id": "RF-011",
+      "location": {
+        "line": 49,
+        "path": ".ai/tasks/TASK-0227/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "The revised workflow omits creation of the required CI run directory"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0227/spec.md:19,31,60,91-93",
+        "src/aiflow/closeout_check.py:47-50",
+        ".ai/schemas/task.schema.json:30-34",
+        "src/aiflow/storage.py:273-295",
+        "An in-memory probe confirmed that yaml.safe_load accepts a UTF-16 encoded task when supplied bytes directly. Catching UnicodeDecodeError alone cannot enforce the specified UTF-8 requirement.",
+        "The task schema also accepts subject_commit=null. Passing that value directly to COMMIT_PATTERN.fullmatch raises TypeError.",
+        "Require explicit UTF-8 decoding and string type guards before regex matching. Add independent API and CLI tests for UTF-16 input and null subject_commit."
+      ],
+      "finding_id": "RF-012",
+      "location": {
+        "line": 19,
+        "path": ".ai/tasks/TASK-0227/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "The promised invalid-task ValueError boundary remains incomplete"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0227/spec.md:44,66-67",
+        ".ai/schemas/task.schema.json:25",
+        "src/aiflow/storage.py:22,94",
+        "The proposed TASK-[A-Z0-9][A-Z0-9-]* grammar accepts TASK-ABC and TASK-1. The authoritative task contract requires TASK-[0-9]{4,}. A direct probe confirmed the discrepancy.",
+        "Use the authoritative numeric grammar for both discovered directories and AI_FLOW_TASK_ID overrides. Include alphabetic and short numeric identifiers in the rendered resolver rejection tests."
+      ],
+      "finding_id": "RF-013",
+      "location": {
+        "line": 44,
+        "path": ".ai/tasks/TASK-0227/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "The resolver accepts task identifiers outside the authoritative storage and schema grammar"
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-18T00:48:00Z",
+  "review_id": "REV-0002",
+  "review_stage": "design",
+  "reviewer": "codex-independent-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "The raw spec SHA-256 matches ee7d253f96197ec40a1f0305f1297401aebafb92e22e1cc139110ff2cbdf9067. The independently rebuilt and validated design context matches the supplied context SHA-256. RF-001, RF-002 and RF-005 are resolved. RF-006 has the requested execution coverage, with a remaining task-ID contract discrepancy. RF-003, RF-004 and RF-007 remain partially resolved. Additional scope and CI execution gaps require correction within the declared six-file boundary.",
+  "task_id": "TASK-0227"
+}

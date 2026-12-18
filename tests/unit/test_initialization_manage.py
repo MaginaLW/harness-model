@@ -6,6 +6,8 @@ import hashlib
 import json
 import os
 import shutil
+import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -633,7 +635,501 @@ def test_external_python_ci_example_matches_managed_template_body() -> None:
         and rendered_body == example_body
     )
     parsed = yaml.safe_load(example_body)
-    assert parsed["name"] == "ai-flow-python-gate" and "ai-flow-gate" in parsed["jobs"]
+    assert parsed["name"] == "ai-flow-python-gate"
+    assert "# Trust prerequisites" in rendered_body
+    assert "Protect .github/workflows/**" in rendered_body
+    assert "vars.AIFLOW_WHEEL_PATH" in rendered_body
+
+    jobs = parsed["jobs"]
+    assert list(jobs) == ["ai-flow-preflight", "ai-flow-verify", "ai-flow-gate"]
+
+    preflight = jobs["ai-flow-preflight"]
+    assert preflight["outputs"] == {
+        "task_id": "${{ steps.task.outputs.task_id }}",
+        "task_state": "${{ steps.task.outputs.task_state }}",
+        "aiflow_spec": "${{ steps.verifier.outputs.spec }}",
+    }
+    pf_steps = preflight["steps"]
+    pf_names = [s.get("name", s.get("uses")) for s in pf_steps]
+    assert pf_names == [
+        "actions/checkout@v7",
+        "actions/setup-python@v7",
+        "Install trusted aiflow verifier",
+        "Resolve task and attach PR head branch",
+        "Validate task artifacts",
+        "Verify post-merge task closeout",
+        "Verify PR implementation range",
+    ]
+    assert pf_steps[0]["with"] == {
+        "fetch-depth": 0,
+        "ref": "${{ github.event.pull_request.head.sha }}",
+    }
+    assert pf_steps[1]["with"] == {"python-version": "3.11"}
+    assert pf_steps[2]["id"] == "verifier"
+    assert pf_steps[2]["env"] == {
+        "AIFLOW_WHEEL_PATH": "${{ vars.AIFLOW_WHEEL_PATH }}",
+        "WORKSPACE_ROOT": "${{ github.workspace }}",
+    }
+    assert 'cd "$RUNNER_TEMP"' in pf_steps[2]["run"]
+    assert 'python -I -m venv "$venv_dir"' in pf_steps[2]["run"]
+    assert '"$venv_dir/bin/python" -I -m pip install --upgrade pip' in pf_steps[2]["run"]
+    assert '"$venv_dir/bin/python" -I -m pip install -- "$spec"' in pf_steps[2]["run"]
+    assert 'echo "spec=$spec" >> "$GITHUB_OUTPUT"' in pf_steps[2]["run"]
+    assert 'echo "python=$venv_dir/bin/python" >> "$GITHUB_OUTPUT"' in pf_steps[2]["run"]
+    assert pf_steps[3]["id"] == "task"
+    assert pf_steps[3]["env"] == {
+        "AI_FLOW_TASK_ID": "${{ vars.AI_FLOW_TASK_ID }}",
+        "AIFLOW_PYTHON": "${{ steps.verifier.outputs.python }}",
+        "BASE_SHA": "${{ github.event.pull_request.base.sha }}",
+        "HEAD_SHA": "${{ github.event.pull_request.head.sha }}",
+        "PR_HEAD_REF": "${{ github.head_ref }}",
+    }
+    assert "git merge-base --all" in pf_steps[3]["run"]
+    assert "--no-renames" in pf_steps[3]["run"]
+    assert "--ignore-submodules=none" in pf_steps[3]["run"]
+    assert "--name-only -z" in pf_steps[3]["run"]
+    assert r"^TASK-[0-9]{4,}$" in pf_steps[3]["run"]
+    assert '"$AIFLOW_PYTHON" -I -c' in pf_steps[3]["run"]
+    assert pf_steps[3]["run"].count('"$AIFLOW_PYTHON" -I -c') >= 2
+    assert '"$AIFLOW_PYTHON" -I -m aiflow status "$task_id" --format json' in pf_steps[3]["run"]
+    assert 'echo "task_id=$task_id" >> "$GITHUB_OUTPUT"' in pf_steps[3]["run"]
+    assert 'echo "task_state=$task_state" >> "$GITHUB_OUTPUT"' in pf_steps[3]["run"]
+    assert pf_steps[4]["env"] == {
+        "AIFLOW_PYTHON": "${{ steps.verifier.outputs.python }}",
+        "TASK_ID": "${{ steps.task.outputs.task_id }}",
+    }
+    assert '"$AIFLOW_PYTHON" -I -m aiflow validate "$TASK_ID"' in pf_steps[4]["run"]
+    assert pf_steps[5]["if"] == "steps.task.outputs.task_state == 'MERGED'"
+    assert pf_steps[5]["env"] == {
+        "AIFLOW_PYTHON": "${{ steps.verifier.outputs.python }}",
+        "BASE_SHA": "${{ github.event.pull_request.base.sha }}",
+        "HEAD_SHA": "${{ github.event.pull_request.head.sha }}",
+        "TASK_ID": "${{ steps.task.outputs.task_id }}",
+    }
+    assert '"$AIFLOW_PYTHON" -I -m aiflow.closeout_check' in pf_steps[5]["run"]
+    assert "--reject-other-paths" in pf_steps[5]["run"]
+    assert pf_steps[6]["if"] == "steps.task.outputs.task_state != 'MERGED'"
+    assert pf_steps[6]["env"] == pf_steps[5]["env"]
+    assert '"$AIFLOW_PYTHON" -I -m aiflow.closeout_check' in pf_steps[6]["run"]
+    assert "--implementation-range" in pf_steps[6]["run"]
+
+    verify_job = jobs["ai-flow-verify"]
+    assert verify_job["needs"] == "ai-flow-preflight"
+    assert verify_job["if"] == "needs.ai-flow-preflight.outputs.task_state != 'MERGED'"
+    v_steps = verify_job["steps"]
+    assert [s.get("name", s.get("uses")) for s in v_steps] == [
+        "actions/checkout@v7",
+        "actions/setup-python@v7",
+        "Attach PR head branch",
+        "Install target repository dependencies",
+        "Run portable CI verification",
+        "Upload CI verification evidence",
+    ]
+    assert v_steps[0]["with"] == {
+        "fetch-depth": 0,
+        "ref": "${{ github.event.pull_request.head.sha }}",
+    }
+    assert v_steps[1]["with"] == {"python-version": "3.11"}
+    assert v_steps[2]["env"] == {
+        "HEAD_SHA": "${{ github.event.pull_request.head.sha }}",
+        "PR_HEAD_REF": "${{ github.head_ref }}",
+    }
+    assert v_steps[3]["env"] == {
+        "AIFLOW_INSTALL_SPEC": "${{ needs.ai-flow-preflight.outputs.aiflow_spec }}"
+    }
+    assert v_steps[4]["env"] == {
+        "TASK_ID": "${{ needs.ai-flow-preflight.outputs.task_id }}",
+        "TMPDIR": "${{ runner.temp }}",
+    }
+    assert 'mkdir -p "$RUNNER_TEMP/aiflow"' in v_steps[4]["run"]
+    assert 'python -I -m aiflow verify "$TASK_ID"' in v_steps[4]["run"]
+    assert v_steps[5]["uses"] == "actions/upload-artifact@v4"
+    assert v_steps[5]["with"] == {
+        "name": "aiflow-ci-evidence",
+        "path": "${{ runner.temp }}/aiflow/evidence.json",
+        "if-no-files-found": "error",
+        "retention-days": 1,
+    }
+
+    gate_job = jobs["ai-flow-gate"]
+    assert gate_job["needs"] == ["ai-flow-preflight", "ai-flow-verify"]
+    assert gate_job["if"] == "always()"
+    g_steps = gate_job["steps"]
+    assert [s.get("name", s.get("uses")) for s in g_steps] == [
+        "Enforce upstream job verdicts",
+        "actions/checkout@v7",
+        "actions/setup-python@v7",
+        "Attach PR head branch",
+        "Install trusted aiflow verifier",
+        "Download CI verification evidence",
+        "Evaluate AI Flow merge gate",
+    ]
+    assert g_steps[0]["env"] == {
+        "PREFLIGHT_RESULT": "${{ needs.ai-flow-preflight.result }}",
+        "VERIFY_RESULT": "${{ needs.ai-flow-verify.result }}",
+        "TASK_STATE": "${{ needs.ai-flow-preflight.outputs.task_state }}",
+    }
+    for step in g_steps[1:]:
+        assert step["if"] == "needs.ai-flow-preflight.outputs.task_state != 'MERGED'"
+    assert g_steps[1]["with"] == {
+        "fetch-depth": 0,
+        "ref": "${{ github.event.pull_request.head.sha }}",
+    }
+    assert g_steps[2]["with"] == {"python-version": "3.11"}
+    assert g_steps[3]["env"] == {
+        "HEAD_SHA": "${{ github.event.pull_request.head.sha }}",
+        "PR_HEAD_REF": "${{ github.head_ref }}",
+    }
+    assert g_steps[4]["id"] == "verifier"
+    assert g_steps[4]["env"] == pf_steps[2]["env"]
+    assert 'cd "$RUNNER_TEMP"' in g_steps[4]["run"]
+    assert 'python -I -m venv "$venv_dir"' in g_steps[4]["run"]
+    assert '"$venv_dir/bin/python" -I -m pip install --upgrade pip' in g_steps[4]["run"]
+    assert '"$venv_dir/bin/python" -I -m pip install -- "$spec"' in g_steps[4]["run"]
+    assert 'echo "spec=$spec" >> "$GITHUB_OUTPUT"' in g_steps[4]["run"]
+    assert 'echo "python=$venv_dir/bin/python" >> "$GITHUB_OUTPUT"' in g_steps[4]["run"]
+    assert g_steps[5]["uses"] == "actions/download-artifact@v4"
+    assert g_steps[5]["with"] == {
+        "name": "aiflow-ci-evidence",
+        "path": "${{ runner.temp }}/aiflow-artifact",
+    }
+    assert g_steps[6]["env"] == {
+        "AIFLOW_PYTHON": "${{ steps.verifier.outputs.python }}",
+        "TASK_ID": "${{ needs.ai-flow-preflight.outputs.task_id }}",
+    }
+    ev_run = g_steps[6]["run"]
+    assert '"$AIFLOW_PYTHON" -I -m aiflow.closeout_check' in ev_run
+    assert '"$AIFLOW_PYTHON" -I -m aiflow gate' in ev_run
+    assert "--verify-evidence" in ev_run and "-I -m aiflow gate" in ev_run
+    assert ev_run.index("--verify-evidence") < ev_run.index("-I -m aiflow gate")
+
+
+def _extract_python_snippet(bash_script: str, marker: str) -> str:
+    start = bash_script.index(marker) + len(marker)
+    end = bash_script.index("')", start)
+    return bash_script[start:end]
+
+
+def _find_bash() -> str | None:
+    if os.name == "nt":
+        git_bash = Path(r"C:\Program Files\Git\bin\bash.exe")
+        if git_bash.is_file():
+            return str(git_bash)
+        return None
+    return shutil.which("bash")
+
+
+def test_rendered_external_ci_scripts_wheel_resolver_verdicts_and_isolation(
+    tmp_path: Path, seed_bundle: Path
+) -> None:
+    parsed = yaml.safe_load(_im.EXTERNAL_PYTHON_CI_BODY)
+    pf_steps = parsed["jobs"]["ai-flow-preflight"]["steps"]
+    v_steps = parsed["jobs"]["ai-flow-verify"]["steps"]
+    g_steps = parsed["jobs"]["ai-flow-gate"]["steps"]
+
+    # 1. Live execution of extracted AIFLOW_WHEEL_PATH validators (RF-004, RF-020, RF-031, S-06).
+    wheel_py_pf = _extract_python_snippet(pf_steps[2]["run"], "spec=$(python -I -c '")
+    wheel_py_g = _extract_python_snippet(g_steps[4]["run"], "spec=$(python -I -c '")
+    assert wheel_py_pf == wheel_py_g
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    in_ws_whl = ws / "dist" / "aiflow-0.6.2-py3-none-any.whl"
+    in_ws_whl.parent.mkdir()
+    in_ws_whl.write_bytes(b"fake")
+    ext_dir = tmp_path / "external"
+    ext_dir.mkdir()
+    ext_whl = ext_dir / "aiflow-0.6.2-py3-none-any.whl"
+    ext_whl.write_bytes(b"fake")
+
+    def _run_wheel(val: str | None) -> subprocess.CompletedProcess[str]:
+        env = {**os.environ, "WORKSPACE_ROOT": str(ws)}
+        if val is None:
+            env.pop("AIFLOW_WHEEL_PATH", None)
+        else:
+            env["AIFLOW_WHEEL_PATH"] = val
+        return subprocess.run(
+            [sys.executable, "-I", "-c", wheel_py_pf],
+            env=env,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=20,
+        )
+
+    assert _run_wheel(None).stdout.strip() == "aiflow"
+    assert _run_wheel("").stdout.strip() == "aiflow"
+    assert _run_wheel("aiflow==0.6.2").stdout.strip() == "aiflow==0.6.2"
+    https_url = "https://example.invalid/aiflow-0.6.2-py3-none-any.whl"
+    assert _run_wheel(https_url).stdout.strip() == https_url
+    assert Path(_run_wheel(str(ext_whl)).stdout.strip()) == ext_whl.resolve()
+    for bad in (
+        "   ",
+        "\t\n",
+        " aiflow",
+        "aiflow ",
+        "aiflow\n",
+        "aiflow==0.6.2\n",
+        "dist/aiflow-0.6.2-py3-none-any.whl",
+        str(in_ws_whl),
+        f"file://{ext_whl.as_posix()}",
+        "--index-url=https://evil.invalid",
+        "aiflow --extra",
+        str(ext_dir / "missing.whl"),
+        str(ext_dir),
+    ):
+        assert _run_wheel(bad).returncode != 0, repr(bad)
+    alias = ext_dir / "alias.whl"
+    try:
+        alias.symlink_to(in_ws_whl)
+    except OSError:
+        pass
+    else:
+        assert _run_wheel(str(alias)).returncode != 0
+
+    # 2. Live execution of extracted NUL-delimited task resolver (RF-006, RF-010, RF-013, RF-024).
+    resolver_py = _extract_python_snippet(pf_steps[3]["run"], '"$AIFLOW_PYTHON" -I -c \'')
+
+    def _run_resolver(raw: bytes, explicit: str = "") -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run(
+            [sys.executable, "-I", "-c", resolver_py],
+            input=raw,
+            env={**os.environ, "AI_FLOW_TASK_ID": explicit},
+            capture_output=True,
+            check=False,
+            timeout=20,
+        )
+
+    assert _run_resolver(b".ai/tasks/TASK-0001/spec.md\0").stdout.decode().strip() == "TASK-0001"
+    assert (
+        _run_resolver(".ai/tasks/TASK-0001/中文.md\0".encode()).stdout.decode().strip()
+        == "TASK-0001"
+    )
+    assert _run_resolver(b".ai/tasks/TASK-0001/a\nb.md\0").stdout.decode().strip() == "TASK-0001"
+    assert _run_resolver(b"", explicit="TASK-0001").stdout.decode().strip() == "TASK-0001"
+    assert (
+        _run_resolver(b".ai/tasks/TASK-0001/task.yaml\0", explicit="TASK-0001")
+        .stdout.decode()
+        .strip()
+        == "TASK-0001"
+    )
+    for raw_bad, exp_bad in (
+        (b"", ""),
+        (b".ai/tasks/TASK-0001/spec.md\0.ai/tasks/TASK-0002/spec.md\0", ""),
+        (b".ai/tasks/TASK-0001/spec.md\0.ai/tasks/TASK-0002/spec.md\0", "TASK-0001"),
+        (b".ai/tasks/TASK-0002/spec.md\0", "TASK-0001"),
+        (b".ai/tasks/TASK-ABC/spec.md\0", ""),
+        (b".ai/tasks/TASK-1/spec.md\0", ""),
+        (b".ai\\tasks\\TASK-0001\\other.txt\0", ""),
+        (b"", "TASK-ABC"),
+        (b"", "TASK-1"),
+        (b"", "TASK-0001\nTASK-0002"),
+    ):
+        assert _run_resolver(raw_bad, exp_bad).returncode != 0, (raw_bad, exp_bad)
+    # RF-048: valid .ai/tasks/TASK-0001/ prefix with literal backslash inside filename.
+    bs_res = _run_resolver(b".ai/tasks/TASK-0001/foo\\bar.md\0")
+    assert bs_res.returncode != 0
+    assert "Ambiguous backslash" in bs_res.stderr.decode("utf-8", errors="replace")
+
+    # 3. Live execution of Job 3 upstream verdict guard & rendered Bash resolver (RF-024/027/028).
+    bash = _find_bash()
+    if bash is None:
+        return
+    guard_sh = g_steps[0]["run"]
+
+    def _run_guard(pf: str, vf: str, st: str) -> int:
+        return subprocess.run(
+            [bash, "-c", guard_sh],
+            env={
+                **os.environ,
+                "PREFLIGHT_RESULT": pf,
+                "VERIFY_RESULT": vf,
+                "TASK_STATE": st,
+            },
+            capture_output=True,
+            check=False,
+            timeout=20,
+        ).returncode
+
+    assert _run_guard("success", "skipped", "MERGED") == 0
+    assert _run_guard("success", "success", "APPROVED_FOR_MERGE") == 0
+    for pf, vf, st in (
+        ("failure", "skipped", "MERGED"),
+        ("cancelled", "skipped", "MERGED"),
+        ("skipped", "skipped", "MERGED"),
+        ("unknown", "skipped", "MERGED"),
+        ("success", "success", "MERGED"),
+        ("success", "failure", "MERGED"),
+        ("success", "unknown", "MERGED"),
+        ("success", "", "MERGED"),
+        ("success", "skipped", "APPROVED_FOR_MERGE"),
+        ("success", "failure", "APPROVED_FOR_MERGE"),
+        ("success", "cancelled", "APPROVED_FOR_MERGE"),
+        ("success", "unknown", "APPROVED_FOR_MERGE"),
+        ("success", "", "APPROVED_FOR_MERGE"),
+        ("skipped", "success", "APPROVED_FOR_MERGE"),
+        ("unexpected", "success", "APPROVED_FOR_MERGE"),
+        ("success", "success", ""),
+        ("", "skipped", "MERGED"),
+    ):
+        assert _run_guard(pf, vf, st) != 0, (pf, vf, st)
+
+    # RF-020 / RF-036: execute rendered Job 2 install step with recording python for both sources.
+    rec_bin = tmp_path / "rec-bin"
+    rec_bin.mkdir()
+    rec_log = tmp_path / "pip-calls.log"
+    rec_py = rec_bin / "python"
+    rec_py.write_text(
+        f'#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "{rec_log.as_posix()}"\n',
+        encoding="utf-8",
+    )
+    os.chmod(rec_py, 0o755)
+    install_tmp = tmp_path / "inst-runner-temp"
+    install_tmp.mkdir()
+    for spec_val in (str(ext_whl.resolve()), "aiflow"):
+        rec_log.write_text("", encoding="utf-8")
+        inst_res = subprocess.run(
+            [bash, "-c", v_steps[3]["run"]],
+            cwd=ws,
+            env={
+                **os.environ,
+                "PATH": f"{rec_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+                "RUNNER_TEMP": install_tmp.as_posix(),
+                "AIFLOW_INSTALL_SPEC": spec_val,
+            },
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=20,
+        )
+        assert inst_res.returncode == 0, inst_res.stderr
+        calls = rec_log.read_text("utf-8").splitlines()
+        assert f"-m pip install -- {spec_val}" in calls, calls
+
+    # RF-024 / RF-027 / RF-035: rendered Bash resolver with REAL trusted python -I and decoy pkg.
+    rdir = _make_python_repo(tmp_path / "bash-repo")
+    _im.install_initialization(rdir, bundle_root=seed_bundle)
+    git_id = ["-c", "user.name=Test", "-c", "user.email=test@example.invalid"]
+    _g = lambda *a: subprocess.run(  # noqa: E731
+        ["git", *a],
+        cwd=rdir,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        check=True,
+        timeout=20,
+    ).stdout.strip()
+    (rdir / "aiflow").mkdir()
+    (rdir / "aiflow/__init__.py").write_text(
+        "raise RuntimeError('decoy imported!')\n", encoding="utf-8"
+    )
+    _g("add", ".")
+    _g(*git_id, "commit", "-m", "init with managed ai-flow and decoy aiflow package")
+    base_sha = _g("rev-parse", "HEAD")
+
+    _g("switch", "-c", "feat/bash-test")
+    start_res = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-m",
+            "aiflow",
+            "start",
+            "--objective",
+            "bash resolver test",
+            "--allow",
+            "src/**",
+        ],
+        cwd=rdir,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        timeout=30,
+    )
+    assert start_res.returncode == 0, start_res.stderr
+    (rdir / ".ai/tasks/TASK-0001/中文笔记.md").write_text("ok\n", encoding="utf-8")
+    if os.name != "nt":
+        (rdir / ".ai/tasks/TASK-0001/line1\nline2.md").write_text("ok\n", encoding="utf-8")
+    _g("add", ".")
+    _g(*git_id, "commit", "-m", "add task artifacts and non-ascii path")
+    head_sha = _g("rev-parse", "HEAD")
+    _g("switch", "--detach", head_sha)
+
+    gh_out = tmp_path / "github_output.txt"
+    gh_out.write_text("", encoding="utf-8")
+    res_bash = subprocess.run(
+        [bash, "-c", pf_steps[3]["run"]],
+        cwd=rdir,
+        env={
+            **os.environ,
+            "AI_FLOW_TASK_ID": "",
+            "AIFLOW_PYTHON": Path(sys.executable).as_posix(),
+            "BASE_SHA": base_sha,
+            "HEAD_SHA": head_sha,
+            "PR_HEAD_REF": "feat/bash-test",
+            "GITHUB_OUTPUT": gh_out.as_posix(),
+        },
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        timeout=30,
+    )
+    assert res_bash.returncode == 0, res_bash.stderr
+    out_text = gh_out.read_text("utf-8")
+    assert "task_id=TASK-0001" in out_text and "task_state=NEW" in out_text
+
+    # RF-009 / RF-035: symlinked evidence rejected & Job 2 mutation does not affect Job 3 eval.
+    art_dir = tmp_path / "runner-temp" / "aiflow-artifact"
+    art_dir.mkdir(parents=True)
+    real_ev = tmp_path / "other.json"
+    real_ev.write_text("{}\n", encoding="utf-8")
+    sym_ev = art_dir / "evidence.json"
+    try:
+        sym_ev.symlink_to(real_ev)
+    except OSError:
+        pass
+    else:
+        gate_bad = subprocess.run(
+            [bash, "-c", g_steps[6]["run"]],
+            cwd=rdir,
+            env={
+                **os.environ,
+                "AIFLOW_PYTHON": Path(sys.executable).as_posix(),
+                "TASK_ID": "TASK-0001",
+                "RUNNER_TEMP": (tmp_path / "runner-temp").as_posix(),
+            },
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=20,
+        )
+        assert gate_bad.returncode != 0
+
+    j2_copy = tmp_path / "j2-copy"
+    j3_copy = tmp_path / "j3-copy"
+    shutil.copytree(rdir, j2_copy)
+    shutil.copytree(rdir, j3_copy)
+    (j2_copy / ".ai/repository-id").write_text("tampered-in-job2\n", encoding="utf-8")
+    (j2_copy / "aiflow/__init__.py").write_text("tampered = True\n", encoding="utf-8")
+    j3_validate = subprocess.run(
+        [bash, "-c", pf_steps[4]["run"]],
+        cwd=j3_copy,
+        env={
+            **os.environ,
+            "AIFLOW_PYTHON": Path(sys.executable).as_posix(),
+            "TASK_ID": "TASK-0001",
+        },
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        timeout=30,
+    )
+    assert j3_validate.returncode == 0, j3_validate.stderr
 
 
 def test_upgrade_validation_preservation_deltas_and_node(
