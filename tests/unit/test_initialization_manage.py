@@ -791,7 +791,8 @@ def test_rendered_external_ci_scripts_wheel_resolver_verdicts_and_isolation(
             [sys.executable, "-I", "-c", wheel_py],
             env={**os.environ, "AIFLOW_WHEEL_PATH": val, "WORKSPACE_ROOT": str(ws)},
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
             timeout=20,
         )
@@ -940,7 +941,8 @@ def test_rendered_external_ci_scripts_wheel_resolver_verdicts_and_isolation(
         [sys.executable, "-I", "-c", "import aiflow; print(aiflow.__file__)"],
         cwd=rdir,
         capture_output=True,
-        text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
         timeout=20,
     )
@@ -1003,7 +1005,8 @@ def test_rendered_external_ci_scripts_wheel_resolver_verdicts_and_isolation(
                 "RUNNER_TEMP": (tmp_path / "runner-temp").as_posix(),
             },
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
             timeout=20,
         )

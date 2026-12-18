@@ -239,6 +239,9 @@ def test_portable_closeout_check_api_and_subprocess(
     )
 
 
+_GIT_ID = ("-c", "user.name=Test", "-c", "user.email=test@example.invalid")
+
+
 def _add_ignored_gitlink(root: Path, path: str, target_sha: str, msg: str) -> str:
     """Record a 160000 submodule gitlink with ignore=all so plain git diff hides updates."""
     gm = root / ".gitmodules"
@@ -252,7 +255,7 @@ def _add_ignored_gitlink(root: Path, path: str, target_sha: str, msg: str) -> st
         run_git(root, "add", ".gitmodules")
     run_git(root, "config", f"submodule.{path}.ignore", "all")
     run_git(root, "update-index", "--add", "--cacheinfo", f"160000,{target_sha},{path}")
-    run_git(root, "commit", "-m", msg)
+    run_git(root, *_GIT_ID, "commit", "-m", msg)
     return run_git(root, "rev-parse", "HEAD")
 
 
@@ -388,6 +391,14 @@ def test_implementation_range_valid_reverts_preceding_submodules_backslashes_and
     closeout_check.verify_implementation_range(root, base, head, TASK)
     res = _cli_sub(root, "--implementation-range", "--base", base, "--head", head, "--task", TASK)
     assert res.returncode == 0 and f"Verified implementation range for {TASK}" in res.stdout
+    monkeypatch.chdir(root)
+    assert (
+        closeout_check.main(
+            ["--implementation-range", "--base", base, "--head", head, "--task", TASK]
+        )
+        == 0
+    )
+    monkeypatch.chdir(tmp_path)
 
     # Target branch advances with clean merge keeping target change -> PASS.
     run_git(root, "switch", "-c", "main-adv", base)
@@ -396,10 +407,21 @@ def test_implementation_range_valid_reverts_preceding_submodules_backslashes_and
     target_adv = run_git(root, "rev-parse", "HEAD")
     closeout_check.verify_implementation_range(root, target_adv, head, TASK)
 
-    run_git(root, "switch", "-c", "clean-merge", head)
-    run_git(root, "merge", "--no-ff", target_adv, "-m", "merge target cleanly")
-    clean_merged_head = run_git(root, "rev-parse", "HEAD")
+    # Non-ancestral subject_commit rejected.
+    run_git(root, "switch", "-c", "bad-ancestor", head)
     d = root / f".ai/tasks/{TASK}"
+    t_bad_anc = yaml.safe_load((d / "task.yaml").read_bytes())
+    t_bad_anc["subject_commit"] = target_adv
+    atomic_write_yaml(d / "task.yaml", t_bad_anc)
+    commit_all(root, "non-ancestor subject")
+    with pytest.raises(ValueError, match="not ancestral"):
+        closeout_check.verify_implementation_range(
+            root, base, run_git(root, "rev-parse", "HEAD"), TASK
+        )
+
+    run_git(root, "switch", "-c", "clean-merge", head)
+    run_git(root, *_GIT_ID, "merge", "--no-ff", target_adv, "-m", "merge target cleanly")
+    clean_merged_head = run_git(root, "rev-parse", "HEAD")
     t = yaml.safe_load((d / "task.yaml").read_bytes())
     t["allowed_scope"] = ["src/mod.py", "src/target.py"]
     t["subject_commit"] = clean_merged_head
@@ -411,10 +433,10 @@ def test_implementation_range_valid_reverts_preceding_submodules_backslashes_and
 
     # RF-001: target-merge silent revert (src/target.py reverted back to v = 0).
     run_git(root, "switch", "-c", "revert-merge", head)
-    run_git(root, "merge", "--no-ff", "--no-commit", target_adv)
+    run_git(root, *_GIT_ID, "merge", "--no-ff", "--no-commit", target_adv)
     (root / "src/target.py").write_text("v = 0\n", encoding="utf-8")
     run_git(root, "add", "src/target.py")
-    run_git(root, "commit", "-m", "merge target while reverting target change")
+    run_git(root, *_GIT_ID, "commit", "-m", "merge target while reverting target change")
     rev_subj = run_git(root, "rev-parse", "HEAD")
     t = yaml.safe_load((d / "task.yaml").read_bytes())
     t["subject_commit"] = rev_subj
@@ -545,7 +567,7 @@ def test_implementation_range_valid_reverts_preceding_submodules_backslashes_and
     ta["subject_commit"] = s_auto
     atomic_write_yaml(tda, ta)
     run_git(ra, "add", f".ai/tasks/{tid_a}/task.yaml")
-    run_git(ra, "commit", "-m", "sync auto task")
+    run_git(ra, *_GIT_ID, "commit", "-m", "sync auto task")
     with pytest.raises(ValueError, match="AUTO unit scope: vendor/third.pyc"):
         closeout_check.verify_implementation_range(
             ra, ba_sub, run_git(ra, "rev-parse", "HEAD"), tid_a
@@ -554,7 +576,7 @@ def test_implementation_range_valid_reverts_preceding_submodules_backslashes_and
     ta["decision_units"][0]["impact_scope"] = ["app/**", "vendor/third.pyc"]
     atomic_write_yaml(tda, ta)
     run_git(ra, "add", f".ai/tasks/{tid_a}/task.yaml")
-    run_git(ra, "commit", "-m", "cover cache-named gitlink in unit scope")
+    run_git(ra, *_GIT_ID, "commit", "-m", "cover cache-named gitlink in unit scope")
     closeout_check.verify_implementation_range(ra, ba_sub, run_git(ra, "rev-parse", "HEAD"), tid_a)
 
 
@@ -647,7 +669,9 @@ def test_strict_yaml_errors_unresolvable_and_cli_mode_conflicts(
         ["--base", base, "--head", head, "--task", TASK, "--evidence", str(ev_dummy)],
         ["--task", TASK],
     ]
+    monkeypatch.chdir(root)
     for argv in conflict_cases:
+        assert closeout_check.main(argv) == 1, argv
         out = _cli_sub(root, *argv)
         assert out.returncode == 1 and "Ledger verification failed:" in out.stderr, (
             argv,
@@ -716,6 +740,10 @@ def test_verify_ci_evidence_plan_checks_and_policy_blockers(
     ev_file.write_text(json.dumps(base_ev), encoding="utf-8")
 
     closeout_check.verify_ci_evidence(root, TASK, ev_file)
+    monkeypatch.chdir(root)
+    assert (
+        closeout_check.main(["--verify-evidence", "--task", TASK, "--evidence", str(ev_file)]) == 0
+    )
     ok_cli = _cli_sub(root, "--verify-evidence", "--task", TASK, "--evidence", str(ev_file))
     assert ok_cli.returncode == 0 and f"Verified CI evidence for {TASK}" in ok_cli.stdout
 
@@ -772,8 +800,11 @@ def test_verify_ci_evidence_plan_checks_and_policy_blockers(
         with pytest.raises(ValueError, match="existing regular file"):
             closeout_check.verify_ci_evidence(root, TASK, sym)
 
-    # S-04: classification.json-only task_id mismatch rejected.
+    # S-04: classification.json missing or task_id mismatch rejected.
     saved_cls = (d / "classification.json").read_bytes()
+    (d / "classification.json").unlink()
+    with pytest.raises(ValueError, match="policy or classification is invalid"):
+        closeout_check.verify_ci_evidence(root, TASK, ev_file)
     bad_cls = json.loads(saved_cls)
     bad_cls["task_id"] = "TASK-9999"
     (d / "classification.json").write_text(json.dumps(bad_cls), encoding="utf-8")
