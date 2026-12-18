@@ -829,3 +829,129 @@ def test_review_chain_resolution_dedup_malformed_events_and_artifacts(
         with pytest.raises(ContractError) as err_strict:
             latest_review_event_from_log(bad_log, "design", strict_code="APPROVAL_RECOVERY_INVALID")
         assert err_strict.value.code == "APPROVAL_RECOVERY_INVALID"
+
+
+def test_rev0008_hardening_scandir_r2_tamper_bool_context_wildcard_and_multi_res(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _setup_task_repo(tmp_path)
+    task_dir = repo / ".ai/tasks/TASK-0001"
+    ctx = build_review_context(repo, "TASK-0001", "design")
+    digest = str(ctx["context_sha256"])
+
+    # RF-008: wildcard context_sha256 fails with REVIEW_RECORD_INVALID (not schema error)
+    bad_ctx = dict(ctx)
+    bad_ctx["context_sha256"] = "*" * 64
+    with pytest.raises(ContractError) as werr:
+        validate_review_context(bad_ctx)
+    assert werr.value.code == "REVIEW_RECORD_INVALID"
+
+    # RF-005: two resolutions at r2 and r3, newer REQUEST_CHANGES, then retry r2 finding
+    p1 = _make_review_payload(
+        ctx,
+        rid="REV-0001",
+        outcome="APPROVE",
+        findings=[_finding("RF-001", "low"), _finding("RF-002", "low")],
+    )
+    record_review(repo, "TASK-0001", input_path=p1, actor="reviewer")
+    r2 = resolve_review_finding(
+        repo, "TASK-0001", review_id="REV-0001", finding_id="RF-001", reason="fix1", actor="dev"
+    )
+    r3 = resolve_review_finding(
+        repo, "TASK-0001", review_id="REV-0001", finding_id="RF-002", reason="fix2", actor="dev"
+    )
+    assert r2.record["revision"] == 2 and r3.record["revision"] == 3
+
+    # RF-002: tampering logged r2 summary blocks competing same-stage record_review before writes
+    r2_path = task_dir / "reviews/REV-0001-r0002.json"
+    r2_orig = r2_path.read_bytes()
+    r2_tampered = json.loads(r2_orig.decode("utf-8"))
+    r2_tampered["summary"] = "tampered summary"
+    atomic_write_json(r2_path, r2_tampered)
+    before = _snapshot(repo)
+    with pytest.raises(ContractError) as t_err:
+        record_review(
+            repo,
+            "TASK-0001",
+            input_path=_make_review_payload(ctx, rid="REV-0002", outcome="REQUEST_CHANGES"),
+            actor="reviewer",
+        )
+    assert t_err.value.code == "REVIEW_RECORD_INVALID"
+    assert _snapshot(repo) == before
+    r2_path.write_bytes(r2_orig)
+
+    # Register newer REQUEST_CHANGES (REV-0002), then retry RF-001 (resolved at r2)
+    record_review(
+        repo,
+        "TASK-0001",
+        input_path=_make_review_payload(
+            ctx, rid="REV-0002", outcome="REQUEST_CHANGES", findings=[_finding("RF-001", "high")]
+        ),
+        actor="reviewer",
+    )
+    before = _snapshot(repo)
+    retry = resolve_review_finding(
+        repo, "TASK-0001", review_id="REV-0001", finding_id="RF-001", reason="fix1", actor="dev"
+    )
+    assert retry.event_recorded is False
+    assert _snapshot(repo) == before
+    with pytest.raises(ContractError) as rej_err:
+        latest_review_assessment(repo, "TASK-0001", "design")
+    assert rej_err.value.code == "REVIEW_OUTCOME_NOT_APPROVABLE"
+
+    # RF-001: PermissionError during os.scandir with a pending unregistered r1 must not silently
+    # treat the directory as empty or register a competing review.
+    pending_r1 = _make_review_payload(ctx, rid="REV-0003", outcome="APPROVE")
+    atomic_write_json(task_dir / "reviews/REV-0003-r0001.json", pending_r1)
+    before = _snapshot(repo)
+    real_scandir = review_service.os.scandir
+
+    def _deny_reviews_scandir(path: os.PathLike[str] | str) -> Any:
+        if Path(path) == task_dir / "reviews":
+            raise PermissionError("denied")
+        return real_scandir(path)
+
+    monkeypatch.setattr(review_service.os, "scandir", _deny_reviews_scandir)
+    for fn in (
+        lambda: record_review(
+            repo,
+            "TASK-0001",
+            input_path=_make_review_payload(ctx, rid="REV-0004", outcome="APPROVE"),
+            actor="reviewer",
+        ),
+        lambda: list_review_records(repo, "TASK-0001"),
+        lambda: validate_review_artifacts(repo, "TASK-0001"),
+    ):
+        with pytest.raises(ContractError) as p_err:
+            fn()
+        assert p_err.value.code == "REVIEW_STORAGE_INVALID"
+    monkeypatch.undo()
+    assert _snapshot(repo) == before
+    (task_dir / "reviews/REV-0003-r0001.json").unlink()
+
+    # RF-003: existing unreferenced context with numeric 0 for boolean fails preflight before write
+    ctx_path = task_dir / "review-contexts" / f"{digest}.json"
+    fake_ctx_target = task_dir / "review-contexts" / "tmp-bool.json"
+    atomic_write_json(fake_ctx_target, {"binary": 0})
+    with pytest.raises(ContractError) as b_err:
+        review_service._preflight_immutable_target(
+            fake_ctx_target, {"binary": False}, validate_context=False
+        )
+    assert b_err.value.code == "REVIEW_IMMUTABLE_CONFLICT"
+    fake_ctx_target.unlink()
+    # Also verify validate_context=True rejects a tampered saved context before reuse
+    corrupted = dict(ctx)
+    corrupted["content"] = dict(ctx["content"], goal="corrupted")
+    ctx_orig = ctx_path.read_bytes()
+    atomic_write_json(ctx_path, corrupted)
+    before = _snapshot(repo)
+    with pytest.raises(ContractError) as vc_err:
+        record_review(
+            repo,
+            "TASK-0001",
+            input_path=_make_review_payload(ctx, rid="REV-0005", outcome="APPROVE"),
+            actor="reviewer",
+        )
+    assert vc_err.value.code == "REVIEW_CONTEXT_HASH_INVALID"
+    assert _snapshot(repo) == before
+    ctx_path.write_bytes(ctx_orig)

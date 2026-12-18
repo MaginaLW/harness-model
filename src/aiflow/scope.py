@@ -178,8 +178,8 @@ def validate_no_symlink_components(
 
 def validate_task_governance_directory(repository_root: Path, task_id: str) -> None:
     """Validate .ai, .ai/tasks, and .ai/tasks/<task_id> lexically without directory nlink checks."""
-    validate_task_id(task_id)
     try:
+        validate_task_id(task_id)
         root = repository_root.resolve()
         for cur in (root / ".ai", root / ".ai" / "tasks", root / ".ai" / "tasks" / task_id):
             try:

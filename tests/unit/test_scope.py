@@ -273,6 +273,30 @@ def test_resolve_repository_path_missing_suffix_unsafe_and_auto_cache_patterns(
     assert rerr.value.code == "SCOPE_PATH_ESCAPE"
     monkeypatch.undo()
 
+    # RF-010: Windows junction (FILE_ATTRIBUTE_REPARSE_POINT with S_IFDIR, no symlink bit)
+    # plus missing child must be rejected with SCOPE_PATH_ESCAPE.
+    junction_dir = root / "junction_dir"
+    junction_dir.mkdir()
+
+    class _FakeJunctionStat:
+        st_mode = stat.S_IFDIR | 0o755
+        st_nlink = 1
+        st_file_attributes = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+
+    monkeypatch.setattr(
+        scope.os,
+        "lstat",
+        lambda p: _FakeJunctionStat() if Path(p) == junction_dir else real_lstat(p),
+    )
+    with pytest.raises(ContractError) as jerr:
+        resolve_repository_path(root, "junction_dir/missing_child.txt")
+    assert jerr.value.code == "SCOPE_PATH_ESCAPE"
+    res_junc = assess_scope(
+        ["junction_dir/missing_child.txt"], ["**"], task_id="TASK-0001", repository_root=root
+    )
+    assert res_junc.unsafe_paths == ("junction_dir/missing_child.txt",)
+    monkeypatch.undo()
+
     outside = tmp_path / "outside"
     outside.mkdir()
     try:
@@ -396,3 +420,8 @@ def test_governance_path_validation_segments_links_and_directories(
     validate_no_symlink_components(
         tdir / "missing_dir" / "missing.json", stop_at=root.resolve(), allow_missing_leaf=True
     )
+
+    # RF-009: 5,000-digit TASK- ID triggers int-str limit ValueError -> SCOPE_PATH_ESCAPE
+    with pytest.raises(ContractError) as big_err:
+        validate_task_governance_directory(root, "TASK-" + "9" * 5000)
+    assert big_err.value.code == "SCOPE_PATH_ESCAPE"

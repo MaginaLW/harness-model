@@ -13,7 +13,7 @@ allowed_scope:
 base_commit: af4f4b154ca88de1e6e8e534b3fcbc77d60a09e5
 branch: codex/task-b1-git-scope-path-hardening
 created_at: '2026-12-18T14:07:34Z'
-current_state: IMPLEMENTING
+current_state: WAITING_FOR_FINAL_REVIEW
 decision_units:
 - business_direction_count: 1
   change_characteristics:
@@ -76,8 +76,8 @@ goal: Harden Git context observation, path/scope containment, and review/verifie
 repository_id: b85e5a53-4935-4436-bdbc-c26a241bfae8
 schema_version: '1.0'
 spec_frozen_at: '2026-12-18T16:47:17Z'
-subject_commit: 31be6d89b7ad84d75e2ceca4b3e5f9e7f637071b
+subject_commit: 20be7e159b51b7605e79ef7ec9f2dafb8658c938
 task_id: TASK-0228
-updated_at: '2026-12-18T16:53:41Z'
+updated_at: '2026-12-18T18:36:48Z'
 worktree_dirty: false
 worktree_dirty_paths: []

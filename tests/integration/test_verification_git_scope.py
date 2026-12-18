@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from aiflow import review_service, scope, verifier_service
 from aiflow.errors import ContractError
 from aiflow.git_context import VerificationGitBinding, evaluate_verification_git_context
 from tests._support import run_git
@@ -175,13 +176,28 @@ def test_verification_git_hardening_objects_flags_submodules_replace_and_symlink
     # git replace does not hide out-of-scope edits (GIT_NO_REPLACE_OBJECTS=1)
     rrep, rep_base = _repo(tmp_path / "replace_test")
     (rrep / "docs/outside.md").write_text("sneaky\n", encoding="utf-8")
-    real_head = _commit(rrep, "outside edit")
+    (rrep / "src/café.py").write_text("value = 3\n", encoding="utf-8")
+    real_head = _commit(rrep, "outside and non-ascii edit")
     run_git(rrep, "replace", real_head, rep_base)
     rep_res = _eval(rrep, rep_base, subject=real_head)
     assert not rep_res.gate_eligible and "VERIFY_SCOPE_EXCEEDED" in rep_res.reason_codes
     assert rep_res.committed_scope.out_of_scope == ("docs/outside.md",)
 
-    # ignore=all submodule dirty is still detected
+    # RF-004: 3-way path agreement across scope, review_service, and verifier_service
+    # for non-ASCII filenames and git replace refs
+    expected_rep_paths = ("docs/outside.md", "src/café.py")
+    scope_rep = scope.collect_verification_changed_paths(
+        rrep, base_commit=rep_base, subject_commit=real_head, head_commit=real_head
+    ).committed
+    review_rep = tuple(
+        review_service._committed_diff_summary(rrep, rep_base, real_head)["changed_paths"]
+    )
+    verifier_rep = tuple(verifier_service._diff_summary(rrep, rep_base, real_head)[0])
+    assert scope_rep == expected_rep_paths
+    assert review_rep == expected_rep_paths
+    assert verifier_rep == expected_rep_paths
+
+    # ignore=all submodule dirty is still detected, and committed gitlink changes agree 3-way
     rsub, _ = _repo(tmp_path / "sub_parent")
     rmod, _ = _repo(tmp_path / "sub_child")
     run_git(rsub, "-c", "protocol.file.allow=always", "submodule", "add", str(rmod), "module")
@@ -191,6 +207,18 @@ def test_verification_git_hardening_objects_flags_submodules_replace_and_symlink
     sub_res = _eval(rsub, sub_base, subject=sub_base)
     assert not sub_res.gate_eligible and "VERIFY_WORKTREE_DIRTY" in sub_res.reason_codes
     assert "module" in sub_res.worktree_scope.out_of_scope
+    _commit(rsub / "module", "advance submodule")
+    sub_after = _commit(rsub, "update gitlink under ignore=all")
+    scope_sub = scope.collect_verification_changed_paths(
+        rsub, base_commit=sub_base, subject_commit=sub_after, head_commit=sub_after
+    ).committed
+    review_sub = tuple(
+        review_service._committed_diff_summary(rsub, sub_base, sub_after)["changed_paths"]
+    )
+    verifier_sub = tuple(verifier_service._diff_summary(rsub, sub_base, sub_after)[0])
+    assert scope_sub == ("module",)
+    assert review_sub == ("module",)
+    assert verifier_sub == ("module",)
 
     # provisional mode business symlink -> VERIFY_UNSAFE_PATH
     rsym, sym_base = _repo(tmp_path / "biz_sym")

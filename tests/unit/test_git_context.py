@@ -597,6 +597,7 @@ def test_ls_files_hidden_flags_parsing_and_real_git_flags(tmp_path: Path) -> Non
     ):
         _err(parse, bad, code="GIT_STATUS_INVALID")
     _err(parse, b"H \xff.txt\x00", code="GIT_OUTPUT_INVALID")
+    _err(parse, b"H \xff.txt", code="GIT_OUTPUT_INVALID")
 
     repo = create_repository(tmp_path / "flags")
     run_git(repo, "update-index", "--assume-unchanged", "tracked.txt")
@@ -700,6 +701,7 @@ def test_inspect_commits_ancestry_and_operational_errors(
         ("bad_utf8", "GIT_ANCESTRY_FAILED"),
         ("bad_count", "GIT_ANCESTRY_FAILED"),
         ("bad_line", "GIT_ANCESTRY_FAILED"),
+        ("vtab_cat", "GIT_ANCESTRY_FAILED"),
         ("rc_mb", "GIT_ANCESTRY_FAILED"),
         ("timeout_mb", "GIT_COMMAND_TIMEOUT"),
     ):
@@ -720,6 +722,10 @@ def test_inspect_commits_ancestry_and_operational_errors(
                     return subprocess.CompletedProcess(a, 0, stdout=b"commit\n", stderr=b"")
                 if m == "bad_line":
                     return subprocess.CompletedProcess(a, 0, stdout=b"weird\ncommit\n", stderr=b"")
+                if m == "vtab_cat":
+                    return subprocess.CompletedProcess(
+                        a, 0, stdout=b"commit\x0bcommit\n", stderr=b""
+                    )
                 return subprocess.CompletedProcess(a, 0, stdout=b"commit\ncommit\n", stderr=b"")
             if m == "timeout_mb":
                 raise subprocess.TimeoutExpired(a, GIT_TIMEOUT_SECONDS)

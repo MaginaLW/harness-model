@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
 import re
@@ -398,12 +399,12 @@ def build_review_context(repository_root: Path, task_id: str, stage: str) -> Map
 
 def validate_review_context(context: Mapping[str, object]) -> None:
     """Validate a structured context and its canonical hash."""
-    require_valid_contract("review-context", context)
     _need(
         _valid_sha256(context.get("context_sha256")),
         "Invalid context hash",
         "REVIEW_RECORD_INVALID",
     )
+    require_valid_contract("review-context", context)
     _need(
         context.get("context_sha256") == _context_digest(context),
         "Invalid context hash",
@@ -480,12 +481,36 @@ def _record_path(root: Path, tid: str, rid: str, rev: int) -> Path:
     )
 
 
-def _preflight_immutable_target(path: Path, value: Mapping[str, object]) -> bool:
+def _list_matching_files(directory: Path, pattern: str) -> list[Path]:
+    try:
+        with os.scandir(directory) as entries:
+            matched = [
+                directory / entry.name
+                for entry in entries
+                if fnmatch.fnmatchcase(entry.name, pattern)
+            ]
+    except OSError as exc:
+        raise ContractError(
+            "Could not enumerate review directory",
+            code="REVIEW_STORAGE_INVALID",
+        ) from exc
+    return sorted(matched)
+
+
+def _preflight_immutable_target(
+    path: Path, value: Mapping[str, object], *, validate_context: bool = False
+) -> bool:
     if path.is_file():
         existing = storage.read_json_object(
             path, message="Unreadable review", code="REVIEW_STORAGE_INVALID"
         )
-        _need(existing == dict(value), "Immutable review conflict", "REVIEW_IMMUTABLE_CONFLICT")
+        if validate_context:
+            validate_review_context(existing)
+        _need(
+            storage.canonical_json_bytes(existing) == storage.canonical_json_bytes(dict(value)),
+            "Immutable review conflict",
+            "REVIEW_IMMUTABLE_CONFLICT",
+        )
         return True
     return False
 
@@ -572,7 +597,7 @@ def _load_review_revisions(root: Path, tid: str, review_id: str) -> list[dict[st
     if not rev_dir.is_dir():
         return []
     recs: list[dict[str, Any]] = []
-    for p in sorted(rev_dir.glob(f"{review_id}-r*.json")):
+    for p in _list_matching_files(rev_dir, f"{review_id}-r*.json"):
         val, rid, _ = _load_rev_file(root, tid, p)
         _need(rid == review_id, "Invalid review filename", "REVIEW_RECORD_INVALID")
         recs.append(val)
@@ -657,27 +682,30 @@ def _verify_recorded_reviews_against_disk(
         root, tid, "review-contexts", allow_missing=True, expect_dir=True
     )
     for rid, (ev_stage, ev_digest) in ev_state.bindings.items():
-        r1_path = scope.validate_task_governance_path(
-            root, tid, "reviews", f"{rid}-r0001.json", allow_missing=True, require_single_link=True
-        )
-        _need(r1_path.is_file(), "Recorded review r1 is missing", "REVIEW_RECORD_INVALID")
-        r1, loaded_rid, loaded_rev = _load_rev_file(root, tid, r1_path)
-        _need(
-            loaded_rid == rid and loaded_rev == 1,
-            "Recorded review r1 is invalid",
-            "REVIEW_RECORD_INVALID",
-        )
+        recs = _load_review_revisions(root, tid, rid)
+        _need(bool(recs), "Recorded review r1 is missing", "REVIEW_RECORD_INVALID")
         saved_ctx = _read_ctx(root, tid, ev_digest, code="REVIEW_CONTEXT_MISMATCH")
         validate_review_context(saved_ctx)
         _need(
             saved_ctx.get("review_stage") == ev_stage
-            and saved_ctx.get("context_sha256") == ev_digest
-            and r1.get("review_stage") == ev_stage
-            and r1.get("context_sha256") == ev_digest,
+            and saved_ctx.get("context_sha256") == ev_digest,
             "Review context mismatch",
             "REVIEW_CONTEXT_MISMATCH",
         )
-        validate_review_record(r1, saved_ctx)
+        latest_rec, resolved_by_rev = _validate_review_chain(
+            recs, saved_ctx, expected_binding=(ev_stage, ev_digest)
+        )
+        logged_latest = ev_state.latest_rev[rid]
+        disk_latest = int(latest_rec["revision"])
+        _need(
+            disk_latest >= logged_latest
+            and all(
+                resolved_by_rev.get(rev_num) == fid
+                for rev_num, fid in ev_state.resolutions[rid].items()
+            ),
+            "Review revision state mismatch",
+            "REVIEW_RECORD_INVALID",
+        )
 
 
 def _pending_unregistered_reviews(
@@ -690,7 +718,7 @@ def _pending_unregistered_reviews(
     )
     if not rev_dir.is_dir():
         return pending, unlogged_registered_stages
-    for p in sorted(rev_dir.glob("REV-*-r*.json")):
+    for p in _list_matching_files(rev_dir, "REV-*-r*.json"):
         val, rid, rev = _load_rev_file(root, tid, p)
         if rid in ev_state.bindings:
             ev_stage, _ = ev_state.bindings[rid]
@@ -776,7 +804,7 @@ def record_review(
         require_single_link=True,
     )
     rev_path = _record_path(root, tid, rid, rev)
-    ctx_exists = _preflight_immutable_target(ctx_path, ctx)
+    ctx_exists = _preflight_immutable_target(ctx_path, ctx, validate_context=True)
     rev_exists = _preflight_immutable_target(rev_path, cand)
     if rid in ev_state.bindings:
         ev_stage, ev_digest = ev_state.bindings[rid]
@@ -829,7 +857,7 @@ def list_review_records(
     if not rev_dir.is_dir():
         return ()
     grouped: dict[str, list[dict[str, Any]]] = {}
-    for p in sorted(rev_dir.glob("REV-*-r*.json")):
+    for p in _list_matching_files(rev_dir, "REV-*-r*.json"):
         val, rid, _ = _load_rev_file(root, tid, p)
         grouped.setdefault(rid, []).append(val)
     result: list[Mapping[str, Any]] = []
@@ -855,7 +883,7 @@ def validate_review_artifacts(repository_root: Path, task_id: str) -> None:
         root, tid, "review-contexts", allow_missing=True, expect_dir=True
     )
     if ctx_dir.is_dir():
-        for p in sorted(ctx_dir.glob("*.json")):
+        for p in _list_matching_files(ctx_dir, "*.json"):
             val = _read_ctx(root, tid, p.stem, code="REVIEW_CONTEXT_INVALID")
             validate_review_context(val)
             d = str(val["context_sha256"])
@@ -866,7 +894,7 @@ def validate_review_artifacts(repository_root: Path, task_id: str) -> None:
     )
     if rev_dir.is_dir():
         grouped: dict[str, list[dict[str, Any]]] = {}
-        for p in sorted(rev_dir.glob("*.json")):
+        for p in _list_matching_files(rev_dir, "*.json"):
             val, rid, _ = _load_rev_file(root, tid, p)
             grouped.setdefault(rid, []).append(val)
         for rid in sorted(grouped):
@@ -1031,7 +1059,11 @@ def latest_review_assessment(
         )
     )
     _need(fresh_ok, "Review record is stale", "REVIEW_RECORD_STALE")
-    _need(saved_ctx == dict(expected), "Review context mismatch", "REVIEW_CONTEXT_MISMATCH")
+    _need(
+        storage.canonical_json_bytes(saved_ctx) == storage.canonical_json_bytes(dict(expected)),
+        "Review context mismatch",
+        "REVIEW_CONTEXT_MISMATCH",
+    )
     validate_review_record(selected, expected)
     _need(review_is_approvable(selected), "Outcome not approvable", "REVIEW_OUTCOME_NOT_APPROVABLE")
     return ReviewAssessment(expected, selected)

@@ -1,0 +1,169 @@
+{
+  "context_sha256": "588538c63851137ef02c139cab6e63b06d04b8dad30c84f3e8ca7db42fbca73a",
+  "findings": [
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0228/spec.md",
+        "src/aiflow/review_service.py",
+        "tests/unit/test_review_records.py"
+      ],
+      "finding_id": "RF-001",
+      "location": {
+        "line": 693,
+        "path": "src/aiflow/review_service.py"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "Path.glob silently treats a denied directory listing as empty. With a pending r1 and readable named files, injecting PermissionError into scandir changed REVIEW_IMMUTABLE_CONFLICT into a competing registration and event append. Propagate enumeration failures before any write and apply the same safeguard to artifact validation."
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0228/spec.md",
+        "src/aiflow/review_service.py",
+        "tests/unit/test_review_records.py"
+      ],
+      "finding_id": "RF-002",
+      "location": {
+        "line": 695,
+        "path": "src/aiflow/review_service.py"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "Registration skips the contents of logged revisions after r1. Changing only a logged r2 summary caused assessment to reject the chain, yet record_review still requested a new same-stage r1 and event. Validate registered revision chains and resolution bindings before writing, while preserving exact recovery of a missing tail event."
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0228/spec.md",
+        "src/aiflow/review_service.py",
+        "src/aiflow/storage.py",
+        "tests/unit/test_review_records.py"
+      ],
+      "finding_id": "RF-003",
+      "location": {
+        "line": 488,
+        "path": "src/aiflow/review_service.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Dictionary equality accepts numeric 0 in place of false in an unreferenced implementation context's binary flag. The saved context failed canonical hash validation, yet registration requested both r1 and the event. Validate the existing context digest before reuse."
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0228/spec.md",
+        "tests/integration/test_verification_git_scope.py",
+        "src/aiflow/scope.py",
+        "src/aiflow/review_service.py",
+        "src/aiflow/verifier_service.py"
+      ],
+      "finding_id": "RF-004",
+      "location": {
+        "line": 175,
+        "path": "tests/integration/test_verification_git_scope.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "The replacement and ignored-submodule integration scenarios call only the Git evaluator. The latter compares a commit to itself. Add the specified three-way path comparison across scope, review and verifier summaries for non-ASCII names, replacement refs and a committed gitlink change under ignore=all."
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0228/spec.md",
+        ".ai/tasks/TASK-0228/reviews/REV-0004-r0001.json",
+        "tests/unit/test_review_records.py",
+        "src/aiflow/review_service.py"
+      ],
+      "finding_id": "RF-005",
+      "location": {
+        "line": 662,
+        "path": "tests/unit/test_review_records.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "The retry test resolves only one finding after r1. Exercise two resolutions at r2 and r3, register a newer REQUEST_CHANGES, then retry the r2 finding and assert byte-identical history and continued selection of the rejection."
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0228/spec.md",
+        "src/aiflow/git_context.py",
+        "tests/unit/test_git_context.py"
+      ],
+      "finding_id": "RF-006",
+      "location": {
+        "line": 534,
+        "path": "src/aiflow/git_context.py"
+      },
+      "severity": "low",
+      "status": "open",
+      "title": "splitlines() accepts a vertical tab between two commit tokens as two valid batch replies. Split on Git's LF delimiter and reject malformed framing with GIT_ANCESTRY_FAILED."
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0228/spec.md",
+        "src/aiflow/git_context.py",
+        "tests/unit/test_git_context.py"
+      ],
+      "finding_id": "RF-007",
+      "location": {
+        "line": 444,
+        "path": "src/aiflow/git_context.py"
+      },
+      "severity": "low",
+      "status": "open",
+      "title": "An invalid UTF-8 index record missing its final NUL returns GIT_STATUS_INVALID before decoding. Decode first to preserve GIT_OUTPUT_INVALID for invalid raw bytes."
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0228/spec.md",
+        "src/aiflow/review_service.py",
+        "tests/unit/test_review_records.py"
+      ],
+      "finding_id": "RF-008",
+      "location": {
+        "line": 401,
+        "path": "src/aiflow/review_service.py"
+      },
+      "severity": "low",
+      "status": "open",
+      "title": "A wildcard context_sha256 reaches schema validation first and raises CONTRACT_VALIDATION_FAILED. Run the digest full match first to return REVIEW_RECORD_INVALID consistently."
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0228/spec.md",
+        "src/aiflow/scope.py",
+        "src/aiflow/storage.py",
+        "tests/unit/test_scope.py"
+      ],
+      "finding_id": "RF-009",
+      "location": {
+        "line": 181,
+        "path": "src/aiflow/scope.py"
+      },
+      "severity": "low",
+      "status": "open",
+      "title": "Task ID conversion runs outside the exception handler. A TASK- prefix followed by 5,000 digits raises a bare ValueError on Python 3.11. Map it to SCOPE_PATH_ESCAPE as required."
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0228/spec.md",
+        "tests/unit/test_scope.py",
+        "src/aiflow/scope.py"
+      ],
+      "finding_id": "RF-010",
+      "location": {
+        "line": 213,
+        "path": "tests/unit/test_scope.py"
+      },
+      "severity": "low",
+      "status": "open",
+      "title": "The business-path tests omit the required Windows junction case. Exercise a directory with FILE_ATTRIBUTE_REPARSE_POINT and a missing child to verify rejection even without a symlink mode bit."
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-18T18:35:55Z",
+  "review_id": "REV-0008",
+  "review_stage": "implementation",
+  "reviewer": "codex-independent-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "Scope, both design notes, production import boundaries and all three hashes match. Working-tree V1 evidence is current for 20be7e15. Logs confirm 10/10 required checks passed, 1,332 tests passed, 12 skipped, 97% diff and 93% total coverage. Committed evidence covers the prior failure. Read-only probes reproduced two high-severity registration failures with writes intercepted.",
+  "task_id": "TASK-0228"
+}

@@ -441,11 +441,12 @@ def _parse_ls_files_hidden_flags(output: bytes) -> tuple[str, ...]:
     """Validate ``git ls-files -v -z`` output and return assume-unchanged/skip-worktree paths."""
     if not output:
         return ()
-    _need(output.endswith(b"\x00"), "Git index records are incomplete", "GIT_STATUS_INVALID")
     try:
-        text = output[:-1].decode("utf-8")
+        decoded = output.decode("utf-8")
     except UnicodeDecodeError as error:
         raise AiflowError("Git output is not valid UTF-8", code="GIT_OUTPUT_INVALID") from error
+    _need(decoded.endswith("\0"), "Git index records are incomplete", "GIT_STATUS_INVALID")
+    text = decoded[:-1]
     hidden: set[str] = set()
     for rec in text.split("\0"):
         _need(
@@ -531,7 +532,7 @@ def _inspect_commits(repository_root: Path, shas: Sequence[str]) -> dict[str, _C
     )
     _need(out.endswith(b"\n"), "Git cat-file output is incomplete", "GIT_ANCESTRY_FAILED")
     try:
-        lines = out.decode("utf-8").splitlines()
+        lines = out[:-1].decode("utf-8").split("\n")
     except UnicodeDecodeError as error:
         raise AiflowError(
             "Git cat-file output is not valid UTF-8", code="GIT_ANCESTRY_FAILED"
