@@ -1116,3 +1116,102 @@ def test_rev0009_case_aliases_swapped_resolutions_and_lone_surrogate(
     assert sur_err.value.code == "REVIEW_STORAGE_INVALID"
     assert _snapshot(repo) == before
     r1_path.write_bytes(r1_orig)
+
+
+def test_rev0010_real_case_alias_surrogate_reads_candidate_and_huge_int(tmp_path: Path) -> None:
+    repo = _setup_task_repo(tmp_path / "main_repo")
+    task_dir = repo / ".ai/tasks/TASK-0001"
+    ctx = build_review_context(repo, "TASK-0001", "design")
+    digest = str(ctx["context_sha256"])
+
+    p1 = _make_review_payload(
+        ctx, rid="REV-0001", outcome="APPROVE", findings=[_finding("RF-001", "low")]
+    )
+    record_review(repo, "TASK-0001", input_path=p1, actor="reviewer")
+
+    # RF-001: actual on-disk rename to <digest>.JSON (Windows Path.resolve() restores stored case)
+    ctx_path = task_dir / "review-contexts" / f"{digest}.json"
+    upper_ctx_path = ctx_path.with_name(f"{digest}.JSON")
+    ctx_path.rename(upper_ctx_path)
+    before = _snapshot(repo)
+    for fn in (
+        lambda: latest_review_assessment(repo, "TASK-0001", "design"),
+        lambda: record_review(
+            repo,
+            "TASK-0001",
+            input_path=_make_review_payload(ctx, rid="REV-0009", outcome="APPROVE"),
+            actor="reviewer",
+        ),
+        lambda: validate_review_artifacts(repo, "TASK-0001"),
+    ):
+        with pytest.raises(ContractError) as err:
+            fn()
+        assert err.value.code == "REVIEW_CONTEXT_HASH_INVALID"
+    assert _snapshot(repo) == before
+    upper_ctx_path.rename(ctx_path)
+
+    # RF-002: escaped lone surrogate in logged r1 summary rejected by all read/write/approval paths
+    r1_path = task_dir / "reviews/REV-0001-r0001.json"
+    r1_orig = r1_path.read_bytes()
+    orig_summary = json.loads(r1_orig.decode("utf-8"))["summary"]
+    sur_text = r1_orig.decode("utf-8").replace(
+        f'"summary": {json.dumps(orig_summary)}', '"summary": "bad\\ud800"'
+    )
+    assert "\\ud800" in sur_text
+    r1_path.write_text(sur_text, encoding="utf-8")
+    before = _snapshot(repo)
+    for fn in (
+        lambda: latest_review_assessment(repo, "TASK-0001", "design"),
+        lambda: record_review(
+            repo,
+            "TASK-0001",
+            input_path=_make_review_payload(ctx, rid="REV-0009", outcome="APPROVE"),
+            actor="reviewer",
+        ),
+        lambda: resolve_review_finding(
+            repo, "TASK-0001", review_id="REV-0001", finding_id="RF-001", reason="fix", actor="dev"
+        ),
+        lambda: list_review_records(repo, "TASK-0001"),
+        lambda: validate_review_artifacts(repo, "TASK-0001"),
+    ):
+        with pytest.raises(ContractError) as err:
+            fn()
+        assert err.value.code == "REVIEW_STORAGE_INVALID"
+    assert _snapshot(repo) == before
+    r1_path.write_bytes(r1_orig)
+
+    # RF-004: 5,000-digit integer in existing r1 maps ValueError to REVIEW_STORAGE_INVALID,
+    # while non-UTF-8 bytes still preserve STORAGE_READ_FAILED.
+    huge_text = r1_orig.decode("utf-8").replace('"revision": 1', f'"revision": {"9" * 5000}')
+    r1_path.write_text(huge_text, encoding="utf-8")
+    before = _snapshot(repo)
+    for fn in (
+        lambda: record_review(repo, "TASK-0001", input_path=p1, actor="reviewer"),
+        lambda: list_review_records(repo, "TASK-0001"),
+        lambda: validate_review_artifacts(repo, "TASK-0001"),
+        lambda: latest_review_assessment(repo, "TASK-0001", "design"),
+    ):
+        with pytest.raises(ContractError) as err:
+            fn()
+        assert err.value.code == "REVIEW_STORAGE_INVALID"
+    assert _snapshot(repo) == before
+    r1_path.write_bytes(b"\xff\xfe")
+    with pytest.raises(StorageError) as non_utf8_err:
+        list_review_records(repo, "TASK-0001")
+    assert non_utf8_err.value.code == "STORAGE_READ_FAILED"
+    r1_path.write_bytes(r1_orig)
+
+    # RF-003: candidate lone surrogate fails before either context or r1 file is written
+    fresh_repo = _setup_task_repo(tmp_path / "fresh_repo")
+    fresh_task_dir = fresh_repo / ".ai/tasks/TASK-0001"
+    fresh_ctx = build_review_context(fresh_repo, "TASK-0001", "design")
+    fresh_digest = str(fresh_ctx["context_sha256"])
+    bad_cand = _make_review_payload(fresh_ctx, rid="REV-0001", outcome="APPROVE")
+    bad_cand["summary"] = "bad\ud800"
+    before_fresh = _snapshot(fresh_repo)
+    with pytest.raises(ContractError) as cand_err:
+        record_review(fresh_repo, "TASK-0001", input_path=bad_cand, actor="reviewer")
+    assert cand_err.value.code == "REVIEW_RECORD_INVALID"
+    assert not (fresh_task_dir / "review-contexts" / f"{fresh_digest}.json").exists()
+    assert not (fresh_task_dir / "reviews/REV-0001-r0001.json").exists()
+    assert _snapshot(fresh_repo) == before_fresh

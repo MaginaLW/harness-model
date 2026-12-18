@@ -505,12 +505,12 @@ def _list_matching_files(directory: Path, pattern: str) -> list[Path]:
     return sorted(matched)
 
 
-def _assert_no_case_alias(path: Path, *, message: str, code: str) -> None:
-    if not path.parent.is_dir():
+def _assert_no_case_alias(directory: Path, expected_name: str, *, message: str, code: str) -> None:
+    if not directory.is_dir():
         return
-    target_folded = path.name.casefold()
-    for name in _list_directory_names(path.parent):
-        if name.casefold() == target_folded and name != path.name:
+    target_folded = expected_name.casefold()
+    for name in _list_directory_names(directory):
+        if name.casefold() == target_folded and name != expected_name:
             raise ContractError(message, code=code)
 
 
@@ -522,21 +522,33 @@ def _canonical_bytes_strict(value: Mapping[str, object], *, code: str) -> bytes:
 
 
 def _preflight_immutable_target(
-    path: Path, value: Mapping[str, object], *, validate_context: bool = False
+    path: Path,
+    value: Mapping[str, object],
+    *,
+    expected_name: str | None = None,
+    validate_context: bool = False,
 ) -> bool:
+    target_name = expected_name or path.name
     _assert_no_case_alias(
-        path,
+        path.parent,
+        target_name,
         message="Invalid context filename" if validate_context else "Invalid review filename",
         code="REVIEW_CONTEXT_HASH_INVALID" if validate_context else "REVIEW_RECORD_INVALID",
     )
+    expected_bytes = _canonical_bytes_strict(
+        value,
+        code="REVIEW_CONTEXT_INVALID" if validate_context else "REVIEW_RECORD_INVALID",
+    )
     if path.is_file():
-        existing = storage.read_json_object(
-            path, message="Unreadable review", code="REVIEW_STORAGE_INVALID"
-        )
+        try:
+            existing = storage.read_json_object(
+                path, message="Unreadable review", code="REVIEW_STORAGE_INVALID"
+            )
+        except ValueError as exc:
+            raise ContractError("Unreadable review", code="REVIEW_STORAGE_INVALID") from exc
         existing_bytes = _canonical_bytes_strict(existing, code="REVIEW_STORAGE_INVALID")
         if validate_context:
             validate_review_context(existing)
-        expected_bytes = _canonical_bytes_strict(value, code="REVIEW_RECORD_INVALID")
         _need(
             existing_bytes == expected_bytes,
             "Immutable review conflict",
@@ -578,13 +590,17 @@ def _load_rev_file(root: Path, tid: str, path: Path) -> tuple[dict[str, Any], st
     scope.validate_task_governance_path(
         root, tid, "reviews", path.name, allow_missing=False, require_single_link=True
     )
-    val = read_task_dict(
-        root,
-        tid,
-        Path("reviews") / path.name,
-        contract_name="review-record",
-        code="REVIEW_RECORD_INVALID",
-    )
+    try:
+        val = read_task_dict(
+            root,
+            tid,
+            Path("reviews") / path.name,
+            contract_name="review-record",
+            code="REVIEW_RECORD_INVALID",
+        )
+    except ValueError as exc:
+        raise ContractError("Unreadable review", code="REVIEW_STORAGE_INVALID") from exc
+    _canonical_bytes_strict(val, code="REVIEW_STORAGE_INVALID")
     _need(val.get("task_id") == tid, "Review task mismatch", "REVIEW_RECORD_INVALID")
     rid, rev = val.get("review_id"), val.get("revision")
     _need(
@@ -602,25 +618,34 @@ def _read_ctx(
 ) -> dict[str, Any]:
     _need(_valid_sha256(digest), "Invalid review context", code)
     assert isinstance(digest, str)
+    expected_name = f"{digest}.json"
     ctx_path = scope.validate_task_governance_path(
         root,
         tid,
         "review-contexts",
-        f"{digest}.json",
+        expected_name,
         allow_missing=True,
         require_single_link=True,
     )
     _assert_no_case_alias(
-        ctx_path, message="Invalid context filename", code="REVIEW_CONTEXT_HASH_INVALID"
+        ctx_path.parent,
+        expected_name,
+        message="Invalid context filename",
+        code="REVIEW_CONTEXT_HASH_INVALID",
     )
     _need(ctx_path.is_file(), "Missing review context", code)
-    return read_task_dict(
-        root,
-        tid,
-        Path("review-contexts") / f"{digest}.json",
-        contract_name="review-context",
-        code=code,
-    )
+    try:
+        val = read_task_dict(
+            root,
+            tid,
+            Path("review-contexts") / expected_name,
+            contract_name="review-context",
+            code=code,
+        )
+    except ValueError as exc:
+        raise ContractError("Unreadable review", code="REVIEW_STORAGE_INVALID") from exc
+    _canonical_bytes_strict(val, code="REVIEW_STORAGE_INVALID")
+    return val
 
 
 def _load_review_revisions(root: Path, tid: str, review_id: str) -> list[dict[str, Any]]:
@@ -788,16 +813,18 @@ def record_review(
     n_act, root, tid = actor.strip(), repository_root.resolve(), task_id
     _need(bool(n_act), "Review actor is required", "REVIEW_ACTOR_INVALID")
     _preflight_ledger_files(root, tid, allow_missing_ledger=False)
-    cand = (
-        storage.read_json_object(
-            input_path,
-            message="Invalid review input",
-            code="REVIEW_INPUT_INVALID",
-            error_cls=ContractError,
-        )
-        if isinstance(input_path, Path)
-        else dict(input_path)
-    )
+    if isinstance(input_path, Path):
+        try:
+            cand = storage.read_json_object(
+                input_path,
+                message="Invalid review input",
+                code="REVIEW_INPUT_INVALID",
+                error_cls=ContractError,
+            )
+        except ValueError as exc:
+            raise ContractError("Invalid review input", code="REVIEW_INPUT_INVALID") from exc
+    else:
+        cand = dict(input_path)
     _need(isinstance(cand, dict), "Invalid review input", "REVIEW_INPUT_INVALID")
     _need(_valid_review_id(cand.get("review_id")), "Invalid review ID", "REVIEW_RECORD_INVALID")
     cand_fs = cand.get("findings")
@@ -847,8 +874,10 @@ def record_review(
         require_single_link=True,
     )
     rev_path = _record_path(root, tid, rid, rev)
-    ctx_exists = _preflight_immutable_target(ctx_path, ctx, validate_context=True)
-    rev_exists = _preflight_immutable_target(rev_path, cand)
+    ctx_exists = _preflight_immutable_target(
+        ctx_path, ctx, expected_name=f"{ctx_digest}.json", validate_context=True
+    )
+    rev_exists = _preflight_immutable_target(rev_path, cand, expected_name=f"{rid}-r{rev:04d}.json")
     if rid in ev_state.bindings:
         ev_stage, ev_digest = ev_state.bindings[rid]
         _need(
@@ -1061,7 +1090,9 @@ def resolve_review_finding(
     validate_review_record(cand, ctx)
     rev_num = int(cand["revision"])
     next_path = _record_path(root, tid, review_id, rev_num)
-    if not _preflight_immutable_target(next_path, cand):
+    if not _preflight_immutable_target(
+        next_path, cand, expected_name=f"{review_id}-r{rev_num:04d}.json"
+    ):
         atomic_write_json(next_path, cand)
     _ensure_review_event(
         root, tid, "review_finding_resolved", actor, review_id, rev_num, fid=finding_id

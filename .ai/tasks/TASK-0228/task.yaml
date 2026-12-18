@@ -76,8 +76,8 @@ goal: Harden Git context observation, path/scope containment, and review/verifie
 repository_id: b85e5a53-4935-4436-bdbc-c26a241bfae8
 schema_version: '1.0'
 spec_frozen_at: '2026-12-18T16:47:17Z'
-subject_commit: 5d67d2d4b43fce4a669da9d80e4365c87a8be7dd
+subject_commit: e89fe03f050cec55c28fb9656ba85abd891705ac
 task_id: TASK-0228
-updated_at: '2026-12-18T19:33:25Z'
+updated_at: '2026-12-18T20:05:49Z'
 worktree_dirty: false
 worktree_dirty_paths: []

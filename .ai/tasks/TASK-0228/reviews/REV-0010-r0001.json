@@ -1,0 +1,78 @@
+{
+  "context_sha256": "d65c7685aed8e0738bcccb2d02e79eb46306f441c998d6e579bedb1f4fae12b4",
+  "findings": [
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0228/reviews/REV-0009-r0001.json",
+        "src/aiflow/scope.py",
+        "src/aiflow/review_service.py",
+        "tests/unit/test_review_records.py"
+      ],
+      "finding_id": "RF-001",
+      "location": {
+        "line": 511,
+        "path": "src/aiflow/review_service.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Windows Path.resolve() restores the stored filename before _assert_no_case_alias compares it. With both resolution and enumeration returning <digest>.JSON, assessment accepted APPROVE and registration requested an r1 write and event. The test changes only enumeration. Compare directory entries with the original lowercase digest filename in both preflight and _read_ctx."
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0228/spec.md",
+        ".ai/tasks/TASK-0228/reviews/REV-0009-r0001.json",
+        "src/aiflow/review_service.py",
+        "src/aiflow/storage.py",
+        "tests/unit/test_review_records.py"
+      ],
+      "finding_id": "RF-002",
+      "location": {
+        "line": 588,
+        "path": "src/aiflow/review_service.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "An escaped lone surrogate in a logged r1 summary passes _load_rev_file. Assessment accepted that approval, another registration requested a new record and event, and resolution reached UTF-8 serialization of r2. Check canonical encoding on every loaded revision and raise REVIEW_STORAGE_INVALID before approval or writes."
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0228/spec.md",
+        "src/aiflow/review_service.py",
+        "src/aiflow/storage.py",
+        "tests/unit/test_review_records.py"
+      ],
+      "finding_id": "RF-003",
+      "location": {
+        "line": 539,
+        "path": "src/aiflow/review_service.py"
+      },
+      "severity": "low",
+      "status": "open",
+      "title": "Candidate encoding is checked only if the target already exists. With both targets absent, an escaped lone surrogate in the new summary reaches the context write before r1 serialization fails. Validate the candidate before either write and assert that both files remain absent."
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0228/spec.md",
+        "src/aiflow/review_service.py",
+        "src/aiflow/storage.py"
+      ],
+      "finding_id": "RF-004",
+      "location": {
+        "line": 533,
+        "path": "src/aiflow/review_service.py"
+      },
+      "severity": "low",
+      "status": "open",
+      "title": "A 5,000-digit revision in an existing r1 raises a bare ValueError from json.loads on Python 3.11 during replay and chain loading. Map this parse failure to REVIEW_STORAGE_INVALID at the review read boundary while preserving STORAGE_READ_FAILED for non-UTF-8 files."
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-18T20:05:15Z",
+  "review_id": "REV-0010",
+  "review_stage": "implementation",
+  "reviewer": "codex-independent-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "Both diffs, all four hashes, the 11-file scope and production import boundaries checked. Working-tree V1 logs for e89fe03f show 10/10 checks passed, 1,334 tests passed, 12 skipped, 93% total, 86.96% branch and 97% diff coverage. REV-0009 RF-002 and RF-004 are closed. RF-001 rejects review filename aliases but misses Windows context aliases. RF-003 fixes exact replay and context decoding but misses other review reads. All probe writes were intercepted.",
+  "task_id": "TASK-0228"
+}
