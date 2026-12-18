@@ -13,7 +13,9 @@ from pathlib import Path
 from typing import Any, Literal, NoReturn, cast
 
 import yaml
-from referencing.exceptions import Unresolvable
+from jsonschema import exceptions as jsonschema_exceptions  # type: ignore[import-untyped]
+from referencing import exceptions as referencing_exceptions
+from referencing.jsonschema import UnknownDialect
 
 from aiflow.contracts import (
     SCHEMA_RELATIVE_DIRECTORY,
@@ -36,6 +38,7 @@ _STRICT_ERRORS = (
     json.JSONDecodeError,
     AiflowError,
     OSError,
+    subprocess.TimeoutExpired,
     UnicodeDecodeError,
     AttributeError,
     KeyError,
@@ -43,7 +46,16 @@ _STRICT_ERRORS = (
     IndexError,
     OverflowError,
     RecursionError,
-    Unresolvable,
+    re.error,
+    referencing_exceptions.CannotDetermineSpecification,
+    referencing_exceptions.NoInternalID,
+    referencing_exceptions.Unresolvable,
+    UnknownDialect,
+    jsonschema_exceptions.FormatError,
+    jsonschema_exceptions.SchemaError,
+    jsonschema_exceptions.UndefinedTypeCheck,
+    jsonschema_exceptions.UnknownType,
+    jsonschema_exceptions.ValidationError,
 )
 
 
@@ -163,10 +175,9 @@ def _task_dir(task_id: str) -> str:
     return f".ai/tasks/{task_id}"
 
 
-def verify_closeout(
-    root: Path, base: str, head: str, task_id: str, *, reject_other_paths: bool = False
+def _verify_closeout_impl(
+    root: Path, base: str, head: str, task_id: str, *, reject_other_paths: bool
 ) -> None:
-    """Verify a post-merge task closeout against the exact PR Git snapshots."""
     d = _task_dir(task_id)
     expected_paths = {f"{d}/task.yaml", f"{d}/events.jsonl"}
     with schema_directory_context(root / SCHEMA_RELATIVE_DIRECTORY):
@@ -196,13 +207,7 @@ def verify_closeout(
                 f"{task_id}: closeout must update only task.yaml and events.jsonl",
             )
             orig, cur = _load_task(root, fork, d), _load_task(root, head, d)
-        if reject_other_paths:
-            try:
-                ident = _git_text(root, "show", f"{base}:.ai/repository-id")
-            except _STRICT_ERRORS as err:
-                raise ValueError(f"{task_id}: closeout verification failed: {err}") from err
-        else:
-            ident = _git_text(root, "show", f"{base}:.ai/repository-id")
+        ident = _git_text(root, "show", f"{base}:.ai/repository-id")
         ok_o = (orig["task_id"], orig["repository_id"], orig["current_state"]) == (
             task_id,
             ident,
@@ -217,52 +222,60 @@ def verify_closeout(
             hist.startswith(prev) and len(hist[len(prev) :].splitlines()) == 1,
             f"{task_id}: expected exactly one appended merge event",
         )
+        events = [json.loads(ln) for ln in hist.splitlines()]
+        _req(
+            replay_events(events, task_id=task_id) == "MERGED",
+            f"{task_id}: closeout history did not reach MERGED",
+        )
+        last = events[-1]
+        ok_l = last["event_type"] == "merge_recorded" and last["from_state"] == "APPROVED_FOR_MERGE"
+        ok_c = cur == {**orig, "current_state": "MERGED", "updated_at": last["occurred_at"]}
+        _req(ok_l and ok_c, f"{task_id}: expected the native close transition")
+        merge = last["payload"].get("merge_commit")
+        _req(
+            isinstance(merge, str)
+            and last["payload"] == {"result": "merged", "merge_commit": merge},
+            f"{task_id}: expected the native merge event payload",
+        )
+        require_merge_commit(
+            root, merge, base_commit=orig["base_commit"], subject_commit=orig["subject_commit"]
+        )
+        _req(
+            _git_text(root, "merge-base", merge, base, encoding="ascii") == merge,
+            f"{task_id}: recorded merge is not in the target branch history",
+        )
 
-        def _verify_events_and_merge() -> None:
-            events = [json.loads(ln) for ln in hist.splitlines()]
-            _req(
-                replay_events(events, task_id=task_id) == "MERGED",
-                f"{task_id}: closeout history did not reach MERGED",
-            )
-            last = events[-1]
-            ok_l = (
-                last["event_type"] == "merge_recorded"
-                and last["from_state"] == "APPROVED_FOR_MERGE"
-            )
-            ok_c = cur == {**orig, "current_state": "MERGED", "updated_at": last["occurred_at"]}
-            _req(ok_l and ok_c, f"{task_id}: expected the native close transition")
-            merge = last["payload"].get("merge_commit")
-            _req(
-                isinstance(merge, str)
-                and last["payload"] == {"result": "merged", "merge_commit": merge},
-                f"{task_id}: expected the native merge event payload",
-            )
-            require_merge_commit(
-                root, merge, base_commit=orig["base_commit"], subject_commit=orig["subject_commit"]
-            )
-            _req(
-                _git_text(root, "merge-base", merge, base, encoding="ascii") == merge,
-                f"{task_id}: recorded merge is not in the target branch history",
-            )
 
-        if reject_other_paths:
-            try:
-                _verify_events_and_merge()
-            except _STRICT_ERRORS as err:
-                raise ValueError(f"{task_id}: closeout verification failed: {err}") from err
-        else:
-            _verify_events_and_merge()
+def verify_closeout(
+    root: Path, base: str, head: str, task_id: str, *, reject_other_paths: bool = False
+) -> None:
+    """Verify a post-merge task closeout against the exact PR Git snapshots."""
+    if not reject_other_paths:
+        _verify_closeout_impl(root, base, head, task_id, reject_other_paths=False)
+        return
+    try:
+        _verify_closeout_impl(root, base, head, task_id, reject_other_paths=True)
+    except ValueError:
+        raise
+    except _STRICT_ERRORS as err:
+        raise ValueError(f"{task_id}: closeout verification failed: {err}") from err
 
 
 def verify_implementation_range(root: Path, base: str, head: str, task_id: str) -> None:
     """Verify an implementation PR's complete Git range against its governed task bounds."""
+    try:
+        _verify_implementation_range_impl(root, base, head, task_id)
+    except ValueError:
+        raise
+    except _STRICT_ERRORS as err:
+        raise ValueError(f"{task_id}: implementation range verification failed: {err}") from err
+
+
+def _verify_implementation_range_impl(root: Path, base: str, head: str, task_id: str) -> None:
     with schema_directory_context(root / SCHEMA_RELATIVE_DIRECTORY):
         d = _task_dir(task_id)
         task = _load_task_strict(root, head, d)
-        try:
-            ident = _git_text(root, "show", f"{base}:.ai/repository-id")
-        except _STRICT_ERRORS as err:
-            raise ValueError(f"{task_id}: repository-id check failed: {err}") from err
+        ident = _git_text(root, "show", f"{base}:.ai/repository-id")
         _req(
             (task["task_id"], task["repository_id"]) == (task_id, ident),
             f"{task_id}: task must belong to this repository",
@@ -354,6 +367,15 @@ def verify_implementation_range(root: Path, base: str, head: str, task_id: str) 
 
 def verify_ci_evidence(root: Path, task_id: str, evidence_path: Path) -> None:
     """Verify untrusted CI evidence against the task's authoritative verification plan."""
+    try:
+        _verify_ci_evidence_impl(root, task_id, evidence_path)
+    except ValueError:
+        raise
+    except _STRICT_ERRORS as err:
+        raise ValueError(f"{task_id}: CI evidence verification failed: {err}") from err
+
+
+def _verify_ci_evidence_impl(root: Path, task_id: str, evidence_path: Path) -> None:
     with schema_directory_context(root / SCHEMA_RELATIVE_DIRECTORY):
         d = _task_dir(task_id)
         _req(

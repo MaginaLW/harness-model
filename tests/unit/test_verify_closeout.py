@@ -390,7 +390,7 @@ def test_strict_closeout_rejects_outside_paths_crisscross_gitlink_and_preserves_
 def test_retained_compatibility_with_utf16_and_ignored_gitlink(
     failed: tuple[Path, str, str],
 ) -> None:
-    """RF-018 / RF-037: verify_retained preserves compatibility with UTF-16 task and ignored sub."""
+    """RF-018 / RF-044: verify_retained preserves legacy UTF-16 and task-dir ignored gitlink."""
     froot, fbefore, fhead = failed
     tpath = froot / f".ai/tasks/{TASK}/task.yaml"
     run_git(froot, "switch", "--detach", fhead)
@@ -398,9 +398,146 @@ def test_retained_compatibility_with_utf16_and_ignored_gitlink(
     commit_all(froot, "utf16 retained task")
     verify_retained(froot, fbefore, run_git(froot, "rev-parse", "HEAD"), TASK)
 
-    run_git(froot, "switch", "--detach", fhead)
-    sub_head = _add_ignored_gitlink(froot, "submod", fbefore, "ignored gitlink on retained")
-    verify_retained(froot, fbefore, sub_head, TASK)
+    # RF-044: seed ignore=all gitlink INSIDE .ai/tasks/TASK-0001/ before retained comparison,
+    # update its pointer afterward, verify legacy diff omits it while --ignore-submodules=none
+    # reports it, and confirm verify_retained preserves legacy behavior.
+    sub_rel = f".ai/tasks/{TASK}/submod"
+    run_git(froot, "switch", "--detach", fbefore)
+    before_sub = _add_ignored_gitlink(froot, sub_rel, fbefore, "seed ignored task gitlink")
+    make_failed(froot, {"conclusion": "failed"})
+    (froot / f".ai/tasks/{TASK}/failure-notes.md").write_text(
+        "Preserve the failed verification.\n", encoding="utf-8"
+    )
+    commit_all(froot, "retain failed with task gitlink")
+    sub_updated = _add_ignored_gitlink(froot, sub_rel, fhead, "update ignored task gitlink")
+    legacy_diff = run_git(
+        froot,
+        "diff",
+        "--no-renames",
+        "--name-status",
+        before_sub,
+        sub_updated,
+        "--",
+        f".ai/tasks/{TASK}",
+    )
+    strict_diff = run_git(
+        froot,
+        "diff",
+        "--no-renames",
+        "--ignore-submodules=none",
+        "--name-status",
+        before_sub,
+        sub_updated,
+        "--",
+        f".ai/tasks/{TASK}",
+    )
+    assert sub_rel not in legacy_diff
+    assert sub_rel in strict_diff
+    verify_retained(froot, before_sub, sub_updated, TASK)
+
+
+def test_strict_schema_and_git_error_normalization(
+    closed: tuple[Path, str, str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RF-041 / RF-042: strict boundaries normalize schema/referencing/re/OS/timeout errors."""
+    root, merge, head = closed
+    task_schema_p = root / ".ai/schemas/task.schema.json"
+    saved_task_schema = task_schema_p.read_bytes()
+    orig_task_schema = json.loads(saved_task_schema)
+
+    schema_muts: list[tuple[str, dict[str, Any]]] = [
+        (
+            "no_dialect",
+            {k: v for k, v in orig_task_schema.items() if k != "$schema"},
+        ),
+        (
+            "unknown_dialect",
+            {**orig_task_schema, "$schema": "https://example.invalid/unknown-dialect"},
+        ),
+        (
+            "unknown_type",
+            {"$schema": orig_task_schema["$schema"], "type": "no_such_json_type"},
+        ),
+        (
+            "bad_pattern",
+            {
+                "$schema": orig_task_schema["$schema"],
+                "type": "object",
+                "properties": {"task_id": {"type": "string", "pattern": "[unclosed"}},
+            },
+        ),
+    ]
+    try:
+        for name, mutated in schema_muts:
+            task_schema_p.write_text(json.dumps(mutated), encoding="utf-8")
+            with pytest.raises(ValueError):
+                closeout_check.verify_closeout(root, merge, head, TASK, reject_other_paths=True)
+            cli_cl = _cli_sub(
+                root, "--base", merge, "--head", head, "--task", TASK, "--reject-other-paths"
+            )
+            assert cli_cl.returncode == 1 and "Traceback" not in cli_cl.stderr, (
+                name,
+                cli_cl.stderr,
+            )
+
+            with pytest.raises(ValueError):
+                closeout_check.verify_implementation_range(root, merge, head, TASK)
+            cli_rg = _cli_sub(
+                root, "--implementation-range", "--base", merge, "--head", head, "--task", TASK
+            )
+            assert cli_rg.returncode == 1 and "Traceback" not in cli_rg.stderr, (
+                name,
+                cli_rg.stderr,
+            )
+    finally:
+        task_schema_p.write_bytes(saved_task_schema)
+
+    # RF-041 on verify_ci_evidence with malformed evidence.schema.json.
+    ev_schema_p = root / ".ai/schemas/evidence.schema.json"
+    saved_ev_schema = ev_schema_p.read_bytes()
+    orig_ev_schema = json.loads(saved_ev_schema)
+    ev_file = tmp_path / "ev-rf041.json"
+    ev_file.write_text(json.dumps({"task_id": TASK}), encoding="utf-8")
+    try:
+        for name, mutated in (
+            ("no_dialect", {k: v for k, v in orig_ev_schema.items() if k != "$schema"}),
+            (
+                "bad_pattern",
+                {
+                    "$schema": orig_ev_schema["$schema"],
+                    "type": "object",
+                    "properties": {"task_id": {"type": "string", "pattern": "[unclosed"}},
+                },
+            ),
+        ):
+            ev_schema_p.write_text(json.dumps(mutated), encoding="utf-8")
+            with pytest.raises(ValueError):
+                closeout_check.verify_ci_evidence(root, TASK, ev_file)
+            cli_ev = _cli_sub(root, "--verify-evidence", "--task", TASK, "--evidence", str(ev_file))
+            assert cli_ev.returncode == 1 and "Traceback" not in cli_ev.stderr, (
+                name,
+                cli_ev.stderr,
+            )
+    finally:
+        ev_schema_p.write_bytes(saved_ev_schema)
+
+    # RF-042: nonexistent repo root (NotADirectoryError/FileNotFoundError) & TimeoutExpired.
+    missing_root = tmp_path / "nonexistent-repo-root"
+    with pytest.raises(ValueError):
+        closeout_check.verify_closeout(missing_root, merge, head, TASK, reject_other_paths=True)
+    with pytest.raises(ValueError):
+        closeout_check.verify_implementation_range(missing_root, merge, head, TASK)
+
+    def _raise_timeout(*_a: Any, **_kw: Any) -> Any:
+        raise subprocess.TimeoutExpired(["git"], 20)
+
+    monkeypatch.setattr(closeout_check.subprocess, "run", _raise_timeout)
+    with pytest.raises(ValueError):
+        closeout_check.verify_closeout(root, merge, head, TASK, reject_other_paths=True)
+    with pytest.raises(ValueError):
+        closeout_check.verify_implementation_range(root, merge, head, TASK)
 
 
 def _make_impl_repo(

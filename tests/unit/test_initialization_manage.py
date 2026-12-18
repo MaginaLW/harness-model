@@ -664,13 +664,19 @@ def test_external_python_ci_example_matches_managed_template_body() -> None:
         "fetch-depth": 0,
         "ref": "${{ github.event.pull_request.head.sha }}",
     }
+    assert pf_steps[1]["with"] == {"python-version": "3.11"}
+    assert pf_steps[2]["id"] == "verifier"
     assert pf_steps[2]["env"] == {
         "AIFLOW_WHEEL_PATH": "${{ vars.AIFLOW_WHEEL_PATH }}",
         "WORKSPACE_ROOT": "${{ github.workspace }}",
     }
     assert 'cd "$RUNNER_TEMP"' in pf_steps[2]["run"]
     assert 'python -I -m venv "$venv_dir"' in pf_steps[2]["run"]
-    assert '"$venv_dir/bin/python" -I -m pip install' in pf_steps[2]["run"]
+    assert '"$venv_dir/bin/python" -I -m pip install --upgrade pip' in pf_steps[2]["run"]
+    assert '"$venv_dir/bin/python" -I -m pip install -- "$spec"' in pf_steps[2]["run"]
+    assert 'echo "spec=$spec" >> "$GITHUB_OUTPUT"' in pf_steps[2]["run"]
+    assert 'echo "python=$venv_dir/bin/python" >> "$GITHUB_OUTPUT"' in pf_steps[2]["run"]
+    assert pf_steps[3]["id"] == "task"
     assert pf_steps[3]["env"] == {
         "AI_FLOW_TASK_ID": "${{ vars.AI_FLOW_TASK_ID }}",
         "AIFLOW_PYTHON": "${{ steps.verifier.outputs.python }}",
@@ -686,6 +692,8 @@ def test_external_python_ci_example_matches_managed_template_body() -> None:
     assert '"$AIFLOW_PYTHON" -I -c' in pf_steps[3]["run"]
     assert pf_steps[3]["run"].count('"$AIFLOW_PYTHON" -I -c') >= 2
     assert '"$AIFLOW_PYTHON" -I -m aiflow status "$task_id" --format json' in pf_steps[3]["run"]
+    assert 'echo "task_id=$task_id" >> "$GITHUB_OUTPUT"' in pf_steps[3]["run"]
+    assert 'echo "task_state=$task_state" >> "$GITHUB_OUTPUT"' in pf_steps[3]["run"]
     assert pf_steps[4]["env"] == {
         "AIFLOW_PYTHON": "${{ steps.verifier.outputs.python }}",
         "TASK_ID": "${{ steps.task.outputs.task_id }}",
@@ -721,6 +729,7 @@ def test_external_python_ci_example_matches_managed_template_body() -> None:
         "fetch-depth": 0,
         "ref": "${{ github.event.pull_request.head.sha }}",
     }
+    assert v_steps[1]["with"] == {"python-version": "3.11"}
     assert v_steps[2]["env"] == {
         "HEAD_SHA": "${{ github.event.pull_request.head.sha }}",
         "PR_HEAD_REF": "${{ github.head_ref }}",
@@ -766,14 +775,19 @@ def test_external_python_ci_example_matches_managed_template_body() -> None:
         "fetch-depth": 0,
         "ref": "${{ github.event.pull_request.head.sha }}",
     }
+    assert g_steps[2]["with"] == {"python-version": "3.11"}
     assert g_steps[3]["env"] == {
         "HEAD_SHA": "${{ github.event.pull_request.head.sha }}",
         "PR_HEAD_REF": "${{ github.head_ref }}",
     }
+    assert g_steps[4]["id"] == "verifier"
     assert g_steps[4]["env"] == pf_steps[2]["env"]
     assert 'cd "$RUNNER_TEMP"' in g_steps[4]["run"]
     assert 'python -I -m venv "$venv_dir"' in g_steps[4]["run"]
-    assert '"$venv_dir/bin/python" -I -m pip install' in g_steps[4]["run"]
+    assert '"$venv_dir/bin/python" -I -m pip install --upgrade pip' in g_steps[4]["run"]
+    assert '"$venv_dir/bin/python" -I -m pip install -- "$spec"' in g_steps[4]["run"]
+    assert 'echo "spec=$spec" >> "$GITHUB_OUTPUT"' in g_steps[4]["run"]
+    assert 'echo "python=$venv_dir/bin/python" >> "$GITHUB_OUTPUT"' in g_steps[4]["run"]
     assert g_steps[5]["uses"] == "actions/download-artifact@v4"
     assert g_steps[5]["with"] == {
         "name": "aiflow-ci-evidence",
