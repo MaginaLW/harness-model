@@ -22,7 +22,7 @@
 
 ## 范围
 
-严格限定于以下 **10 个** `allowed_scope` 文件（4 个生产源码模块 + 6 个测试文件，及追加式任务账本 `.ai/tasks/TASK-0228/**`）：
+严格限定于以下 **11 个** `allowed_scope` 文件（4 个生产源码模块 + 7 个测试文件，及追加式任务账本 `.ai/tasks/TASK-0228/**`）：
 
 ### 生产源码（4 文件）
 
@@ -77,7 +77,7 @@
    - `build_verifier_context`、`save_verifier_context` 与 `load_verifier_context` 在首次 `read_task_record_strict` 或元数据读取前先调用 `scope.validate_task_governance_directory(root, task_id)`（`REV-0001 RF-002`）；**`build_verifier_context` 在调用 `read_task_record_strict(root, task_id)` 前还对词法 `task.yaml`、`events.jsonl`、`task.yaml.next` 与 `classification.json` 调用 `scope.validate_task_governance_path(root, task_id, name, allow_missing=True, require_single_link=True)`**，确保悬空链接、逃逸链接与硬链接 `task.yaml.next` 立即抛出 `SCOPE_PATH_ESCAPE`（而非被 `.resolve()` 掩盖或抛 `STORAGE_PATH_ESCAPE`），待恢复常规 `task.yaml.next` 抛 `STATE_MATERIALIZATION_MISMATCH`（`REV-0004 RF-004`）。
    - `read_spec_digest`（`spec.md`）、`save_verifier_context`（先校验 `verifier-contexts` 目录 `expect_dir=True` 无 `require_single_link`，再校验 `verifier-contexts/<digest>.json` 叶子 `require_single_link=True`）与 `load_verifier_context`（先校验 `digest` 匹配 `^[0-9a-f]{64}$`，再校验 `verifier-contexts/<digest>.json` 叶子 `require_single_link=True`）均在读写前调用 `scope.validate_task_governance_path`（`read_spec_digest` 映射路径异常为 `exc_cls(..., code=code)`，verifier context 读写映射为 `ContractError(..., code="VERIFIER_CONTEXT_INVALID")`）。
 
-### 测试文件（6 文件）
+### 测试文件（7 文件）
 
 5. `tests/unit/test_scope.py`：覆盖 `GIT_NO_REPLACE_OBJECTS=1` 与 `GIT_NO_LAZY_FETCH=1`（`RF-009`）、`SCOPE_GIT_INVALID_COMMIT`、`--ignore-submodules=none`、严格 NUL 帧（缺尾 `\0`、内部空记录、rename/copy 两端字面 `\`，`RF-008`）、`assess_auto_scope(..., cache_patterns=())`、`ScopeAssessment.unsafe_paths`、`resolve_repository_path` 区分合法缺失后缀（已删除文件/目录/rename 源）与符号链接/junction/悬空链接/`(OSError, RuntimeError)`（`RF-007`）、`validate_task_governance_path` 拒绝驱动器相对名/ADS/NUL/分隔符同时保留 POSIX `name:part.txt`（`RF-006`），以及 `require_single_link=True` 仅拒绝多链接正则文件而放行 `st_nlink >= 2` 目录（`RF-001`）。
 6. `tests/unit/test_git_context.py`：更新 L178 与 L460 `exp_env`（含 `GIT_NO_REPLACE_OBJECTS="1"` 与 `GIT_NO_LAZY_FETCH="1"`，`RF-009`）、更新 L160–177 与 **L318**（`RF-010`）桩序列含第 4 次 `ls-files -v -z` 并保留 `.git/index` 字节与 mtime 断言、更新 L547–555 `commits_are_ancestral` 桩含 `cat-file --batch-check=%(objecttype)` + `merge-base`；覆盖 `ignore=all` 子模块、`assume-unchanged`/`skip-worktree` 索引标志、重复冲突阶段保留与畸形标签/缺尾 `\0` 拒绝（`GIT_STATUS_INVALID`），并明确保留非 UTF-8 原始字节返回 `GIT_OUTPUT_INVALID`、`status` 成功时 `branch.oid`（`GIT_HEAD_UNAVAILABLE`/`GIT_HEAD_INVALID`）与 `branch.head`（`GIT_BRANCH_UNAVAILABLE`）字段专用诊断、以及 `status` 失败时既有 `HEAD`/分支错误优先级（`REV-0003 RF-004`、`REV-0004 RF-005`）；覆盖不解包 annotated tag（`VERIFY_*_NOT_COMMIT`）、tree/blob（`VERIFY_*_NOT_COMMIT`）、缺失对象（`VERIFY_*_MISSING`）、断链（`VERIFY_*_UNREACHABLE`）、超时/非 `{0,1}` 退出码不折叠且零同步、链接 `.ai` 在读取 `.ai/repository-id` 前即抛 `SCOPE_PATH_ESCAPE`（`RF-002`），以及 `sync_cand` 复用 `worktree_scope_paths`。
@@ -85,6 +85,7 @@
 8. `tests/unit/test_review_records.py`：将 `_committed_diff_summary` 桩字节更新为 `-z` NUL 分隔格式，断言 `GIT_NO_REPLACE_OBJECTS=1`、`GIT_NO_LAZY_FETCH=1` 与 `--ignore-submodules=none`；覆盖非 ASCII 文件名、字面 `\`、缺尾 `\0`、非法 SHA、`build_review_context` 对硬链接 `spec.md` 与链接治理目录的拒绝；覆盖 `record_review` 与 `resolve_review_finding` 对同卷硬链接 `events.jsonl`（`SCOPE_PATH_ESCAPE` 且双别名与账本零变更，`REV-0002 RF-001`）、逃逸/悬空 `task.yaml.next`（`SCOPE_PATH_ESCAPE`）与待恢复常规 `task.yaml.next`（`STATE_MATERIALIZATION_MISMATCH`）的零写入拒绝（`REV-0003 RF-003`）；覆盖 `A`（`APPROVE` 含未解决低危 finding）与 `B`（`REQUEST_CHANGES` 含未解决高危 finding）在同上下文下，首次解决 `A` 被写前拒绝（`REVIEW_RECORD_STALE` 零写入）且 `latest_review_event_from_log`/`latest_review_assessment` 仍按最后 `review_recorded` 选中 `B`（`REV-0005 RF-001`）；覆盖 `A` 的 `r1` 与上下文文件在事件追加失败后成为挂起未登记项时，竞争记录同阶段 `B`、解决同阶段 finding 与 `latest_review_assessment` 均被阻断（`REVIEW_IMMUTABLE_CONFLICT` 零写入）直至立即精确重试 `A` 恢复成功（`REV-0005 RF-002`）；覆盖仅篡改较新 `design` 拒审事件的 `review_stage` 为 `"implementation"` 在阶段筛选前即抛 `REVIEW_CONTEXT_MISMATCH` 而非回退旧 `design` `APPROVE`（`REV-0005 RF-003`）；覆盖含尾部换行 `finding_id`（`"RF-001\n"`）在 `record_review`、`resolve_review_finding` 与事件读取均零写入抛 `REVIEW_RECORD_INVALID`（`REV-0005 RF-004`）；覆盖 `resolve_review_finding` 对已解决 finding 重试零追加且不顶替最新 `REQUEST_CHANGES`（`REV-0004 RF-001`）；覆盖缺失 `r1` 或在 `r2` 篡改 `outcome`/`summary`/非 resolution 字段返回 `REVIEW_RECORD_INVALID` 零写入（`REV-0004 RF-002`）；覆盖畸形较新事件（如 `"1"`）抛 `REVIEW_RECORD_INVALID` 而非回退旧 `APPROVE`（`REV-0004 RF-003`）；覆盖改绑摘要或缺失/篡改落盘上下文（`REV-0002 RF-002`）、指向另一有效上下文（`REVIEW_CONTEXT_MISMATCH`，`REV-0003 RF-002`）、篡改上下文内容（`REVIEW_CONTEXT_HASH_INVALID`，`REV-0002 RF-003`）、已存在 `review_recorded` 但缺失 `r0001`（`REVIEW_IMMUTABLE_CONFLICT`，`REV-0003 RF-001`）、双目标冲突/不可读零写入与精确重放幂等成功（`REV-0002 RF-004`）、`REV-*`/`REV-0001\n` 返回 `REVIEW_RECORD_INVALID`（`REV-0002 RF-006`），以及符号链接、硬链接、损坏 JSON 与文件名/task_id 不匹配的拒绝。
 9. `tests/unit/test_verifier_service.py`：将 `_diff_summary` 桩字节更新为 `-z` NUL 分隔格式，断言 `GIT_NO_REPLACE_OBJECTS=1`、`GIT_NO_LAZY_FETCH=1` 与 `--ignore-submodules=none`；覆盖非 ASCII 文件名、字面 `\`、缺尾 `\0`、非法 SHA、链接治理目录先于元数据读取拒绝（`RF-002`）、`build_verifier_context` 对悬空/逃逸 `task.yaml.next`（`SCOPE_PATH_ESCAPE`）与待恢复常规 `task.yaml.next`（`STATE_MATERIALIZATION_MISMATCH`）的拒绝（`REV-0004 RF-004`），以及 `save_verifier_context` / `load_verifier_context` / `read_spec_digest` 对悬空符号链接与硬链接的拒绝（且验证目录多链接不被误拒，`RF-001`）。
 10. `tests/integration/test_advise_command.py`：将 `real_symlink=True` 的 `link.txt` 分支对齐为验证 `scope.py` 新的无条件禁符号链接契约（`worktree_dirty_out_of_scope`），同时保留 `120000` Git 索引模式用例。
+11. `tests/unit/test_verify_closeout.py`：仅对齐 `test_verify_ci_evidence_plan_checks_and_policy_blockers` 中 Case A（第 1207 行）的 `ValueError` 正则断言为 `"committed PR paths exceed allowed scope: src/mod\\.py"`，以匹配冻结规格中 `scope.resolve_repository_path` 将 Python 3.11 符号链接环 `RuntimeError` 映射为 `SCOPE_PATH_ESCAPE` 并经 `assess_scope` 收入 `out_of_scope` 的 fail-closed 行为（完整保留 CLI 退出码 `1` 及 Case B/C/D 的 `"Symlink loop"` 断言）。
 
 ## 非目标
 
@@ -94,14 +95,14 @@
 
 ## 验收条件
 
-1. 聚焦测试 `uv run --locked python -m pytest tests/unit/test_scope.py tests/unit/test_git_context.py tests/integration/test_verification_git_scope.py tests/unit/test_review_records.py tests/unit/test_verifier_service.py tests/integration/test_advise_command.py tests/unit/test_advisory_service.py tests/integration/test_review_command.py tests/integration/test_cli_repository_root.py tests/unit/test_cli_error_output.py tests/unit/test_import_boundaries.py -q` 全部通过。
+1. 聚焦测试 `uv run --locked python -m pytest tests/unit/test_scope.py tests/unit/test_git_context.py tests/integration/test_verification_git_scope.py tests/unit/test_review_records.py tests/unit/test_verifier_service.py tests/integration/test_advise_command.py tests/unit/test_verify_closeout.py tests/unit/test_advisory_service.py tests/integration/test_review_command.py tests/integration/test_cli_repository_root.py tests/unit/test_cli_error_output.py tests/unit/test_import_boundaries.py -q` 全部通过。
 2. `uv run --locked ruff check .`、`uv run --locked ruff format --check .`、`uv run --locked mypy`、`git diff --check` 全部通过。
 3. 完整 V1 校验 `uv run --locked python -m aiflow verify TASK-0228 --actor implementer`（10/10 必需检查，含全量测试、`>=85%` 总/分支覆盖率、`>=90%` diff 覆盖率）全部通过。
 4. 独立跨家族设计与实现评审均为 `APPROVE`（0 open critical/high findings），本地 `uv run --locked python -m aiflow gate TASK-0228 --format json` 返回 `"passed": true`。
 
 ## 禁止动作
 
-- 禁止修改 10 个 `allowed_scope` 之外的任何文件或历史任务账本。
+- 禁止修改 11 个 `allowed_scope` 之外的任何文件或历史任务账本。
 - 禁止调用外部付费 API（`paid_external_call`）、弱化 CI 门禁、跳过独立评审、推送 tag、强推或直接推送 `main`。
 - 禁止在任何 tracked 文档或任务账本中写入本机路径、机器名或用户名。
 
@@ -124,5 +125,5 @@
 
 ## 回滚
 
-- 本任务仅限分支 `codex/task-b1-git-scope-path-hardening` 内 10 个 `allowed_scope` 文件及 `.ai/tasks/TASK-0228/**`，无 schema 破坏性变更。
+- 本任务仅限分支 `codex/task-b1-git-scope-path-hardening` 内 11 个 `allowed_scope` 文件及 `.ai/tasks/TASK-0228/**`，无 schema 破坏性变更。
 - 合入前可直接丢弃分支或 `git revert`；合入 `main` 后可通过单个 `git revert -m 1 <merge_commit>` 完整恢复。

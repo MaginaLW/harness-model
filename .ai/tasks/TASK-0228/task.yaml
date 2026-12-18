@@ -9,6 +9,7 @@ allowed_scope:
 - tests/unit/test_review_records.py
 - tests/unit/test_verifier_service.py
 - tests/integration/test_advise_command.py
+- tests/unit/test_verify_closeout.py
 base_commit: af4f4b154ca88de1e6e8e534b3fcbc77d60a09e5
 branch: codex/task-b1-git-scope-path-hardening
 created_at: '2026-12-18T14:07:34Z'
@@ -41,6 +42,7 @@ decision_units:
   - tests/unit/test_review_records.py
   - tests/unit/test_verifier_service.py
   - tests/integration/test_advise_command.py
+  - tests/unit/test_verify_closeout.py
   inputs: []
   permission_requirements: []
   planned_actions:
@@ -68,14 +70,14 @@ forbidden_actions:
 - delete
 - secret_export
 - paid_external_call
-frozen_spec_sha256: b158fb9e7623421cb2aaacc94007716fd7693b8b2f67f212ca6a177b6f5ef8b4
+frozen_spec_sha256: 38b5b824d2c518d0a02372805bf8a083edf333e3cc0abb5bb15c23336b618708
 goal: Harden Git context observation, path/scope containment, and review/verifier
   diff summary consistency (Task B1)
 repository_id: b85e5a53-4935-4436-bdbc-c26a241bfae8
 schema_version: '1.0'
-spec_frozen_at: '2026-12-18T15:09:51Z'
-subject_commit: af4f4b154ca88de1e6e8e534b3fcbc77d60a09e5
+spec_frozen_at: '2026-12-18T16:47:17Z'
+subject_commit: 31be6d89b7ad84d75e2ceca4b3e5f9e7f637071b
 task_id: TASK-0228
-updated_at: '2026-12-18T15:22:13Z'
+updated_at: '2026-12-18T16:53:41Z'
 worktree_dirty: false
 worktree_dirty_paths: []
