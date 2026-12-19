@@ -41,5 +41,20 @@
     "spec_sha256": "38b5b824d2c518d0a02372805bf8a083edf333e3cc0abb5bb15c23336b618708",
     "subject_commit": "b3d2cbab161934e127d4337d761e71d21ca687f9",
     "task_id": "TASK-0228"
+  },
+  {
+    "actor": "project-owner",
+    "approval_type": "code",
+    "approved_at": "2026-12-19T01:48:50Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "af4f4b154ca88de1e6e8e534b3fcbc77d60a09e5",
+    "decision_unit_id": "DU-001",
+    "evidence_sha256": "3c96441903dde4454e9b9a6c8e960e9c519a4ffa3b9420146c93708eb13ada73",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权: current-version independent implementation review REV-0012 APPROVE with 0 open critical/high findings, V1 verify 10/10 passed on subject_commit 150fa601 after Linux CI fixes, no owner-only items",
+    "schema_version": "1.0",
+    "spec_sha256": "38b5b824d2c518d0a02372805bf8a083edf333e3cc0abb5bb15c23336b618708",
+    "subject_commit": "150fa601f2d49782200947b31b2ff44262008feb",
+    "task_id": "TASK-0228"
   }
 ]

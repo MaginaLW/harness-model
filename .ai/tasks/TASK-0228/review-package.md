@@ -8,9 +8,9 @@
 
 - 基线提交：`af4f4b154ca88de1e6e8e534b3fcbc77d60a09e5`（`main`）
 - 候选分支：`codex/task-b1-git-scope-path-hardening`
-- 候选 `subject_commit`：`b3d2cbab161934e127d4337d761e71d21ca687f9`
+- 候选 `subject_commit`：`150fa601f2d49782200947b31b2ff44262008feb`
 - 冻结规格：`.ai/tasks/TASK-0228/spec.md`（`spec_sha256: 38b5b824d2c518d0a02372805bf8a083edf333e3cc0abb5bb15c23336b618708`），经设计评审 `REV-0006` 与增量扩域评审 `REV-0007`（均 `APPROVE`，0 open critical/high）及常设授权 `spec` 批准冻结。
-- 独立实现评审历经 `REV-0008`（关闭 10 项发现）-> `REV-0009`（关闭 4 项发现）-> `REV-0010`（关闭 4 项发现）-> `REV-0011`（`APPROVE`，0 open findings）。
+- 独立实现评审历经 `REV-0008`（关闭 10 项发现）-> `REV-0009`（关闭 4 项发现）-> `REV-0010`（关闭 4 项发现）-> `REV-0011`（`APPROVE`，0 open findings）-> Linux CI 2 项跨平台根因修复（`150fa601`）-> `REV-0012`（`APPROVE`，0 open findings）。
 
 ## 代码地图
 
@@ -34,8 +34,8 @@
 ## 证据
 
 - 已验证：
-  - `uv run --locked python -m aiflow verify TASK-0228 --actor implementer`（`subject_commit: b3d2cbab161934e127d4337d761e71d21ca687f9`，`evidence_sha256: c604a6f29fb2ec5d8b59f45c588e40b53556a14b3e597b5bf29d4a054e3905fa`）：10/10 必需检查全部通过（`contract`、`scope`、`ruff_check`、`ruff_format_check`、`smoke`、`unit_tests`、`regression_tests`、`mypy`、`coverage_xml`、`diff_coverage`），全量测试 `1,335 passed, 12 skipped, 0 failed`，总覆盖率 `93%`，分支覆盖率 `86.97%`，diff 覆盖率 `96%`（672 行，21 行未覆盖，均超过 `85%` / `90%` 门禁阈值）。
-  - 本地独立只读 Codex 实现复审 `REV-0011`（`context_sha256: 011f0c54e9c520a72463ed6cc944bd156e7e83581d18f52cbebce8f7694403dd`）返回 `APPROVE`（0 open findings），确认 `REV-0008`/`REV-0009`/`REV-0010` 全部发现已关闭且无新增回归。
+  - `uv run --locked python -m aiflow verify TASK-0228 --actor implementer`（`subject_commit: 150fa601f2d49782200947b31b2ff44262008feb`，`evidence_sha256: 3c96441903dde4454e9b9a6c8e960e9c519a4ffa3b9420146c93708eb13ada73`）：10/10 必需检查全部通过（`contract`、`scope`、`ruff_check`、`ruff_format_check`、`smoke`、`unit_tests`、`regression_tests`、`mypy`、`coverage_xml`、`diff_coverage`），全量测试 `1,335 passed, 12 skipped, 0 failed`，总覆盖率 `93%`，分支覆盖率 `86.97%`，diff 覆盖率 `96%`（674 行，21 行未覆盖，均超过 `85%` / `90%` 门禁阈值）。
+  - 本地独立只读 Codex 实现复审 `REV-0012`（`context_sha256: 16cb300f86848e4dd488b1c2179cd1cc39bdbf727939dc4a4fe7f055c1c8b159`）返回 `APPROVE`（0 open findings），确认 Linux CI 修复与 `REV-0008`/`REV-0009`/`REV-0010` 全部发现已关闭且无新增回归。
   - `uv run --locked python -m aiflow validate TASK-0228` 通过（`TASK-0228 valid`）。
 - 未验证：
   - 远端推送至 `MaginaLW/harness-model`、PR 创建、GitHub Actions 远端必需检查（Linux/Windows CI 矩阵）与最终合并提交尚未执行（待推送后验证）。
