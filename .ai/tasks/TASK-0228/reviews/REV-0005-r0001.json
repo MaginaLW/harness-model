@@ -1,0 +1,77 @@
+{
+  "context_sha256": "69c3df6c7dba17af4f02c59850ee87af3818a8909996c820e4df1be842e1939c",
+  "findings": [
+    {
+      "evidence_refs": [
+        "src/aiflow/review_service.py",
+        "src/aiflow/approval.py",
+        "tests/integration/test_review_command.py",
+        "tests/unit/test_review_records.py"
+      ],
+      "finding_id": "RF-001",
+      "location": {
+        "line": 70,
+        "path": ".ai/tasks/TASK-0228/spec.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "A first resolution can still displace a newer rejection. After A approved with an open low finding and B requested changes with an open high finding on the same context, resolving A for the first time selected A r2 and passed assessment. Select the stage’s last review_recorded ID before applying revisions, or reject superseded resolutions before writing."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/review_service.py",
+        "src/aiflow/task_service.py",
+        "tests/integration/test_review_command.py",
+        "tests/unit/test_review_records.py"
+      ],
+      "finding_id": "RF-002",
+      "location": {
+        "line": 66,
+        "path": ".ai/tasks/TASK-0228/spec.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "An interrupted initial registration can reverse the verdict. When A’s APPROVE files survived a failed event append, recording B’s REQUEST_CHANGES and retrying A made A approvable. Treat an unregistered r1 as pending and block competing same-stage registrations and approval until exact recovery. Preserve immediate retry."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/review_service.py",
+        "src/aiflow/approval.py",
+        ".ai/schemas/event.schema.json",
+        "tests/unit/test_review_records.py"
+      ],
+      "finding_id": "RF-003",
+      "location": {
+        "line": 71,
+        "path": ".ai/tasks/TASK-0228/spec.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "Changing only the newer rejection’s event stage from design to implementation passed replay and selected the older design APPROVE. Both stage values are valid, and only the selected review is checked against disk. Verify registration stages and digests against r1 and saved contexts before filtering by stage."
+    },
+    {
+      "evidence_refs": [
+        ".ai/schemas/review-record.schema.json",
+        "src/aiflow/review_service.py",
+        "tests/unit/test_review_records.py"
+      ],
+      "finding_id": "RF-004",
+      "location": {
+        "line": 65,
+        "path": ".ai/tasks/TASK-0228/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Use the same full match for finding IDs before recording, resolving and reading events. The schema accepted RF-001 followed by a newline, and resolution emitted that ID. A strict reader would then reject the log. Test rejection before any write."
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-18T14:49:55Z",
+  "review_id": "REV-0005",
+  "review_stage": "design",
+  "reviewer": "codex-independent-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "Both hashes and REVIEW/V1 match. The design covers the five REV-0004 cases and retains the earlier safeguards, including CLI, import and immediate retry compatibility. Read-only probes with mocked writes exposed three remaining approval failures. The fixes fit the ten-file B1 scope without B2 or B3 changes.",
+  "task_id": "TASK-0228"
+}

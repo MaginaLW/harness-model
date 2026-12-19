@@ -1204,7 +1204,7 @@ def test_verify_ci_evidence_plan_checks_and_policy_blockers(
 
     # Case A: changed-path ELOOP in verify_implementation_range.
     monkeypatch.setattr(Path, "resolve", _eloop_for("mod.py"))
-    with pytest.raises(ValueError, match="Symlink loop"):
+    with pytest.raises(ValueError, match="committed PR paths exceed allowed scope: src/mod\\.py"):
         closeout_check.verify_implementation_range(root, base, head, TASK)
     monkeypatch.chdir(root)
     assert (

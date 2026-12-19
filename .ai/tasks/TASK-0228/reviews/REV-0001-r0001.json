@@ -1,0 +1,170 @@
+{
+  "context_sha256": "2386049770a5c456ee7e7b1a11686428e69a2c0cdcb304457ada8bccf610539d",
+  "findings": [
+    {
+      "evidence_refs": [
+        "src/aiflow/initialization.py",
+        "tests/integration/test_review_command.py",
+        "tests/unit/test_verifier_service.py"
+      ],
+      "finding_id": "RF-001",
+      "location": {
+        "line": 31,
+        "path": ".ai/tasks/TASK-0228/spec.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "Apply st_nlink == 1 only to regular files. Lines 55 and 59 also request it for directories, which would reject ordinary POSIX review and verifier directories with two or more links."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/git_context.py",
+        "src/aiflow/review_service.py",
+        "src/aiflow/verifier_service.py",
+        "src/aiflow/task_service.py",
+        "src/aiflow/storage.py"
+      ],
+      "finding_id": "RF-002",
+      "location": {
+        "line": 46,
+        "path": ".ai/tasks/TASK-0228/spec.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "Require governance directory checks before the first metadata read. Git collection reads .ai/repository-id and both context builders read task data first, so a linked .ai can be followed or mask SCOPE_PATH_ESCAPE. Include the review builder's spec.md in the single-link tests."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/review_service.py",
+        "src/aiflow/storage.py",
+        "tests/unit/test_review_records.py"
+      ],
+      "finding_id": "RF-003",
+      "location": {
+        "line": 55,
+        "path": ".ai/tasks/TASK-0228/spec.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "Preflight both original record_review destinations before resolve_task_path or the first write. Resolution erases in-task symlinks, and checking the record only after writing its context can leave an orphan on rejection. Test an unsafe second target with an unchanged ledger."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/cli.py",
+        "src/aiflow/review_service.py",
+        ".ai/schemas/review-record.schema.json",
+        "tests/unit/test_review_records.py"
+      ],
+      "finding_id": "RF-004",
+      "location": {
+        "line": 56,
+        "path": ".ai/tasks/TASK-0228/spec.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "Require a full REV-[0-9]{4,} match before using review_id in a glob or output path. _load_rev_file validates the matched file, so a wildcard can still select a different review and create a misnamed revision. Test rejection without writes."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/git_context.py",
+        "src/aiflow/task_service.py",
+        "src/aiflow/verification_service.py",
+        "tests/integration/test_verify_command.py"
+      ],
+      "finding_id": "RF-005",
+      "location": {
+        "line": 91,
+        "path": ".ai/tasks/TASK-0228/spec.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "Separate negative assessments from exceptions and define the no-write boundary. verify --check accepts any provisional assessment when check_ids is nonempty and can write events and evidence despite VERIFY_INDEX_UNVERIFIABLE or VERIFY_UNSAFE_PATH. Explicitly assign command-level enforcement to B3 if B1 only reports these reasons."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/scope.py",
+        "src/aiflow/git_context.py",
+        "tests/unit/test_git_context.py",
+        "tests/unit/test_scope.py"
+      ],
+      "finding_id": "RF-006",
+      "location": {
+        "line": 31,
+        "path": ".ai/tasks/TASK-0228/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Reject drive-relative names, Windows alternate streams, embedded NUL and separators inside individual governance components before joining. C:alias can become alias on the same drive, and NUL raises ValueError outside the prescribed handlers. Preserve valid POSIX names such as name:part.txt."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/scope.py",
+        "tests/integration/test_verification_git_scope.py",
+        "tests/unit/test_advisory_service.py"
+      ],
+      "finding_id": "RF-007",
+      "location": {
+        "line": 32,
+        "path": ".ai/tasks/TASK-0228/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Distinguish genuinely missing business path suffixes from unsafe links and other lstat errors. Blanket OSError rejection would flag deleted files, removed directories and rename sources as unsafe, breaking existing scope and advisory expectations."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/scope.py",
+        "src/aiflow/git_context.py",
+        "tests/unit/test_scope.py",
+        "tests/unit/test_git_context.py"
+      ],
+      "finding_id": "RF-008",
+      "location": {
+        "line": 27,
+        "path": ".ai/tasks/TASK-0228/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Require strict NUL framing for scope and ls-files, including rejection of missing terminators, empty interior records and malformed index tags. The current scope parser accepts a truncated final pathname and skips empty records. Preserve valid repeated conflict stages."
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/initialization_git.py",
+        "src/aiflow/mutation_materials.py",
+        "src/aiflow/git_context.py",
+        "tests/unit/test_git_context.py"
+      ],
+      "finding_id": "RF-009",
+      "location": {
+        "line": 7,
+        "path": ".ai/tasks/TASK-0228/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Disable lazy fetching during read-only Git observation. In partial clones a missing object can trigger network access and object-store writes despite both specified flags. Use the existing GIT_NO_LAZY_FETCH=1 convention and update environment assertions."
+    },
+    {
+      "evidence_refs": [
+        "tests/unit/test_git_context.py",
+        "src/aiflow/git_context.py"
+      ],
+      "finding_id": "RF-010",
+      "location": {
+        "line": 64,
+        "path": ".ai/tasks/TASK-0228/spec.md"
+      },
+      "severity": "low",
+      "status": "open",
+      "title": "Update the separate three-call assertion at test_git_context.py line 318 for the fourth ls-files invocation while retaining the index byte and mtime checks."
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-18T14:13:05Z",
+  "review_id": "REV-0001",
+  "review_stage": "design",
+  "reviewer": "codex-independent-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "The frozen specification, design context and ten-file scope match. The unpeeled object checks, ancestry attribution and public import strategy are sound. Resolve directory link counts, validation order, review selection and provisional write guarantees before implementation. Review used static analysis and read-only probes.",
+  "task_id": "TASK-0228"
+}

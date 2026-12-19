@@ -4,23 +4,32 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import subprocess
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from aiflow import scope
 from aiflow.contracts import require_valid_contract
 from aiflow.errors import AiflowError, ContractError, StorageError
 from aiflow.freshness import current_classification_input_digest
 from aiflow.policy import load_policy_bundle
 from aiflow.specification import specification_digest
-from aiflow.storage import atomic_write_json, read_task_json, resolve_task_path
+from aiflow.storage import atomic_write_json, read_task_json
 from aiflow.task_service import read_task_record_strict
 
 if TYPE_CHECKING:
     from aiflow.node_execution import NodeEvidenceFacts
 
+_GIT_ENV_OVERRIDES = {
+    "GIT_OPTIONAL_LOCKS": "0",
+    "GIT_NO_REPLACE_OBJECTS": "1",
+    "GIT_NO_LAZY_FETCH": "1",
+}
+_COMMIT_SHA_RE = re.compile(r"[0-9a-f]{40}")
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _IMPL_EVENTS = frozenset({"implementation_started", "implementation_retried"})
 _ACCEPT_HEAD = re.compile(r"^##[ \t]+验收条件[ \t]*$", re.MULTILINE)
 _HEAD = re.compile(r"^##[ \t]+.+?[ \t]*$", re.MULTILINE)
@@ -36,8 +45,11 @@ def read_spec_digest(
 ) -> tuple[str, str]:
     """Read task spec.md and compute its SHA-256 digest, raising exc_cls on failure."""
     try:
-        spec = resolve_task_path(root, task_id, "spec.md").read_text(encoding="utf-8")
-    except (OSError, UnicodeError) as err:
+        spec_path = scope.validate_task_governance_path(
+            root, task_id, "spec.md", allow_missing=False, require_single_link=True, code=code
+        )
+        spec = spec_path.read_text(encoding="utf-8")
+    except (ContractError, OSError, UnicodeError) as err:
         raise exc_cls(f"Specification unreadable: {code}", code=code) from err
     return spec, specification_digest(spec)
 
@@ -128,9 +140,35 @@ def validate_verifier_actor(implementer_actor: str, verifier_actor: str) -> tupl
 
 
 def _diff_summary(root: Path, base: str, subject: str) -> tuple[list[str], dict[str, int]]:
-    cmd = ["git", "diff", "--numstat", "--no-renames", "--format=", base, subject, "--"]
+    _chk(
+        isinstance(base, str)
+        and _COMMIT_SHA_RE.fullmatch(base) is not None
+        and isinstance(subject, str)
+        and _COMMIT_SHA_RE.fullmatch(subject) is not None,
+        "Verifier diff commit is invalid",
+        "VERIFIER_CONTEXT_DIFF_INVALID",
+    )
+    cmd = [
+        "git",
+        "diff",
+        "--numstat",
+        "-z",
+        "--no-renames",
+        "--ignore-submodules=none",
+        "--format=",
+        base,
+        subject,
+        "--",
+    ]
     try:
-        res = subprocess.run(cmd, cwd=root, capture_output=True, check=False, timeout=10)
+        res = subprocess.run(
+            cmd,
+            cwd=root,
+            capture_output=True,
+            check=False,
+            timeout=10,
+            env={**os.environ, **_GIT_ENV_OVERRIDES},
+        )
     except subprocess.TimeoutExpired as err:
         raise ContractError(
             "Verifier diff timed out", code="VERIFIER_CONTEXT_DIFF_TIMEOUT"
@@ -138,15 +176,27 @@ def _diff_summary(root: Path, base: str, subject: str) -> tuple[list[str], dict[
     except OSError as err:
         raise ContractError("Verifier diff failed", code="VERIFIER_CONTEXT_DIFF_FAILED") from err
     _chk(res.returncode == 0, "Verifier diff summary failed", "VERIFIER_CONTEXT_DIFF_FAILED")
+    if not res.stdout:
+        return [], {"files": 0, "additions": 0, "deletions": 0, "binary_files": 0}
+    _chk(res.stdout.endswith(b"\x00"), "Verifier diff invalid", "VERIFIER_CONTEXT_DIFF_INVALID")
     try:
-        lines = res.stdout.decode("utf-8").splitlines()
+        records = res.stdout[:-1].decode("utf-8").split("\0")
     except UnicodeDecodeError as err:
         raise ContractError("Verifier diff invalid", code="VERIFIER_CONTEXT_DIFF_INVALID") from err
     paths: list[str] = []
     adds = dels = bins = 0
-    for line in lines:
-        parts = line.split("\t", maxsplit=2)
-        _chk(len(parts) == 3 and bool(parts[2]), "Diff invalid", "VERIFIER_CONTEXT_DIFF_INVALID")
+    for rec in records:
+        _chk(bool(rec), "Diff invalid", "VERIFIER_CONTEXT_DIFF_INVALID")
+        parts = rec.split("\t", maxsplit=2)
+        _chk(
+            len(parts) == 3 and bool(parts[2]) and "\\" not in parts[2],
+            "Diff invalid",
+            "VERIFIER_CONTEXT_DIFF_INVALID",
+        )
+        try:
+            norm = scope.normalize_repository_path(parts[2])
+        except ContractError as err:
+            raise ContractError("Diff invalid", code="VERIFIER_CONTEXT_DIFF_INVALID") from err
         if parts[:2] == ["-", "-"]:
             bins += 1
         else:
@@ -154,7 +204,7 @@ def _diff_summary(root: Path, base: str, subject: str) -> tuple[list[str], dict[
                 adds, dels = adds + int(parts[0]), dels + int(parts[1])
             except ValueError as err:
                 raise ContractError("Diff invalid", code="VERIFIER_CONTEXT_DIFF_INVALID") from err
-        paths.append(parts[2].replace("\\", "/"))
+        paths.append(norm)
     paths.sort()
     return paths, {"files": len(paths), "additions": adds, "deletions": dels, "binary_files": bins}
 
@@ -181,6 +231,11 @@ def _acceptance_conditions(frozen_spec: str, task: Mapping[str, object]) -> list
 def build_verifier_context(repository_root: Path, task_id: str) -> dict[str, Any]:
     """Build the minimal immutable context from current, governed task facts."""
     root = repository_root.resolve()
+    scope.validate_task_governance_directory(root, task_id)
+    for name in ("task.yaml", "events.jsonl", "task.yaml.next", "classification.json"):
+        scope.validate_task_governance_path(
+            root, task_id, name, allow_missing=True, require_single_link=True
+        )
     rec = read_task_record_strict(root, task_id)
     task = rec.task
     current_implementer_actor(rec.events)
@@ -206,11 +261,11 @@ def build_verifier_context(repository_root: Path, task_id: str) -> dict[str, Any
         "VERIFIER_CONTEXT_SPEC_STALE",
     )
     fields = ("repository_id", "branch", "base_commit", "subject_commit", "goal")
-    scope = task.get("allowed_scope")
+    allowed_scope = task.get("allowed_scope")
     ok_meta = all(isinstance(task.get(f), str) and str(task[f]).strip() for f in fields)
-    ok_sc = isinstance(scope, list) and all(isinstance(p, str) and p for p in scope)
+    ok_sc = isinstance(allowed_scope, list) and all(isinstance(p, str) and p for p in allowed_scope)
     _chk(ok_meta and ok_sc, "Verifier context facts invalid", "VERIFIER_CONTEXT_INVALID")
-    assert isinstance(scope, list)
+    assert isinstance(allowed_scope, list)
     uids = [str(u["decision_unit_id"]) for u in units if isinstance(u.get("decision_unit_id"), str)]
     paths, totals = _diff_summary(root, str(task["base_commit"]), str(task["subject_commit"]))
     nv2 = pol.policy_version == "3.2.0"
@@ -242,7 +297,7 @@ def build_verifier_context(repository_root: Path, task_id: str) -> dict[str, Any
         "content": {
             "goal": task["goal"],
             "frozen_spec": spec,
-            "code_map": {"allowed_scope": sorted(scope), "changed_paths": paths},
+            "code_map": {"allowed_scope": sorted(allowed_scope), "changed_paths": paths},
             "diff_summary": totals,
             "acceptance_conditions": _acceptance_conditions(spec, task),
             "known_limitations": lims,
@@ -262,12 +317,36 @@ def save_verifier_context(
     repository_root: Path, task_id: str, context: Mapping[str, object]
 ) -> Path:
     """Store a context once; never replace a digest-addressed artifact."""
+    root = repository_root.resolve()
+    scope.validate_task_governance_directory(root, task_id)
     validate_verifier_context(context)
     _chk(context.get("task_id") == task_id, "Context mismatch", "VERIFIER_CONTEXT_MISMATCH")
-    rel = _ctx_rel(str(context["context_sha256"]))
-    path = resolve_task_path(repository_root, task_id, rel)
+    digest = str(context["context_sha256"])
+    _chk(
+        _SHA256_RE.fullmatch(digest) is not None,
+        "Verifier context is invalid",
+        "VERIFIER_CONTEXT_INVALID",
+    )
+    scope.validate_task_governance_path(
+        root,
+        task_id,
+        "verifier-contexts",
+        allow_missing=True,
+        expect_dir=True,
+        code="VERIFIER_CONTEXT_INVALID",
+    )
+    path = scope.validate_task_governance_path(
+        root,
+        task_id,
+        "verifier-contexts",
+        f"{digest}.json",
+        allow_missing=True,
+        require_single_link=True,
+        code="VERIFIER_CONTEXT_INVALID",
+    )
+    rel = _ctx_rel(digest)
     if path.exists():
-        ex = read_task_json(repository_root, task_id, rel, contract_name="verifier-context")
+        ex = read_task_json(root, task_id, rel, contract_name="verifier-context")
         ok = isinstance(ex, Mapping) and dict(ex) == dict(context)
         _chk(ok, "Verifier context is immutable", "VERIFIER_CONTEXT_IMMUTABLE")
         assert isinstance(ex, Mapping)
@@ -279,8 +358,24 @@ def save_verifier_context(
 
 def load_verifier_context(repository_root: Path, task_id: str, digest: str) -> dict[str, Any]:
     """Load one digest-addressed context and enforce filename/content agreement."""
+    root = repository_root.resolve()
+    scope.validate_task_governance_directory(root, task_id)
+    _chk(
+        isinstance(digest, str) and _SHA256_RE.fullmatch(digest) is not None,
+        "Verifier context is invalid",
+        "VERIFIER_CONTEXT_INVALID",
+    )
+    scope.validate_task_governance_path(
+        root,
+        task_id,
+        "verifier-contexts",
+        f"{digest}.json",
+        allow_missing=True,
+        require_single_link=True,
+        code="VERIFIER_CONTEXT_INVALID",
+    )
     rel = _ctx_rel(digest)
-    val = read_task_json(repository_root, task_id, rel, contract_name="verifier-context")
+    val = read_task_json(root, task_id, rel, contract_name="verifier-context")
     _chk(isinstance(val, dict), "Verifier context is invalid", "VERIFIER_CONTEXT_INVALID")
     assert isinstance(val, dict)
     validate_verifier_context(val)

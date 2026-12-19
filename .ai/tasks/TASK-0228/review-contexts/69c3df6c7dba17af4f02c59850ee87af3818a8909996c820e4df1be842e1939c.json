@@ -1,0 +1,53 @@
+{
+  "base_commit": "af4f4b154ca88de1e6e8e534b3fcbc77d60a09e5",
+  "branch": "codex/task-b1-git-scope-path-hardening",
+  "classification_input_sha256": "97b63b391a0834bf496b389ada0a3679f4011bcf5c97d612daba73fe1763a2d6",
+  "content": {
+    "allowed_scope": [
+      "src/aiflow/scope.py",
+      "src/aiflow/git_context.py",
+      "src/aiflow/review_service.py",
+      "src/aiflow/verifier_service.py",
+      "tests/unit/test_scope.py",
+      "tests/unit/test_git_context.py",
+      "tests/integration/test_verification_git_scope.py",
+      "tests/unit/test_review_records.py",
+      "tests/unit/test_verifier_service.py",
+      "tests/integration/test_advise_command.py"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Harden Git context observation, path/scope containment, and review/verifier diff summary consistency (Task B1)",
+        "impact_scope": [
+          "src/aiflow/scope.py",
+          "src/aiflow/git_context.py",
+          "src/aiflow/review_service.py",
+          "src/aiflow/verifier_service.py",
+          "tests/unit/test_scope.py",
+          "tests/unit/test_git_context.py",
+          "tests/integration/test_verification_git_scope.py",
+          "tests/unit/test_review_records.py",
+          "tests/unit/test_verifier_service.py",
+          "tests/integration/test_advise_command.py"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "goal": "Harden Git context observation, path/scope containment, and review/verifier diff summary consistency (Task B1)",
+    "route": "REVIEW",
+    "verification_level": "V1"
+  },
+  "context_sha256": "69c3df6c7dba17af4f02c59850ee87af3818a8909996c820e4df1be842e1939c",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "design",
+  "schema_version": "1.0",
+  "spec_sha256": "52592f446d4f1a87b29985c2eb54a8bb713b7c865d1ded6178b2e7077c3034b7",
+  "task_id": "TASK-0228"
+}

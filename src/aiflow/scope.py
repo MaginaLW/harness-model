@@ -4,12 +4,23 @@ from __future__ import annotations
 
 import fnmatch
 import os
+import re
+import stat
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 from typing import Sequence
 
 from aiflow.errors import ContractError, StorageError
+from aiflow.storage import is_reparse_or_symlink, validate_task_id
+
+_GIT_ENV_OVERRIDES = {
+    "GIT_OPTIONAL_LOCKS": "0",
+    "GIT_NO_REPLACE_OBJECTS": "1",
+    "GIT_NO_LAZY_FETCH": "1",
+}
+_COMMIT_SHA_RE = re.compile(r"[0-9a-f]{40}")
+_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
 
 DEFAULT_CACHE_PATTERNS = frozenset(
     {
@@ -38,6 +49,7 @@ class ScopeAssessment:
     allowed: tuple[str, ...]
     out_of_scope: tuple[str, ...]
     ignored: tuple[str, ...]
+    unsafe_paths: tuple[str, ...] = ()
 
     @property
     def passed(self) -> bool:
@@ -103,17 +115,175 @@ def forbidden_action_present(
     return any(a.strip().casefold() in forbidden for a in planned_actions if isinstance(a, str))
 
 
-def resolve_repository_path(repository_root: Path, path: str) -> Path:
-    """Resolve a relative path and reject a symlink that escapes the repository."""
-    norm, root = normalize_repository_path(path), repository_root.resolve()
-    cand = (root / norm).resolve()
+def _validate_commit_sha(commit: str) -> str:
+    if not isinstance(commit, str) or _COMMIT_SHA_RE.fullmatch(commit) is None:
+        raise StorageError("Invalid Git commit", code="SCOPE_GIT_INVALID_COMMIT")
+    return commit
+
+
+def _validate_governance_segment(segment: str, *, code: str) -> str:
+    bad = (
+        not isinstance(segment, str)
+        or segment in {"", ".", ".."}
+        or "/" in segment
+        or "\\" in segment
+        or "\0" in segment
+        or any(ord(c) < 32 or ord(c) == 127 for c in segment)
+        or _DRIVE_PREFIX_RE.match(segment) is not None
+        or (os.name == "nt" and ":" in segment)
+    )
+    if bad:
+        raise ContractError("Governance path segment is invalid", code=code)
+    return segment
+
+
+def validate_no_symlink_components(
+    path: Path,
+    *,
+    code: str = "SCOPE_PATH_ESCAPE",
+    allow_missing_leaf: bool = False,
+    stop_at: Path | None = None,
+    require_single_link: bool = False,
+) -> None:
+    """Reject symlink/reparse components lexically before resolving; optional single-link check."""
     try:
+        if stop_at is not None:
+            rel = path.relative_to(stop_at)
+            cur = stop_at
+            chain = [cur := cur / part for part in rel.parts]
+        else:
+            chain = [p for p in reversed(path.parents) if p != p.parent] + [path]
+        for cur in chain:
+            is_leaf = cur == path
+            try:
+                info = os.lstat(cur)
+            except FileNotFoundError:
+                if allow_missing_leaf:
+                    return
+                raise ContractError("Path is missing", code=code)
+            if is_reparse_or_symlink(info):
+                raise ContractError("Path contains a symlink or reparse point", code=code)
+            if not is_leaf and not stat.S_ISDIR(info.st_mode):
+                raise ContractError("Path parent is not a directory", code=code)
+            if (
+                is_leaf
+                and require_single_link
+                and stat.S_ISREG(info.st_mode)
+                and info.st_nlink != 1
+            ):
+                raise ContractError("Regular file must have a single link", code=code)
+    except (OSError, RuntimeError, ValueError) as error:
+        raise ContractError("Path validation failed", code=code) from error
+
+
+def validate_task_governance_directory(repository_root: Path, task_id: str) -> None:
+    """Validate .ai, .ai/tasks, and .ai/tasks/<task_id> lexically without directory nlink checks."""
+    try:
+        validate_task_id(task_id)
+        root = repository_root.resolve()
+        for cur in (root / ".ai", root / ".ai" / "tasks", root / ".ai" / "tasks" / task_id):
+            try:
+                info = os.lstat(cur)
+            except FileNotFoundError:
+                return
+            if is_reparse_or_symlink(info) or not stat.S_ISDIR(info.st_mode):
+                raise ContractError("Task governance directory is unsafe", code="SCOPE_PATH_ESCAPE")
+    except (OSError, RuntimeError, ValueError) as error:
+        raise ContractError(
+            "Task governance directory is unsafe", code="SCOPE_PATH_ESCAPE"
+        ) from error
+
+
+def validate_task_governance_path(
+    repository_root: Path,
+    task_id: str,
+    *relative_parts: str,
+    allow_missing: bool = True,
+    expect_dir: bool = False,
+    require_single_link: bool = False,
+    code: str = "SCOPE_PATH_ESCAPE",
+) -> Path:
+    """Validate a task governance path lexically before resolving it within the task directory."""
+    try:
+        validate_task_governance_directory(repository_root, task_id)
+    except ContractError as error:
+        if error.code == code:
+            raise
+        raise ContractError(error.message, code=code) from error
+    if not relative_parts:
+        raise ContractError("Governance relative path is required", code=code)
+    parts = tuple(_validate_governance_segment(seg, code=code) for seg in relative_parts)
+    try:
+        root = repository_root.resolve()
+        task_dir = root / ".ai" / "tasks" / task_id
+        target = task_dir.joinpath(*parts)
+        try:
+            os.lstat(task_dir)
+        except FileNotFoundError:
+            if not allow_missing:
+                raise ContractError("Task directory is missing", code=code)
+            resolved = target.resolve()
+            resolved.relative_to(task_dir.resolve())
+            return resolved
+        cur = task_dir
+        for part in parts[:-1]:
+            cur = cur / part
+            try:
+                info = os.lstat(cur)
+            except FileNotFoundError:
+                if allow_missing:
+                    resolved = target.resolve()
+                    resolved.relative_to(task_dir.resolve())
+                    return resolved
+                raise ContractError("Governance parent directory is missing", code=code)
+            if is_reparse_or_symlink(info) or not stat.S_ISDIR(info.st_mode):
+                raise ContractError("Governance parent directory is unsafe", code=code)
+        try:
+            leaf = os.lstat(target)
+        except FileNotFoundError:
+            if not allow_missing:
+                raise ContractError("Governance path is missing", code=code)
+        else:
+            if is_reparse_or_symlink(leaf):
+                raise ContractError("Governance path is a symlink", code=code)
+            if expect_dir:
+                if not stat.S_ISDIR(leaf.st_mode):
+                    raise ContractError("Governance path is not a directory", code=code)
+            else:
+                if not stat.S_ISREG(leaf.st_mode):
+                    raise ContractError("Governance path is not a regular file", code=code)
+                if require_single_link and leaf.st_nlink != 1:
+                    raise ContractError("Governance file must have a single link", code=code)
+        resolved = target.resolve()
+        resolved.relative_to(task_dir.resolve())
+        return resolved
+    except (OSError, RuntimeError, ValueError) as error:
+        raise ContractError("Governance path validation failed", code=code) from error
+
+
+def resolve_repository_path(repository_root: Path, path: str) -> Path:
+    """Resolve a relative path and reject any symlink or reparse component."""
+    norm = normalize_repository_path(path)
+    try:
+        root = repository_root.resolve()
+        cur = root
+        for part in norm.split("/"):
+            cur = cur / part
+            try:
+                info = os.lstat(cur)
+            except FileNotFoundError:
+                break
+            if is_reparse_or_symlink(info):
+                raise ContractError(
+                    "Repository path escapes through a symlink", code="SCOPE_PATH_ESCAPE"
+                )
+        cand = (root / norm).resolve()
         cand.relative_to(root)
-    except ValueError as error:
+        return cand
+    except (OSError, RuntimeError, ValueError) as error:
         raise ContractError(
             "Repository path escapes through a symlink", code="SCOPE_PATH_ESCAPE"
         ) from error
-    return cand
 
 
 def _matches_parts(pattern: tuple[str, ...], path: tuple[str, ...]) -> bool:
@@ -151,6 +321,7 @@ def assess_scope(
     allowed: set[str] = set()
     oos: set[str] = set()
     ignored: set[str] = set()
+    unsafe: set[str] = set()
     norm_pats = tuple(normalize_repository_path(p) for p in allowed_scope)
     if not norm_pats:
         raise ContractError("Allowed scope is required", code="SCOPE_ALLOWED_EMPTY")
@@ -159,11 +330,12 @@ def assess_scope(
         try:
             path = normalize_repository_path(raw)
             if repository_root is not None:
-                c = repository_root / path
-                if c.exists() or c.is_symlink():
-                    resolve_repository_path(repository_root, path)
-        except ContractError:
-            oos.add(str(raw).replace("\\", "/"))
+                resolve_repository_path(repository_root, path)
+        except ContractError as error:
+            bad = str(raw).replace("\\", "/")
+            oos.add(bad)
+            if error.code == "SCOPE_PATH_ESCAPE":
+                unsafe.add(bad)
             continue
         if any(matches_scope(path, p) for p in norm_caches):
             ignored.add(path)
@@ -173,7 +345,9 @@ def assess_scope(
             allowed.add(path)
         else:
             oos.add(path)
-    return ScopeAssessment(tuple(sorted(allowed)), tuple(sorted(oos)), tuple(sorted(ignored)))
+    return ScopeAssessment(
+        tuple(sorted(allowed)), tuple(sorted(oos)), tuple(sorted(ignored)), tuple(sorted(unsafe))
+    )
 
 
 def assess_auto_scope(
@@ -183,19 +357,28 @@ def assess_auto_scope(
     *,
     task_id: str,
     repository_root: Path | None = None,
+    cache_patterns: Sequence[str] = tuple(DEFAULT_CACHE_PATTERNS),
 ) -> ScopeAssessment:
     """Require every business path to match task scope and at least one AUTO unit scope."""
-    task = assess_scope(paths, task_scope, task_id=task_id, repository_root=repository_root)
+    task = assess_scope(
+        paths,
+        task_scope,
+        task_id=task_id,
+        repository_root=repository_root,
+        cache_patterns=cache_patterns,
+    )
     unit = assess_scope(
         paths,
         tuple(p for ps in unit_scopes for p in ps),
         task_id=task_id,
         repository_root=repository_root,
+        cache_patterns=cache_patterns,
     )
     return ScopeAssessment(
         allowed=tuple(sorted(set(task.allowed) & set(unit.allowed))),
         out_of_scope=tuple(sorted(set(task.out_of_scope) | set(unit.out_of_scope))),
         ignored=tuple(sorted(set(task.ignored) | set(unit.ignored))),
+        unsafe_paths=tuple(sorted(set(task.unsafe_paths) | set(unit.unsafe_paths))),
     )
 
 
@@ -207,7 +390,7 @@ def _run_git(root: Path, arguments: Sequence[str]) -> bytes:
             capture_output=True,
             check=False,
             timeout=10,
-            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
+            env={**os.environ, **_GIT_ENV_OVERRIDES},
         )
     except (OSError, subprocess.TimeoutExpired) as error:
         raise StorageError(
@@ -218,9 +401,24 @@ def _run_git(root: Path, arguments: Sequence[str]) -> bytes:
     return res.stdout
 
 
-def _parse_nul_entries(output: bytes, *, is_status: bool) -> set[str]:
+def _norm_git_path(raw: str) -> str:
+    if not raw or "\\" in raw:
+        raise StorageError("Git scope output is invalid", code="SCOPE_GIT_OUTPUT_INVALID")
     try:
-        recs = output.decode("utf-8").split("\0")
+        return normalize_repository_path(raw)
+    except ContractError as error:
+        raise StorageError(
+            "Git scope output is invalid", code="SCOPE_GIT_OUTPUT_INVALID"
+        ) from error
+
+
+def _parse_nul_entries(output: bytes, *, is_status: bool) -> set[str]:
+    if not output:
+        return set()
+    if not output.endswith(b"\x00"):
+        raise StorageError("Git scope output is invalid", code="SCOPE_GIT_OUTPUT_INVALID")
+    try:
+        recs = output[:-1].decode("utf-8").split("\0")
     except UnicodeDecodeError as error:
         raise StorageError(
             "Git scope output is invalid", code="SCOPE_GIT_OUTPUT_INVALID"
@@ -231,22 +429,22 @@ def _parse_nul_entries(output: bytes, *, is_status: bool) -> set[str]:
         rec = recs[i]
         i += 1
         if not rec:
-            continue
+            raise StorageError("Git scope output is invalid", code="SCOPE_GIT_OUTPUT_INVALID")
         if is_status:
             if len(rec) < 4 or rec[2] != " ":
                 raise StorageError("Git scope output is invalid", code="SCOPE_GIT_OUTPUT_INVALID")
             has_second = "R" in rec[:2] or "C" in rec[:2]
-            paths.add(normalize_repository_path(rec[3:]))
+            paths.add(_norm_git_path(rec[3:]))
         else:
             if rec[0] not in "ACDMRTUXB" or i >= len(recs) or not recs[i]:
                 raise StorageError("Git scope output is invalid", code="SCOPE_GIT_OUTPUT_INVALID")
             has_second = rec[0] in {"R", "C"}
-            paths.add(normalize_repository_path(recs[i]))
+            paths.add(_norm_git_path(recs[i]))
             i += 1
         if has_second:
             if i >= len(recs) or not recs[i]:
                 raise StorageError("Git scope output is invalid", code="SCOPE_GIT_OUTPUT_INVALID")
-            paths.add(normalize_repository_path(recs[i]))
+            paths.add(_norm_git_path(recs[i]))
             i += 1
     return paths
 
@@ -261,7 +459,15 @@ def changed_task_paths(repository_root: Path) -> set[str]:
     paths = _status_paths(
         _run_git(
             repository_root,
-            ("status", "--porcelain=v1", "-z", "--untracked-files=all", "--", task_dir),
+            (
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=all",
+                "--ignore-submodules=none",
+                "--",
+                task_dir,
+            ),
         )
     )
     main_refs = ("refs/remotes/origin/main", "refs/heads/main")
@@ -274,7 +480,15 @@ def changed_task_paths(repository_root: Path) -> set[str]:
                 _parse_nul_entries(
                     _run_git(
                         repository_root,
-                        ("diff", "--name-status", "-z", f"{ref}...HEAD", "--", task_dir),
+                        (
+                            "diff",
+                            "--name-status",
+                            "-z",
+                            "--ignore-submodules=none",
+                            f"{ref}...HEAD",
+                            "--",
+                            task_dir,
+                        ),
                     ),
                     is_status=False,
                 )
@@ -313,21 +527,41 @@ def collect_verification_changed_paths(
     worktree_paths: Sequence[str] | None = None,
 ) -> VerificationChangedPaths:
     """Collect range, attestation, and worktree paths without collapsing their meanings."""
+    _validate_commit_sha(base_commit)
+    _validate_commit_sha(subject_commit)
+    if head_commit is not None:
+        _validate_commit_sha(head_commit)
     root = repository_root.resolve()
-    diff_flags = ("diff", "--name-status", "-z", "--find-renames", "--find-copies")
+    diff_flags = (
+        "diff",
+        "--name-status",
+        "-z",
+        "--find-renames",
+        "--find-copies",
+        "--ignore-submodules=none",
+    )
     committed = _parse_nul_entries(
-        _run_git(root, (*diff_flags, base_commit, subject_commit)), is_status=False
+        _run_git(root, (*diff_flags, base_commit, subject_commit, "--")), is_status=False
     )
     attestation: set[str] = set()
     if head_commit is not None and head_commit != subject_commit:
         attestation = _parse_nul_entries(
-            _run_git(root, (*diff_flags, subject_commit, head_commit)), is_status=False
+            _run_git(root, (*diff_flags, subject_commit, head_commit, "--")), is_status=False
         )
     worktree = (
         {normalize_repository_path(i) for i in worktree_paths}
         if worktree_paths is not None
         else _status_paths(
-            _run_git(root, ("status", "--porcelain=v1", "-z", "--untracked-files=all"))
+            _run_git(
+                root,
+                (
+                    "status",
+                    "--porcelain=v1",
+                    "-z",
+                    "--untracked-files=all",
+                    "--ignore-submodules=none",
+                ),
+            )
         )
     )
     return VerificationChangedPaths(

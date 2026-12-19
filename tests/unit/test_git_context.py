@@ -163,6 +163,7 @@ def test_production_git_commands_and_refs(tmp_path: Path, monkeypatch: pytest.Mo
             (0, b"# branch.oid " + b"1" * 40 + b"\0# branch.head main\0"),
             (0, b"main\n"),
             (0, b""),
+            (0, b""),
         ]
     )
     calls: list[tuple[tuple[str, ...], dict[str, Any]]] = []
@@ -173,9 +174,21 @@ def test_production_git_commands_and_refs(tmp_path: Path, monkeypatch: pytest.Mo
 
     monkeypatch.setattr(git_context.subprocess, "run", fake_run)
     collect_git_context(repo)
-    assert git_context._is_ancestor(repo, "1" * 40, "2" * 40)
-    assert [a[1] for a, _ in calls] == ["rev-parse", "status", "symbolic-ref", "merge-base"]
-    exp_env = {**parent_env, "GIT_OPTIONAL_LOCKS": "0"}
+    assert git_context._check_ancestor(repo, "1" * 40, "2" * 40)
+    assert [a[1] for a, _ in calls] == [
+        "rev-parse",
+        "status",
+        "symbolic-ref",
+        "ls-files",
+        "merge-base",
+    ]
+    assert "--ignore-submodules=none" in calls[1][0]
+    exp_env = {
+        **parent_env,
+        "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_NO_REPLACE_OBJECTS": "1",
+        "GIT_NO_LAZY_FETCH": "1",
+    }
     assert all(
         kw["timeout"] == 10 and kw["env"] == exp_env and "shell" not in kw for _, kw in calls
     )
@@ -315,7 +328,7 @@ def test_real_git_workflows_rename_conflict_submodule_and_lock(
         git_context.subprocess, "run", lambda a, **kw: (calls.append(a), orig(a, **kw))[1]
     )
     collect_git_context(r4)
-    assert len(calls) == 3 and (idx.read_bytes(), idx.stat().st_mtime_ns) == bef
+    assert len(calls) == 4 and (idx.read_bytes(), idx.stat().st_mtime_ns) == bef
 
 
 def test_branch_edge_cases_nested_root_stash_and_forged_headers(
@@ -457,7 +470,12 @@ def test_aggregate_failure_replays_original_error_priority(
     calls: list[tuple[str, ...]] = []
 
     def failed(a: list[str], **kw: Any) -> subprocess.CompletedProcess[bytes]:
-        assert kw["env"] == {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+        assert kw["env"] == {
+            **os.environ,
+            "GIT_OPTIONAL_LOCKS": "0",
+            "GIT_NO_REPLACE_OBJECTS": "1",
+            "GIT_NO_LAZY_FETCH": "1",
+        }
         calls.append(tuple(a[1:]))
         if a[1] == "rev-parse" and a[2] == "--show-toplevel":
             code, out = 0, str(repo).encode() + b"\n"
@@ -544,15 +562,276 @@ def test_task_numbers_in_refs_and_scope_ancestry(
     h0, h1 = "1" * 40, "2" * 40
     calls: list[tuple[str, ...]] = []
 
-    def ok_run(a: list[str], **_kw: Any) -> subprocess.CompletedProcess[bytes]:
+    def ok_run(a: list[str], **kw: Any) -> subprocess.CompletedProcess[bytes]:
         calls.append(tuple(a[1:]))
+        if a[1] == "cat-file":
+            cnt = len(kw["input"].decode("ascii").splitlines())
+            return subprocess.CompletedProcess(a, 0, stdout=(b"commit\n" * cnt), stderr=b"")
         return subprocess.CompletedProcess(a, 0, stdout=b"", stderr=b"")
 
     monkeypatch.setattr(git_context.subprocess, "run", ok_run)
     assert git_context.commits_are_ancestral(
         tmp_path, base_commit=h0, subject_commit=h0, head_commit=h1
     )
-    assert len(calls) == 1
+    assert [c[0] for c in calls] == ["cat-file", "merge-base"]
     assert not git_context.commits_are_ancestral(
         tmp_path, base_commit="bad", subject_commit="bad", head_commit=h1
     )
+
+
+def test_ls_files_hidden_flags_parsing_and_real_git_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    parse = git_context._parse_ls_files_hidden_flags
+    assert parse(b"") == ()
+    assert parse(b"H tracked.txt\x00M conflict.txt\x00M conflict.txt\x00") == ()
+    assert parse(
+        b"H tracked.txt\x00h hidden.txt\x00S skipped.txt\x00m conflict.txt\x00m conflict.txt\x00"
+    ) == ("conflict.txt", "hidden.txt", "skipped.txt")
+    for bad in (
+        b"H no_nul",
+        b"H ok.txt\x00\x00",
+        b"H\x00",
+        b"H:bad.txt\x00",
+        b"X bad_tag.txt\x00",
+        b"H ../escape.txt\x00",
+        b"H a\\b.txt\x00",
+    ):
+        _err(parse, bad, code="GIT_STATUS_INVALID")
+    _err(parse, b"H \xff.txt\x00", code="GIT_OUTPUT_INVALID")
+    _err(parse, b"H \xff.txt", code="GIT_OUTPUT_INVALID")
+
+    monkeypatch.setattr(git_context, "os", SimpleNamespace(name="posix"), raising=False)
+    assert parse(b"H .ai/tasks/TASK-0001/line1\nline2.md\x00") == ()
+    for bad_nl in (
+        b"h .ai/tasks/TASK-0001/line1\nline2.md\x00",
+        b"S line1\nline2.md\x00",
+        b"H line1\rline2.md\x00",
+    ):
+        _err(parse, bad_nl, code="GIT_STATUS_INVALID")
+    monkeypatch.setattr(git_context, "os", SimpleNamespace(name="nt"), raising=False)
+    _err(parse, b"H line1\nline2.md\x00", code="GIT_STATUS_INVALID")
+    monkeypatch.undo()
+
+    repo = create_repository(tmp_path / "flags")
+    run_git(repo, "update-index", "--assume-unchanged", "tracked.txt")
+    run_git(repo, "update-index", "--skip-worktree", "folder/nested.txt")
+    ctx = collect_git_context(repo)
+    assert ctx.unverifiable_index_paths == ("folder/nested.txt", "tracked.txt")
+    assert ctx.worktree_dirty is True
+    assert ctx.dirty_paths == ("folder/nested.txt", "tracked.txt")
+    assert ctx.worktree_scope_paths == ("folder/nested.txt", "tracked.txt")
+
+
+def test_ignore_all_submodule_and_repository_id_hardening(tmp_path: Path) -> None:
+    rsub, mod = create_repository(tmp_path / "rsub"), create_repository(tmp_path / "mod")
+    run_git(rsub, "-c", "protocol.file.allow=always", "submodule", "add", str(mod), "module")
+    _commit_all(rsub, "add sub")
+    run_git(rsub, "config", "submodule.module.ignore", "all")
+    (rsub / "module/tracked.txt").write_text("changed\n", encoding="utf-8")
+    ctx = collect_git_context(rsub)
+    assert ctx.worktree_dirty and "module" in ctx.dirty_paths
+
+    # Hardlinked .ai/repository-id rejected
+    rhl = create_repository(tmp_path / "hardlink_rid")
+    rid_p = rhl / ".ai/repository-id"
+    alias = tmp_path / "rid-hardlink"
+    try:
+        os.link(rid_p, alias)
+    except OSError:
+        pass
+    else:
+        _err(collect_git_context, rhl, code="GIT_REPOSITORY_ID_INVALID")
+
+    # Directory in place of .ai/repository-id rejected
+    rdir = create_repository(tmp_path / "dir_rid")
+    (rdir / ".ai/repository-id").unlink()
+    (rdir / ".ai/repository-id").mkdir()
+    _err(collect_git_context, rdir, code="GIT_REPOSITORY_ID_INVALID")
+
+    # Symlinked .ai/repository-id rejected
+    rsym = create_repository(tmp_path / "sym_rid")
+    outside_rid = tmp_path / "outside-rid"
+    outside_rid.write_text(f"{RID}\n", encoding="utf-8")
+    (rsym / ".ai/repository-id").unlink()
+    try:
+        (rsym / ".ai/repository-id").symlink_to(outside_rid)
+    except OSError:
+        pass
+    else:
+        _err(collect_git_context, rsym, code="GIT_REPOSITORY_ID_INVALID")
+
+
+def test_inspect_commits_ancestry_and_operational_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = create_repository(tmp_path / "anc")
+    c1 = run_git(repo, "rev-parse", "HEAD")
+    (repo / "tracked.txt").write_text("v2\n", encoding="utf-8")
+    _commit_all(repo, "c2")
+    c2 = run_git(repo, "rev-parse", "HEAD")
+    run_git(repo, "-c", "user.name=T", "-c", "user.email=t@e.i", "tag", "-a", "v1", "-m", "t", c2)
+    tag_sha = run_git(repo, "rev-parse", "v1")
+    tree_sha = run_git(repo, "rev-parse", f"{c2}^{{tree}}")
+    blob_sha = run_git(repo, "rev-parse", f"{c2}:tracked.txt")
+    missing_sha = "0" * 40
+
+    assert git_context._inspect_commits(repo, ()) == {}
+    assert git_context._inspect_commits(
+        repo, (c1, c2, tag_sha, tree_sha, blob_sha, missing_sha)
+    ) == {
+        c1: "commit",
+        c2: "commit",
+        tag_sha: "wrong_type",
+        tree_sha: "wrong_type",
+        blob_sha: "wrong_type",
+        missing_sha: "missing",
+    }
+    assert git_context.commits_are_ancestral(
+        repo, base_commit=c1, subject_commit=c2, head_commit=c2
+    )
+    assert git_context.commits_are_ancestral(
+        repo, base_commit=c2, subject_commit=c2, head_commit=c2
+    )
+    assert not git_context.commits_are_ancestral(
+        repo, base_commit=c2, subject_commit=c1, head_commit=c2
+    )
+    assert not git_context.commits_are_ancestral(
+        repo, base_commit=c1, subject_commit=tag_sha, head_commit=c2
+    )
+    assert not git_context.commits_are_ancestral(
+        repo, base_commit=c1, subject_commit=missing_sha, head_commit=c2
+    )
+    assert not git_context.commits_are_ancestral(
+        repo, base_commit=c1, subject_commit=c2, head_commit=c1
+    )
+
+    # Operational failures propagate instead of folding to False
+    for mode, exc_code in (
+        ("timeout_cat", "GIT_COMMAND_TIMEOUT"),
+        ("oserr_cat", "GIT_ANCESTRY_FAILED"),
+        ("rc_cat", "GIT_ANCESTRY_FAILED"),
+        ("trunc_cat", "GIT_ANCESTRY_FAILED"),
+        ("bad_utf8", "GIT_ANCESTRY_FAILED"),
+        ("bad_count", "GIT_ANCESTRY_FAILED"),
+        ("bad_line", "GIT_ANCESTRY_FAILED"),
+        ("vtab_cat", "GIT_ANCESTRY_FAILED"),
+        ("rc_mb", "GIT_ANCESTRY_FAILED"),
+        ("timeout_mb", "GIT_COMMAND_TIMEOUT"),
+    ):
+        seen: list[str] = []
+
+        def fake_run(
+            a: list[str], m: str = mode, s: list[str] = seen, **_kw: Any
+        ) -> subprocess.CompletedProcess[bytes]:
+            s.append(a[1])
+            if a[1] == "cat-file":
+                if m == "timeout_cat":
+                    raise subprocess.TimeoutExpired(a, GIT_TIMEOUT_SECONDS)
+                if m == "oserr_cat":
+                    raise OSError("boom")
+                if m == "rc_cat":
+                    return subprocess.CompletedProcess(a, 128, stdout=b"", stderr=b"")
+                if m == "trunc_cat":
+                    return subprocess.CompletedProcess(a, 0, stdout=b"commit", stderr=b"")
+                if m == "bad_utf8":
+                    return subprocess.CompletedProcess(a, 0, stdout=b"\xff\n", stderr=b"")
+                if m == "bad_count":
+                    return subprocess.CompletedProcess(a, 0, stdout=b"commit\n", stderr=b"")
+                if m == "bad_line":
+                    return subprocess.CompletedProcess(a, 0, stdout=b"weird\ncommit\n", stderr=b"")
+                if m == "vtab_cat":
+                    return subprocess.CompletedProcess(
+                        a, 0, stdout=b"commit\x0bcommit\n", stderr=b""
+                    )
+                return subprocess.CompletedProcess(a, 0, stdout=b"commit\ncommit\n", stderr=b"")
+            if m == "timeout_mb":
+                raise subprocess.TimeoutExpired(a, GIT_TIMEOUT_SECONDS)
+            return subprocess.CompletedProcess(a, 128, stdout=b"", stderr=b"")
+
+        monkeypatch.setattr(git_context.subprocess, "run", fake_run)
+        with pytest.raises(AiflowError) as caught:
+            git_context.commits_are_ancestral(
+                repo, base_commit=c1, subject_commit=c1, head_commit=c2
+            )
+        assert caught.value.code == exc_code
+        if mode not in {"rc_mb", "timeout_mb"}:
+            assert seen == ["cat-file"]
+
+    monkeypatch.setattr(
+        git_context.subprocess,
+        "run",
+        lambda a, **_kw: subprocess.CompletedProcess(
+            a, 0, stdout=b"commit\x0bcommit\n", stderr=b""
+        ),
+    )
+    _err(git_context._inspect_commits, repo, (c1, c2), code="GIT_ANCESTRY_FAILED")
+
+
+def test_evaluate_verification_git_context_hardening_edges(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = create_repository(tmp_path / "eval_edge")
+    c1 = run_git(repo, "rev-parse", "HEAD")
+    (repo / "tracked.txt").write_text("v2\n", encoding="utf-8")
+    _commit_all(repo, "c2")
+    c2 = run_git(repo, "rev-parse", "HEAD")
+
+    # Invalid binding SHAs -> VERIFY_BINDING_INVALID
+    with pytest.raises(AiflowError) as caught:
+        git_context.evaluate_verification_git_context(
+            repo,
+            task_id="TASK-0001",
+            allowed_scope=("tracked.txt",),
+            binding=git_context.VerificationGitBinding(RID, "main", "not-a-sha", c2),
+            mode="final",
+        )
+    assert caught.value.code == "VERIFY_BINDING_INVALID"
+
+    # Reversed ancestry (subject < base <= head) -> VERIFY_SUBJECT_UNREACHABLE, no sync
+    rev = git_context.evaluate_verification_git_context(
+        repo,
+        task_id="TASK-0001",
+        allowed_scope=("tracked.txt",),
+        binding=git_context.VerificationGitBinding(RID, "main", c2, c1),
+        mode="final",
+    )
+    assert (
+        not rev.gate_eligible
+        and "VERIFY_SUBJECT_UNREACHABLE" in rev.reason_codes
+        and rev.subject_sync_event is None
+    )
+
+    # sync_cand reuses worktree_scope_paths without calling scope._status_paths
+    monkeypatch.setattr(scope, "_status_paths", lambda *_a, **_kw: pytest.fail("should reuse"))
+    synced = git_context.evaluate_verification_git_context(
+        repo,
+        task_id="TASK-0001",
+        allowed_scope=("tracked.txt",),
+        binding=git_context.VerificationGitBinding(RID, "main", c1, c1),
+        mode="final",
+    )
+    assert synced.gate_eligible and synced.subject_sync_event is not None
+
+    # Symlinked .ai directory fails with SCOPE_PATH_ESCAPE BEFORE reading .ai/repository-id
+    rsym = create_repository(tmp_path / "sym_ai")
+    outside_ai = tmp_path / "outside_ai"
+    outside_ai.mkdir()
+    (outside_ai / "repository-id").write_text(f"{RID}\n", encoding="utf-8")
+    shutil.rmtree(rsym / ".ai")
+    try:
+        (rsym / ".ai").symlink_to(outside_ai, target_is_directory=True)
+    except OSError:
+        pass
+    else:
+        shead = run_git(rsym, "rev-parse", "HEAD")
+        for m in ("final", "provisional"):
+            with pytest.raises(AiflowError) as caught:
+                git_context.evaluate_verification_git_context(
+                    rsym,
+                    task_id="TASK-0001",
+                    allowed_scope=("tracked.txt",),
+                    binding=git_context.VerificationGitBinding(RID, "main", shead, shead),
+                    mode=m,  # type: ignore[arg-type]
+                )
+            assert caught.value.code == "SCOPE_PATH_ESCAPE"

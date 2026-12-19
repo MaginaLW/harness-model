@@ -4,23 +4,34 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 import subprocess
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from aiflow.errors import AiflowError
+from aiflow.errors import AiflowError, ContractError
 from aiflow.scope import (
     ScopeAssessment,
     assess_governance_only_scope,
     assess_scope,
     collect_verification_changed_paths,
+    validate_no_symlink_components,
+    validate_task_governance_directory,
 )
 from aiflow.storage import TASK_ID_PATTERN
 
 GIT_TIMEOUT_SECONDS = 10
 HEAD_PATTERN = re.compile(r"^[0-9a-f]{40}$")
+_GIT_ENV_OVERRIDES = {
+    "GIT_OPTIONAL_LOCKS": "0",
+    "GIT_NO_REPLACE_OBJECTS": "1",
+    "GIT_NO_LAZY_FETCH": "1",
+}
+_LS_FILES_TAGS = frozenset({"H", "h", "S", "s", "M", "m", "R", "r", "C", "c", "K", "k", "?"})
+_CommitKind = Literal["commit", "missing", "wrong_type"]
 
 
 @dataclass(frozen=True)
@@ -34,6 +45,7 @@ class GitContext:
     worktree_dirty: bool
     dirty_paths: tuple[str, ...]
     worktree_scope_paths: tuple[str, ...] | None = None
+    unverifiable_index_paths: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -76,7 +88,7 @@ def _exec_git(
             capture_output=True,
             check=False,
             timeout=GIT_TIMEOUT_SECONDS,
-            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
+            env={**os.environ, **_GIT_ENV_OVERRIDES},
             input=stdin,
         )
     except subprocess.TimeoutExpired as error:
@@ -115,8 +127,22 @@ def _run_git(cwd: Path, arguments: tuple[str, ...], *, failure_code: str) -> str
 
 
 def _read_repository_id(repository_root: Path) -> str:
+    rid_path = repository_root / ".ai" / "repository-id"
+    validate_no_symlink_components(
+        rid_path,
+        code="GIT_REPOSITORY_ID_INVALID",
+        allow_missing_leaf=False,
+        stop_at=repository_root,
+        require_single_link=True,
+    )
     try:
-        lines = (repository_root / ".ai" / "repository-id").read_text(encoding="utf-8").splitlines()
+        info = os.lstat(rid_path)
+        _need(
+            stat.S_ISREG(info.st_mode),
+            "Repository ID must be a regular file",
+            "GIT_REPOSITORY_ID_INVALID",
+        )
+        lines = rid_path.read_text(encoding="utf-8").splitlines()
     except (OSError, UnicodeError) as error:
         raise AiflowError(
             "Repository ID is missing or unreadable", code="GIT_REPOSITORY_ID_INVALID"
@@ -173,13 +199,15 @@ def _valid_branch(branch: str) -> bool:
     )
 
 
-def _norm_status_path(path: str) -> str:
+def _norm_status_path(path: str, *, allow_newline: bool = False) -> str:
     ok = (
         bool(path)
         and "\\" not in path
         and re.match(r"^[A-Za-z]:", path) is None
         and not (os.name == "nt" and ":" in path)
-        and not any(ord(c) < 32 or ord(c) == 127 for c in path)
+        and not any(
+            (ord(c) < 32 or ord(c) == 127) and not (allow_newline and c == "\n") for c in path
+        )
         and not any(p in {"", ".", ".."} for p in path.split("/"))
     )
     _need(ok, "Git status contained an invalid path", "GIT_STATUS_INVALID")
@@ -411,6 +439,30 @@ def resolve_repository_root(path: Path) -> Path:
     return repo_root
 
 
+def _parse_ls_files_hidden_flags(output: bytes) -> tuple[str, ...]:
+    """Validate ``git ls-files -v -z`` output and return assume-unchanged/skip-worktree paths."""
+    if not output:
+        return ()
+    try:
+        decoded = output.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise AiflowError("Git output is not valid UTF-8", code="GIT_OUTPUT_INVALID") from error
+    _need(decoded.endswith("\0"), "Git index records are incomplete", "GIT_STATUS_INVALID")
+    text = decoded[:-1]
+    hidden: set[str] = set()
+    for rec in text.split("\0"):
+        _need(
+            len(rec) >= 3 and rec[1] == " " and rec[0] in _LS_FILES_TAGS,
+            "Git index record is invalid",
+            "GIT_STATUS_INVALID",
+        )
+        is_hidden = rec[0] == "S" or rec[0].islower()
+        path = _norm_status_path(rec[2:], allow_newline=not is_hidden and os.name != "nt")
+        if is_hidden:
+            hidden.add(path)
+    return tuple(sorted(hidden))
+
+
 def collect_git_context(path: Path) -> GitContext:
     """Collect normalized repository facts without reading business file contents."""
     root = resolve_repository_root(path)
@@ -425,6 +477,7 @@ def collect_git_context(path: Path) -> GitContext:
                 "--no-show-stash",
                 "-z",
                 "--untracked-files=all",
+                "--ignore-submodules=none",
             ),
             failure_code="GIT_STATUS_UNAVAILABLE",
         )
@@ -448,36 +501,95 @@ def collect_git_context(path: Path) -> GitContext:
             "GIT_STATUS_INVALID",
         )
     _need(branch in expected, "Git branch observations do not agree", "GIT_BRANCH_UNAVAILABLE")
-    return GitContext(repo_id, root.as_posix(), branch, head, bool(dirty), dirty, scope_paths)
+    ls_out = _run_git_bytes(root, ("ls-files", "-v", "-z"), failure_code="GIT_STATUS_UNAVAILABLE")
+    unverifiable = _parse_ls_files_hidden_flags(ls_out)
+    all_dirty = tuple(sorted(set(dirty) | set(unverifiable)))
+    all_scope = tuple(sorted(set(scope_paths) | set(unverifiable)))
+    return GitContext(
+        repo_id,
+        root.as_posix(),
+        branch,
+        head,
+        bool(all_dirty),
+        all_dirty,
+        all_scope,
+        unverifiable,
+    )
 
 
-def _is_ancestor(repository_root: Path, ancestor: str, descendant: str) -> bool:
-    if HEAD_PATTERN.fullmatch(ancestor) is None or HEAD_PATTERN.fullmatch(descendant) is None:
-        return False
+def _inspect_commits(repository_root: Path, shas: Sequence[str]) -> dict[str, _CommitKind]:
+    unique = tuple(dict.fromkeys(shas))
+    if not unique:
+        return {}
+    _need(
+        all(HEAD_PATTERN.fullmatch(s) is not None for s in unique),
+        "Git object ID is invalid",
+        "GIT_ANCESTRY_FAILED",
+    )
+    batch_in = ("\n".join(unique) + "\n").encode("ascii")
+    out = _run_git_bytes(
+        repository_root,
+        ("cat-file", "--batch-check=%(objecttype)"),
+        failure_code="GIT_ANCESTRY_FAILED",
+        stdin=batch_in,
+    )
+    _need(out.endswith(b"\n"), "Git cat-file output is incomplete", "GIT_ANCESTRY_FAILED")
     try:
-        return (
-            _exec_git(
-                repository_root,
-                ("merge-base", "--is-ancestor", ancestor, descendant),
-                failure_code="GIT_ANCESTRY_FAILED",
-            ).returncode
-            == 0
-        )
-    except AiflowError:
+        lines = out[:-1].decode("utf-8").split("\n")
+    except UnicodeDecodeError as error:
+        raise AiflowError(
+            "Git cat-file output is not valid UTF-8", code="GIT_ANCESTRY_FAILED"
+        ) from error
+    _need(len(lines) == len(unique), "Git cat-file response count mismatch", "GIT_ANCESTRY_FAILED")
+    kinds: dict[str, _CommitKind] = {}
+    for sha, line in zip(unique, lines, strict=True):
+        if line == "commit":
+            kinds[sha] = "commit"
+        elif line in {"tag", "tree", "blob"}:
+            kinds[sha] = "wrong_type"
+        elif line == f"{sha} missing":
+            kinds[sha] = "missing"
+        else:
+            raise AiflowError("Git cat-file output is invalid", code="GIT_ANCESTRY_FAILED")
+    return kinds
+
+
+def _check_ancestor(repository_root: Path, ancestor: str, descendant: str) -> bool:
+    res = _exec_git(
+        repository_root,
+        ("merge-base", "--is-ancestor", ancestor, descendant),
+        failure_code="GIT_ANCESTRY_FAILED",
+    )
+    if res.returncode == 0:
+        return True
+    if res.returncode == 1:
         return False
+    raise AiflowError(
+        "Could not inspect Git commit ancestry",
+        code="GIT_ANCESTRY_FAILED",
+        details={"returncode": res.returncode},
+    )
 
 
 def commits_are_ancestral(
     repository_root: Path, *, base_commit: str, subject_commit: str, head_commit: str
 ) -> bool:
     """Require the fixed verification chain base -> subject -> observed HEAD."""
-    if base_commit == subject_commit:
-        return _is_ancestor(repository_root, subject_commit, head_commit)
-    if subject_commit == head_commit:
-        return _is_ancestor(repository_root, base_commit, subject_commit)
-    return _is_ancestor(repository_root, base_commit, subject_commit) and _is_ancestor(
+    shas = (base_commit, subject_commit, head_commit)
+    if any(not isinstance(s, str) or HEAD_PATTERN.fullmatch(s) is None for s in shas):
+        return False
+    kinds = _inspect_commits(repository_root, shas)
+    if any(kinds[s] != "commit" for s in shas):
+        return False
+    if base_commit != subject_commit and not _check_ancestor(
+        repository_root, base_commit, subject_commit
+    ):
+        return False
+    if subject_commit != head_commit and not _check_ancestor(
         repository_root, subject_commit, head_commit
-    )
+    ):
+        return False
+    return True
 
 
 def evaluate_verification_git_context(
@@ -490,37 +602,107 @@ def evaluate_verification_git_context(
 ) -> VerificationGitAssessment:
     """Assess a verification snapshot without mutating task state or Git history."""
     _need(mode in {"provisional", "final"}, "Verification mode is invalid", "VERIFY_MODE_INVALID")
-    ctx = collect_git_context(repository_root)
-    repo = Path(ctx.repository_path)
-    reasons = [
-        r
-        for cond, r in (
-            (ctx.repository_id != binding.repository_id, "VERIFY_REPOSITORY_CHANGED"),
-            (ctx.branch != binding.branch, "VERIFY_BRANCH_CHANGED"),
-            (not _is_ancestor(repo, binding.base_commit, ctx.head), "VERIFY_BASE_UNREACHABLE"),
+    if (
+        not isinstance(binding.base_commit, str)
+        or HEAD_PATTERN.fullmatch(binding.base_commit) is None
+        or not isinstance(binding.subject_commit, str)
+        or HEAD_PATTERN.fullmatch(binding.subject_commit) is None
+    ):
+        raise ContractError(
+            "Verification Git binding commit is invalid", code="VERIFY_BINDING_INVALID"
         )
-        if cond
-    ]
-    changes = collect_verification_changed_paths(
-        repo,
-        base_commit=binding.base_commit,
-        subject_commit=binding.subject_commit,
-        head_commit=ctx.head,
+    repo = resolve_repository_root(repository_root)
+    validate_task_governance_directory(repo, task_id)
+    ctx = collect_git_context(repo)
+    repo = Path(ctx.repository_path)
+    kinds = _inspect_commits(repo, (binding.base_commit, binding.subject_commit, ctx.head))
+    base_kind, subj_kind, head_kind = (
+        kinds[binding.base_commit],
+        kinds[binding.subject_commit],
+        kinds[ctx.head],
     )
+    reasons: list[str] = []
+    if ctx.repository_id != binding.repository_id:
+        reasons.append("VERIFY_REPOSITORY_CHANGED")
+    if ctx.branch != binding.branch:
+        reasons.append("VERIFY_BRANCH_CHANGED")
+    base_le_head = (
+        base_kind == "commit"
+        and head_kind == "commit"
+        and (
+            binding.base_commit == ctx.head or _check_ancestor(repo, binding.base_commit, ctx.head)
+        )
+    )
+    if base_kind == "missing":
+        reasons.append("VERIFY_BASE_MISSING")
+    elif base_kind == "wrong_type":
+        reasons.append("VERIFY_BASE_NOT_COMMIT")
+    elif not base_le_head:
+        reasons.append("VERIFY_BASE_UNREACHABLE")
+    if binding.subject_commit == binding.base_commit:
+        subj_le_head = base_le_head
+        base_le_subj = base_kind == "commit"
+    else:
+        subj_le_head = (
+            subj_kind == "commit"
+            and head_kind == "commit"
+            and (
+                binding.subject_commit == ctx.head
+                or _check_ancestor(repo, binding.subject_commit, ctx.head)
+            )
+        )
+        base_le_subj = (
+            base_kind == "commit"
+            and subj_kind == "commit"
+            and _check_ancestor(repo, binding.base_commit, binding.subject_commit)
+        )
+    if subj_kind == "missing":
+        reasons.append("VERIFY_SUBJECT_MISSING")
+    elif subj_kind == "wrong_type":
+        reasons.append("VERIFY_SUBJECT_NOT_COMMIT")
+    elif not subj_le_head or (
+        base_kind == "commit" and binding.base_commit != binding.subject_commit and not base_le_subj
+    ):
+        reasons.append("VERIFY_SUBJECT_UNREACHABLE")
+    ancestral = (
+        base_kind == "commit"
+        and subj_kind == "commit"
+        and head_kind == "commit"
+        and base_le_subj
+        and subj_le_head
+    )
+    wt_paths = ctx.worktree_scope_paths if ctx.worktree_scope_paths is not None else ctx.dirty_paths
+    if base_kind == "commit" and subj_kind == "commit":
+        changes = collect_verification_changed_paths(
+            repo,
+            base_commit=binding.base_commit,
+            subject_commit=binding.subject_commit,
+            head_commit=ctx.head,
+            worktree_paths=wt_paths,
+        )
+        comm_paths, att_paths, worktree_paths = (
+            changes.committed,
+            changes.attestation,
+            changes.worktree,
+        )
+    else:
+        comm_paths, att_paths, worktree_paths = (), (), wt_paths
     comm_sc = assess_scope(
-        changes.committed, allowed_scope, task_id=task_id, repository_root=repo, cache_patterns=()
+        comm_paths, allowed_scope, task_id=task_id, repository_root=repo, cache_patterns=()
     )
-    att_sc = assess_governance_only_scope(
-        changes.attestation, task_id=task_id, repository_root=repo
-    )
-    wt_sc = assess_governance_only_scope(changes.worktree, task_id=task_id, repository_root=repo)
+    att_sc = assess_governance_only_scope(att_paths, task_id=task_id, repository_root=repo)
+    wt_sc = assess_governance_only_scope(worktree_paths, task_id=task_id, repository_root=repo)
     subject, sync_cand = binding.subject_commit, False
-    if mode == "final" and not att_sc.passed:
+    if mode == "final" and not att_sc.passed and ancestral:
         sync_cand = any(not p.startswith(".ai/tasks/") for p in att_sc.out_of_scope)
         if sync_cand:
             subject = ctx.head
             cand_chg = collect_verification_changed_paths(
-                repo, base_commit=binding.base_commit, subject_commit=subject, head_commit=ctx.head
+                repo,
+                base_commit=binding.base_commit,
+                subject_commit=subject,
+                head_commit=ctx.head,
+                worktree_paths=wt_paths,
             )
             comm_sc = assess_scope(
                 cand_chg.committed,
@@ -529,6 +711,10 @@ def evaluate_verification_git_context(
                 repository_root=repo,
                 cache_patterns=(),
             )
+    if ctx.unverifiable_index_paths:
+        reasons.append("VERIFY_INDEX_UNVERIFIABLE")
+    if comm_sc.unsafe_paths or att_sc.unsafe_paths or wt_sc.unsafe_paths:
+        reasons.append("VERIFY_UNSAFE_PATH")
     if mode == "provisional":
         reasons.append("VERIFY_PROVISIONAL_NOT_GATE")
     else:
