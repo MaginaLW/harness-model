@@ -978,9 +978,9 @@ def test_rev0009_case_aliases_swapped_resolutions_and_lone_surrogate(
     )
     record_review(repo, "TASK-0001", input_path=p1, actor="reviewer")
 
-    # REV-0009 RF-001: simulated Windows case-alias listing REV-0008-r0001.JSON blocks writes
-    # and assessment instead of being skipped by case-sensitive filtering.
-    pending_path = task_dir / "reviews/REV-0008-r0001.json"
+    # REV-0009 RF-001: real on-disk noncanonical REV-0008-r0001.JSON blocks writes
+    # and assessment on both Windows NTFS and case-sensitive POSIX filesystems.
+    pending_path = task_dir / "reviews/REV-0008-r0001.JSON"
     atomic_write_json(
         pending_path,
         _make_review_payload(
@@ -988,30 +988,6 @@ def test_rev0009_case_aliases_swapped_resolutions_and_lone_surrogate(
         ),
     )
     before = _snapshot(repo)
-    real_scandir = review_service.os.scandir
-
-    class _AliasScandir:
-        def __init__(self, target: Path, from_name: str, to_name: str) -> None:
-            self._inner = real_scandir(target)
-            self._from = from_name
-            self._to = to_name
-
-        def __enter__(self) -> list[Any]:
-            entries = self._inner.__enter__()
-            return [
-                type("E", (), {"name": self._to if e.name == self._from else e.name})()
-                for e in entries
-            ]
-
-        def __exit__(self, *args: object) -> None:
-            self._inner.__exit__(*args)
-
-    def _alias_reviews(path: os.PathLike[str] | str) -> Any:
-        if Path(path) == task_dir / "reviews":
-            return _AliasScandir(Path(path), "REV-0008-r0001.json", "REV-0008-r0001.JSON")
-        return real_scandir(path)
-
-    monkeypatch.setattr(review_service.os, "scandir", _alias_reviews)
     for fn in (
         lambda: record_review(
             repo,
@@ -1032,11 +1008,28 @@ def test_rev0009_case_aliases_swapped_resolutions_and_lone_surrogate(
         with pytest.raises(ContractError) as alias_err:
             fn()
         assert alias_err.value.code == "REVIEW_RECORD_INVALID"
-    monkeypatch.undo()
     assert _snapshot(repo) == before
     pending_path.unlink()
 
     # Context case alias <digest>.JSON is also rejected before reuse/read
+    real_scandir = review_service.os.scandir
+
+    class _AliasScandir:
+        def __init__(self, target: Path, from_name: str, to_name: str) -> None:
+            self._inner = real_scandir(target)
+            self._from = from_name
+            self._to = to_name
+
+        def __enter__(self) -> list[Any]:
+            entries = self._inner.__enter__()
+            return [
+                type("E", (), {"name": self._to if e.name == self._from else e.name})()
+                for e in entries
+            ]
+
+        def __exit__(self, *args: object) -> None:
+            self._inner.__exit__(*args)
+
     def _alias_ctx(path: os.PathLike[str] | str) -> Any:
         if Path(path) == task_dir / "review-contexts":
             return _AliasScandir(Path(path), f"{digest}.json", f"{digest}.JSON")

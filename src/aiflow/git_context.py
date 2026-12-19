@@ -199,13 +199,15 @@ def _valid_branch(branch: str) -> bool:
     )
 
 
-def _norm_status_path(path: str) -> str:
+def _norm_status_path(path: str, *, allow_newline: bool = False) -> str:
     ok = (
         bool(path)
         and "\\" not in path
         and re.match(r"^[A-Za-z]:", path) is None
         and not (os.name == "nt" and ":" in path)
-        and not any(ord(c) < 32 or ord(c) == 127 for c in path)
+        and not any(
+            (ord(c) < 32 or ord(c) == 127) and not (allow_newline and c == "\n") for c in path
+        )
         and not any(p in {"", ".", ".."} for p in path.split("/"))
     )
     _need(ok, "Git status contained an invalid path", "GIT_STATUS_INVALID")
@@ -454,8 +456,9 @@ def _parse_ls_files_hidden_flags(output: bytes) -> tuple[str, ...]:
             "Git index record is invalid",
             "GIT_STATUS_INVALID",
         )
-        path = _norm_status_path(rec[2:])
-        if rec[0] == "S" or rec[0].islower():
+        is_hidden = rec[0] == "S" or rec[0].islower()
+        path = _norm_status_path(rec[2:], allow_newline=not is_hidden and os.name != "nt")
+        if is_hidden:
             hidden.add(path)
     return tuple(sorted(hidden))
 

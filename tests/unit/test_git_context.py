@@ -579,7 +579,9 @@ def test_task_numbers_in_refs_and_scope_ancestry(
     )
 
 
-def test_ls_files_hidden_flags_parsing_and_real_git_flags(tmp_path: Path) -> None:
+def test_ls_files_hidden_flags_parsing_and_real_git_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     parse = git_context._parse_ls_files_hidden_flags
     assert parse(b"") == ()
     assert parse(b"H tracked.txt\x00M conflict.txt\x00M conflict.txt\x00") == ()
@@ -598,6 +600,18 @@ def test_ls_files_hidden_flags_parsing_and_real_git_flags(tmp_path: Path) -> Non
         _err(parse, bad, code="GIT_STATUS_INVALID")
     _err(parse, b"H \xff.txt\x00", code="GIT_OUTPUT_INVALID")
     _err(parse, b"H \xff.txt", code="GIT_OUTPUT_INVALID")
+
+    monkeypatch.setattr(git_context, "os", SimpleNamespace(name="posix"), raising=False)
+    assert parse(b"H .ai/tasks/TASK-0001/line1\nline2.md\x00") == ()
+    for bad_nl in (
+        b"h .ai/tasks/TASK-0001/line1\nline2.md\x00",
+        b"S line1\nline2.md\x00",
+        b"H line1\rline2.md\x00",
+    ):
+        _err(parse, bad_nl, code="GIT_STATUS_INVALID")
+    monkeypatch.setattr(git_context, "os", SimpleNamespace(name="nt"), raising=False)
+    _err(parse, b"H line1\nline2.md\x00", code="GIT_STATUS_INVALID")
+    monkeypatch.undo()
 
     repo = create_repository(tmp_path / "flags")
     run_git(repo, "update-index", "--assume-unchanged", "tracked.txt")
