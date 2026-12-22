@@ -9,14 +9,13 @@ from typing import Any
 from aiflow.errors import AiflowError, ContractError
 from aiflow.gate import GateDecision, evaluate_gate
 from aiflow.review_service import (
-    _inspect_review_events,
-    _verify_recorded_reviews_against_disk,
     latest_review_assessment,
     latest_review_event_from_log,
     list_review_records,
 )
 from aiflow.scope import assess_scope
 from aiflow.status_service import StatusSummary, summarize_task
+from aiflow.storage import read_task_dict
 from aiflow.task_service import ESCALATING_FAILURE_MARKERS, read_task_record_strict
 
 ADVISORY_SCHEMA_VERSION, ADVISORY_DESIGN_VERSION = "1.0", "advisory-status-explanation-v0"
@@ -244,23 +243,36 @@ def _latest_reviews(
     root: Path, task_id: str, events: Sequence[Mapping[str, Any]]
 ) -> dict[str, Mapping[str, Any]]:
     """Use registration order for selection, even when an older review has a higher ID."""
-    history = _inspect_review_events(events)
-    records = {(r["review_id"], r["revision"]): r for r in list_review_records(root, task_id)}
-    if any(rid not in history.bindings for rid, _ in records):
-        raise ContractError("Unregistered review", code="REVIEW_IMMUTABLE_CONFLICT")
-    if set(records) != set(history.latest_rev.items()):
-        raise ContractError("Review revision state mismatch", code="REVIEW_RECORD_INVALID")
-    if any(
-        history.bindings[rid] != (r["review_stage"], r["context_sha256"])
-        for (rid, _), r in records.items()
-    ):
-        raise ContractError("Review context mismatch", code="REVIEW_CONTEXT_MISMATCH")
-    # A final record cannot tell which finding was resolved at each intermediate revision.
-    if any(history.resolutions.values()):
-        _verify_recorded_reviews_against_disk(root, task_id, history)
     latest = {
         stage: latest_review_event_from_log(events, stage) for stage in ("design", "implementation")
     }
+    # The event and record services each validate their own contiguous revision chains.
+    records = {(r["review_id"], r["revision"]): r for r in list_review_records(root, task_id)}
+    history: dict[str, list[Mapping[str, Any]]] = {}
+    for event in events:
+        if event.get("event_type") in {"review_recorded", "review_finding_resolved"}:
+            payload = event["payload"]
+            history.setdefault(payload["review_id"], []).append(payload)
+    if any(rid not in history for rid, _ in records):
+        raise ContractError("Unregistered review", code="REVIEW_IMMUTABLE_CONFLICT")
+    if set(records) != {(rid, len(chain)) for rid, chain in history.items()}:
+        raise ContractError("Review revision state mismatch", code="REVIEW_RECORD_INVALID")
+    for (rid, _), record in records.items():
+        initial, *resolutions = history[rid]
+        if any(initial[k] != record[k] for k in ("review_stage", "context_sha256")):
+            raise ContractError("Review context mismatch", code="REVIEW_CONTEXT_MISMATCH")
+        # Each revision resolves exactly one finding. Match that transition to its event.
+        for resolution in reversed(resolutions):
+            path = Path("reviews") / f"{rid}-r{resolution['revision'] - 1:04d}.json"
+            prior = read_task_dict(root, task_id, path, contract_name="review-record")
+            changed = {
+                new["finding_id"]
+                for old, new in zip(prior["findings"], record["findings"], strict=True)
+                if old["status"] != new["status"]
+            }
+            if changed != {resolution["finding_id"]}:
+                raise ContractError("Review revision state mismatch", code="REVIEW_RECORD_INVALID")
+            record = prior
     return {stage: records[ref] for stage, ref in latest.items() if ref is not None}
 
 
