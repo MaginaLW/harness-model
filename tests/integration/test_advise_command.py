@@ -12,7 +12,9 @@ from typing import Any
 import pytest
 
 from aiflow import verification_service
+from aiflow.advisory_service import format_advisory_text
 from aiflow.cli import main
+from aiflow.review_service import resolve_review_finding
 from aiflow.storage import atomic_write_json, atomic_write_yaml, read_task_yaml, resolve_task_path
 from aiflow.verification import (
     VerificationCheck,
@@ -65,6 +67,7 @@ def _assert_advise(repo: Path, capsys: pytest.CaptureFixture[str], state: str) -
         payload["lifecycle_state"],
     ) == (False, "none", "none", state)
     assert f"State: {state}" in t_out and "execution_allowed=false" in t_out
+    assert t_out.rstrip() == format_advisory_text(payload)
     return payload
 
 
@@ -174,7 +177,37 @@ def test_advise_across_review_lifecycle_and_deep_subdirectory(
     ]
     assert spec_rev["bindings"]["policy_sha256"] and spec_rev["bindings"]["frozen_spec_sha256"]
 
-    record_review_doc(repo, stage="design", review_id="REV-0001", actor="independent-reviewer")
+    # TASK-0229: a new frozen spec and review supersede the original request for changes.
+    finding = {
+        "finding_id": "RF-001",
+        "severity": "high",
+        "status": "open",
+        "title": "Clarify acceptance",
+        "location": {"path": "spec.md"},
+        "evidence_refs": ["spec.md"],
+    }
+    record_review_doc(
+        repo, stage="design", review_id="REV-0001", outcome="REQUEST_CHANGES", findings=[finding]
+    )
+    spec_path = resolve_task_path(repo, "TASK-0001", "spec.md")
+    spec_path.write_text(SPEC_TEXT.replace("Pass", "Pass all checks"), encoding="utf-8")
+    assert main(["freeze", "TASK-0001", "--actor", "p"]) == 0
+    capsys.readouterr()
+    resolve_review_finding(
+        repo,
+        "TASK-0001",
+        review_id="REV-0001",
+        finding_id="RF-001",
+        actor="reviewer",
+        reason="Acceptance clarified",
+    )
+    stale = _assert_advise(repo, capsys, "WAITING_FOR_SPEC_REVIEW")
+    assert stale["advice_items"][0]["category"] == "continue_mechanical"
+    record_review_doc(repo, stage="design", review_id="REV-0002", actor="independent-reviewer")
+    reviewed = _assert_advise(repo, capsys, "WAITING_FOR_SPEC_REVIEW")
+    assert [(i["condition"], i["requires_human"]) for i in reviewed["advice_items"]] == [
+        ("spec_approval", True)
+    ]
     assert main(["approve", "TASK-0001", "--type", "spec", "--actor", "po", "--reason", "ok"]) == 0
     capsys.readouterr()
     assert [
@@ -219,9 +252,40 @@ def test_advise_across_review_lifecycle_and_deep_subdirectory(
     resolve_task_path(repo, "TASK-0001", "review-package.md").write_text(
         review_package(), encoding="utf-8"
     )
+    # Registration order is deliberately the reverse of filename order.
+    record_review_doc(repo, stage="implementation", review_id="REV-0009")
     record_review_doc(
-        repo, stage="implementation", review_id="REV-0002", actor="independent-reviewer"
+        repo,
+        stage="implementation",
+        review_id="REV-0008",
+        outcome="REQUEST_CHANGES",
+        findings=[finding],
     )
+    resolve_review_finding(
+        repo,
+        "TASK-0001",
+        review_id="REV-0008",
+        finding_id="RF-001",
+        actor="reviewer",
+        reason="Fixed in scope",
+    )
+    changes = _assert_advise(repo, capsys, "WAITING_FOR_FINAL_REVIEW")["advice_items"][0]
+    assert (changes["category"], changes["condition"], changes["evidence_refs"]) == (
+        "repair_in_scope",
+        "implementation_review",
+        ["reviews:REV-0008-r0002"],
+    )
+    record_review_doc(
+        repo,
+        stage="implementation",
+        review_id="REV-0003",
+        actor="independent-reviewer",
+        outcome="APPROVE_WITH_CONDITIONS",
+    )
+    final = _assert_advise(repo, capsys, "WAITING_FOR_FINAL_REVIEW")
+    assert [(i["condition"], i["requires_human"]) for i in final["advice_items"]] == [
+        ("code_approval", True)
+    ]
     assert main(["approve", "TASK-0001", "--type", "code", "--actor", "po", "--reason", "ok"]) == 0
     capsys.readouterr()
     fresh = _assert_advise(repo, capsys, "APPROVED_FOR_MERGE")
