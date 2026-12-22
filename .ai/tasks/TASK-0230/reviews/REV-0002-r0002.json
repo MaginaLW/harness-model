@@ -1,0 +1,35 @@
+{
+  "context_sha256": "84b16140d7f066e907492b70bca99c93ed35fb1500fd18c39ae80518313de130",
+  "findings": [
+    {
+      "evidence_refs": [
+        "src/aiflow/advisory_service.py:249-267",
+        "src/aiflow/review_service.py:747-776",
+        ".ai/tasks/TASK-0230/spec.md:29-31",
+        ".ai/tasks/TASK-0230/events.jsonl:6"
+      ],
+      "finding_id": "RF-001",
+      "location": {
+        "line": 249,
+        "path": "src/aiflow/advisory_service.py"
+      },
+      "resolution": {
+        "actor": "p0-implementer",
+        "reason": "Fixed in 24d5c4d4. Validate registered stages and context digests for all reviews, including superseded ones, and verify each resolution against its exact revision before deciding a stage is missing. The CLI regression rejects context, stage and swapped finding bindings without writes. Both focused suites passed (16 tests).",
+        "resolved_at": "2026-12-22T17:09:46Z"
+      },
+      "severity": "medium",
+      "status": "resolved",
+      "title": "缺少目标阶段评审时，事件与修订的绑定冲突未被拒绝。在内存中将 TASK-0230 第 6 条事件的 context_sha256 替换为 64 个零，advise 仍返回 implementation_review 和 code_approval，同一输入下原生评审服务拒绝并报告 REVIEW_CONTEXT_MISMATCH。请在提前返回前核验阶段、上下文摘要和解决项绑定，补充缺目标阶段时的冲突回归测试。真实任务文件未修改。"
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-22T17:09:46Z",
+  "review_id": "REV-0002",
+  "review_stage": "implementation",
+  "reviewer": "codecheck",
+  "revision": 2,
+  "schema_version": "1.0",
+  "summary": "实现上下文、交付物及三份文件哈希均匹配。复审顺序、失败重试和独立审批逻辑未发现其他问题。V1 通过记录已核查，未重跑重型测试。",
+  "task_id": "TASK-0230"
+}

@@ -5,7 +5,7 @@ allowed_scope:
 base_commit: fc8c16c464c0d61a431a2adcba81aba41286f076
 branch: codex/task-0230-review-advice
 created_at: '2026-12-22T16:03:58Z'
-current_state: WAITING_FOR_FINAL_REVIEW
+current_state: APPROVED_FOR_MERGE
 decision_units:
 - business_direction_count: 1
   change_characteristics:
@@ -57,8 +57,8 @@ goal: Use the current stage-bound review assessment in read-only advice so super
 repository_id: b85e5a53-4935-4436-bdbc-c26a241bfae8
 schema_version: '1.0'
 spec_frozen_at: '2026-12-22T16:06:46Z'
-subject_commit: f274ac1750c0f37753acf0acac9a3cd3adea1884
+subject_commit: feb4acd9f2c7695a21ecfcf2e9c329cc4bcce0f4
 task_id: TASK-0230
-updated_at: '2026-12-22T17:05:12Z'
+updated_at: '2026-12-22T17:55:31Z'
 worktree_dirty: false
 worktree_dirty_paths: []
