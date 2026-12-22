@@ -1,0 +1,39 @@
+{
+  "base_commit": "fc8c16c464c0d61a431a2adcba81aba41286f076",
+  "branch": "codex/task-0230-review-advice",
+  "classification_input_sha256": "9c8a94484a7aba3ac8638952f55ed58ba2ecff855a4d36115c3cbcf54645f5f4",
+  "content": {
+    "allowed_scope": [
+      "src/aiflow/advisory_service.py",
+      "tests/unit/test_advisory_service.py",
+      "tests/integration/test_advise_command.py"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Use the current stage-bound review assessment in read-only advice so superseded change requests do not override a valid re-review or grant approval.",
+        "impact_scope": [
+          "src/aiflow/advisory_service.py",
+          "tests/unit/test_advisory_service.py",
+          "tests/integration/test_advise_command.py"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "goal": "Use the current stage-bound review assessment in read-only advice so superseded change requests do not override a valid re-review or grant approval.",
+    "route": "REVIEW",
+    "verification_level": "V1"
+  },
+  "context_sha256": "2546957c507e4da549f5e8f5229e5bff6635459684bef2025ae6e45531dd72fc",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "design",
+  "schema_version": "1.0",
+  "spec_sha256": "10a67c3fc13be457b44fde2acaf992af57e714957522bb2ead0be33a842904fa",
+  "task_id": "TASK-0230"
+}
