@@ -9,6 +9,8 @@ from typing import Any
 from aiflow.errors import AiflowError, ContractError
 from aiflow.gate import GateDecision, evaluate_gate
 from aiflow.review_service import (
+    _inspect_review_events,
+    _verify_recorded_reviews_against_disk,
     latest_review_assessment,
     latest_review_event_from_log,
     list_review_records,
@@ -242,20 +244,23 @@ def _latest_reviews(
     root: Path, task_id: str, events: Sequence[Mapping[str, Any]]
 ) -> dict[str, Mapping[str, Any]]:
     """Use registration order for selection, even when an older review has a higher ID."""
+    history = _inspect_review_events(events)
+    records = {(r["review_id"], r["revision"]): r for r in list_review_records(root, task_id)}
+    if any(rid not in history.bindings for rid, _ in records):
+        raise ContractError("Unregistered review", code="REVIEW_IMMUTABLE_CONFLICT")
+    if set(records) != set(history.latest_rev.items()):
+        raise ContractError("Review revision state mismatch", code="REVIEW_RECORD_INVALID")
+    if any(
+        history.bindings[rid] != (r["review_stage"], r["context_sha256"])
+        for (rid, _), r in records.items()
+    ):
+        raise ContractError("Review context mismatch", code="REVIEW_CONTEXT_MISMATCH")
+    # A final record cannot tell which finding was resolved at each intermediate revision.
+    if any(history.resolutions.values()):
+        _verify_recorded_reviews_against_disk(root, task_id, history)
     latest = {
         stage: latest_review_event_from_log(events, stage) for stage in ("design", "implementation")
     }
-    records = {(r["review_id"], r["revision"]): r for r in list_review_records(root, task_id)}
-    registered = {
-        (e["payload"]["review_id"], e["payload"]["revision"])
-        for e in events
-        if e.get("event_type") in {"review_recorded", "review_finding_resolved"}
-    }
-    if any((rid, 1) not in registered for rid, _ in records):
-        raise ContractError("Unregistered review", code="REVIEW_IMMUTABLE_CONFLICT")
-    # Both services validate contiguous revisions. Require the same set on disk and in the log.
-    if registered != {(rid, rev) for rid, revision in records for rev in range(1, revision + 1)}:
-        raise ContractError("Review revision state mismatch", code="REVIEW_RECORD_INVALID")
     return {stage: records[ref] for stage, ref in latest.items() if ref is not None}
 
 

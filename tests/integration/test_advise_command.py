@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from aiflow import verification_service
+from aiflow import advisory_service, verification_service
 from aiflow.advisory_service import format_advisory_text
 from aiflow.cli import main
 from aiflow.review_service import resolve_review_finding
@@ -187,20 +187,25 @@ def test_advise_across_review_lifecycle_and_deep_subdirectory(
         "evidence_refs": ["spec.md"],
     }
     record_review_doc(
-        repo, stage="design", review_id="REV-0001", outcome="REQUEST_CHANGES", findings=[finding]
+        repo,
+        stage="design",
+        review_id="REV-0001",
+        outcome="REQUEST_CHANGES",
+        findings=[finding, {**finding, "finding_id": "RF-002", "title": "Name the checks"}],
     )
     spec_path = resolve_task_path(repo, "TASK-0001", "spec.md")
     spec_path.write_text(SPEC_TEXT.replace("Pass", "Pass all checks"), encoding="utf-8")
     assert main(["freeze", "TASK-0001", "--actor", "p"]) == 0
     capsys.readouterr()
-    resolve_review_finding(
-        repo,
-        "TASK-0001",
-        review_id="REV-0001",
-        finding_id="RF-001",
-        actor="reviewer",
-        reason="Acceptance clarified",
-    )
+    for fid in ("RF-001", "RF-002"):
+        resolve_review_finding(
+            repo,
+            "TASK-0001",
+            review_id="REV-0001",
+            finding_id=fid,
+            actor="reviewer",
+            reason="Acceptance clarified",
+        )
     stale = _assert_advise(repo, capsys, "WAITING_FOR_SPEC_REVIEW")
     assert stale["advice_items"][0]["category"] == "continue_mechanical"
     record_review_doc(repo, stage="design", review_id="REV-0002", actor="independent-reviewer")
@@ -248,6 +253,28 @@ def test_advise_across_review_lifecycle_and_deep_subdirectory(
         ("continue_mechanical", "implementation_review"),
         ("residual_human_decision", "code_approval"),
     ]
+
+    # No implementation review yet. Even superseded design revisions must match the log.
+    before = snap_tree(repo / ".ai")
+    for field, value, code in (
+        ("context_sha256", "0" * 64, "REVIEW_CONTEXT_MISMATCH"),
+        ("review_stage", "implementation", "REVIEW_CONTEXT_MISMATCH"),
+        ("finding_id", "RF-002", "REVIEW_RECORD_INVALID"),
+    ):
+        rec = advisory_service.read_task_record_strict(repo, "TASK-0001")
+        initial, second, third = (
+            e["payload"] for e in rec.events if e["payload"].get("review_id") == "REV-0001"
+        )
+        if field == "finding_id":
+            # Swap the two resolutions without changing the set of IDs or the latest revision.
+            second[field], third[field] = value, second[field]
+        else:
+            initial[field] = value
+        with monkeypatch.context() as mp:
+            mp.setattr(advisory_service, "read_task_record_strict", lambda *_: rec)
+            assert main(["advise", "TASK-0001", "--format", "json"]) == 1
+        assert json.loads(capsys.readouterr().err)["code"] == code
+        assert snap_tree(repo / ".ai") == before
 
     resolve_task_path(repo, "TASK-0001", "review-package.md").write_text(
         review_package(), encoding="utf-8"
@@ -395,7 +422,6 @@ def test_advise_waiting_for_ask_blocked_and_missing(
 def test_advise_terminal_merged_after_branch_deleted_and_error_visibility(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    from aiflow import advisory_service
     from aiflow.errors import AiflowError
 
     repo = create_test_repo(tmp_path / "repo")
