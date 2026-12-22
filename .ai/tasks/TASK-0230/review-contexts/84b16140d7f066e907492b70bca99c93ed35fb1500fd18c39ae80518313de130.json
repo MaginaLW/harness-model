@@ -1,0 +1,177 @@
+{
+  "base_commit": "fc8c16c464c0d61a431a2adcba81aba41286f076",
+  "branch": "codex/task-0230-review-advice",
+  "classification_input_sha256": "9c8a94484a7aba3ac8638952f55ed58ba2ecff855a4d36115c3cbcf54645f5f4",
+  "content": {
+    "allowed_scope": [
+      "src/aiflow/advisory_service.py",
+      "tests/unit/test_advisory_service.py",
+      "tests/integration/test_advise_command.py"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Use the current stage-bound review assessment in read-only advice so superseded change requests do not override a valid re-review or grant approval.",
+        "impact_scope": [
+          "src/aiflow/advisory_service.py",
+          "tests/unit/test_advisory_service.py",
+          "tests/integration/test_advise_command.py"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "diff_summary": {
+      "changed_paths": [
+        ".ai/tasks/TASK-0230/approvals.json",
+        ".ai/tasks/TASK-0230/classification.json",
+        ".ai/tasks/TASK-0230/events.jsonl",
+        ".ai/tasks/TASK-0230/review-contexts/2546957c507e4da549f5e8f5229e5bff6635459684bef2025ae6e45531dd72fc.json",
+        ".ai/tasks/TASK-0230/reviews/REV-0001-r0001.json",
+        ".ai/tasks/TASK-0230/spec.md",
+        ".ai/tasks/TASK-0230/task.yaml",
+        "src/aiflow/advisory_service.py",
+        "tests/integration/test_advise_command.py",
+        "tests/unit/test_advisory_service.py"
+      ],
+      "files": [
+        {
+          "additions": 16,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0230/approvals.json"
+        },
+        {
+          "additions": 54,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0230/classification.json"
+        },
+        {
+          "additions": 8,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0230/events.jsonl"
+        },
+        {
+          "additions": 39,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0230/review-contexts/2546957c507e4da549f5e8f5229e5bff6635459684bef2025ae6e45531dd72fc.json"
+        },
+        {
+          "additions": 13,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0230/reviews/REV-0001-r0001.json"
+        },
+        {
+          "additions": 35,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0230/spec.md"
+        },
+        {
+          "additions": 64,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0230/task.yaml"
+        },
+        {
+          "additions": 76,
+          "binary": false,
+          "deletions": 31,
+          "path": "src/aiflow/advisory_service.py"
+        },
+        {
+          "additions": 66,
+          "binary": false,
+          "deletions": 2,
+          "path": "tests/integration/test_advise_command.py"
+        },
+        {
+          "additions": 130,
+          "binary": false,
+          "deletions": 9,
+          "path": "tests/unit/test_advisory_service.py"
+        }
+      ],
+      "totals": {
+        "additions": 501,
+        "deletions": 42,
+        "files": 10
+      }
+    },
+    "goal": "Use the current stage-bound review assessment in read-only advice so superseded change requests do not override a valid re-review or grant approval.",
+    "route": "REVIEW",
+    "verification_level": "V1",
+    "verification_summary": {
+      "reproduce_command": [
+        "python",
+        "-m",
+        "aiflow",
+        "verify",
+        "TASK-0230",
+        "--actor",
+        "p0-verifier"
+      ],
+      "required_checks": [
+        {
+          "check_id": "contract",
+          "status": "passed"
+        },
+        {
+          "check_id": "coverage_xml",
+          "status": "passed"
+        },
+        {
+          "check_id": "diff_coverage",
+          "status": "passed"
+        },
+        {
+          "check_id": "mypy",
+          "status": "passed"
+        },
+        {
+          "check_id": "regression_tests",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_format_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "scope",
+          "status": "passed"
+        },
+        {
+          "check_id": "smoke",
+          "status": "passed"
+        },
+        {
+          "check_id": "unit_tests",
+          "status": "passed"
+        }
+      ],
+      "unverified_scenarios": [],
+      "verification_level": "V1"
+    }
+  },
+  "context_sha256": "84b16140d7f066e907492b70bca99c93ed35fb1500fd18c39ae80518313de130",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "evidence_sha256": "a8ec95451b434b91b3457f25c84ab1aba1c252cfe58a66d22a7693eed347d6d5",
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "implementation",
+  "schema_version": "1.0",
+  "spec_sha256": "10a67c3fc13be457b44fde2acaf992af57e714957522bb2ead0be33a842904fa",
+  "subject_commit": "f274ac1750c0f37753acf0acac9a3cd3adea1884",
+  "task_id": "TASK-0230"
+}
