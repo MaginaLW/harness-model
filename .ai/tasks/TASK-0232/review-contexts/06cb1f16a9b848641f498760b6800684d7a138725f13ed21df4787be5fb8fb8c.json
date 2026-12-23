@@ -1,0 +1,53 @@
+{
+  "base_commit": "a4cab0d44fef56a600f67f3554bbb0d6ea791687",
+  "branch": "codex/task-0232-design-stop",
+  "classification_input_sha256": "32ed1fa18c5073e0bd156f965f2d20b38968f0c255ad7b1124e18781ecd7adda",
+  "content": {
+    "allowed_scope": [
+      "src/aiflow/cli.py",
+      "src/aiflow/task_limits.py",
+      "src/aiflow/task_service.py",
+      "src/aiflow/ask_service.py",
+      "src/aiflow/approval.py",
+      "src/aiflow/advisory_service.py",
+      "src/aiflow/status_service.py",
+      "src/aiflow/gate.py",
+      "tests/unit/test_task_limits.py",
+      "tests/integration/test_design_stop.py"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Enforce a frozen design-review stopping point consistently in advice, approval, begin and Gate while preserving task history and existing restrictions.",
+        "impact_scope": [
+          "src/aiflow/cli.py",
+          "src/aiflow/task_limits.py",
+          "src/aiflow/task_service.py",
+          "src/aiflow/ask_service.py",
+          "src/aiflow/approval.py",
+          "src/aiflow/advisory_service.py",
+          "src/aiflow/status_service.py",
+          "src/aiflow/gate.py",
+          "tests/unit/test_task_limits.py",
+          "tests/integration/test_design_stop.py"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "goal": "Enforce a frozen design-review stopping point consistently in advice, approval, begin and Gate while preserving task history and existing restrictions.",
+    "route": "REVIEW",
+    "verification_level": "V1"
+  },
+  "context_sha256": "06cb1f16a9b848641f498760b6800684d7a138725f13ed21df4787be5fb8fb8c",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "design",
+  "schema_version": "1.0",
+  "spec_sha256": "eb77295024bad4bb460eb21d9f4e01ad263655db7d5716835c7040ce8c15cfa6",
+  "task_id": "TASK-0232"
+}

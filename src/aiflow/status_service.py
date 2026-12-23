@@ -29,6 +29,7 @@ from aiflow.gate import classification_matches_policy
 from aiflow.git_context import collect_git_context
 from aiflow.policy import load_policy_bundle
 from aiflow.storage import canonical_sha256, read_task_json, resolve_task_path
+from aiflow.task_limits import PROGRESS_EVENTS, design_only
 from aiflow.task_service import TaskRecord, read_task_record_strict
 
 MISSING_BY_STATE: dict[str, tuple[str, ...]] = {
@@ -678,11 +679,14 @@ def summarize_task(repository_root: Path, task_id: str) -> StatusSummary:
         scope_ready=current.get("merge_scope_current") is True,
     )
     v2_code_ok = not is_v2 or all(current.get(k) is True for k in V2_CODE_APPROVAL_FACTS)
+    stopped = st_val != "MERGED" and design_only(task, record.events)
     next_events = tuple(
         sorted(
             r.event_type
             for (src, _), r in state.TRANSITIONS.items()
-            if src == st_val and (r.event_type != "code_approved" or v2_code_ok)
+            if src == st_val
+            and (r.event_type != "code_approved" or v2_code_ok)
+            and not (stopped and r.event_type in PROGRESS_EVENTS)
         )
     )
     retried_no_v, synced_since_run, latest_passed, prov_checked = _verification_event_facts(
@@ -718,6 +722,8 @@ def summarize_task(repository_root: Path, task_id: str) -> StatusSummary:
             missing = ("finalization",)
     elif readiness == "reverification_required":
         missing = ("reverification",)
+    if stopped and st_val == "APPROVED_FOR_MERGE":
+        readiness = "not_ready"
     subj = str(task["subject_commit"]) if task.get("subject_commit") else None
     g, rid, base = str(task["goal"]), str(task["repository_id"]), str(task["base_commit"])
     merge_commit: str | None = None

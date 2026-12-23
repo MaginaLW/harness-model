@@ -29,6 +29,7 @@ from aiflow.scope import (
     forbidden_action_present,
 )
 from aiflow.storage import read_task_json, resolve_task_path
+from aiflow.task_limits import design_only
 from aiflow.task_service import read_task_record_strict
 from aiflow.verification_level import verification_for_task
 from aiflow.verifier_service import (
@@ -49,7 +50,8 @@ if TYPE_CHECKING:
     from aiflow.node_execution import NodeEvidenceFacts
 
 _REASON_ORDER = tuple(
-    "GATE_BLOCKED GATE_STATE_INVALID GATE_REPOSITORY_CHANGED GATE_SCOPE_CHANGED "
+    "GATE_BLOCKED GATE_DESIGN_REVIEW_STOP GATE_STATE_INVALID GATE_REPOSITORY_CHANGED "
+    "GATE_SCOPE_CHANGED "
     "GATE_CLASSIFICATION_STALE GATE_ROUTE_INVALID GATE_SPEC_STALE GATE_ASK_UNANSWERED "
     "GATE_SPEC_APPROVAL_STALE GATE_EVIDENCE_STALE GATE_EVIDENCE_NOT_PASSED "
     "GATE_V2_EVIDENCE_NOT_FINAL GATE_V2_SNAPSHOT_STALE GATE_V2_VERIFIER_NOT_INDEPENDENT "
@@ -90,6 +92,7 @@ class GateFacts:
     v2_reviews_current: bool = False
     v2_checks_current: bool = False
     v2_mutation_killed: bool = False
+    design_review_stop: bool = False
 
 
 @dataclass(frozen=True)
@@ -139,6 +142,7 @@ def evaluate_gate_facts(facts: GateFacts) -> GateDecision:
     code_app = ("aiflow", "approve", tid, "--type", "code")
     rules: tuple[tuple[str, bool, tuple[str, ...]], ...] = (
         ("GATE_BLOCKED", blk, ("aiflow", "resolve", tid)),
+        ("GATE_DESIGN_REVIEW_STOP", f.design_review_stop, ("aiflow", "status", tid)),
         ("GATE_STATE_INVALID", f.current_state != "APPROVED_FOR_MERGE", vc),
         (
             "GATE_REPOSITORY_CHANGED",
@@ -164,7 +168,11 @@ def evaluate_gate_facts(facts: GateFacts) -> GateDecision:
     )
     hit = {code: cmd for code, bad, cmd in rules if bad}
     ordered = tuple(c for c in _REASON_ORDER if c in hit)
-    rec = tuple(dict.fromkeys(hit[c] for c in ordered))
+    rec = (
+        (hit["GATE_DESIGN_REVIEW_STOP"],)
+        if f.design_review_stop
+        else tuple(dict.fromkeys(hit[c] for c in ordered))
+    )
     return GateDecision(tid, not ordered, f.route, f.verification_level, ordered, rec)
 
 
@@ -559,6 +567,8 @@ def evaluate_gate(
             ev_pass,
             rev_ids.issubset(app_cur["code"]),
             block_hit or task.get("current_state") in {"BLOCKED", "ESCALATED"},
+            design_review_stop=task.get("current_state") != "MERGED"
+            and design_only(task, rec.events),
             **v2_facts,
         )
     )

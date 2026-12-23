@@ -19,6 +19,7 @@ from aiflow import (
     review_service,
     specification,
     state,
+    task_limits,
 )
 from aiflow.decision_units import parse_decision_units
 from aiflow.evidence import V2_FINAL, validate_v2_snapshot
@@ -43,6 +44,7 @@ from aiflow.task_service import (
     load_task_record,
     persist_event_and_task,
     read_task_record_strict,
+    require_task_progress,
 )
 from aiflow.verifier_service import (
     build_verifier_context,
@@ -334,7 +336,12 @@ def matching_approval(
 
 
 def _load_record(root: Path, tid: str, *, node_policy: bool) -> TaskRecord:
-    return read_task_record_strict(root, tid) if node_policy else load_task_record(root, tid)
+    if node_policy:
+        record = read_task_record_strict(root, tid)
+        task_limits.require_progress(record.task, record.events)
+        return record
+    require_task_progress(root, tid)
+    return load_task_record(root, tid)
 
 
 def _load_trusted_policy(repository_root: Path) -> tuple[PolicyBundle, bool]:
@@ -731,8 +738,13 @@ def _complete_marker(root: Path, tid: str) -> ApprovalResult:
     contracts.require_valid_contract("event", event)
     for app in approvals:
         contracts.require_valid_contract("approval", app)
+    cur_rec = _load_record(root, tid, node_policy=node_pol)
+    _need(
+        task["forbidden_actions"] == cur_rec.task["forbidden_actions"],
+        "Approval recovery conflicts with task limits",
+        "TASK_LIMITS_INVALID",
+    )
     if node_pol:
-        cur_rec = read_task_record_strict(root, tid)
         _validate_node_approval_marker_envelope(
             marker,
             task_id=tid,
@@ -770,7 +782,7 @@ def _complete_marker(root: Path, tid: str) -> ApprovalResult:
         marker_path,
         task,
         event,
-        record=_load_record(root, tid, node_policy=node_pol),
+        record=cur_rec,
         persist_fn=_persist_event_and_task,
         unlink_fn=_remove_marker,
         conflict_msg="Approval recovery conflicts with task history",
