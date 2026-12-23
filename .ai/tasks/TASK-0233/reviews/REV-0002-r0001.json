@@ -1,0 +1,29 @@
+{
+  "context_sha256": "c2ff212fa33116cd5816d04a7496cf50b68260a78046d4d64318f4bb418f8121",
+  "findings": [
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0233/spec.md:23-26",
+        "build/local/keep337/retain.py:203-206",
+        ".ai/tasks/TASK-0233/review-package.md:17"
+      ],
+      "finding_id": "RF-001",
+      "location": {
+        "line": 17,
+        "path": ".ai/tasks/TASK-0233/review-package.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "临时关闭设置后还需串行核对远端状态。若在最后一次唯一 PR 查询时自动删分支被重新打开，原实现仍会发出合并请求。合并前须再次核对仓库身份、权限和设置，并模拟设置漂移时禁止合并。"
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-23T14:15:14Z",
+  "review_id": "REV-0002",
+  "review_stage": "implementation",
+  "reviewer": "keepcode",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "首轮独审已反馈须修改的高风险问题，复算设计、实施、验证证据与三个动作摘要均匹配，32 项离线模拟通过。审查通道随后中断，本记录仅保留已收到的退回意见，未获通过结论。",
+  "task_id": "TASK-0233"
+}

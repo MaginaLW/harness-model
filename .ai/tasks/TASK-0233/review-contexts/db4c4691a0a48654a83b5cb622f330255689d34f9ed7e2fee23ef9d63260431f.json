@@ -1,0 +1,35 @@
+{
+  "base_commit": "143b194549cfaede90b7a21db068895e04c1b0a1",
+  "branch": "codex/task-0233-branch-retention",
+  "classification_input_sha256": "9c2544def41f481966a87c26a77de984d6b44e29e0e96656660f61f7fd2c2d2d",
+  "content": {
+    "allowed_scope": [
+      ".ai/tasks/TASK-0233/**"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Retain source branches during the three owner-authorized merge windows for PR 337, the settings record and the independent closeout. Restore the repository setting immediately after each attempt.",
+        "impact_scope": [
+          ".ai/tasks/TASK-0233/**"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "goal": "Retain source branches during the three owner-authorized merge windows for PR 337, the settings record and the independent closeout. Restore the repository setting immediately after each attempt.",
+    "route": "REVIEW",
+    "verification_level": "V1"
+  },
+  "context_sha256": "db4c4691a0a48654a83b5cb622f330255689d34f9ed7e2fee23ef9d63260431f",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "design",
+  "schema_version": "1.0",
+  "spec_sha256": "1419b138c46b9274beea38d96847d262f301d39812de58725c11ba4f68733c04",
+  "task_id": "TASK-0233"
+}
