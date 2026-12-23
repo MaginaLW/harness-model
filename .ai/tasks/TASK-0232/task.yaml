@@ -12,7 +12,7 @@ allowed_scope:
 base_commit: a4cab0d44fef56a600f67f3554bbb0d6ea791687
 branch: codex/task-0232-design-stop
 created_at: '2026-12-23T04:55:09Z'
-current_state: IMPLEMENTING
+current_state: WAITING_FOR_FINAL_REVIEW
 decision_units:
 - business_direction_count: 1
   change_characteristics:
@@ -71,8 +71,8 @@ goal: Enforce a frozen design-review stopping point consistently in advice, appr
 repository_id: b85e5a53-4935-4436-bdbc-c26a241bfae8
 schema_version: '1.0'
 spec_frozen_at: '2026-12-23T04:55:36Z'
-subject_commit: 73688fceff4d0f8b16d8a74eb1fcdd00ccd9c4a9
+subject_commit: a21289e9c5601900c86adfde709f33fcad6e9e27
 task_id: TASK-0232
-updated_at: '2026-12-23T05:28:01Z'
+updated_at: '2026-12-23T05:53:28Z'
 worktree_dirty: false
 worktree_dirty_paths: []
