@@ -1,0 +1,49 @@
+{
+  "context_sha256": "9584c6d8705b57739bc0393cd73af39a68bff15884982d4f4e04aa706f7bebfa",
+  "findings": [
+    {
+      "evidence_refs": [
+        "src/aiflow/ask_service.py:235-250",
+        "src/aiflow/task_service.py:353-361",
+        ".ai/tasks/TASK-0232/spec.md:18-21"
+      ],
+      "finding_id": "RF-001",
+      "location": {
+        "line": 235,
+        "path": "src/aiflow/ask_service.py"
+      },
+      "resolution": {
+        "actor": "codex",
+        "reason": "已入账答复只在事件、冻结摘要和文档匹配且没有后续冻结时清理标记。首次提交先校验事件链。新增回归及隔离 CLI 回放确认重冻冲突时保留原标记和全部文件。",
+        "resolved_at": "2026-12-23T05:56:47Z"
+      },
+      "severity": "high",
+      "status": "resolved",
+      "title": "已入账的 ASK 答复若留下恢复标记，之后在相同状态重新冻结不同规格，重试 answer 会写回旧规格和决策文件，删除标记并留下新摘要。写入前须核对事件位置、当前规格与绑定。冲突时保留文件及标记，已完成的同一答复无需重写文件。"
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/status_service.py:682-684",
+        "src/aiflow/status_service.py:708-726",
+        ".ai/tasks/TASK-0232/spec.md:19"
+      ],
+      "finding_id": "RF-002",
+      "location": {
+        "line": 682,
+        "path": "src/aiflow/status_service.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "旧任务如已到 APPROVED_FOR_MERGE 且有 begin 禁令、审批过期或缺少证据，过早设置 not_ready 导致缺失条件从 reverification 被改报 external_merge。先计算原始缺失条件，然后再限制对外就绪性并隐藏推进事件。"
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-23T05:56:47Z",
+  "review_id": "REV-0002",
+  "review_stage": "implementation",
+  "reviewer": "stopcode",
+  "revision": 2,
+  "schema_version": "1.0",
+  "summary": "已核对实现版本、上下文、规格和证据摘要，V1 十项通过，首轮失败记录保留。内存回放发现两项问题，要求修订后独立复审。",
+  "task_id": "TASK-0232"
+}

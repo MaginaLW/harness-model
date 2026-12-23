@@ -1,0 +1,268 @@
+{
+  "base_commit": "a4cab0d44fef56a600f67f3554bbb0d6ea791687",
+  "branch": "codex/task-0232-design-stop",
+  "classification_input_sha256": "32ed1fa18c5073e0bd156f965f2d20b38968f0c255ad7b1124e18781ecd7adda",
+  "content": {
+    "allowed_scope": [
+      "src/aiflow/cli.py",
+      "src/aiflow/task_limits.py",
+      "src/aiflow/task_service.py",
+      "src/aiflow/ask_service.py",
+      "src/aiflow/approval.py",
+      "src/aiflow/advisory_service.py",
+      "src/aiflow/status_service.py",
+      "src/aiflow/gate.py",
+      "tests/unit/test_task_limits.py",
+      "tests/integration/test_design_stop.py"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Enforce a frozen design-review stopping point consistently in advice, approval, begin and Gate while preserving task history and existing restrictions.",
+        "impact_scope": [
+          "src/aiflow/cli.py",
+          "src/aiflow/task_limits.py",
+          "src/aiflow/task_service.py",
+          "src/aiflow/ask_service.py",
+          "src/aiflow/approval.py",
+          "src/aiflow/advisory_service.py",
+          "src/aiflow/status_service.py",
+          "src/aiflow/gate.py",
+          "tests/unit/test_task_limits.py",
+          "tests/integration/test_design_stop.py"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "diff_summary": {
+      "changed_paths": [
+        ".ai/tasks/TASK-0232/approvals.json",
+        ".ai/tasks/TASK-0232/classification.json",
+        ".ai/tasks/TASK-0232/events.jsonl",
+        ".ai/tasks/TASK-0232/evidence.json",
+        ".ai/tasks/TASK-0232/review-contexts/06cb1f16a9b848641f498760b6800684d7a138725f13ed21df4787be5fb8fb8c.json",
+        ".ai/tasks/TASK-0232/review-contexts/9584c6d8705b57739bc0393cd73af39a68bff15884982d4f4e04aa706f7bebfa.json",
+        ".ai/tasks/TASK-0232/review-package.md",
+        ".ai/tasks/TASK-0232/reviews/REV-0001-r0001.json",
+        ".ai/tasks/TASK-0232/reviews/REV-0002-r0001.json",
+        ".ai/tasks/TASK-0232/spec.md",
+        ".ai/tasks/TASK-0232/task.yaml",
+        "src/aiflow/advisory_service.py",
+        "src/aiflow/approval.py",
+        "src/aiflow/ask_service.py",
+        "src/aiflow/cli.py",
+        "src/aiflow/gate.py",
+        "src/aiflow/status_service.py",
+        "src/aiflow/task_limits.py",
+        "src/aiflow/task_service.py",
+        "tests/integration/test_design_stop.py",
+        "tests/unit/test_task_limits.py"
+      ],
+      "files": [
+        {
+          "additions": 16,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0232/approvals.json"
+        },
+        {
+          "additions": 54,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0232/classification.json"
+        },
+        {
+          "additions": 17,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0232/events.jsonl"
+        },
+        {
+          "additions": 170,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0232/evidence.json"
+        },
+        {
+          "additions": 53,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0232/review-contexts/06cb1f16a9b848641f498760b6800684d7a138725f13ed21df4787be5fb8fb8c.json"
+        },
+        {
+          "additions": 247,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0232/review-contexts/9584c6d8705b57739bc0393cd73af39a68bff15884982d4f4e04aa706f7bebfa.json"
+        },
+        {
+          "additions": 42,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0232/review-package.md"
+        },
+        {
+          "additions": 13,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0232/reviews/REV-0001-r0001.json"
+        },
+        {
+          "additions": 44,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0232/reviews/REV-0002-r0001.json"
+        },
+        {
+          "additions": 35,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0232/spec.md"
+        },
+        {
+          "additions": 78,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0232/task.yaml"
+        },
+        {
+          "additions": 29,
+          "binary": false,
+          "deletions": 4,
+          "path": "src/aiflow/advisory_service.py"
+        },
+        {
+          "additions": 15,
+          "binary": false,
+          "deletions": 3,
+          "path": "src/aiflow/approval.py"
+        },
+        {
+          "additions": 54,
+          "binary": false,
+          "deletions": 8,
+          "path": "src/aiflow/ask_service.py"
+        },
+        {
+          "additions": 11,
+          "binary": false,
+          "deletions": 4,
+          "path": "src/aiflow/cli.py"
+        },
+        {
+          "additions": 12,
+          "binary": false,
+          "deletions": 2,
+          "path": "src/aiflow/gate.py"
+        },
+        {
+          "additions": 7,
+          "binary": false,
+          "deletions": 1,
+          "path": "src/aiflow/status_service.py"
+        },
+        {
+          "additions": 71,
+          "binary": false,
+          "deletions": 0,
+          "path": "src/aiflow/task_limits.py"
+        },
+        {
+          "additions": 18,
+          "binary": false,
+          "deletions": 1,
+          "path": "src/aiflow/task_service.py"
+        },
+        {
+          "additions": 251,
+          "binary": false,
+          "deletions": 0,
+          "path": "tests/integration/test_design_stop.py"
+        },
+        {
+          "additions": 173,
+          "binary": false,
+          "deletions": 0,
+          "path": "tests/unit/test_task_limits.py"
+        }
+      ],
+      "totals": {
+        "additions": 1410,
+        "deletions": 23,
+        "files": 21
+      }
+    },
+    "goal": "Enforce a frozen design-review stopping point consistently in advice, approval, begin and Gate while preserving task history and existing restrictions.",
+    "route": "REVIEW",
+    "verification_level": "V1",
+    "verification_summary": {
+      "reproduce_command": [
+        "python",
+        "-m",
+        "aiflow",
+        "verify",
+        "TASK-0232",
+        "--actor",
+        "codex"
+      ],
+      "required_checks": [
+        {
+          "check_id": "contract",
+          "status": "passed"
+        },
+        {
+          "check_id": "coverage_xml",
+          "status": "passed"
+        },
+        {
+          "check_id": "diff_coverage",
+          "status": "passed"
+        },
+        {
+          "check_id": "mypy",
+          "status": "passed"
+        },
+        {
+          "check_id": "regression_tests",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_format_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "scope",
+          "status": "passed"
+        },
+        {
+          "check_id": "smoke",
+          "status": "passed"
+        },
+        {
+          "check_id": "unit_tests",
+          "status": "passed"
+        }
+      ],
+      "unverified_scenarios": [],
+      "verification_level": "V1"
+    }
+  },
+  "context_sha256": "b456bd4cdb2d6c59a83b06ad02a50032bbde8b9db03d791fc886d40d3197146c",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "evidence_sha256": "a74742c20b64c0ae30243250a507880de0783866bb70cd803eb385ded9dc30a3",
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "implementation",
+  "schema_version": "1.0",
+  "spec_sha256": "eb77295024bad4bb460eb21d9f4e01ad263655db7d5716835c7040ce8c15cfa6",
+  "subject_commit": "9759f77d2f643932b966f0b6b16cc47a0e5c7906",
+  "task_id": "TASK-0232"
+}
