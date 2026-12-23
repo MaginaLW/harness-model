@@ -1,0 +1,29 @@
+{
+  "context_sha256": "1f6401a8deb9727a60b4be22ee8e6259b81480013d50825982989e007776f1b9",
+  "findings": [
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0231/spec.md:32",
+        "build/local/retention/window.py:101-120",
+        "build/local/retention/test_window.py:test_lost_disable"
+      ],
+      "finding_id": "RF-001",
+      "location": {
+        "line": 101,
+        "path": "build/local/retention/window.py"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "临时工具在关闭请求响应丢失后直接写回 true，未先读取目标状态。若已观察到仓库身份冲突，仍向原路径写入有误改其他仓库的风险。应先读回、校验身份和设置，明确异仓时禁止继续写入并报告。"
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-23T00:33:59Z",
+  "review_id": "REV-0002",
+  "review_stage": "implementation",
+  "reviewer": "retentioncheck",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "V1、审批绑定及原 18 项离线模拟通过。恢复逻辑在响应丢失及身份漂移时尚不符合规格，须调整并增加离线断言。",
+  "task_id": "TASK-0231"
+}
