@@ -3,6 +3,8 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
+import shutil
 import subprocess
 import tempfile
 from collections.abc import Iterator
@@ -310,18 +312,63 @@ def test_workflow_is_opt_in_read_only_and_pinned() -> None:
     )
     (job,) = wf["jobs"].values()
     assert "permissions" not in job and job["environment"] == "private-replay-verification"
+    assert " ".join(job["if"].split()) == (
+        f"github.repository == '{REPO}' && github.ref == 'refs/heads/main' && "
+        "github.event.repository.visibility == 'public' && "
+        "toJSON(github.event.repository.private) == 'false' && "
+        "vars.PRIVATE_REPLAY_ENABLED == 'true'"
+    )
     (step,) = job["steps"]
     boot = step["run"]
     assert "uses" not in step and "checkout" not in boot and "${{" not in boot
     assert step["env"]["TRUSTED_WORKFLOW_SHA"] == "${{ vars.PRIVATE_REPLAY_WORKFLOW_SHA }}"
     req = (
+        "set -euo pipefail",
         '"$GITHUB_WORKFLOW_SHA" == "$TRUSTED_WORKFLOW_SHA"',
+        'is_public=$(gh api --hostname github.com "repos/$GITHUB_REPOSITORY" '
+        """--jq '.visibility == "public" and .private == false')""",
+        '[[ "$is_public" == true ]]',
         "contents/tools/ci/verify_private_replay_receipt.py?ref=$TRUSTED_WORKFLOW_SHA",
         "sha256sum --check --status",
         'python -I "$verifier"',
     )
     pos = [boot.index(p) for p in req]
     assert pos == sorted(pos)
+
+
+@pytest.mark.parametrize(
+    ("result", "status", "allowed"),
+    [
+        ("true", 0, True),
+        ("false", 0, False),
+        ("", 0, False),
+        ("null", 0, False),
+        ("true", 1, False),
+    ],
+)
+def test_workflow_rechecks_visibility_before_download(
+    env: dict[str, str], result: str, status: int, allowed: bool
+) -> None:
+    wf = yaml.load((ROOT / PROTECTED).read_bytes(), Loader=yaml.BaseLoader)
+    (step,) = wf["jobs"]["verify-receipt"]["steps"]
+    # Run only the real pre-download checks, with no token or network access.
+    guard, marker, _ = step["run"].partition('verifier="$(mktemp ')
+    assert marker
+    bash = shutil.which("bash")
+    if os.name == "nt":
+        git = shutil.which("git")
+        assert git
+        bash = str(Path(git).parent.parent / "bin" / "bash.exe")
+    assert bash
+    stub = 'gh() { echo "$RESULT"; return "$STATUS"; }\n'
+    run = subprocess.run(
+        [bash, "--noprofile", "--norc", "-c", stub + guard + "echo download"],
+        env={**env, "RESULT": result, "STATUS": str(status)},
+        capture_output=True,
+        timeout=10,
+    )
+    assert (run.returncode == 0) is allowed, run.stderr
+    assert (run.stdout.strip() == b"download") is allowed
 
 
 def _git_contents(raw: bytes) -> Json:

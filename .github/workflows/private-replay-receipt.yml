@@ -28,9 +28,12 @@ permissions:
 
 jobs:
   verify-receipt:
+    # Compare serialized booleans so missing event data cannot coerce to false.
     if: >-
       github.repository == 'MaginaLW/harness-model' &&
       github.ref == 'refs/heads/main' &&
+      github.event.repository.visibility == 'public' &&
+      toJSON(github.event.repository.private) == 'false' &&
       vars.PRIVATE_REPLAY_ENABLED == 'true'
     runs-on: ubuntu-latest
     environment: private-replay-verification
@@ -58,6 +61,9 @@ jobs:
           [[ "$GITHUB_WORKFLOW_REF" == "$GITHUB_REPOSITORY/.github/workflows/private-replay-receipt.yml@refs/heads/main" ]]
           [[ "$TRUSTED_WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ && "$GITHUB_WORKFLOW_SHA" == "$TRUSTED_WORKFLOW_SHA" && "$GITHUB_SHA" == "$TRUSTED_WORKFLOW_SHA" ]]
           [[ "$VERIFIER_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          # A queued job or rerun can retain an event from before a visibility change.
+          is_public=$(gh api --hostname github.com "repos/$GITHUB_REPOSITORY" --jq '.visibility == "public" and .private == false')
+          [[ "$is_public" == true ]]
           verifier="$(mktemp "$RUNNER_TEMP/receipt-verifier-XXXXXXXX.py")"
           gh api --hostname github.com -H 'Accept: application/vnd.github.raw+json' \
             "repos/$GITHUB_REPOSITORY/contents/tools/ci/verify_private_replay_receipt.py?ref=$TRUSTED_WORKFLOW_SHA" > "$verifier"

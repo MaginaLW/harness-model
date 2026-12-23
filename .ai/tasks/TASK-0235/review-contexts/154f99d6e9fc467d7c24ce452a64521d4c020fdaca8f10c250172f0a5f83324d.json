@@ -1,0 +1,37 @@
+{
+  "base_commit": "f4bac71c0ce14b4e7cc38f984528c54f671372fc",
+  "branch": "codex/w1-public-delivery",
+  "classification_input_sha256": "6a9a7a37d36084e866c3b39c67f3e0509459c79b2bb15f01a578e95c396e6a76",
+  "content": {
+    "allowed_scope": [
+      ".github/workflows/private-replay-receipt.yml",
+      "tests/integration/test_private_replay_receipt.py"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Deliver public-only receipt verification under a new independent review. Preserve opt-in and version checks. Permit only the approved public branch and PR delivery after all gates.",
+        "impact_scope": [
+          ".github/workflows/private-replay-receipt.yml",
+          "tests/integration/test_private_replay_receipt.py"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "goal": "Deliver public-only receipt verification under a new independent review. Preserve opt-in and version checks. Permit only the approved public branch and PR delivery after all gates.",
+    "route": "REVIEW",
+    "verification_level": "V1"
+  },
+  "context_sha256": "154f99d6e9fc467d7c24ce452a64521d4c020fdaca8f10c250172f0a5f83324d",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "design",
+  "schema_version": "1.0",
+  "spec_sha256": "9d70fb79569e4b4448428e9e0bfda29f17fa89016211c4f2d6ddd244237134e3",
+  "task_id": "TASK-0235"
+}

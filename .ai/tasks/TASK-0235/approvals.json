@@ -1,0 +1,16 @@
+[
+  {
+    "actor": "project-owner",
+    "approval_type": "spec",
+    "approved_at": "2026-12-23T23:34:35Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "f4bac71c0ce14b4e7cc38f984528c54f671372fc",
+    "decision_unit_id": "DU-001",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权。本次独立交付的公开范围已获项目所有者批准。冻结规格经 REV-0001 独立设计评审通过，未决发现为零。仅批准实施两项已绑定内容，不涉及设置变更。",
+    "schema_version": "1.0",
+    "spec_sha256": "9d70fb79569e4b4448428e9e0bfda29f17fa89016211c4f2d6ddd244237134e3",
+    "subject_commit": "f4bac71c0ce14b4e7cc38f984528c54f671372fc",
+    "task_id": "TASK-0235"
+  }
+]
