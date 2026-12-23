@@ -5,7 +5,7 @@ allowed_scope:
 base_commit: fc8c16c464c0d61a431a2adcba81aba41286f076
 branch: codex/task-0230-review-advice
 created_at: '2026-12-22T16:03:58Z'
-current_state: APPROVED_FOR_MERGE
+current_state: MERGED
 decision_units:
 - business_direction_count: 1
   change_characteristics:
@@ -59,6 +59,6 @@ schema_version: '1.0'
 spec_frozen_at: '2026-12-22T16:06:46Z'
 subject_commit: feb4acd9f2c7695a21ecfcf2e9c329cc4bcce0f4
 task_id: TASK-0230
-updated_at: '2026-12-22T17:55:31Z'
+updated_at: '2026-12-23T00:47:54Z'
 worktree_dirty: false
 worktree_dirty_paths: []
