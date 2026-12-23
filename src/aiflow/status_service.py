@@ -680,8 +680,6 @@ def summarize_task(repository_root: Path, task_id: str) -> StatusSummary:
     )
     v2_code_ok = not is_v2 or all(current.get(k) is True for k in V2_CODE_APPROVAL_FACTS)
     stopped = st_val != "MERGED" and design_only(task, record.events)
-    if stopped and st_val == "APPROVED_FOR_MERGE":
-        readiness = "not_ready"
     next_events = tuple(
         sorted(
             r.event_type
@@ -724,6 +722,8 @@ def summarize_task(repository_root: Path, task_id: str) -> StatusSummary:
             missing = ("finalization",)
     elif readiness == "reverification_required":
         missing = ("reverification",)
+    if stopped and st_val == "APPROVED_FOR_MERGE":
+        readiness = "not_ready"
     subj = str(task["subject_commit"]) if task.get("subject_commit") else None
     g, rid, base = str(task["goal"]), str(task["repository_id"]), str(task["base_commit"])
     merge_commit: str | None = None

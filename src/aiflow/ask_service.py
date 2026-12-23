@@ -245,8 +245,38 @@ def _complete_answer_marker(root: Path, tid: str, stop_after: str | None) -> Tra
         "ASK recovery conflicts with task limits",
         "TASK_LIMITS_INVALID",
     )
-    storage.atomic_write_text(storage.resolve_task_path(root, tid, "spec.md"), spec_t)
-    storage.atomic_write_text(storage.resolve_task_path(root, tid, "decisions.md"), dec)
+    conflict = "ASK answer recovery conflicts with task history"
+    decisions_path = storage.resolve_task_path(root, tid, "decisions.md")
+    if event in record.events:
+        # The documents preceded the ledger commit. Only marker cleanup can remain.
+        _need(
+            record.task["current_state"] == task["current_state"]
+            and record.task.get("frozen_spec_sha256") == task["frozen_spec_sha256"]
+            and not any(
+                e["sequence"] > event["sequence"]
+                and e["event_type"] in {"spec_frozen", "ask_answered"}
+                for e in record.events
+            )
+            and storage.read_spec_text(root, tid) == spec_t
+            and storage.read_utf8_text(
+                decisions_path, message=conflict, code="ASK_RECOVERY_CONFLICT"
+            )
+            == dec,
+            conflict,
+            "ASK_RECOVERY_CONFLICT",
+        )
+    else:
+        _need(
+            event["sequence"] == len(record.events) + 1
+            and task["task_id"] == tid
+            and event["from_state"] == record.task["current_state"]
+            and event["to_state"] == task["current_state"],
+            conflict,
+            "ASK_RECOVERY_CONFLICT",
+        )
+        state.assert_task_matches_events(task, [*record.events, event])
+        storage.atomic_write_text(storage.resolve_task_path(root, tid, "spec.md"), spec_t)
+        storage.atomic_write_text(decisions_path, dec)
     res_task = task_service.complete_pending_marker_commit(
         root,
         tid,
@@ -255,7 +285,7 @@ def _complete_answer_marker(root: Path, tid: str, stop_after: str | None) -> Tra
         event,
         record=record,
         persist_fn=_persist_event_and_task,
-        conflict_msg="ASK answer recovery conflicts with task history",
+        conflict_msg=conflict,
         conflict_code="ASK_RECOVERY_CONFLICT",
         unlink_msg="ASK answer completed but recovery marker remains",
         unlink_code="ASK_MARKER_REMOVE_FAILED",
