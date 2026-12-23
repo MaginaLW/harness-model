@@ -43,6 +43,7 @@ from aiflow.task_service import (
     load_task_record,
     persist_event_and_task,
     read_task_record_strict,
+    require_task_progress,
 )
 from aiflow.verifier_service import (
     build_verifier_context,
@@ -708,6 +709,7 @@ _validate_node_code_approval_marker = validate_node_code_approval_marker
 
 
 def _complete_marker(root: Path, tid: str) -> ApprovalResult:
+    require_task_progress(root, tid)
     pol, node_pol = _load_trusted_policy(root)
     marker_path = resolve_task_path(root, tid, APPROVAL_MARKER)
     marker = read_task_json(root, tid, APPROVAL_MARKER)
@@ -811,6 +813,7 @@ def approve_task(
     pol, node_pol = _load_trusted_policy(root)
     if info is not None:
         return _complete_marker(root, tid)
+    require_task_progress(root, tid)
     rec = _load_record(root, tid, node_policy=node_pol)
     spec_sha = rec.task.get("frozen_spec_sha256")
     _need(isinstance(spec_sha, str), "Frozen spec required", "APPROVAL_SPEC_NOT_FROZEN")

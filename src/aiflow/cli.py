@@ -42,6 +42,7 @@ from aiflow.review_service import (
 from aiflow.state import ALL_STATES
 from aiflow.status_service import list_tasks, summarize_task
 from aiflow.storage import atomic_write_json
+from aiflow.task_limits import DESIGN_REVIEW
 from aiflow.task_service import (
     begin_task,
     close_task,
@@ -70,6 +71,7 @@ _EPILOG = (
 )
 
 _CHOICES: dict[str, list[str]] = {
+    "stop": [DESIGN_REVIEW],
     "stage": ["design", "implementation"],
     "fmt": ["text", "json"],
     "res": ["merged"],
@@ -96,11 +98,13 @@ facts|record explicit risk facts before classification|task_id:h=target task ID|
 classify|classify a task using the active Policy|task_id:h=target task ID|\
 --actor:!:h=actor recording the classification
 freeze|validate and freeze a task specification|task_id:h=target task ID|\
---actor:!:h=actor freezing the task specification
+--actor:!:h=actor freezing the task specification|\
+--stop-after:c=stop:h=limit this task to design review, including on subsequent freezes
 answer|record an ASK selection and freeze its spec|task_id:h=target task ID|\
 --options-file:!:p:h=JSON file listing candidate ASK options|\
 --select:!:h=selected option ID|--actor:!:h=actor recording the ASK decision|\
---reason:!:h=rationale for the selected option
+--reason:!:h=rationale for the selected option|\
+--stop-after:c=stop:h=limit the frozen task to design review
 begin|begin implementation or retry|task_id:h=target task ID|\
 --actor:!:h=actor starting or retrying implementation|\
 --reason:h=nonblank retry reason (required when retrying a FAILED task; ignored on initial begin)
@@ -682,8 +686,11 @@ _STATE_CMDS: dict[str, tuple[Callable[[], Callable[..., Any]], str]] = {
     ),
     "begin": (lambda: begin_task, "actor reason"),
     "close": (lambda: close_task, "result merge_commit actor"),
-    "freeze": (lambda: freeze_task, "actor"),
-    "answer": (lambda: answer_task, "options_file selected_option_id=select actor reason"),
+    "freeze": (lambda: freeze_task, "actor stop_after"),
+    "answer": (
+        lambda: answer_task,
+        "options_file selected_option_id=select actor reason stop_after",
+    ),
     "escalate": (
         lambda: escalate_task,
         "target_route=to reason_code impact next_step actor "

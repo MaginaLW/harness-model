@@ -20,6 +20,7 @@ from aiflow import (
     specification,
     state,
     storage,
+    task_limits,
     workflow,
 )
 from aiflow.contracts import require_valid_contract, schema_directory_context
@@ -476,6 +477,12 @@ def _read_base_record(root: Path, tid: str) -> tuple[dict[str, Any], list[dict[s
     return task, events, state.replay_events(events, task_id=tid)
 
 
+def require_task_progress(root: Path, tid: str) -> None:
+    """Check before a potentially repairing load or approval marker completion."""
+    task, events, _ = _read_base_record(root, tid)
+    task_limits.require_progress(task, events)
+
+
 def load_task_record(repository_root: Path, task_id: str) -> TaskRecord:
     """Load and replay a task, repairing event-ahead materialization if necessary."""
     root, tid = repository_root, task_id
@@ -575,6 +582,8 @@ def _apply_record_mutation(
     extra_fields: Mapping[str, object] | None = None,
     occurred_at: str | None = None,
 ) -> TransitionResult:
+    if event_type in task_limits.PROGRESS_EVENTS:
+        task_limits.require_progress(rec.task, rec.events)
     seq = len(rec.events) + 1
     if target_state is not None:
         assert satisfied_preconditions is not None
@@ -696,7 +705,12 @@ def evaluate_and_sync_verification_subject(
 
 
 def freeze_task(
-    repository_root: Path, task_id: str, *, actor: str, allow_waiting_for_ask: bool = False
+    repository_root: Path,
+    task_id: str,
+    *,
+    actor: str,
+    allow_waiting_for_ask: bool = False,
+    stop_after: str | None = None,
 ) -> TransitionResult:
     """Validate and freeze the current specification without changing task state."""
     root, tid = repository_root, task_id
@@ -707,6 +721,7 @@ def freeze_task(
         "Cannot freeze in current state",
         "STATE_TRANSITION_NOT_ALLOWED",
     )
+    limits = task_limits.freeze_limits(rec.task, rec.events, stop_after)
     spec_path, txt = _tpath(root, tid, "spec.md"), read_spec_text(root, tid)
     ass = specification.validate_specification(txt)
     if ass.normalized != txt:
@@ -716,6 +731,7 @@ def freeze_task(
         "spec_sha256": ass.sha256,
         "previous_spec_sha256": rec.task.get("frozen_spec_sha256"),
         "normalized": ass.normalized != txt,
+        **limits,
     }
     return _apply_record_mutation(
         root,
@@ -939,6 +955,7 @@ def begin_task(
 ) -> TransitionResult:
     """Begin an implementation or a safe retry after validating prerequisites."""
     root, tid = repository_root, task_id
+    require_task_progress(root, tid)
     rec = load_task_record(root, tid)
     st = rec.task.get("current_state")
     if st == "READY_TO_IMPLEMENT":

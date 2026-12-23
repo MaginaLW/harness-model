@@ -16,6 +16,7 @@ from aiflow.review_service import (
 from aiflow.scope import assess_scope
 from aiflow.status_service import StatusSummary, summarize_task
 from aiflow.storage import read_task_dict
+from aiflow.task_limits import design_only
 from aiflow.task_service import ESCALATING_FAILURE_MARKERS, read_task_record_strict
 
 ADVISORY_SCHEMA_VERSION, ADVISORY_DESIGN_VERSION = "1.0", "advisory-status-explanation-v0"
@@ -43,6 +44,9 @@ _CMAP = {
     "OS": "stop_out_of_scope",
 }
 _SPEC_TABLE = """
+design_review_stop|HD|Task scope ends at design review.|\
+Keep the review record. Work beyond design review requires a separate mandate.|\
+task:forbidden_actions,task:events.jsonl|1
 worktree_dirty_out_of_scope|OS|Dirty paths outside allowed_scope: {preview}{suffix}.|\
 Revert out-of-scope edits or escalate for scope.|status:worktree_dirty,task:allowed_scope|0
 worktree_dirty_paths_unknown|RU|Worktree is dirty without dirty_paths for scope check.|\
@@ -172,7 +176,8 @@ _BASE_KEYS = (
 class _AdviceBuilder:
     """Collect ordered, deterministic advice items with sequential identifiers."""
 
-    def __init__(self, s: StatusSummary | None = None) -> None:
+    def __init__(self, s: StatusSummary | None = None, *, stopped: bool = False) -> None:
+        self.stopped = stopped
         self._items: list[dict[str, Any]] = []
         self._seen: set[tuple[str, str]] = set()
         self._base: dict[str, Any] = {k: getattr(s, k) for k in _BASE_KEYS} if s is not None else {}
@@ -208,6 +213,16 @@ class _AdviceBuilder:
         self, key: str, cond: str | None = None, refs: Sequence[str] | None = None, **ctx: Any
     ) -> None:
         cat, rt, st, def_refs, hum = _SPECS[key]
+        if self.stopped and key not in {
+            "design_review_stop",
+            "review_changes",
+            "review_missing",
+            "classify_required",
+            "ask_answer",
+            "spec_frozen",
+            "failed_escalation_required",
+        }:
+            st = "Preserve existing files and report this constraint without changing the task."
         c = cond or key
         fmt = {**self._base, "condition": c, **ctx}
         r_list = list(refs) if refs is not None else [r.format(**fmt) for r in def_refs]
@@ -331,7 +346,7 @@ def _add_blocked_advice(
     if cond == "escalation_resolution" and isinstance(rc, str) and rc in _HUMAN_REASONS:
         b.emit("escalation_human", cond, refs, cause=cause)
         return
-    g = f" ({ns})" if has_ns else ""
+    g = f" ({ns})" if has_ns and not b.stopped else ""
     b.emit(
         "block_remediate", cond, refs, cause=cause, guidance=g, cause_or_ph=cause or "<CONDITION>"
     )
@@ -539,6 +554,14 @@ def _add_condition_advice(
         mc = _merged_commit(events)
         b.emit("merged", merge_note=f" (merge commit {mc[:12]})" if mc else "")
         return
+    if b.stopped and s.current_state not in {"NEW", "CLASSIFIED", "WAITING_FOR_ASK"}:
+        if s.current_state in {"WAITING_FOR_SPEC_REVIEW", "READY_TO_IMPLEMENT"}:
+            add_review("design")
+        elif s.current_state in {"BLOCKED", "ESCALATED"}:
+            for cond in s.missing_conditions:
+                _add_blocked_advice(b, s, events, cond)
+        b.emit("design_review_stop")
+        return
     block_verify = s.verification_run_state == "not_started" or scope_blocked or not policy_known
     for cond in s.missing_conditions:
         if cond == "ask_answer":
@@ -711,7 +734,8 @@ def advise_task(repository_root: Path, task_id: str) -> dict[str, Any]:
         and s.verification_drift_reason == "VERIFICATION_NOT_STARTED_UNVERIFIED_SUBJECT"
         and not head_matches_subject
     )
-    b = _AdviceBuilder(s)
+    stopped = s.current_state != "MERGED" and design_only(rec.task, rec.events)
+    b = _AdviceBuilder(s, stopped=stopped)
     terminal_merged = s.current_state == "MERGED" and not s.missing_conditions and gate_err is None
     if not terminal_merged:
         if dirty_oos:
@@ -767,7 +791,8 @@ def advise_task(repository_root: Path, task_id: str) -> dict[str, Any]:
         )
         emitted_drift_escalation = False
         if (
-            not scope_blocked
+            not stopped
+            and not scope_blocked
             and policy_known
             and s.verification_run_state == "not_started"
             and s.verification_drift_reason is not None

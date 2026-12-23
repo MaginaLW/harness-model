@@ -17,6 +17,7 @@ from aiflow import (
     specification,
     state,
     storage,
+    task_limits,
     task_service,
 )
 from aiflow.task_service import TransitionResult
@@ -200,7 +201,7 @@ def prepare_answer(
     return AskAnswerPreparation(pl, dec_md, assessed.normalized, assessed, target)
 
 
-def _complete_answer_marker(root: Path, tid: str) -> TransitionResult:
+def _complete_answer_marker(root: Path, tid: str, stop_after: str | None) -> TransitionResult:
     marker = storage.resolve_task_path(root, tid, ANSWER_MARKER)
     val = storage.read_task_json(root, tid, ANSWER_MARKER)
     _need(
@@ -231,6 +232,19 @@ def _complete_answer_marker(root: Path, tid: str) -> TransitionResult:
     )
     contracts.require_valid_contract("task", task)
     contracts.require_valid_contract("event", event)
+    task_limits.design_only(task, [event])
+    record = task_service.load_task_record(root, tid)
+    required = task_limits.freeze_limits(record.task, record.events, stop_after)
+    _need(
+        event["event_type"] == "ask_answered"
+        and all(event["payload"].get(k) == v for k, v in required.items())
+        and task["forbidden_actions"] == record.task["forbidden_actions"]
+        and event["payload"].get("specification_sha256")
+        == task.get("frozen_spec_sha256")
+        == specification.specification_digest(spec_t),
+        "ASK recovery conflicts with task limits",
+        "TASK_LIMITS_INVALID",
+    )
     storage.atomic_write_text(storage.resolve_task_path(root, tid, "spec.md"), spec_t)
     storage.atomic_write_text(storage.resolve_task_path(root, tid, "decisions.md"), dec)
     res_task = task_service.complete_pending_marker_commit(
@@ -239,7 +253,7 @@ def _complete_answer_marker(root: Path, tid: str) -> TransitionResult:
         marker,
         task,
         event,
-        record=task_service.load_task_record(root, tid),
+        record=record,
         persist_fn=_persist_event_and_task,
         conflict_msg="ASK answer recovery conflicts with task history",
         conflict_code="ASK_RECOVERY_CONFLICT",
@@ -257,13 +271,15 @@ def answer_task(
     selected_option_id: str,
     actor: str,
     reason: str,
+    stop_after: str | None = None,
 ) -> TransitionResult:
     """Record one ASK answer and atomically bind its decision and frozen specification."""
     root, tid = repository_root, task_id
     marker = storage.resolve_task_path(root, tid, ANSWER_MARKER)
     if marker.is_file():
-        return _complete_answer_marker(root, tid)
+        return _complete_answer_marker(root, tid, stop_after)
     rec = task_service.load_task_record(root, tid)
+    limits = task_limits.freeze_limits(rec.task, rec.events, stop_after)
     cls = storage.read_task_dict(
         root,
         tid,
@@ -306,7 +322,7 @@ def answer_task(
         target_state=prep.target_state,
         event_type="ask_answered",
         actor=str(prep.event_payload["actor"]),
-        payload=prep.event_payload,
+        payload={**prep.event_payload, **limits},
         sequence=len(rec.events) + 1,
         satisfied_preconditions={"answer_recorded", "spec_frozen"},
         occurred_at=at,
@@ -330,4 +346,4 @@ def answer_task(
             "decisions": prep.decisions_markdown,
         },
     )
-    return _complete_answer_marker(root, tid)
+    return _complete_answer_marker(root, tid, stop_after)
