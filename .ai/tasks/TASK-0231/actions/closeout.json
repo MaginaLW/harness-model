@@ -1,0 +1,15 @@
+{
+  "decision_unit_id": "DU-001",
+  "classification_input_sha256": "62c6522edf3ab356a53a57acf94362e069520c59b96d4d050611e1459c1cae07",
+  "action_type": "temporary_repository_setting",
+  "target": "MaginaLW/harness-model delete_branch_on_merge for codex/task-0230-closeout into main",
+  "parameter_summary": "One retention window. Change true to false, verify, then restore true in cleanup and verify even if merge fails. No deletion or other settings.",
+  "subject_commit": "d54188b73b9025e590cfd7da87c1d64f1d3dd9c2",
+  "conditions": [
+    "Only the joint TASK-0230 and TASK-0231 closeout PR based on the confirmed governance merge",
+    "Pin one exact validated PR number, head and base before use. Require unchanged identity, only one open PR, no auto-merge, independent review, applicable Gate, current required checks successful, merge commit only.",
+    "No waiting in the window. Record use before changing the setting. Restore immediately on failure, stop on drift or unknown result. Verify source branch retention and both merge parents."
+  ],
+  "expires_at": "2026-12-23T08:00:00Z",
+  "single_use": true
+}

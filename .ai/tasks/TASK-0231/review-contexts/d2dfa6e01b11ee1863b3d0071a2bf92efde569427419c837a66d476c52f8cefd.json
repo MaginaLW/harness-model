@@ -1,0 +1,35 @@
+{
+  "base_commit": "d54188b73b9025e590cfd7da87c1d64f1d3dd9c2",
+  "branch": "codex/task-0231-branch-retention",
+  "classification_input_sha256": "62c6522edf3ab356a53a57acf94362e069520c59b96d4d050611e1459c1cae07",
+  "content": {
+    "allowed_scope": [
+      ".ai/tasks/TASK-0231/**"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Temporarily retain source branches during the owner-authorized merge windows for PR 334, the branch-retention ledger and the subsequent closeout. Restore the original repository setting after each window.",
+        "impact_scope": [
+          ".ai/tasks/TASK-0231/**"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "goal": "Temporarily retain source branches during the owner-authorized merge windows for PR 334, the branch-retention ledger and the subsequent closeout. Restore the original repository setting after each window.",
+    "route": "REVIEW",
+    "verification_level": "V1"
+  },
+  "context_sha256": "d2dfa6e01b11ee1863b3d0071a2bf92efde569427419c837a66d476c52f8cefd",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "design",
+  "schema_version": "1.0",
+  "spec_sha256": "07c796adda1168b8313455f6c7d3ad7ed265a97c7511238b90f5568431be02ae",
+  "task_id": "TASK-0231"
+}
