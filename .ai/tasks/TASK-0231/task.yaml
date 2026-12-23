@@ -3,7 +3,7 @@ allowed_scope:
 base_commit: d54188b73b9025e590cfd7da87c1d64f1d3dd9c2
 branch: codex/task-0231-branch-retention
 created_at: '2026-12-23T00:10:44Z'
-current_state: WAITING_FOR_FINAL_REVIEW
+current_state: APPROVED_FOR_MERGE
 decision_units:
 - business_direction_count: 1
   change_characteristics:
@@ -61,6 +61,6 @@ schema_version: '1.0'
 spec_frozen_at: '2026-12-23T00:11:23Z'
 subject_commit: d54188b73b9025e590cfd7da87c1d64f1d3dd9c2
 task_id: TASK-0231
-updated_at: '2026-12-23T00:33:59Z'
+updated_at: '2026-12-23T00:36:20Z'
 worktree_dirty: false
 worktree_dirty_paths: []

@@ -63,5 +63,20 @@
     "spec_sha256": "07c796adda1168b8313455f6c7d3ad7ed265a97c7511238b90f5568431be02ae",
     "subject_commit": "d54188b73b9025e590cfd7da87c1d64f1d3dd9c2",
     "task_id": "TASK-0231"
+  },
+  {
+    "actor": "project-owner",
+    "approval_type": "code",
+    "approved_at": "2026-12-23T00:36:20Z",
+    "authorization_mode": "direct_human",
+    "base_commit": "d54188b73b9025e590cfd7da87c1d64f1d3dd9c2",
+    "decision_unit_id": "DU-001",
+    "evidence_sha256": "9f1288fc257b7df994a67e8d987d2a04516c9f1e5296d281d3b18d417bba933e",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "依据 Owner 明确批准的按门禁实施方案，仅登记 TASK-0231 的三个临时保留窗口。V1 全部通过，独立复审 REV-0003 通过，RF-001 已解决。该批准不代表 Owner 亲自做了技术审查，设置变更仍须逐窗满足指定条件。",
+    "schema_version": "1.0",
+    "spec_sha256": "07c796adda1168b8313455f6c7d3ad7ed265a97c7511238b90f5568431be02ae",
+    "subject_commit": "d54188b73b9025e590cfd7da87c1d64f1d3dd9c2",
+    "task_id": "TASK-0231"
   }
 ]
