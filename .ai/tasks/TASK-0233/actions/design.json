@@ -1,0 +1,15 @@
+{
+  "decision_unit_id": "DU-001",
+  "classification_input_sha256": "9c2544def41f481966a87c26a77de984d6b44e29e0e96656660f61f7fd2c2d2d",
+  "action_type": "temporary_repository_setting",
+  "target": "MaginaLW/harness-model delete_branch_on_merge for codex/task-0232-design-stop into main",
+  "parameter_summary": "One owner-authorized window to retain the source branch. Verify true, temporarily set false, read back, immediately restore true and confirm after the attempt. Never delete or change other settings.",
+  "subject_commit": "143b194549cfaede90b7a21db068895e04c1b0a1",
+  "conditions": [
+    "PR #337 head 143b194549cfaede90b7a21db068895e04c1b0a1 into main at a4cab0d44fef56a600f67f3554bbb0d6ea791687.",
+    "Bind one verified PR, head, base and successful required check. Require applicable independent review, Gate or closeout validation, strict main protection, sole open same-repo PR, no auto-merge, non-draft and mergeable. Recheck before merging.",
+    "Consume once before the first write. Use a merge commit pinned to the full head. No waiting for CI inside the window. Restore on any outcome after checking repository identity. Stop on drift, uncertainty or concurrent PRs. Verify both parents and source retention."
+  ],
+  "expires_at": "2026-12-23T21:40:00Z",
+  "single_use": true
+}

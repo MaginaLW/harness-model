@@ -1,0 +1,13 @@
+{
+  "context_sha256": "db4c4691a0a48654a83b5cb622f330255689d34f9ed7e2fee23ef9d63260431f",
+  "findings": [],
+  "outcome": "APPROVE",
+  "recorded_at": "2026-12-23T13:41:01Z",
+  "review_id": "REV-0001",
+  "review_stage": "design",
+  "reviewer": "keepdesign",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "已独立复算冻结规格与上下文。三个限时单次窗口均有候选绑定、并行 PR 停止、禁止删除和弱化保护、异常恢复与合并双亲核对。真实外部操作及治理登记分类为 REVIEW / V1。无阻断发现。实施时须在窗口内再次核对唯一开放 PR、基线、保护及检查。",
+  "task_id": "TASK-0233"
+}
