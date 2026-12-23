@@ -1,0 +1,16 @@
+[
+  {
+    "actor": "project-owner",
+    "approval_type": "spec",
+    "approved_at": "2026-12-23T04:57:33Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "a4cab0d44fef56a600f67f3554bbb0d6ea791687",
+    "decision_unit_id": "DU-001",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权。冻结规格 eb772950 对应的独立设计评审 REV-0001 通过，无未决严重或高风险项。仅批准本任务范围内的停止条件实现和测试，不改变策略或旧任务。",
+    "schema_version": "1.0",
+    "spec_sha256": "eb77295024bad4bb460eb21d9f4e01ad263655db7d5716835c7040ce8c15cfa6",
+    "subject_commit": "a4cab0d44fef56a600f67f3554bbb0d6ea791687",
+    "task_id": "TASK-0232"
+  }
+]

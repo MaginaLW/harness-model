@@ -1,0 +1,78 @@
+allowed_scope:
+- src/aiflow/cli.py
+- src/aiflow/task_limits.py
+- src/aiflow/task_service.py
+- src/aiflow/ask_service.py
+- src/aiflow/approval.py
+- src/aiflow/advisory_service.py
+- src/aiflow/status_service.py
+- src/aiflow/gate.py
+- tests/unit/test_task_limits.py
+- tests/integration/test_design_stop.py
+base_commit: a4cab0d44fef56a600f67f3554bbb0d6ea791687
+branch: codex/task-0232-design-stop
+created_at: '2026-12-23T04:55:09Z'
+current_state: IMPLEMENTING
+decision_units:
+- business_direction_count: 1
+  change_characteristics:
+    behavior_changed: true
+    code_modified: true
+    error_detectability: high
+    interaction_scope: cross_module
+    mechanical: false
+    regression_risk: true
+  controlled_actions: []
+  decision_unit_id: DU-001
+  external_side_effects: []
+  goal: Enforce a frozen design-review stopping point consistently in advice, approval,
+    begin and Gate while preserving task history and existing restrictions.
+  impact:
+    level: medium
+  impact_categories: []
+  impact_scope:
+  - src/aiflow/cli.py
+  - src/aiflow/task_limits.py
+  - src/aiflow/task_service.py
+  - src/aiflow/ask_service.py
+  - src/aiflow/approval.py
+  - src/aiflow/advisory_service.py
+  - src/aiflow/status_service.py
+  - src/aiflow/gate.py
+  - tests/unit/test_task_limits.py
+  - tests/integration/test_design_stop.py
+  inputs: []
+  permission_requirements:
+  - spec_approval
+  - code_approval
+  planned_actions:
+  - Implement the bounded task objective
+  protections:
+    dry_run: false
+    verified_backup: true
+  reversibility: reversible
+  schema_version: '1.0'
+  scope:
+    clear: true
+  task_id: TASK-0232
+  verification:
+    automatic: true
+    tools_missing: false
+  verification_methods:
+  - Define and run executable verification
+forbidden_actions:
+- deploy
+- delete
+- secret_export
+- paid_external_call
+frozen_spec_sha256: eb77295024bad4bb460eb21d9f4e01ad263655db7d5716835c7040ce8c15cfa6
+goal: Enforce a frozen design-review stopping point consistently in advice, approval,
+  begin and Gate while preserving task history and existing restrictions.
+repository_id: b85e5a53-4935-4436-bdbc-c26a241bfae8
+schema_version: '1.0'
+spec_frozen_at: '2026-12-23T04:55:36Z'
+subject_commit: a4cab0d44fef56a600f67f3554bbb0d6ea791687
+task_id: TASK-0232
+updated_at: '2026-12-23T04:57:34Z'
+worktree_dirty: false
+worktree_dirty_paths: []
