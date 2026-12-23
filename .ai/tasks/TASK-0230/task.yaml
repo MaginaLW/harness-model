@@ -1,0 +1,64 @@
+allowed_scope:
+- src/aiflow/advisory_service.py
+- tests/unit/test_advisory_service.py
+- tests/integration/test_advise_command.py
+base_commit: fc8c16c464c0d61a431a2adcba81aba41286f076
+branch: codex/task-0230-review-advice
+created_at: '2026-12-22T16:03:58Z'
+current_state: APPROVED_FOR_MERGE
+decision_units:
+- business_direction_count: 1
+  change_characteristics:
+    behavior_changed: true
+    code_modified: true
+    error_detectability: high
+    interaction_scope: cross_module
+    mechanical: false
+    regression_risk: true
+  controlled_actions: []
+  decision_unit_id: DU-001
+  external_side_effects: []
+  goal: Use the current stage-bound review assessment in read-only advice so superseded
+    change requests do not override a valid re-review or grant approval.
+  impact:
+    level: medium
+  impact_categories: []
+  impact_scope:
+  - src/aiflow/advisory_service.py
+  - tests/unit/test_advisory_service.py
+  - tests/integration/test_advise_command.py
+  inputs: []
+  permission_requirements:
+  - spec_approval
+  - code_approval
+  planned_actions:
+  - Implement the bounded task objective
+  protections:
+    dry_run: false
+    verified_backup: true
+  reversibility: reversible
+  schema_version: '1.0'
+  scope:
+    clear: true
+  task_id: TASK-0230
+  verification:
+    automatic: true
+    tools_missing: false
+  verification_methods:
+  - Define and run executable verification
+forbidden_actions:
+- deploy
+- delete
+- secret_export
+- paid_external_call
+frozen_spec_sha256: 10a67c3fc13be457b44fde2acaf992af57e714957522bb2ead0be33a842904fa
+goal: Use the current stage-bound review assessment in read-only advice so superseded
+  change requests do not override a valid re-review or grant approval.
+repository_id: b85e5a53-4935-4436-bdbc-c26a241bfae8
+schema_version: '1.0'
+spec_frozen_at: '2026-12-22T16:06:46Z'
+subject_commit: feb4acd9f2c7695a21ecfcf2e9c329cc4bcce0f4
+task_id: TASK-0230
+updated_at: '2026-12-22T17:55:31Z'
+worktree_dirty: false
+worktree_dirty_paths: []

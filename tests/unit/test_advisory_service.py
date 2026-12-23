@@ -10,8 +10,13 @@ import pytest
 
 from aiflow import advisory_service
 from aiflow.advisory_service import ADVICE_CATEGORIES, advise_task, format_advisory_text
-from aiflow.errors import StorageError
+from aiflow.errors import ContractError, StorageError
 from aiflow.gate import GateDecision
+from aiflow.review_service import (
+    ReviewAssessment,
+    latest_review_event_from_log,
+    review_is_approvable,
+)
 from aiflow.status_service import StatusSummary
 from aiflow.task_service import TaskRecord
 
@@ -53,15 +58,16 @@ def _ev(etype: str, seq: int = 1, **payload: Any) -> dict[str, Any]:
 
 
 def _rev(
-    stage: str, outcome: str, findings: list[dict[str, str]] = []
+    stage: str, outcome: str, findings: list[dict[str, str]] | None = None, *, rid: str = "REV-0001"
 ) -> tuple[dict[str, Any], ...]:
     return (
         {
-            "review_id": "REV-0001",
+            "review_id": rid,
+            "context_sha256": HASH_SPEC,
             "revision": 1,
             "review_stage": stage,
             "outcome": outcome,
-            "findings": findings,
+            "findings": findings or [],
         },
     )
 
@@ -77,6 +83,7 @@ def run_adv(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Callable[..., di
         spec_sha: str | None = HASH_SPEC,
         events: tuple[dict[str, Any], ...] | None = None,
         reviews: tuple[dict[str, Any], ...] = (),
+        assessment_error: str | None = None,
         **sum_kw: Any,
     ) -> dict[str, Any]:
         summary = _summary(**sum_kw)
@@ -91,7 +98,9 @@ def run_adv(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Callable[..., di
             _ev("task_created", 1, objective="Bounded advisory test"),
             _ev("classification_recorded", 2, policy_sha256=HASH_POLICY),
         )
-        rec = TaskRecord(task=task, events=evs if events is None else events)
+        if events is None:
+            events = evs + tuple(_ev("review_recorded", n, **r) for n, r in enumerate(reviews, 3))
+        rec = TaskRecord(task=task, events=events)
         g_res = (
             gate
             if gate is not None
@@ -103,9 +112,21 @@ def run_adv(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Callable[..., di
                 raise g_res
             return g_res
 
+        def assess(_r: Path, _t: str, stage: str) -> ReviewAssessment:
+            if assessment_error:
+                raise ContractError("Review assessment failed", code=assessment_error)
+            ref = latest_review_event_from_log(rec.events, stage)
+            assert ref is not None
+            r = next(r for r in reviews if r["review_id"] == ref[0])
+            if not review_is_approvable(r):
+                raise ContractError("Not approvable", code="REVIEW_OUTCOME_NOT_APPROVABLE")
+            return ReviewAssessment({}, r)
+
         monkeypatch.setattr(advisory_service, "summarize_task", lambda _r, _t: summary)
-        monkeypatch.setattr(advisory_service, "load_task_record", lambda _r, _t: rec)
-        monkeypatch.setattr(advisory_service, "list_review_records", lambda _r, _t: reviews)
+        monkeypatch.setattr(advisory_service, "read_task_record_strict", lambda _r, _t: rec)
+        monkeypatch.setattr(advisory_service, "latest_review_assessment", assess)
+        by_id = tuple(sorted(reviews, key=lambda r: r["review_id"]))
+        monkeypatch.setattr(advisory_service, "list_review_records", lambda _r, _t: by_id)
         monkeypatch.setattr(advisory_service, "evaluate_gate", fake_gate)
         rep = advise_task(tmp_path, "TASK-0001")
         assert rep["schema_version"] == "1.0" and not rep["execution_allowed"]
@@ -192,7 +213,7 @@ def test_human_decisions_and_review_postures(run_adv: Callable[..., dict[str, An
     )
     assert "aiflow freeze" in frz["advice_items"][0]["suggested_next_step"]
 
-    c_open = _rev("design", "APPROVE_WITH_CONDITIONS", [{"status": "open", "severity": "critical"}])
+    c_open = _rev("design", "BLOCKED", [{"status": "open", "severity": "critical"}])
     for revs, expected, sub in [
         (
             (),
@@ -224,7 +245,7 @@ def test_human_decisions_and_review_postures(run_adv: Callable[..., dict[str, An
         missing_conditions=("code_approval",),
         evidence="stale",
         approvals="not_available",
-        reviews=_rev("implementation", "COMMENT_ONLY"),
+        reviews=_rev("implementation", "REJECT"),
     )
     assert [i["condition"] for i in c_stale["advice_items"]] == [
         "verification_evidence",
@@ -247,6 +268,106 @@ def test_human_decisions_and_review_postures(run_adv: Callable[..., dict[str, An
         current_state="READY_TO_IMPLEMENT", missing_conditions=("begin",), approvals="stale"
     )
     assert rdy["advice_items"][0]["category"] == "residual_human_decision"
+
+
+def test_interleaved_reviews_and_failed_retry_evidence(
+    run_adv: Callable[..., dict[str, Any]],
+) -> None:
+    old = _rev("design", "APPROVE", rid="REV-0009")
+    impl = _rev("implementation", "APPROVE_WITH_CONDITIONS", rid="REV-0005")
+    changes = _rev("design", "REQUEST_CHANGES", rid="REV-0003")
+    reviews = old + impl + changes
+    report = run_adv(
+        current_state="WAITING_FOR_SPEC_REVIEW",
+        missing_conditions=("spec_approval",),
+        reviews=reviews,
+        evidence="passed",
+    )
+    item, approval = report["advice_items"]
+    assert (item["category"], item["evidence_refs"]) == (
+        "repair_in_scope",
+        ["reviews:REV-0003-r0001"],
+    )
+    assert approval["condition"] == "spec_approval" and approval["requires_human"]
+    final = run_adv(
+        current_state="VERIFIED",
+        missing_conditions=("implementation_review", "finalization"),
+        reviews=reviews,
+        evidence="awaiting_implementation_review_or_finalization",
+    )
+    assert [i["condition"] for i in final["advice_items"]] == ["finalization"]
+
+    def failed(records: tuple[dict[str, Any], ...], **payload: Any) -> str:
+        events = tuple(_ev("review_recorded", n, **r) for n, r in enumerate(records, 1))
+        result = run_adv(
+            current_state="FAILED",
+            missing_conditions=("retry_reason_or_escalation",),
+            reviews=records,
+            events=events + (_ev("verification_failed", len(events) + 1, **payload),),
+        )
+        return str(result["advice_items"][0]["category"])
+
+    superseded = reviews + _rev("design", "APPROVE")
+    assert failed(reviews) == "repair_in_scope"
+    assert failed(superseded) == "retain_unknown"
+    assert failed(superseded, failed_checks=["lint"]) == "repair_in_scope"
+    assert failed(superseded, scope_expanded=True) == "residual_human_decision"
+    assert failed(_rev("implementation", "REQUEST_CHANGES")) == "retain_unknown"
+    for state, missing, category in (
+        ("MERGED", (), "continue_mechanical"),
+        ("FAILED", ("retry_reason_or_escalation",), "repair_in_scope"),
+    ):
+        rep = run_adv(
+            current_state=state,
+            missing_conditions=missing,
+            reviews=_rev("implementation", "REQUEST_CHANGES"),
+            evidence="stale",
+            assessment_error="REVIEW_EVIDENCE_INVALID",
+        )
+        assert rep["advice_items"][0]["category"] == category
+
+
+def test_review_context_unavailable_or_inconsistent(run_adv: Callable[..., dict[str, Any]]) -> None:
+    reviews = _rev("design", "APPROVE") + _rev("design", "APPROVE", rid="REV-0002")
+    for kwargs in (
+        {"assessment_error": "REVIEW_RECORD_STALE"},
+        {"assessment_error": "REVIEW_RECORD_MISSING"},
+        {"classification": "not_available"},
+    ):
+        rep = run_adv(
+            current_state="WAITING_FOR_SPEC_REVIEW",
+            missing_conditions=("spec_approval",),
+            reviews=reviews,
+            **kwargs,
+        )
+        assert [i["condition"] for i in rep["advice_items"]] == ["design_review", "spec_approval"]
+    impl = run_adv(
+        current_state="WAITING_FOR_FINAL_REVIEW",
+        missing_conditions=("code_approval",),
+        reviews=_rev("implementation", "APPROVE"),
+        assessment_error="STORAGE_READ_FAILED",
+    )
+    assert [i["condition"] for i in impl["advice_items"]] == [
+        "verification_evidence",
+        "implementation_review",
+        "code_approval",
+    ]
+    recorded = _ev("review_recorded", **reviews[0])
+    for records, events, code in (
+        (reviews, (recorded,), "REVIEW_IMMUTABLE_CONFLICT"),
+        ((), (recorded,), "REVIEW_RECORD_INVALID"),
+        (({**reviews[0], "revision": 2},), (recorded,), "REVIEW_RECORD_INVALID"),
+    ):
+        with pytest.raises(ContractError) as caught:
+            run_adv(reviews=records, events=events)
+        assert caught.value.code == code
+    with pytest.raises(ContractError, match="Review assessment failed"):
+        run_adv(
+            current_state="WAITING_FOR_SPEC_REVIEW",
+            missing_conditions=("spec_approval",),
+            reviews=reviews,
+            assessment_error="REVIEW_CONTEXT_MISMATCH",
+        )
 
 
 @pytest.mark.parametrize(

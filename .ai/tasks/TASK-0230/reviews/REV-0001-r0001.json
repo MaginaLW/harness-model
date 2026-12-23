@@ -1,0 +1,13 @@
+{
+  "context_sha256": "2546957c507e4da549f5e8f5229e5bff6635459684bef2025ae6e45531dd72fc",
+  "findings": [],
+  "outcome": "APPROVE",
+  "recorded_at": "2026-12-22T16:09:55Z",
+  "review_id": "REV-0001",
+  "review_stage": "design",
+  "reviewer": "designcheck",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "TASK-0230 冻结规格与设计上下文一致。按阶段登记顺序选择最新评审及其修订，再校验当前上下文，符合现有审批与 Gate 契约。验收覆盖正反序复审、跨阶段交错、失败重试证据、异常拒绝和只读边界，保留独立审批、验证与最终确认要求。",
+  "task_id": "TASK-0230"
+}

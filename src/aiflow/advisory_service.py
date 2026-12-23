@@ -6,12 +6,17 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from aiflow.errors import AiflowError
+from aiflow.errors import AiflowError, ContractError
 from aiflow.gate import GateDecision, evaluate_gate
-from aiflow.review_service import list_review_records
+from aiflow.review_service import (
+    latest_review_assessment,
+    latest_review_event_from_log,
+    list_review_records,
+)
 from aiflow.scope import assess_scope
 from aiflow.status_service import StatusSummary, summarize_task
-from aiflow.task_service import ESCALATING_FAILURE_MARKERS, load_task_record
+from aiflow.storage import read_task_dict
+from aiflow.task_service import ESCALATING_FAILURE_MARKERS, read_task_record_strict
 
 ADVISORY_SCHEMA_VERSION, ADVISORY_DESIGN_VERSION = "1.0", "advisory-status-explanation-v0"
 ADVISORY_MODE, ADVISORY_PURPOSE = "offline_advisory", "offline_status_explanation"
@@ -20,7 +25,6 @@ ADVICE_CATEGORIES = frozenset(
     "continue_mechanical complete_machine_evidence repair_in_scope "
     "residual_human_decision retain_unknown stop_out_of_scope".split()
 )
-_APPROVABLE = frozenset({"APPROVE", "APPROVE_WITH_CONDITIONS"})
 _BLOCKING_SEV = frozenset({"critical", "high"})
 _BLOCK_EVENTS = frozenset(
     "task_blocked verification_blocked classification_blocked "
@@ -60,7 +64,7 @@ GATE_SPEC_STALE|ME|Spec digest differs from frozen_spec_sha256.|\
 Run `aiflow freeze {task_id} --actor <ACTOR>`.|gate:GATE_SPEC_STALE,task:spec.md|0
 review_changes|RS|{stage} review requested changes or has open findings.|\
 Fix in scope, resolve findings, and re-review.||0
-review_missing|CM|No approvable {stage} review record is present yet.|\
+review_missing|CM|No current approvable {stage} review is available.|\
 Run `aiflow review context/record {task_id} --stage {stage}`.||0
 failed_with_evidence|RS|Task is FAILED with evidence (evidence={evidence}).|\
 Repair in scope and retry `aiflow begin {task_id}`.||0
@@ -103,7 +107,8 @@ classify_required|CM|State {current_state} requires native classification.|\
 Record facts if needed and run `aiflow classify {task_id}`.|status:{condition}|0
 spec_frozen|CM|Specification is not yet frozen.|{freeze_step}|status:spec_frozen,task:spec.md|0
 spec_approval|HD|Route {route} requires spec approval (approvals={approvals}).|\
-After APPROVE review, `aiflow approve {task_id} --type spec` (or standing_delegation).|\
+Once in scope with a current approvable review, seek separate spec approval \
+via `aiflow approve {task_id} --type spec` (or standing_delegation).|\
 status:spec_approval,task:approvals.json|1
 begin_classification|ME|READY_TO_IMPLEMENT has classification {classification}.|\
 Run `aiflow classify {task_id} --actor <ACTOR>` first.|status:classification|0
@@ -123,7 +128,8 @@ Run `aiflow verify {task_id} --finalize --actor <ACTOR>`.|status:evidence,task:e
 verification_evidence|ME|Evidence is {evidence}; passed evidence required.|\
 Run `aiflow verify {task_id} --actor <ACTOR>`.|status:evidence,task:evidence.json|0
 code_approval|HD|WAITING_FOR_FINAL_REVIEW ({route}) needs code approval ({approvals}).|\
-After APPROVE review, `aiflow approve {task_id} --type code` (or standing_delegation).|\
+Once in scope with passed verification and a current approvable review, seek separate code \
+approval via `aiflow approve {task_id} --type code` (or standing_delegation).|\
 status:code_approval,task:approvals.json|1
 external_merge_pass|CM|Gate passed (advisory execution_allowed=false).|\
 Merge externally, then `aiflow close {task_id} --result merged`.|\
@@ -233,22 +239,65 @@ def _dirty_oos(
     return paths
 
 
-def _add_review_advice(b: _AdviceBuilder, reviews: Sequence[Mapping[str, Any]], stage: str) -> None:
-    staged = [r for r in reviews if r.get("review_stage") == stage]
-    refs = [f"reviews:{r.get('review_id')}-r{int(r.get('revision', 0)):04d}" for r in staged]
-    for r in staged:
-        fs = r.get("findings")
-        blk = isinstance(fs, list) and any(
-            isinstance(f, Mapping)
-            and f.get("status") == "open"
-            and f.get("severity") in _BLOCKING_SEV
-            for f in fs
-        )
-        if r.get("outcome") == "REQUEST_CHANGES" or blk:
-            b.emit("review_changes", f"{stage}_review", refs, stage=stage)
-            return
-    if not any(r.get("outcome") in _APPROVABLE for r in staged):
-        b.emit("review_missing", f"{stage}_review", refs or [f"reviews:{stage}"], stage=stage)
+def _latest_reviews(
+    root: Path, task_id: str, events: Sequence[Mapping[str, Any]]
+) -> dict[str, Mapping[str, Any]]:
+    """Use registration order for selection, even when an older review has a higher ID."""
+    latest = {
+        stage: latest_review_event_from_log(events, stage) for stage in ("design", "implementation")
+    }
+    # The event and record services each validate their own contiguous revision chains.
+    records = {(r["review_id"], r["revision"]): r for r in list_review_records(root, task_id)}
+    history: dict[str, list[Mapping[str, Any]]] = {}
+    for event in events:
+        if event.get("event_type") in {"review_recorded", "review_finding_resolved"}:
+            payload = event["payload"]
+            history.setdefault(payload["review_id"], []).append(payload)
+    if any(rid not in history for rid, _ in records):
+        raise ContractError("Unregistered review", code="REVIEW_IMMUTABLE_CONFLICT")
+    if set(records) != {(rid, len(chain)) for rid, chain in history.items()}:
+        raise ContractError("Review revision state mismatch", code="REVIEW_RECORD_INVALID")
+    for (rid, _), record in records.items():
+        initial, *resolutions = history[rid]
+        if any(initial[k] != record[k] for k in ("review_stage", "context_sha256")):
+            raise ContractError("Review context mismatch", code="REVIEW_CONTEXT_MISMATCH")
+        # Each revision resolves exactly one finding. Match that transition to its event.
+        for resolution in reversed(resolutions):
+            path = Path("reviews") / f"{rid}-r{resolution['revision'] - 1:04d}.json"
+            prior = read_task_dict(root, task_id, path, contract_name="review-record")
+            changed = {
+                new["finding_id"]
+                for old, new in zip(prior["findings"], record["findings"], strict=True)
+                if old["status"] != new["status"]
+            }
+            if changed != {resolution["finding_id"]}:
+                raise ContractError("Review revision state mismatch", code="REVIEW_RECORD_INVALID")
+            record = prior
+    return {stage: records[ref] for stage, ref in latest.items() if ref is not None}
+
+
+def _review_advice(
+    root: Path, s: StatusSummary, stage: str, review: Mapping[str, Any] | None
+) -> str | None:
+    """Rebuild context only for a pending decision that needs this stage."""
+    if review is None or s.classification == "not_available" or s.policy_kind == "unavailable":
+        return "review_missing"
+    if stage == "implementation" and (s.evidence == "not_available" or s.subject_commit is None):
+        return "review_missing"
+    try:
+        latest_review_assessment(root, s.task_id, stage)
+    except ContractError as error:
+        if error.code in {"REVIEW_RECORD_MISSING", "REVIEW_RECORD_STALE"}:
+            return "review_missing"
+        if error.code != "REVIEW_OUTCOME_NOT_APPROVABLE":
+            raise
+    else:
+        return None
+    if review["outcome"] == "REQUEST_CHANGES" or any(
+        f["status"] == "open" and f["severity"] in _BLOCKING_SEV for f in review["findings"]
+    ):
+        return "review_changes"
+    return "review_missing"
 
 
 def _add_blocked_advice(
@@ -467,9 +516,10 @@ def _merged_commit(events: Sequence[Mapping[str, Any]]) -> str | None:
 
 def _add_condition_advice(
     b: _AdviceBuilder,
+    root: Path,
     s: StatusSummary,
     events: Sequence[Mapping[str, Any]],
-    reviews: Sequence[Mapping[str, Any]],
+    reviews: Mapping[str, Mapping[str, Any]],
     gate: GateDecision | None,
     codes: Sequence[str],
     *,
@@ -478,6 +528,13 @@ def _add_condition_advice(
     new_task_only: bool = False,
     escalating_failure: bool = False,
 ) -> None:
+    def add_review(stage: str) -> None:
+        review = reviews.get(stage)
+        key = _review_advice(root, s, stage, review)
+        if key:
+            ref = f"{review['review_id']}-r{review['revision']:04d}" if review else stage
+            b.emit(key, f"{stage}_review", [f"reviews:{ref}"], stage=stage)
+
     if s.current_state == "MERGED" and not s.missing_conditions:
         mc = _merged_commit(events)
         b.emit("merged", merge_note=f" (merge commit {mc[:12]})" if mc else "")
@@ -502,7 +559,7 @@ def _add_condition_advice(
                 freeze_step=f"Run {prefix}`aiflow freeze {s.task_id} --actor <ACTOR>`.",
             )
         elif cond == "spec_approval":
-            _add_review_advice(b, reviews, "design")
+            add_review("design")
             b.emit("spec_approval")
         elif cond == "begin":
             if s.classification != "fresh":
@@ -520,18 +577,18 @@ def _add_condition_advice(
         elif cond == "final_route":
             if not block_verify:
                 if s.route == "REVIEW":
-                    _add_review_advice(b, reviews, "implementation")
+                    add_review("implementation")
                 b.emit("final_route")
         elif cond == "implementation_review":
             if not new_task_only:
-                _add_review_advice(b, reviews, "implementation")
+                add_review("implementation")
         elif cond == "code_approval":
             if s.evidence == "awaiting_implementation_review_or_finalization" and not block_verify:
                 b.emit("v2_finalization", "verification_finalization")
             elif s.evidence != "passed" and not block_verify:
                 b.emit("verification_evidence")
             if not new_task_only:
-                _add_review_advice(b, reviews, "implementation")
+                add_review("implementation")
                 b.emit("code_approval")
         elif cond == "external_merge":
             k = (
@@ -555,7 +612,11 @@ def _add_condition_advice(
             has_ev = (
                 s.evidence != "not_available"
                 or det
-                or any(r.get("outcome") == "REQUEST_CHANGES" for r in reviews)
+                or any(
+                    r["outcome"] == "REQUEST_CHANGES"
+                    and _review_advice(root, s, stage, r) == "review_changes"
+                    for stage, r in reviews.items()
+                )
             )
             refs = ["status:FAILED", f"evidence:{s.evidence}"] + (
                 [f"events:seq-{fev.get('sequence')}"] if fev else []
@@ -599,8 +660,8 @@ def _is_mismatch(s: StatusSummary, gate: GateDecision) -> bool:
 def advise_task(repository_root: Path, task_id: str) -> dict[str, Any]:
     """Compose a strictly read-only, non-scoring advisory report from native services."""
     s = summarize_task(repository_root, task_id)
-    rec = load_task_record(repository_root, task_id)
-    reviews = list_review_records(repository_root, task_id)
+    rec = read_task_record_strict(repository_root, task_id)
+    reviews = _latest_reviews(repository_root, task_id, rec.events)
     gate: GateDecision | None = None
     gate_err: AiflowError | None = None
     try:
@@ -741,6 +802,7 @@ def advise_task(repository_root: Path, task_id: str) -> dict[str, Any]:
         escalating_failure = False
     _add_condition_advice(
         b,
+        repository_root,
         s,
         rec.events,
         reviews,
