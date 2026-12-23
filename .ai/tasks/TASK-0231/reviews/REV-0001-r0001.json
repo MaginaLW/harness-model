@@ -1,0 +1,13 @@
+{
+  "context_sha256": "d2dfa6e01b11ee1863b3d0071a2bf92efde569427419c837a66d476c52f8cefd",
+  "findings": [],
+  "outcome": "APPROVE",
+  "recorded_at": "2026-12-23T00:12:59Z",
+  "review_id": "REV-0001",
+  "review_stage": "design",
+  "reviewer": "retentiondesign",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "设计限定同仓三个有序合并窗口，仅允许临时关闭和恢复 delete_branch_on_merge。每次须独立登记一次性动作，执行前核定唯一候选、完整头提交、基线、保护与检查结果。异常时优先恢复并回读，恢复无法确认即停止交付。源分支保留、禁止删除、主线保护和独立收尾均有明确约束。本次结论仅覆盖冻结设计。",
+  "task_id": "TASK-0231"
+}
