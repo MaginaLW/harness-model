@@ -61,6 +61,6 @@ schema_version: '1.0'
 spec_frozen_at: '2026-12-24T10:42:44Z'
 subject_commit: d938117de2a9f88c82a360abb930a38f5d5fb643
 task_id: TASK-0237
-updated_at: '2026-12-24T11:22:26Z'
+updated_at: '2026-12-24T12:18:36Z'
 worktree_dirty: false
 worktree_dirty_paths: []
