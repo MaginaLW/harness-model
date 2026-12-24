@@ -12,5 +12,20 @@
     "spec_sha256": "9d70fb79569e4b4448428e9e0bfda29f17fa89016211c4f2d6ddd244237134e3",
     "subject_commit": "f4bac71c0ce14b4e7cc38f984528c54f671372fc",
     "task_id": "TASK-0235"
+  },
+  {
+    "actor": "project-owner",
+    "approval_type": "code",
+    "approved_at": "2026-12-24T01:07:09Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "f4bac71c0ce14b4e7cc38f984528c54f671372fc",
+    "decision_unit_id": "DU-001",
+    "evidence_sha256": "11bf936e472021168f91da2900f4492bbc41332c433146bbf922f5cbdc5d0fc9",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权。当前实现经 REV-0002 独立评审通过，无未决发现。完整 V1 十项通过。仅批准冻结范围内的实现，设置窗口由独立任务登记，公开交付须复核逐头检查。",
+    "schema_version": "1.0",
+    "spec_sha256": "9d70fb79569e4b4448428e9e0bfda29f17fa89016211c4f2d6ddd244237134e3",
+    "subject_commit": "9f036f963ce76296d3e7142ce4d43adedd86f3a6",
+    "task_id": "TASK-0235"
   }
 ]
