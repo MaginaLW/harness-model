@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sys
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import FrozenInstanceError, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from threading import Barrier
 from types import ModuleType, SimpleNamespace
 from typing import Any
 
@@ -641,6 +644,64 @@ def test_loader_and_recorder_tamper_contracts(
             evidence.load_targeted_mutation_evidence(root, "TASK-0014", art.evidence_ref)
         if exp_code:
             assert caught.value.code == exp_code
+
+
+def test_json_publish_one_winner(tmp_path: Path) -> None:
+    target = tmp_path / "evidence.json"
+    ready = Barrier(2, timeout=10)
+
+    def publish(writer: int) -> int | None:
+        ready.wait()
+        try:
+            evidence._write_new_json(target, {"writer": writer})
+        except ContractError as exc:
+            assert exc.code == "MUTATION_EVIDENCE_IMMUTABLE_CONFLICT"
+            return None
+        return writer
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(publish, (1, 2)))
+    assert results.count(None) == 1
+    winner = next(i for i in results if i is not None)
+    expected = json.dumps({"writer": winner}, indent=2).encode() + b"\n"
+    assert target.read_bytes() == expected
+    _err(lambda: evidence._write_new_json(target, {}), "MUTATION_EVIDENCE_IMMUTABLE_CONFLICT")
+    assert target.read_bytes() == expected
+    assert list(tmp_path.iterdir()) == [target]
+
+
+def test_json_publish_windows_releases_temp_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "log.json"
+    reused: list[Path] = []
+
+    def rename(src: Path, dst: Path) -> None:
+        assert not dst.exists() and src.parent == dst.parent
+        assert src.read_bytes() == b'{\n  "id": 1\n}\n'
+        os.rename(src, dst)
+        # Another writer can claim the old name before our finally block runs.
+        src.write_bytes(b"unrelated")
+        reused.append(src)
+
+    api = SimpleNamespace(name="nt", fdopen=os.fdopen, fsync=os.fsync, rename=rename)
+    monkeypatch.setattr(evidence, "os", api)
+    evidence._write_new_json(target, {"id": 1})
+    assert json.loads(target.read_bytes()) == {"id": 1}
+    assert reused[0].read_bytes() == b"unrelated"
+
+
+@pytest.mark.parametrize("platform, fault", [("nt", "fsync"), ("nt", "rename"), ("posix", "link")])
+def test_json_publish_failure_cleans_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str, fault: str
+) -> None:
+    target = tmp_path / "log.json"
+    api = SimpleNamespace(name=platform, fdopen=os.fdopen, fsync=os.fsync)
+    setattr(api, fault, _raise(PermissionError("denied")))
+    monkeypatch.setattr(evidence, "os", api)
+    _err(lambda: evidence._write_new_json(target, {"id": 1}), "MUTATION_EVIDENCE_WRITE_FAILED")
+    _err(lambda: evidence._write_new_json(target, {"bad": {1}}), "MUTATION_EVIDENCE_WRITE_FAILED")
+    assert not list(tmp_path.iterdir())
 
 
 def test_collision_reserve_and_small_helpers(

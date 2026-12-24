@@ -1,0 +1,16 @@
+[
+  {
+    "actor": "project-owner",
+    "approval_type": "spec",
+    "approved_at": "2026-12-24T10:44:20Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "fa9ce6641bfb249360b187b2633435e15507dca3",
+    "decision_unit_id": "DU-001",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权。独立设计评审 REV-0001 通过，未决严重和高危均为零。仅允许实施冻结规格内的本地证据写入修复与对应回归，禁止推送、合并、部署及外发。",
+    "schema_version": "1.0",
+    "spec_sha256": "c7249af70b1d9ed428c7aa400a386b690f508d07bd13c18af82f531ff3f7f314",
+    "subject_commit": "fa9ce6641bfb249360b187b2633435e15507dca3",
+    "task_id": "TASK-0237"
+  }
+]

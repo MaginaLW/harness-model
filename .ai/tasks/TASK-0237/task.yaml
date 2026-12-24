@@ -1,0 +1,66 @@
+allowed_scope:
+- src/aiflow/mutation_evidence.py
+- tests/unit/test_mutation_evidence.py
+base_commit: fa9ce6641bfb249360b187b2633435e15507dca3
+branch: codex/task-0237-win-evidence
+created_at: '2026-12-24T10:42:18Z'
+current_state: IMPLEMENTING
+decision_units:
+- business_direction_count: 1
+  change_characteristics:
+    behavior_changed: true
+    code_modified: true
+    error_detectability: high
+    interaction_scope: cross_file
+    mechanical: false
+    regression_risk: true
+  controlled_actions: []
+  decision_unit_id: DU-001
+  external_side_effects: []
+  goal: Publish complete mutation JSON evidence on Windows without relying on hard
+    links, preserve exclusive creation on POSIX, and verify collision and failure
+    cleanup locally.
+  impact:
+    level: medium
+  impact_categories: []
+  impact_scope:
+  - src/aiflow/mutation_evidence.py
+  - tests/unit/test_mutation_evidence.py
+  inputs: []
+  permission_requirements:
+  - spec_approval
+  - code_approval
+  planned_actions:
+  - Implement the bounded task objective
+  protections:
+    dry_run: false
+    verified_backup: true
+  reversibility: reversible
+  schema_version: '1.0'
+  scope:
+    clear: true
+  task_id: TASK-0237
+  verification:
+    automatic: true
+    tools_missing: false
+  verification_methods:
+  - Define and run executable verification
+forbidden_actions:
+- deploy
+- delete
+- secret_export
+- paid_external_call
+- push
+- pull_request
+- merge
+frozen_spec_sha256: c7249af70b1d9ed428c7aa400a386b690f508d07bd13c18af82f531ff3f7f314
+goal: Publish complete mutation JSON evidence on Windows without relying on hard links,
+  preserve exclusive creation on POSIX, and verify collision and failure cleanup locally.
+repository_id: b85e5a53-4935-4436-bdbc-c26a241bfae8
+schema_version: '1.0'
+spec_frozen_at: '2026-12-24T10:42:44Z'
+subject_commit: fa9ce6641bfb249360b187b2633435e15507dca3
+task_id: TASK-0237
+updated_at: '2026-12-24T10:44:21Z'
+worktree_dirty: false
+worktree_dirty_paths: []

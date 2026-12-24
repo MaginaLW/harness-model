@@ -1034,7 +1034,12 @@ def _write_new_json(path: Path, value: Mapping[str, object]) -> None:
             stream.flush()
             os.fsync(stream.fileno())
         try:
-            os.link(temp, path)
+            if os.name == "nt":
+                # Windows rename refuses replacement even when hard links are unavailable.
+                os.rename(temp, path)
+                temp = None  # A new file at the old name no longer belongs to us.
+            else:
+                os.link(temp, path)
         except FileExistsError as err:
             raise _error("Target exists", "MUTATION_EVIDENCE_IMMUTABLE_CONFLICT") from err
     except (OSError, TypeError, ValueError) as err:
