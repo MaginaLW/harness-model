@@ -4,7 +4,7 @@ allowed_scope:
 base_commit: fa9ce6641bfb249360b187b2633435e15507dca3
 branch: codex/task-0237-win-evidence
 created_at: '2026-12-24T10:42:18Z'
-current_state: IMPLEMENTING
+current_state: FAILED
 decision_units:
 - business_direction_count: 1
   change_characteristics:
@@ -59,8 +59,8 @@ goal: Publish complete mutation JSON evidence on Windows without relying on hard
 repository_id: b85e5a53-4935-4436-bdbc-c26a241bfae8
 schema_version: '1.0'
 spec_frozen_at: '2026-12-24T10:42:44Z'
-subject_commit: fa9ce6641bfb249360b187b2633435e15507dca3
+subject_commit: d938117de2a9f88c82a360abb930a38f5d5fb643
 task_id: TASK-0237
-updated_at: '2026-12-24T10:44:21Z'
+updated_at: '2026-12-24T11:22:26Z'
 worktree_dirty: false
 worktree_dirty_paths: []
