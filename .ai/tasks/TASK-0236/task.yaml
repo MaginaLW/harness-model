@@ -3,7 +3,7 @@ allowed_scope:
 base_commit: 21693a686ee66ee012e617369f1075f02cb4f4ea
 branch: codex/w1-retain-sources
 created_at: '2026-12-24T01:08:45Z'
-current_state: APPROVED_FOR_MERGE
+current_state: MERGED
 decision_units:
 - business_direction_count: 1
   change_characteristics:
@@ -62,6 +62,6 @@ schema_version: '1.0'
 spec_frozen_at: '2026-12-24T01:11:00Z'
 subject_commit: 21693a686ee66ee012e617369f1075f02cb4f4ea
 task_id: TASK-0236
-updated_at: '2026-12-24T01:40:44Z'
+updated_at: '2026-12-24T03:05:49Z'
 worktree_dirty: false
 worktree_dirty_paths: []
