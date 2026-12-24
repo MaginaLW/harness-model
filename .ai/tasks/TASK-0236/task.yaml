@@ -1,0 +1,67 @@
+allowed_scope:
+- .ai/tasks/TASK-0236/**
+base_commit: 21693a686ee66ee012e617369f1075f02cb4f4ea
+branch: codex/w1-retain-sources
+created_at: '2026-12-24T01:08:45Z'
+current_state: APPROVED_FOR_MERGE
+decision_units:
+- business_direction_count: 1
+  change_characteristics:
+    behavior_changed: true
+    code_modified: false
+    error_detectability: high
+    interaction_scope: local
+    mechanical: false
+    regression_risk: true
+  controlled_actions: []
+  decision_unit_id: DU-001
+  external_side_effects:
+  - temporary_repository_setting_delete_branch_on_merge
+  - restore_repository_setting_delete_branch_on_merge
+  goal: Keep all source branches during three owner-authorized W1 merges for PR 340,
+    its branch retention record and the independent closeout. Restore the repository
+    setting immediately after each attempt.
+  impact:
+    level: medium
+  impact_categories:
+  - external_action
+  impact_scope:
+  - .ai/tasks/TASK-0236/**
+  inputs: []
+  permission_requirements:
+  - spec_approval
+  - action_approval
+  - code_approval
+  planned_actions:
+  - Implement the bounded task objective
+  protections:
+    dry_run: false
+    verified_backup: true
+  reversibility: reversible
+  schema_version: '1.0'
+  scope:
+    clear: true
+  task_id: TASK-0236
+  verification:
+    automatic: true
+    tools_missing: false
+  verification_methods:
+  - Define and run executable verification
+forbidden_actions:
+- deploy
+- delete
+- secret_export
+- paid_external_call
+- activate_private_replay
+frozen_spec_sha256: fe8bf8cc3aa25a5e4eb3763080fb2541b7307c17d84582dced914c6b6917dd4c
+goal: Keep all source branches during three owner-authorized W1 merges for PR 340,
+  its branch retention record and the independent closeout. Restore the repository
+  setting immediately after each attempt.
+repository_id: b85e5a53-4935-4436-bdbc-c26a241bfae8
+schema_version: '1.0'
+spec_frozen_at: '2026-12-24T01:11:00Z'
+subject_commit: 21693a686ee66ee012e617369f1075f02cb4f4ea
+task_id: TASK-0236
+updated_at: '2026-12-24T01:40:44Z'
+worktree_dirty: false
+worktree_dirty_paths: []

@@ -1,0 +1,16 @@
+{
+  "decision_unit_id": "DU-001",
+  "classification_input_sha256": "e074c2fd433be0470bab9059812caffd4372721a3e90b05994dc0ad1bffde149",
+  "action_type": "temporary_repository_setting",
+  "target": "MaginaLW/harness-model delete_branch_on_merge for codex/w1-public-delivery into main",
+  "parameter_summary": "One W1 branch retention window under Owner A–E. Confirm true, temporarily set false and read back. Immediately verify repository identity, restore true and read back after any attempt. Never delete a branch or change other settings.",
+  "subject_commit": "21693a686ee66ee012e617369f1075f02cb4f4ea",
+  "conditions": [
+    "PR #340 at 21693a686ee66ee012e617369f1075f02cb4f4ea into main at f4bac71c0ce14b4e7cc38f984528c54f671372fc.",
+    "Require current direct Owner approvals for TASK-0236, independent design and implementation approval, V1 and Gate. Complete applicable delivery or closeout validation before this window.",
+    "Bind the sole open, non-draft, mergeable same-repository PR, full head, base and successful required checks. Verify public repository 1319293089, repository administration rights, strict main protection and no auto-merge. Recheck before merging.",
+    "Consume once before the first write. Request one merge commit pinned to the full head. No waiting inside the window. Stop on drift or uncertainty. Verify both parents, main, retained sources and the restored setting before continuing."
+  ],
+  "expires_at": "2026-12-24T05:15:00Z",
+  "single_use": true
+}
