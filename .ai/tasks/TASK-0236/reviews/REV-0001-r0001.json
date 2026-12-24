@@ -1,0 +1,13 @@
+{
+  "context_sha256": "76c1c36b3d70853ffd3f8c55d1a75710774b68f53705180bd248826db2a70ea3",
+  "findings": [],
+  "outcome": "APPROVE",
+  "recorded_at": "2026-12-24T01:12:20Z",
+  "review_id": "REV-0001",
+  "review_stage": "design",
+  "reviewer": "spec36",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "重建的 AI Flow 上下文与冻结规格、REVIEW/V1 分类及看板版本一致。已核对 #340 本地基线和头提交。设计限定三个串行、一次性窗口，每次尝试后立即恢复设置并回读，核验合并双亲及来源分支后方可继续。未发现问题。仅覆盖设计，实施及远端状态仍须独立核验。",
+  "task_id": "TASK-0236"
+}

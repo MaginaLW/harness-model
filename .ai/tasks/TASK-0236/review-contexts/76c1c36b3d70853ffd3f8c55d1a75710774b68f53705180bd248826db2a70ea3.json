@@ -1,0 +1,35 @@
+{
+  "base_commit": "21693a686ee66ee012e617369f1075f02cb4f4ea",
+  "branch": "codex/w1-retain-sources",
+  "classification_input_sha256": "e074c2fd433be0470bab9059812caffd4372721a3e90b05994dc0ad1bffde149",
+  "content": {
+    "allowed_scope": [
+      ".ai/tasks/TASK-0236/**"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Keep all source branches during three owner-authorized W1 merges for PR 340, its branch retention record and the independent closeout. Restore the repository setting immediately after each attempt.",
+        "impact_scope": [
+          ".ai/tasks/TASK-0236/**"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "goal": "Keep all source branches during three owner-authorized W1 merges for PR 340, its branch retention record and the independent closeout. Restore the repository setting immediately after each attempt.",
+    "route": "REVIEW",
+    "verification_level": "V1"
+  },
+  "context_sha256": "76c1c36b3d70853ffd3f8c55d1a75710774b68f53705180bd248826db2a70ea3",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "design",
+  "schema_version": "1.0",
+  "spec_sha256": "fe8bf8cc3aa25a5e4eb3763080fb2541b7307c17d84582dced914c6b6917dd4c",
+  "task_id": "TASK-0236"
+}

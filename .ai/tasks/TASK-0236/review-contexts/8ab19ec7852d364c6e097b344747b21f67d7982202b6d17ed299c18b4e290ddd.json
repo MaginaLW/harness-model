@@ -1,0 +1,101 @@
+{
+  "base_commit": "21693a686ee66ee012e617369f1075f02cb4f4ea",
+  "branch": "codex/w1-retain-sources",
+  "classification_input_sha256": "e074c2fd433be0470bab9059812caffd4372721a3e90b05994dc0ad1bffde149",
+  "content": {
+    "allowed_scope": [
+      ".ai/tasks/TASK-0236/**"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Keep all source branches during three owner-authorized W1 merges for PR 340, its branch retention record and the independent closeout. Restore the repository setting immediately after each attempt.",
+        "impact_scope": [
+          ".ai/tasks/TASK-0236/**"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "diff_summary": {
+      "changed_paths": [],
+      "files": [],
+      "totals": {
+        "additions": 0,
+        "deletions": 0,
+        "files": 0
+      }
+    },
+    "goal": "Keep all source branches during three owner-authorized W1 merges for PR 340, its branch retention record and the independent closeout. Restore the repository setting immediately after each attempt.",
+    "route": "REVIEW",
+    "verification_level": "V1",
+    "verification_summary": {
+      "reproduce_command": [
+        "python",
+        "-m",
+        "aiflow",
+        "verify",
+        "TASK-0236",
+        "--actor",
+        "delivery-lead"
+      ],
+      "required_checks": [
+        {
+          "check_id": "contract",
+          "status": "passed"
+        },
+        {
+          "check_id": "coverage_xml",
+          "status": "passed"
+        },
+        {
+          "check_id": "diff_coverage",
+          "status": "passed"
+        },
+        {
+          "check_id": "mypy",
+          "status": "passed"
+        },
+        {
+          "check_id": "regression_tests",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_format_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "scope",
+          "status": "passed"
+        },
+        {
+          "check_id": "smoke",
+          "status": "passed"
+        },
+        {
+          "check_id": "unit_tests",
+          "status": "passed"
+        }
+      ],
+      "unverified_scenarios": [],
+      "verification_level": "V1"
+    }
+  },
+  "context_sha256": "8ab19ec7852d364c6e097b344747b21f67d7982202b6d17ed299c18b4e290ddd",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "evidence_sha256": "ff9fe885806731e5822b863e777a50d5c19a2c5d26fe1b6b3a0e69ce04ead82c",
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "implementation",
+  "schema_version": "1.0",
+  "spec_sha256": "fe8bf8cc3aa25a5e4eb3763080fb2541b7307c17d84582dced914c6b6917dd4c",
+  "subject_commit": "21693a686ee66ee012e617369f1075f02cb4f4ea",
+  "task_id": "TASK-0236"
+}
