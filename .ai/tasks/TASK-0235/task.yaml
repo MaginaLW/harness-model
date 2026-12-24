@@ -64,8 +64,8 @@ goal: Deliver public-only receipt verification under a new independent review. P
 repository_id: b85e5a53-4935-4436-bdbc-c26a241bfae8
 schema_version: '1.0'
 spec_frozen_at: '2026-12-23T23:33:08Z'
-subject_commit: f4bac71c0ce14b4e7cc38f984528c54f671372fc
+subject_commit: 9f036f963ce76296d3e7142ce4d43adedd86f3a6
 task_id: TASK-0235
-updated_at: '2026-12-23T23:34:36Z'
+updated_at: '2026-12-24T00:01:24Z'
 worktree_dirty: false
 worktree_dirty_paths: []
