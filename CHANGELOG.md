@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+## 0.6.3 - 2026-12-26
+
+- **版本基线升级（`TASK-0242`）**：源码包、`__version__`、`CLI_VERSION`、`uv.lock`、`README.md` 及展示回退标签由 `0.6.2` 升级至 `0.6.3`，收敛纳入 `TASK-0226`–`TASK-0241` 共 8 项功能与治理加固（CLI 帮助与 `observe` 编码安全、便携外部 Python CI 3-Job 加固与 `closeout_check` 严格模式、Git/路径/评审摘要边界加固、`advise` 复审修复、`--stop-after design-review`、公开仓回执验证器核对、Windows 禁硬链目录排他发布、外仓 Python Policy 与 PEP 735 兼容）及测试维护 `PR #345`（Windows Job 溢出退出码 `138` 兼容）；`POLICY_VERSION` 保持 `2.6.0`、`BUNDLE_VERSION` 保持 `1.0`，第三方依赖零变更；`v0.6.3` annotated tag 与 GitHub Release 留待合入 `main` 后由项目所有者执行。
 - **改进外仓 Python 策略渲染与便携 CI 兼容性（`TASK-0241`，`PR #346`）**。在 `render_python_policy()` 中新增 `_render_hard_rules_policy()`，以非就地重建列表移除仅属本仓的 `src/aiflow/**` 并保持与 `codex_permissions` 兼容及异常 fail-closed 拦截；在便携 3-Job CI 模板与 `examples/adoption/external-python-ci.yml` 支持仓库变量 `vars.AIFLOW_PYTHON_VERSION`（默认 `3.11`，严格校验 `>=3.11` 正式版），并在 `ai-flow-verify` 依赖安装中通过标准库 `tomllib` 只读探测同时兼容 `[project.optional-dependencies].dev` 与 PEP 735 `[dependency-groups].dev`。
 - **修复 Windows 禁硬链目录发布变异 JSON 证据失败（`TASK-0237`，`PR #343`）**。`aiflow.mutation_evidence._write_new_json` 在 Windows 上改为对同目录刷盘关闭的临时文件执行非覆盖 `os.rename`，并立即清空临时路径引用防止误删复用临时文件；POSIX 维持 `os.link` 独占创建语义不变，并补齐并发竞态与清理回归测试。
 - **仅允许公开仓库下载回执验证器（`TASK-0235`，`PR #340`）**。工作流在收到事件时和下载前都核对仓库可见性与私有标记。两次均须满足 `visibility` 为 `public` 且 `private` 为布尔值 `false`，标记不一致或查询失败时不会下载验证器。回放仍未启用。
