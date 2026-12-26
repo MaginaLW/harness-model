@@ -1,0 +1,51 @@
+{
+  "context_sha256": "d0fa6c7fb35591ba5bc968a919a16f2eae5e69247609a6a00b2f739f662cbbfe",
+  "findings": [
+    {
+      "evidence_refs": [
+        "AGENTS.md:7",
+        ".ai/policy/verification-levels.yaml:48-131",
+        "src/aiflow/verification.py:19-20",
+        "src/aiflow/verification_checks.py:37-57",
+        ".github/workflows/ai-quality-gate.yml:114",
+        ".ai/tasks/TASK-0242/spec.md:34",
+        ".ai/tasks/TASK-0225/spec.md:30-31"
+      ],
+      "finding_id": "RF-001",
+      "location": {
+        "line": 36,
+        "path": ".ai/tasks/TASK-0242/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "验收条件 4 的 git diff --check 未绑定提交区间（且验收条件 2 的 git diff uv.lock 在提交后同样缺少区间）；Python V1 10 项检查不含空白校验，而 aiflow scope 要求工作树干净，提交后裸跑 git diff --check 恒为空检退出 0。请参考 TASK-0225 先例，独立明确要求对 68433bf739f818e1b9b79de8523f2b87c3d3e3fa..<subject_commit> 及账本提交后 ..HEAD 执行 git diff --check（并明确提交态 uv.lock 区间 diff 核对）。"
+    },
+    {
+      "evidence_refs": [
+        "AGENTS.md:7",
+        "src/aiflow/coverage_check.py:100-115",
+        "tools/ci/check_coverage.py:15-31",
+        ".github/workflows/ai-quality-gate.yml:113",
+        ".ai/tasks/TASK-0225/reviews/REV-0001-r0001.json:21-35",
+        ".ai/tasks/TASK-0225/spec.md:30-32"
+      ],
+      "finding_id": "RF-002",
+      "location": {
+        "line": 37,
+        "path": ".ai/tasks/TASK-0242/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "验收条件 5 将 src/aiflow 纯分支覆盖率 >=85% 归入 Python V1 10/10 必需检查内，但 coverage_check.py 实际仅校验综合覆盖率 >=85% 与 diff 覆盖率 >=90%，并不自动断言 branch-rate >= 0.85。请按 AGENTS.md:7 与 TASK-0225 先例增设独立于 Python V1 的附加核验条款，明确从本次 V1 产出的 coverage-core.xml 单独核验 branch-rate >= 0.85。"
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-26T16:08:00Z",
+  "review_id": "REV-0001",
+  "review_stage": "design",
+  "reviewer": "mcp-toolchain-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "frozen_spec_sha256 与 design context_sha256 精确匹配。base_commit（main@68433bf7）、9 文件 allowed_scope、REVIEW/V1 分类及 0 项 Owner-only 边界自洽；全仓 11 处活跃 0.6.2 引用完整覆盖且 tests/unit/test_initialization_manage.py 6 处示例字面量排除合理；已核实 62 模块、33,176 非空行、324 笔一父 PR 合并、5 份新增 V1 passed 收据、CHANGELOG 8 条 Unreleased 与 PR #345 全量覆盖、受治理 9 文件回滚方案及 .ai/tasks/TASK-0242/** 零隐私命中。存在 2 项中危规格验收缺口：需为 git diff --check（及提交态 uv.lock diff）绑定 base_commit..<subject_commit>/..HEAD 区间，并将 src/aiflow 纯分支覆盖率 >=85% 拆列为独立于 Python V1 的 coverage-core.xml 核验项后复审。",
+  "task_id": "TASK-0242"
+}

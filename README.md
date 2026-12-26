@@ -6,9 +6,9 @@ Prompts ask AI agents to follow engineering discipline; `aiflow` enforces it wit
 
 | Version / Policy | Core Footprint | Automated Tests | Core Combined Coverage | Static & AST Safety | Self-Hosted Track Record |
 |---|---|---|---|---|---|
-| `v0.6.2` · Policy `2.6.0` | `61` modules · `32.8K` non-blank SLOC (`-80.54%` slimmed) | `1,335` tests (`0` failed; bounded Windows symlink skips) | **`93%`** (`src/aiflow` combined · `86.97%` branch; gate `>=85%` total/branch · `>=90%` diff) | `mypy --strict` `0` err · Ruff clean · `0` code TODOs | through `TASK-0228` · `311+` merged PRs · `5/5` safeguard mutants killed |
+| `v0.6.3` · Policy `2.6.0` | `62` modules · `33.2K` non-blank SLOC (`-80.54%` slimmed) | `1,365` tests (`0` failed; bounded Windows symlink skips) | **`93%`** (`src/aiflow` combined · `87.21%` branch; gate `>=85%` total/branch · `>=90%` diff) | `mypy --strict` `0` err · Ruff clean · `0` code TODOs | through `TASK-0242` · `324+` merged PRs · `5/5` safeguard mutants killed |
 
-*Primary receipts: [`TASK-0228` V1 evidence](.ai/tasks/TASK-0228/evidence.json) · [`TASK-0227` V1 evidence](.ai/tasks/TASK-0227/evidence.json) · [`TASK-0226` V1 evidence](.ai/tasks/TASK-0226/evidence.json) · [`TASK-0224` V1 evidence](.ai/tasks/TASK-0224/evidence.json) · [`TASK-0223` V1 evidence](.ai/tasks/TASK-0223/evidence.json) · [`TASK-0221` V1 evidence](.ai/tasks/TASK-0221/evidence.json) · [`TASK-0218` V1 evidence](.ai/tasks/TASK-0218/evidence.json) · [`TASK-0216` V1 evidence](.ai/tasks/TASK-0216/evidence.json) · [`TASK-0215` V1 evidence](.ai/tasks/TASK-0215/evidence.json) · [`TASK-0213` V1 evidence](.ai/tasks/TASK-0213/evidence.json) · [`TASK-0209` V2 evidence](.ai/tasks/TASK-0209/evidence.json) · [CI quality gate](.github/workflows/ai-quality-gate.yml) · [executable hygiene suite](tests/integration/test_doc_hygiene.py).*
+*Primary receipts: [`TASK-0241` V1 evidence](.ai/tasks/TASK-0241/evidence.json) · [`TASK-0237` V1 evidence](.ai/tasks/TASK-0237/evidence.json) · [`TASK-0235` V1 evidence](.ai/tasks/TASK-0235/evidence.json) · [`TASK-0232` V1 evidence](.ai/tasks/TASK-0232/evidence.json) · [`TASK-0230` V1 evidence](.ai/tasks/TASK-0230/evidence.json) · [`TASK-0228` V1 evidence](.ai/tasks/TASK-0228/evidence.json) · [`TASK-0227` V1 evidence](.ai/tasks/TASK-0227/evidence.json) · [`TASK-0226` V1 evidence](.ai/tasks/TASK-0226/evidence.json) · [`TASK-0224` V1 evidence](.ai/tasks/TASK-0224/evidence.json) · [`TASK-0223` V1 evidence](.ai/tasks/TASK-0223/evidence.json) · [`TASK-0221` V1 evidence](.ai/tasks/TASK-0221/evidence.json) · [`TASK-0218` V1 evidence](.ai/tasks/TASK-0218/evidence.json) · [`TASK-0216` V1 evidence](.ai/tasks/TASK-0216/evidence.json) · [`TASK-0215` V1 evidence](.ai/tasks/TASK-0215/evidence.json) · [`TASK-0213` V1 evidence](.ai/tasks/TASK-0213/evidence.json) · [`TASK-0209` V2 evidence](.ai/tasks/TASK-0209/evidence.json) · [CI quality gate](.github/workflows/ai-quality-gate.yml) · [executable hygiene suite](tests/integration/test_doc_hygiene.py).*
 
 ## Why `aiflow` Exists
 
@@ -59,7 +59,7 @@ python examples/showcase/evaluate_readiness.py --format json
 Authentic output shape (`--fast` runs in `< 4s` cross-platform; full live mode executes all 5 safeguard detectors on Windows Python 3.11 / pytest 9.1.1):
 
 ```text
-aiflow live proof · v0.6.2 · Policy 2.6.0 · offline sandbox (0 host files touched)
+aiflow live proof · v0.6.3 · Policy 2.6.0 · offline sandbox (0 host files touched)
 ====================================================================================
 [ACT 1/3] Fail-Closed BLOCK & Zero-Mutation Proof (PILOT-BLOCK contract)
   Policy rule hit  : HARD-BLOCK-IRREVERSIBLE-NO-BACKUP -> state=BLOCKED
