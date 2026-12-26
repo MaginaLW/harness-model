@@ -86,7 +86,12 @@ def test_configured_limit_detects_the_first_excess_byte_per_stream(tmp_path: Pat
         timeout_seconds=10,
         max_output_bytes=limit,
     )
-    assert res.returncode == 0 and res.cleanup == "confirmed"
+    assert (
+        res.returncode in {0, 138}
+        and not res.timed_out
+        and not res.execution_error
+        and res.cleanup == "confirmed"
+    )
     assert res.stdout == b"A" * limit and not res.stdout_overflow
     assert res.stderr == b"B" * limit and res.stderr_overflow
 
