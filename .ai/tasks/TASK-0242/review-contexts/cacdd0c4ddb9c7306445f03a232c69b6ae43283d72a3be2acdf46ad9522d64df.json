@@ -1,0 +1,245 @@
+{
+  "base_commit": "68433bf739f818e1b9b79de8523f2b87c3d3e3fa",
+  "branch": "codex/release-v0.6.3",
+  "classification_input_sha256": "d20bb5c54dd12a6a411294c78ef5cfc7477880cfbc4897b5d4d46145e2ff768c",
+  "content": {
+    "allowed_scope": [
+      "pyproject.toml",
+      "uv.lock",
+      "src/aiflow/__init__.py",
+      "src/aiflow/resource_bundle.py",
+      "tests/unit/test_cli.py",
+      "tests/unit/test_resource_bundle.py",
+      "examples/showcase/build_dashboard.py",
+      "CHANGELOG.md",
+      "README.md"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Bump aiflow release baseline from 0.6.2 to 0.6.3 (consolidating TASK-0226..TASK-0241 and PR #345) without creating git tag or Release",
+        "impact_scope": [
+          "pyproject.toml",
+          "uv.lock",
+          "src/aiflow/__init__.py",
+          "src/aiflow/resource_bundle.py",
+          "tests/unit/test_cli.py",
+          "tests/unit/test_resource_bundle.py",
+          "examples/showcase/build_dashboard.py",
+          "CHANGELOG.md",
+          "README.md"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "diff_summary": {
+      "changed_paths": [
+        ".ai/tasks/TASK-0242/approvals.json",
+        ".ai/tasks/TASK-0242/classification.json",
+        ".ai/tasks/TASK-0242/events.jsonl",
+        ".ai/tasks/TASK-0242/review-contexts/0b9a381d8d1d7298b7cc7f410a377fd889c454ce245638c00d0a76185b696501.json",
+        ".ai/tasks/TASK-0242/review-contexts/d0fa6c7fb35591ba5bc968a919a16f2eae5e69247609a6a00b2f739f662cbbfe.json",
+        ".ai/tasks/TASK-0242/reviews/REV-0001-r0001.json",
+        ".ai/tasks/TASK-0242/reviews/REV-0002-r0001.json",
+        ".ai/tasks/TASK-0242/spec.md",
+        ".ai/tasks/TASK-0242/task.yaml",
+        "CHANGELOG.md",
+        "README.md",
+        "examples/showcase/build_dashboard.py",
+        "pyproject.toml",
+        "src/aiflow/__init__.py",
+        "src/aiflow/resource_bundle.py",
+        "tests/unit/test_cli.py",
+        "tests/unit/test_resource_bundle.py",
+        "uv.lock"
+      ],
+      "files": [
+        {
+          "additions": 16,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0242/approvals.json"
+        },
+        {
+          "additions": 54,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0242/classification.json"
+        },
+        {
+          "additions": 10,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0242/events.jsonl"
+        },
+        {
+          "additions": 51,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0242/review-contexts/0b9a381d8d1d7298b7cc7f410a377fd889c454ce245638c00d0a76185b696501.json"
+        },
+        {
+          "additions": 51,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0242/review-contexts/d0fa6c7fb35591ba5bc968a919a16f2eae5e69247609a6a00b2f739f662cbbfe.json"
+        },
+        {
+          "additions": 51,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0242/reviews/REV-0001-r0001.json"
+        },
+        {
+          "additions": 13,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0242/reviews/REV-0002-r0001.json"
+        },
+        {
+          "additions": 58,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0242/spec.md"
+        },
+        {
+          "additions": 79,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0242/task.yaml"
+        },
+        {
+          "additions": 3,
+          "binary": false,
+          "deletions": 0,
+          "path": "CHANGELOG.md"
+        },
+        {
+          "additions": 3,
+          "binary": false,
+          "deletions": 3,
+          "path": "README.md"
+        },
+        {
+          "additions": 1,
+          "binary": false,
+          "deletions": 1,
+          "path": "examples/showcase/build_dashboard.py"
+        },
+        {
+          "additions": 1,
+          "binary": false,
+          "deletions": 1,
+          "path": "pyproject.toml"
+        },
+        {
+          "additions": 1,
+          "binary": false,
+          "deletions": 1,
+          "path": "src/aiflow/__init__.py"
+        },
+        {
+          "additions": 1,
+          "binary": false,
+          "deletions": 1,
+          "path": "src/aiflow/resource_bundle.py"
+        },
+        {
+          "additions": 2,
+          "binary": false,
+          "deletions": 2,
+          "path": "tests/unit/test_cli.py"
+        },
+        {
+          "additions": 2,
+          "binary": false,
+          "deletions": 2,
+          "path": "tests/unit/test_resource_bundle.py"
+        },
+        {
+          "additions": 1,
+          "binary": false,
+          "deletions": 1,
+          "path": "uv.lock"
+        }
+      ],
+      "totals": {
+        "additions": 398,
+        "deletions": 12,
+        "files": 18
+      }
+    },
+    "goal": "Bump aiflow release baseline from 0.6.2 to 0.6.3 (consolidating TASK-0226..TASK-0241 and PR #345) without creating git tag or Release",
+    "route": "REVIEW",
+    "verification_level": "V1",
+    "verification_summary": {
+      "reproduce_command": [
+        "python",
+        "-m",
+        "aiflow",
+        "verify",
+        "TASK-0242",
+        "--actor",
+        "implementer"
+      ],
+      "required_checks": [
+        {
+          "check_id": "contract",
+          "status": "passed"
+        },
+        {
+          "check_id": "coverage_xml",
+          "status": "passed"
+        },
+        {
+          "check_id": "diff_coverage",
+          "status": "passed"
+        },
+        {
+          "check_id": "mypy",
+          "status": "passed"
+        },
+        {
+          "check_id": "regression_tests",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_format_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "scope",
+          "status": "passed"
+        },
+        {
+          "check_id": "smoke",
+          "status": "passed"
+        },
+        {
+          "check_id": "unit_tests",
+          "status": "passed"
+        }
+      ],
+      "unverified_scenarios": [],
+      "verification_level": "V1"
+    }
+  },
+  "context_sha256": "cacdd0c4ddb9c7306445f03a232c69b6ae43283d72a3be2acdf46ad9522d64df",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "evidence_sha256": "bfa216bf32f79f7f465ec8f1cb3dc106017aa4458baecd99d1c66e10a128cf3a",
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "implementation",
+  "schema_version": "1.0",
+  "spec_sha256": "a7f357500783a28a83c2ee2cff4f296c4a9f599cdc3ee8da8ab5e411f56872fb",
+  "subject_commit": "8df6661880115a761c24dcd9d764d7fb165225be",
+  "task_id": "TASK-0242"
+}

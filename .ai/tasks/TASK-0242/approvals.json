@@ -12,5 +12,20 @@
     "spec_sha256": "a7f357500783a28a83c2ee2cff4f296c4a9f599cdc3ee8da8ab5e411f56872fb",
     "subject_commit": "68433bf739f818e1b9b79de8523f2b87c3d3e3fa",
     "task_id": "TASK-0242"
+  },
+  {
+    "actor": "project-owner",
+    "approval_type": "code",
+    "approved_at": "2026-12-26T16:37:08Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "68433bf739f818e1b9b79de8523f2b87c3d3e3fa",
+    "decision_unit_id": "DU-001",
+    "evidence_sha256": "bfa216bf32f79f7f465ec8f1cb3dc106017aa4458baecd99d1c66e10a128cf3a",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权: TASK-0242 current subject 8df66618 passed full V1 on Colab Linux CPU (10/10, 1339 passed/38 platform skips, 93% combined / 86.73% branch / 100% diff coverage), RF-001/RF-002 independent checks, and independent implementation review REV-0003 APPROVE (0 open findings), no owner-only items; Gate determines merge readiness (no git tag or GitHub Release).",
+    "schema_version": "1.0",
+    "spec_sha256": "a7f357500783a28a83c2ee2cff4f296c4a9f599cdc3ee8da8ab5e411f56872fb",
+    "subject_commit": "8df6661880115a761c24dcd9d764d7fb165225be",
+    "task_id": "TASK-0242"
   }
 ]
