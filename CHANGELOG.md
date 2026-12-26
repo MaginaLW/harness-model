@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- **改进外仓 Python 策略渲染与便携 CI 兼容性（`TASK-0241`，`PR #346`）**。在 `render_python_policy()` 中新增 `_render_hard_rules_policy()`，以非就地重建列表移除仅属本仓的 `src/aiflow/**` 并保持与 `codex_permissions` 兼容及异常 fail-closed 拦截；在便携 3-Job CI 模板与 `examples/adoption/external-python-ci.yml` 支持仓库变量 `vars.AIFLOW_PYTHON_VERSION`（默认 `3.11`，严格校验 `>=3.11` 正式版），并在 `ai-flow-verify` 依赖安装中通过标准库 `tomllib` 只读探测同时兼容 `[project.optional-dependencies].dev` 与 PEP 735 `[dependency-groups].dev`。
 - **修复 Windows 禁硬链目录发布变异 JSON 证据失败（`TASK-0237`，`PR #343`）**。`aiflow.mutation_evidence._write_new_json` 在 Windows 上改为对同目录刷盘关闭的临时文件执行非覆盖 `os.rename`，并立即清空临时路径引用防止误删复用临时文件；POSIX 维持 `os.link` 独占创建语义不变，并补齐并发竞态与清理回归测试。
 - **仅允许公开仓库下载回执验证器（`TASK-0235`，`PR #340`）**。工作流在收到事件时和下载前都核对仓库可见性与私有标记。两次均须满足 `visibility` 为 `public` 且 `private` 为布尔值 `false`，标记不一致或查询失败时不会下载验证器。回放仍未启用。
 - **支持在设计独审后停止（`TASK-0232`，`PR #337`）**。`aiflow freeze` 和 `aiflow answer` 新增 `--stop-after design-review`，再次冻结仍保留限制。受限任务继续显示缺失条件和范围异常，建议保留无关文件，审批、实施与 Gate 分别阻止越界推进。恢复旧 ASK 答复时不会覆盖后续冻结的新规格。
