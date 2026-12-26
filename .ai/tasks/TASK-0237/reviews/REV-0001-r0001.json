@@ -1,0 +1,13 @@
+{
+  "context_sha256": "2a35116f6c3755d42955f1c8e76be984b8db198201945da70ab89bfb68add337",
+  "findings": [],
+  "outcome": "APPROVE",
+  "recorded_at": "2026-12-24T10:44:19Z",
+  "review_id": "REV-0001",
+  "review_stage": "design",
+  "reviewer": "spec37",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "冻结规格与设计上下文哈希均核验一致。Windows 同目录写完关闭后用 os.rename 排他发布，成功后放弃旧临时路径清理权，POSIX 保留 os.link，方案可实施。冲突、并发胜者完整性与失败清理均有明确验收条件。治理代码跨文件行为变更归为 REVIEW/V1 恰当。仅完成只读设计评审，未运行测试。",
+  "task_id": "TASK-0237"
+}

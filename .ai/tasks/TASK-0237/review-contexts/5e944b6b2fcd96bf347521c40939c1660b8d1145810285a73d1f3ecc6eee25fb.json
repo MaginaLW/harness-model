@@ -1,0 +1,168 @@
+{
+  "base_commit": "fa9ce6641bfb249360b187b2633435e15507dca3",
+  "branch": "codex/task-0237-win-evidence",
+  "classification_input_sha256": "b859275c746d935537ab47c20c24562696ce0b260387af920532978d76ef9ff4",
+  "content": {
+    "allowed_scope": [
+      "src/aiflow/mutation_evidence.py",
+      "tests/unit/test_mutation_evidence.py"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Publish complete mutation JSON evidence on Windows without relying on hard links, preserve exclusive creation on POSIX, and verify collision and failure cleanup locally.",
+        "impact_scope": [
+          "src/aiflow/mutation_evidence.py",
+          "tests/unit/test_mutation_evidence.py"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "diff_summary": {
+      "changed_paths": [
+        ".ai/tasks/TASK-0237/approvals.json",
+        ".ai/tasks/TASK-0237/classification.json",
+        ".ai/tasks/TASK-0237/events.jsonl",
+        ".ai/tasks/TASK-0237/review-contexts/2a35116f6c3755d42955f1c8e76be984b8db198201945da70ab89bfb68add337.json",
+        ".ai/tasks/TASK-0237/reviews/REV-0001-r0001.json",
+        ".ai/tasks/TASK-0237/spec.md",
+        ".ai/tasks/TASK-0237/task.yaml",
+        "src/aiflow/mutation_evidence.py",
+        "tests/unit/test_mutation_evidence.py"
+      ],
+      "files": [
+        {
+          "additions": 16,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0237/approvals.json"
+        },
+        {
+          "additions": 54,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0237/classification.json"
+        },
+        {
+          "additions": 8,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0237/events.jsonl"
+        },
+        {
+          "additions": 37,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0237/review-contexts/2a35116f6c3755d42955f1c8e76be984b8db198201945da70ab89bfb68add337.json"
+        },
+        {
+          "additions": 13,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0237/reviews/REV-0001-r0001.json"
+        },
+        {
+          "additions": 33,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0237/spec.md"
+        },
+        {
+          "additions": 66,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0237/task.yaml"
+        },
+        {
+          "additions": 6,
+          "binary": false,
+          "deletions": 1,
+          "path": "src/aiflow/mutation_evidence.py"
+        },
+        {
+          "additions": 61,
+          "binary": false,
+          "deletions": 0,
+          "path": "tests/unit/test_mutation_evidence.py"
+        }
+      ],
+      "totals": {
+        "additions": 294,
+        "deletions": 1,
+        "files": 9
+      }
+    },
+    "goal": "Publish complete mutation JSON evidence on Windows without relying on hard links, preserve exclusive creation on POSIX, and verify collision and failure cleanup locally.",
+    "route": "REVIEW",
+    "verification_level": "V1",
+    "verification_summary": {
+      "reproduce_command": [
+        "python",
+        "-m",
+        "aiflow",
+        "verify",
+        "TASK-0237",
+        "--actor",
+        "codex37"
+      ],
+      "required_checks": [
+        {
+          "check_id": "contract",
+          "status": "passed"
+        },
+        {
+          "check_id": "coverage_xml",
+          "status": "passed"
+        },
+        {
+          "check_id": "diff_coverage",
+          "status": "passed"
+        },
+        {
+          "check_id": "mypy",
+          "status": "passed"
+        },
+        {
+          "check_id": "regression_tests",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_format_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "scope",
+          "status": "passed"
+        },
+        {
+          "check_id": "smoke",
+          "status": "passed"
+        },
+        {
+          "check_id": "unit_tests",
+          "status": "passed"
+        }
+      ],
+      "unverified_scenarios": [],
+      "verification_level": "V1"
+    }
+  },
+  "context_sha256": "5e944b6b2fcd96bf347521c40939c1660b8d1145810285a73d1f3ecc6eee25fb",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "evidence_sha256": "573f30840addb1e76957fd6c0332823a040fd5fd473eb02ee55bfe8041c2aa89",
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "implementation",
+  "schema_version": "1.0",
+  "spec_sha256": "c7249af70b1d9ed428c7aa400a386b690f508d07bd13c18af82f531ff3f7f314",
+  "subject_commit": "d938117de2a9f88c82a360abb930a38f5d5fb643",
+  "task_id": "TASK-0237"
+}

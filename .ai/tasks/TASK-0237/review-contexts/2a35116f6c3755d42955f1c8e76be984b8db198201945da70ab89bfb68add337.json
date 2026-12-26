@@ -1,0 +1,37 @@
+{
+  "base_commit": "fa9ce6641bfb249360b187b2633435e15507dca3",
+  "branch": "codex/task-0237-win-evidence",
+  "classification_input_sha256": "b859275c746d935537ab47c20c24562696ce0b260387af920532978d76ef9ff4",
+  "content": {
+    "allowed_scope": [
+      "src/aiflow/mutation_evidence.py",
+      "tests/unit/test_mutation_evidence.py"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Publish complete mutation JSON evidence on Windows without relying on hard links, preserve exclusive creation on POSIX, and verify collision and failure cleanup locally.",
+        "impact_scope": [
+          "src/aiflow/mutation_evidence.py",
+          "tests/unit/test_mutation_evidence.py"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "goal": "Publish complete mutation JSON evidence on Windows without relying on hard links, preserve exclusive creation on POSIX, and verify collision and failure cleanup locally.",
+    "route": "REVIEW",
+    "verification_level": "V1"
+  },
+  "context_sha256": "2a35116f6c3755d42955f1c8e76be984b8db198201945da70ab89bfb68add337",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "design",
+  "schema_version": "1.0",
+  "spec_sha256": "c7249af70b1d9ed428c7aa400a386b690f508d07bd13c18af82f531ff3f7f314",
+  "task_id": "TASK-0237"
+}
