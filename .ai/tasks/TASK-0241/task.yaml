@@ -8,7 +8,7 @@ allowed_scope:
 base_commit: 03cf2a94020fdcb7a48ec579988a42868bce3a89
 branch: codex/task-0241-external-adoption-compat
 created_at: '2026-12-26T13:09:51Z'
-current_state: IMPLEMENTING
+current_state: FAILED
 decision_units:
 - business_direction_count: 1
   change_characteristics:
@@ -73,8 +73,8 @@ goal: 'Improve external Python adoption compatibility: omit harness-model-only s
 repository_id: b85e5a53-4935-4436-bdbc-c26a241bfae8
 schema_version: '1.0'
 spec_frozen_at: '2026-12-26T13:10:19Z'
-subject_commit: 03cf2a94020fdcb7a48ec579988a42868bce3a89
+subject_commit: dbacfe3ae098b103896ff6e1c0365bb9de94769b
 task_id: TASK-0241
-updated_at: '2026-12-26T13:18:08Z'
+updated_at: '2026-12-26T13:44:14Z'
 worktree_dirty: false
 worktree_dirty_paths: []
