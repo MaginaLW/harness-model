@@ -1,0 +1,13 @@
+{
+  "context_sha256": "433a074974bc7aea1bfeb8a8f8a6fc2fba6c2979f3d48eb8a2d77c262fce1dec",
+  "findings": [],
+  "outcome": "APPROVE",
+  "recorded_at": "2026-12-26T13:18:00Z",
+  "review_id": "REV-0001",
+  "review_stage": "design",
+  "reviewer": "mcp-toolchain-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "独立只读设计审查通过：TASK-0241 基于 main@03cf2a94 建单且工作树无越界改动，6 文件 allowed_scope、REVIEW/V1 分类与无 Owner-only 边界均通过 aiflow validate/status 校验；A 项 _render_hard_rules_policy 的 UniqueKeyLoader 解析、异常包装、唯一规则/条件及全非空字符串校验、防锚点共享列表写回与 codex_permissions 兼容性设计严密；B 项三 Job setup-python 表达式、宿主步骤顺序与单反斜杠正则/空白字符/final 正式版校验兼顾 test_doc_hygiene 与无 venv PATH 测试；C 项 os.lstat+S_ISREG+O_NOFOLLOW、严格 UTF-8/去 BOM、PEP 503/685/735 归一化查重、include-group 兼容与 4 分支+默认非零 case 设计完备；任务产物隐私扫描 0 命中。注：设计阶段尚未落码且本机 pip 24.0 不支持 --group，实机 pip --group 行为留待 CI 或隔离环境验证。",
+  "task_id": "TASK-0241"
+}

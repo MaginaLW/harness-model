@@ -639,6 +639,7 @@ def test_external_python_ci_example_matches_managed_template_body() -> None:
     assert "# Trust prerequisites" in rendered_body
     assert "Protect .github/workflows/**" in rendered_body
     assert "vars.AIFLOW_WHEEL_PATH" in rendered_body
+    assert "vars.AIFLOW_PYTHON_VERSION" in rendered_body
 
     jobs = parsed["jobs"]
     assert list(jobs) == ["ai-flow-preflight", "ai-flow-verify", "ai-flow-gate"]
@@ -664,12 +665,17 @@ def test_external_python_ci_example_matches_managed_template_body() -> None:
         "fetch-depth": 0,
         "ref": "${{ github.event.pull_request.head.sha }}",
     }
-    assert pf_steps[1]["with"] == {"python-version": "3.11"}
+    py_ver_expr = "${{ vars.AIFLOW_PYTHON_VERSION || '3.11' }}"
+    assert pf_steps[1]["with"] == {"python-version": py_ver_expr}
     assert pf_steps[2]["id"] == "verifier"
     assert pf_steps[2]["env"] == {
+        "AIFLOW_PYTHON_VERSION": "${{ vars.AIFLOW_PYTHON_VERSION }}",
         "AIFLOW_WHEEL_PATH": "${{ vars.AIFLOW_WHEEL_PATH }}",
         "WORKSPACE_ROOT": "${{ github.workspace }}",
     }
+    assert pf_steps[2]["run"].index("AIFLOW_PYTHON_VERSION") < pf_steps[2]["run"].index(
+        "spec=$(python -I -c '"
+    )
     assert 'cd "$RUNNER_TEMP"' in pf_steps[2]["run"]
     assert 'python -I -m venv "$venv_dir"' in pf_steps[2]["run"]
     assert '"$venv_dir/bin/python" -I -m pip install --upgrade pip' in pf_steps[2]["run"]
@@ -729,14 +735,21 @@ def test_external_python_ci_example_matches_managed_template_body() -> None:
         "fetch-depth": 0,
         "ref": "${{ github.event.pull_request.head.sha }}",
     }
-    assert v_steps[1]["with"] == {"python-version": "3.11"}
+    assert v_steps[1]["with"] == {"python-version": py_ver_expr}
     assert v_steps[2]["env"] == {
         "HEAD_SHA": "${{ github.event.pull_request.head.sha }}",
         "PR_HEAD_REF": "${{ github.head_ref }}",
     }
     assert v_steps[3]["env"] == {
-        "AIFLOW_INSTALL_SPEC": "${{ needs.ai-flow-preflight.outputs.aiflow_spec }}"
+        "AIFLOW_INSTALL_SPEC": "${{ needs.ai-flow-preflight.outputs.aiflow_spec }}",
+        "AIFLOW_PYTHON_VERSION": "${{ vars.AIFLOW_PYTHON_VERSION }}",
     }
+    assert v_steps[3]["run"].index("AIFLOW_PYTHON_VERSION") < v_steps[3]["run"].index(
+        "python -m pip install --upgrade pip"
+    )
+    assert v_steps[3]["run"].index("python -m pip install --upgrade pip") < v_steps[3]["run"].index(
+        "install_mode=$(python -I -c '"
+    )
     assert v_steps[4]["env"] == {
         "TASK_ID": "${{ needs.ai-flow-preflight.outputs.task_id }}",
         "TMPDIR": "${{ runner.temp }}",
@@ -775,13 +788,16 @@ def test_external_python_ci_example_matches_managed_template_body() -> None:
         "fetch-depth": 0,
         "ref": "${{ github.event.pull_request.head.sha }}",
     }
-    assert g_steps[2]["with"] == {"python-version": "3.11"}
+    assert g_steps[2]["with"] == {"python-version": py_ver_expr}
     assert g_steps[3]["env"] == {
         "HEAD_SHA": "${{ github.event.pull_request.head.sha }}",
         "PR_HEAD_REF": "${{ github.head_ref }}",
     }
     assert g_steps[4]["id"] == "verifier"
     assert g_steps[4]["env"] == pf_steps[2]["env"]
+    assert g_steps[4]["run"].index("AIFLOW_PYTHON_VERSION") < g_steps[4]["run"].index(
+        "spec=$(python -I -c '"
+    )
     assert 'cd "$RUNNER_TEMP"' in g_steps[4]["run"]
     assert 'python -I -m venv "$venv_dir"' in g_steps[4]["run"]
     assert '"$venv_dir/bin/python" -I -m pip install --upgrade pip' in g_steps[4]["run"]
@@ -826,6 +842,78 @@ def test_rendered_external_ci_scripts_wheel_resolver_verdicts_and_isolation(
     pf_steps = parsed["jobs"]["ai-flow-preflight"]["steps"]
     v_steps = parsed["jobs"]["ai-flow-verify"]["steps"]
     g_steps = parsed["jobs"]["ai-flow-gate"]["steps"]
+
+    # 0. Live execution of extracted AIFLOW_PYTHON_VERSION validators across all 3 jobs.
+    def _extract_pyver(script: str) -> str:
+        marker = "python -I -c '"
+        start = script.index(marker) + len(marker)
+        end = script.index("'\n", start)
+        return script[start:end]
+
+    pyver_pf = _extract_pyver(pf_steps[2]["run"])
+    pyver_v = _extract_pyver(v_steps[3]["run"])
+    pyver_g = _extract_pyver(g_steps[4]["run"])
+    assert pyver_pf == pyver_v == pyver_g
+
+    def _run_pyver(val: str | None, *, preamble: str = "") -> subprocess.CompletedProcess[str]:
+        env = dict(os.environ)
+        if val is None:
+            env.pop("AIFLOW_PYTHON_VERSION", None)
+        else:
+            env["AIFLOW_PYTHON_VERSION"] = val
+        return subprocess.run(
+            [sys.executable, "-I", "-c", preamble + pyver_pf],
+            env=env,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=20,
+        )
+
+    cur_mm = f"{sys.version_info.major}.{sys.version_info.minor}"
+    cur_mmm = f"{cur_mm}.{sys.version_info.micro}"
+    assert _run_pyver(None).returncode == 0
+    assert _run_pyver("").returncode == 0
+    assert _run_pyver(cur_mm).returncode == 0
+    assert _run_pyver(cur_mmm).returncode == 0
+    for bad_ver in (
+        f"{cur_mm}\n",
+        f"{cur_mm}\r\n",
+        f"{cur_mm} ",
+        f" {cur_mm}",
+        "   ",
+        "3.12.01",
+        "3.10",
+        "2.7",
+        "3.12-dev",
+        "3.99",
+        f"{cur_mm}.999",
+    ):
+        assert _run_pyver(bad_ver).returncode != 0, repr(bad_ver)
+    # Non-final releaselevel and <3.11 must fail closed.
+    assert (
+        _run_pyver(
+            "",
+            preamble=(
+                "import sys, types; "
+                "class V(tuple): releaselevel = 'beta'\n"
+                "sys.version_info = V((3, 12, 0, 'beta', 1))\n"
+            ),
+        ).returncode
+        != 0
+    )
+    assert (
+        _run_pyver(
+            "",
+            preamble=(
+                "import sys; "
+                "class V(tuple): releaselevel = 'final'\n"
+                "sys.version_info = V((3, 10, 9, 'final', 0))\n"
+            ),
+        ).returncode
+        != 0
+    )
 
     # 1. Live execution of extracted AIFLOW_WHEEL_PATH validators (RF-004, RF-020, RF-031, S-06).
     wheel_py_pf = _extract_python_snippet(pf_steps[2]["run"], "spec=$(python -I -c '")
@@ -974,28 +1062,162 @@ def test_rendered_external_ci_scripts_wheel_resolver_verdicts_and_isolation(
     ):
         assert _run_guard(pf, vf, st) != 0, (pf, vf, st)
 
-    # RF-020 / RF-036: execute rendered Job 2 install step with recording python for both sources.
+    # 2b. Live execution of extracted pyproject.toml PEP 735 / extra dev detector.
+    mode_py = _extract_python_snippet(v_steps[3]["run"], "install_mode=$(python -I -c '")
+
+    def _run_mode(proj_dir: Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-I", "-c", mode_py],
+            cwd=proj_dir,
+            env=dict(os.environ),
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=20,
+        )
+
+    for label, toml_text, expected_mode in (
+        (
+            "extra",
+            '[project]\nname = "p"\n[project.optional-dependencies]\ndev = ["pytest"]\n',
+            "extra",
+        ),
+        (
+            "extra-case",
+            '[project]\nname = "p"\n[project.optional-dependencies]\nDev = ["pytest"]\n',
+            "extra",
+        ),
+        (
+            "group-include",
+            '[dependency-groups]\nlint = ["ruff"]\ndev = [{include-group = "lint"}, "pytest"]\n',
+            "group",
+        ),
+        (
+            "group-case",
+            '[project]\nname = "p"\n[dependency-groups]\nDEV = ["pytest"]\n',
+            "group",
+        ),
+        (
+            "both",
+            (
+                '[project]\nname = "p"\n[project.optional-dependencies]\ndev = ["ruff"]\n'
+                '[dependency-groups]\ndev = ["pytest"]\n'
+            ),
+            "both",
+        ),
+        ("none-with-proj", '[project]\nname = "p"\n', "none"),
+        ("none-no-proj", "[tool.ruff]\nline-length = 100\n", "none"),
+        ("none-other-group", '[dependency-groups]\ntest = ["pytest"]\n', "none"),
+    ):
+        d = tmp_path / f"mode-{label}"
+        d.mkdir()
+        (d / "pyproject.toml").write_text(toml_text, encoding="utf-8")
+        res = _run_mode(d)
+        assert res.returncode == 0 and res.stdout.strip() == expected_mode, (
+            label,
+            res.returncode,
+            res.stdout,
+            res.stderr,
+        )
+
+    missing_dir = tmp_path / "mode-missing"
+    missing_dir.mkdir()
+    assert _run_mode(missing_dir).returncode != 0
+    dir_as_file = tmp_path / "mode-dir"
+    (dir_as_file / "pyproject.toml").mkdir(parents=True)
+    assert _run_mode(dir_as_file).returncode != 0
+    for label, bad_bytes in (
+        ("bom", b"\xef\xbb\xbf[project]\nname = 'p'\n"),
+        ("bad-utf8", b"\xff\xfe"),
+        ("bad-toml", b"[project\nname = 'p'\n"),
+        ("proj-not-table", b'project = "bad"\n'),
+        ("opt-not-table", b'[project]\noptional-dependencies = "bad"\n'),
+        ("grp-not-table", b'dependency-groups = "bad"\n'),
+        ("extra-not-list", b'[project.optional-dependencies]\ndev = "pytest"\n'),
+        ("group-not-list", b'[dependency-groups]\ndev = "pytest"\n'),
+        (
+            "dup-extra",
+            b'[project.optional-dependencies]\ndev = ["a"]\nDev = ["b"]\n',
+        ),
+        (
+            "dup-group",
+            b'[dependency-groups]\ndev = ["a"]\nDEV = ["b"]\n',
+        ),
+    ):
+        bd = tmp_path / f"mode-bad-{label}"
+        bd.mkdir()
+        (bd / "pyproject.toml").write_bytes(bad_bytes)
+        assert _run_mode(bd).returncode != 0, label
+    sym_dir = tmp_path / "mode-symlink"
+    sym_dir.mkdir()
+    real_pp = tmp_path / "real-pyproject.toml"
+    real_pp.write_text('[project]\nname = "p"\n', encoding="utf-8")
+    try:
+        (sym_dir / "pyproject.toml").symlink_to(real_pp)
+    except OSError:
+        pass
+    else:
+        assert _run_mode(sym_dir).returncode != 0
+
+    # RF-020 / RF-036: execute rendered Job 2 install step delegating -I -c to real python and
+    # recording -m pip calls (with cwd) across all 4 dependency modes and error rejections.
     rec_bin = tmp_path / "rec-bin"
     rec_bin.mkdir()
     rec_log = tmp_path / "pip-calls.log"
     rec_py = rec_bin / "python"
+    real_py_posix = Path(sys.executable).as_posix()
     rec_py.write_text(
-        f'#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "{rec_log.as_posix()}"\n',
+        (
+            "#!/usr/bin/env bash\n"
+            f'if [ "${{1:-}}" = "-I" ] && [ "${{2:-}}" = "-c" ]; then\n'
+            f'  exec "{real_py_posix}" "$@"\n'
+            "fi\n"
+            f'printf "%s|%s\\n" "$(pwd -P)" "$*" >> "{rec_log.as_posix()}"\n'
+        ),
         encoding="utf-8",
     )
     os.chmod(rec_py, 0o755)
     install_tmp = tmp_path / "inst-runner-temp"
     install_tmp.mkdir()
-    for spec_val in (str(ext_whl.resolve()), "aiflow"):
+    mode_cases = (
+        (
+            "extra",
+            '[project]\nname = "p"\n[project.optional-dependencies]\ndev = ["pytest"]\n',
+            "-m pip install -e .[dev]",
+            str(ext_whl.resolve()),
+        ),
+        (
+            "group",
+            '[project]\nname = "p"\n[dependency-groups]\ndev = ["pytest"]\n',
+            "-m pip install -e . --group dev",
+            "aiflow",
+        ),
+        (
+            "both",
+            (
+                '[project]\nname = "p"\n[project.optional-dependencies]\ndev = ["ruff"]\n'
+                '[dependency-groups]\ndev = ["pytest"]\n'
+            ),
+            "-m pip install -e .[dev] --group dev",
+            "aiflow",
+        ),
+        ("none", '[project]\nname = "p"\n', "-m pip install -e .", "aiflow"),
+    )
+    for label, pp_text, exp_dep_cmd, spec_val in mode_cases:
+        wcase = tmp_path / f"ws-inst-{label}"
+        wcase.mkdir()
+        (wcase / "pyproject.toml").write_text(pp_text, encoding="utf-8")
         rec_log.write_text("", encoding="utf-8")
         inst_res = subprocess.run(
             [bash, "-c", v_steps[3]["run"]],
-            cwd=ws,
+            cwd=wcase,
             env={
                 **os.environ,
                 "PATH": f"{rec_bin}{os.pathsep}{os.environ.get('PATH', '')}",
                 "RUNNER_TEMP": install_tmp.as_posix(),
                 "AIFLOW_INSTALL_SPEC": spec_val,
+                "AIFLOW_PYTHON_VERSION": cur_mm,
             },
             capture_output=True,
             encoding="utf-8",
@@ -1003,9 +1225,58 @@ def test_rendered_external_ci_scripts_wheel_resolver_verdicts_and_isolation(
             check=False,
             timeout=20,
         )
-        assert inst_res.returncode == 0, inst_res.stderr
-        calls = rec_log.read_text("utf-8").splitlines()
-        assert f"-m pip install -- {spec_val}" in calls, calls
+        assert inst_res.returncode == 0, (label, inst_res.stderr)
+        lines = rec_log.read_text("utf-8").splitlines()
+        cmds = [ln.split("|", 1)[1] for ln in lines]
+        assert cmds == [
+            "-m pip install --upgrade pip",
+            exp_dep_cmd,
+            f"-m pip install -- {spec_val}",
+        ], (label, lines)
+        assert lines[2].split("|", 1)[0].endswith(install_tmp.name), lines[2]
+
+    # Bad AIFLOW_PYTHON_VERSION must fail BEFORE any pip call.
+    rec_log.write_text("", encoding="utf-8")
+    bad_ver_res = subprocess.run(
+        [bash, "-c", v_steps[3]["run"]],
+        cwd=tmp_path / "ws-inst-extra",
+        env={
+            **os.environ,
+            "PATH": f"{rec_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+            "RUNNER_TEMP": install_tmp.as_posix(),
+            "AIFLOW_INSTALL_SPEC": "aiflow",
+            "AIFLOW_PYTHON_VERSION": "3.10",
+        },
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        timeout=20,
+    )
+    assert bad_ver_res.returncode != 0 and rec_log.read_text("utf-8") == ""
+
+    # Missing pyproject.toml must fail BEFORE target repo pip install.
+    rec_log.write_text("", encoding="utf-8")
+    bad_pp_res = subprocess.run(
+        [bash, "-c", v_steps[3]["run"]],
+        cwd=missing_dir,
+        env={
+            **os.environ,
+            "PATH": f"{rec_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+            "RUNNER_TEMP": install_tmp.as_posix(),
+            "AIFLOW_INSTALL_SPEC": "aiflow",
+            "AIFLOW_PYTHON_VERSION": "",
+        },
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        timeout=20,
+    )
+    assert bad_pp_res.returncode != 0
+    assert [ln.split("|", 1)[1] for ln in rec_log.read_text("utf-8").splitlines()] == [
+        "-m pip install --upgrade pip"
+    ]
 
     # RF-024 / RF-027 / RF-035: rendered Bash resolver with REAL trusted python -I and decoy pkg.
     rdir = _make_python_repo(tmp_path / "bash-repo")
