@@ -10,6 +10,7 @@ import shutil
 import site
 import subprocess
 import sys
+import tomllib
 import venv
 import zipfile
 from pathlib import Path
@@ -835,6 +836,16 @@ def test_built_wheel_one_step_install_upgrade_and_staged_uninstall(
     original_uuid = inst["repository_id"]
     assert inst["phase"] == "installed" and inst["python_layout"]["sources"] == ["src/sample_pkg"]
     assert (repo / ".github/workflows/ai-flow-python-gate.yml").is_file()
+    installed_hr = yaml.safe_load((repo / ".ai/policy/hard-rules.yaml").read_text("utf-8"))
+    gov_paths = next(
+        r for r in installed_hr["rules"] if r["id"] == "HARD-REVIEW-GOVERNANCE-SURFACE"
+    )["conditions"][0]["value"]
+    assert "src/aiflow/**" not in gov_paths and ".ai/**" in gov_paths and ".github/**" in gov_paths
+    codex_preview = _cli_json(py, repo, "codex", "render", "--dry-run", "--format", "json", env=env)
+    ws_roots = tomllib.loads(codex_preview["files"]["config.toml"])["permissions"][
+        "aiflow-workspace"
+    ]["filesystem"][":workspace_roots"]
+    assert "src/aiflow" not in ws_roots and ws_roots.get(".ai") == "read"
 
     tid = _run_one_step_auto_verify(
         py,

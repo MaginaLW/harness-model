@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
-from aiflow import cli, initialization
+from aiflow import cli, codex_permissions, initialization
 from aiflow.contracts import schema_directory_context
 from aiflow.errors import AiflowError, ContractError
 from aiflow.policy import POLICY_FILES, load_policy_bundle
@@ -98,8 +98,23 @@ def test_render_python_policy_valid_single_multi_and_dedup(
     assert (s["cov_target"], s["sources"]) == (cov_target, expected_sources) and [
         e["path"] for e in s["files"]
     ] == sorted(POLICY_FILES)
-    for fn in ("hard-rules.yaml", "routing.yaml", "permissions.yaml"):
+    for fn in ("routing.yaml", "permissions.yaml"):
         assert (out / fn).read_bytes() == (policy_render_bundle / "policy" / fn).read_bytes()
+
+    seed_hr = yaml.safe_load(
+        (policy_render_bundle / "policy/hard-rules.yaml").read_text(encoding="utf-8")
+    )
+    seed_gov = next(r for r in seed_hr["rules"] if r["id"] == "HARD-REVIEW-GOVERNANCE-SURFACE")[
+        "conditions"
+    ][0]["value"]
+    raw_hr = (out / "hard-rules.yaml").read_bytes()
+    assert b"\r" not in raw_hr
+    rendered_hr = yaml.safe_load(raw_hr.decode("utf-8"))
+    rendered_gov = next(
+        r for r in rendered_hr["rules"] if r["id"] == "HARD-REVIEW-GOVERNANCE-SURFACE"
+    )["conditions"][0]["value"]
+    assert "src/aiflow/**" not in rendered_gov
+    assert rendered_gov == [p for p in seed_gov if p != "src/aiflow/**"]
 
     raw = (out / "verification-levels.yaml").read_bytes()
     assert b"\r" not in raw
@@ -126,6 +141,8 @@ def test_render_python_policy_valid_single_multi_and_dedup(
     with schema_directory_context(policy_render_bundle / "schemas"):
         loaded = load_policy_bundle(tmp_path, policy_directory=out)
         assert loaded.sha256 == s["semantic_sha256"]
+        ro_paths = codex_permissions.extract_governed_readonly_paths(loaded)
+        assert "src/aiflow" not in ro_paths and ".ai" in ro_paths and ".github" in ro_paths
         ctx = VerificationContext(tmp_path, "TASK-0001", "0" * 40, "0" * 40, "python", "init")
         for lid in ("V0", "V1", "V2"):
             assert parse_verification_plan(
@@ -306,3 +323,99 @@ def test_render_python_policy_cli_and_preview_apply_migration_integration(
         repo, bundle_root=policy_render_bundle, policy_directory=pdir
     )
     assert mig["read_only"] is True and all(i["status"] == "unchanged" for i in mig["files"])
+
+
+def test_render_hard_rules_policy_rejects_malformed_and_preserves_aliases(
+    tmp_path: Path, policy_render_bundle: Path
+) -> None:
+    seed_hr_raw = (policy_render_bundle / "policy/hard-rules.yaml").read_bytes()
+    base_hr = yaml.safe_load(seed_hr_raw.decode("utf-8"))
+
+    # Direct unit test of parser errors (invalid UTF-8, invalid YAML, recursive merge).
+    for bad_raw in (
+        b"\xff\xfe",
+        b"rules: [unclosed",
+        b"a: &loop\n  <<: *loop\n",
+        b"- not-a-dict\n",
+        b"rules: not-a-list\n",
+    ):
+        with pytest.raises(AiflowError) as caught:
+            initialization._render_hard_rules_policy(bad_raw)
+        assert caught.value.code == "INITIALIZATION_BUNDLE_OR_POLICY_INVALID"
+
+    # YAML anchor/alias sharing the path list must not be mutated in place.
+    aliased_yaml = (
+        "schema_version: '1.0'\n"
+        "policy_version: '2.6.0'\n"
+        "policy_kind: hard_rules\n"
+        "shared: &shared_paths\n"
+        "  - .ai/**\n"
+        "  - src/aiflow/**\n"
+        "rules:\n"
+        "  - id: HARD-REVIEW-GOVERNANCE-SURFACE\n"
+        "    conditions:\n"
+        "      - field: impact_scope\n"
+        "        operator: overlaps_paths\n"
+        "        value: *shared_paths\n"
+    ).encode("utf-8")
+    aliased_out = yaml.safe_load(
+        initialization._render_hard_rules_policy(aliased_yaml).decode("utf-8")
+    )
+    assert aliased_out["shared"] == [".ai/**", "src/aiflow/**"]
+    assert aliased_out["rules"][0]["conditions"][0]["value"] == [".ai/**"]
+
+    # Mutated bundle cases through render_python_policy must fail closed without writing output.
+    def _case(name: str, mutate: object) -> None:
+        bdir = tmp_path / f"hr-{name}"
+        shutil.copytree(policy_render_bundle, bdir)
+        doc = yaml.safe_load(seed_hr_raw.decode("utf-8"))
+        assert callable(mutate)
+        mutate(doc)
+        (bdir / "policy/hard-rules.yaml").write_bytes(
+            yaml.safe_dump(doc, sort_keys=False).replace("\r\n", "\n").encode("utf-8")
+        )
+        _rewrite_manifest(bdir)
+        initialization._rb.read_bundle(bdir)
+        out = tmp_path / f"out-{name}"
+        _err(out, "INITIALIZATION_BUNDLE_OR_POLICY_INVALID", bundle=bdir)
+        assert not out.exists()
+
+    def _gov(doc: dict[str, object]) -> dict[str, object]:
+        rules = doc["rules"]
+        assert isinstance(rules, list)
+        return next(r for r in rules if r["id"] == "HARD-REVIEW-GOVERNANCE-SURFACE")
+
+    _case(
+        "missing-rule",
+        lambda d: d["rules"].__setitem__(
+            slice(None), [r for r in d["rules"] if r["id"] != "HARD-REVIEW-GOVERNANCE-SURFACE"]
+        ),
+    )
+    _case("dup-rule", lambda d: d["rules"].append(dict(_gov(d))))
+    _case("bad-conds", lambda d: _gov(d).__setitem__("conditions", "bad"))
+    _case("missing-cond", lambda d: _gov(d).__setitem__("conditions", []))
+    _case(
+        "non-list-val",
+        lambda d: _gov(d)["conditions"][0].__setitem__("value", "src/aiflow/**"),  # type: ignore[index]
+    )
+    _case(
+        "non-str-item",
+        lambda d: _gov(d)["conditions"][0].__setitem__("value", [123, "src/aiflow/**"]),  # type: ignore[index]
+    )
+    _case(
+        "empty-str-item",
+        lambda d: _gov(d)["conditions"][0].__setitem__("value", ["", "src/aiflow/**"]),  # type: ignore[index]
+    )
+    _case(
+        "missing-aiflow",
+        lambda d: _gov(d)["conditions"][0].__setitem__("value", [".ai/**"]),  # type: ignore[index]
+    )
+    _case(
+        "dup-aiflow",
+        lambda d: _gov(d)["conditions"][0]["value"].append("src/aiflow/**"),  # type: ignore[index]
+    )
+    _case(
+        "empty-after",
+        lambda d: _gov(d)["conditions"][0].__setitem__("value", ["src/aiflow/**"]),  # type: ignore[index]
+    )
+    assert isinstance(base_hr["rules"], list)

@@ -65,6 +65,9 @@ EXTERNAL_PYTHON_CI_BODY = r"""name: ai-flow-python-gate
 #    so pull requests cannot modify this workflow definition before merge.
 # 2. Configure vars.AIFLOW_WHEEL_PATH to a trusted package spec, https:// wheel URL, or
 #    external absolute .whl/.tar.gz path outside the PR checkout (unset falls back to "aiflow").
+# 3. Optionally configure vars.AIFLOW_PYTHON_VERSION to a final Python >=3.11 version
+#    (e.g., "3.12"; unset defaults to "3.11"). Both [project.optional-dependencies].dev and
+#    PEP 735 [dependency-groups].dev are detected automatically in ai-flow-verify.
 
 on:
   pull_request:
@@ -89,16 +92,29 @@ jobs:
 
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.11"
+          python-version: ${{ vars.AIFLOW_PYTHON_VERSION || '3.11' }}
 
       - name: Install trusted aiflow verifier
         id: verifier
         env:
+          AIFLOW_PYTHON_VERSION: ${{ vars.AIFLOW_PYTHON_VERSION }}
           AIFLOW_WHEEL_PATH: ${{ vars.AIFLOW_WHEEL_PATH }}
           WORKSPACE_ROOT: ${{ github.workspace }}
         shell: bash
         run: |
           set -euo pipefail
+          python -I -c 'import os, re, sys
+          raw = os.environ.get("AIFLOW_PYTHON_VERSION", "")
+          if raw:
+              if any(ch.isspace() for ch in raw) or not re.fullmatch(
+                  r"3\.(?:1[1-9]|[2-9][0-9])(?:\.(?:0|[1-9][0-9]*))?", raw
+              ):
+                  raise SystemExit("AIFLOW_PYTHON_VERSION must be a Python >=3.11 version")
+              parts = tuple(int(p) for p in raw.split("."))
+              if sys.version_info[:len(parts)] != parts:
+                  raise SystemExit("Running Python does not match AIFLOW_PYTHON_VERSION")
+          if sys.version_info < (3, 11) or sys.version_info.releaselevel != "final":
+              raise SystemExit("A final Python >=3.11 interpreter is required")'
           spec=$(python -I -c 'import os, re
           from pathlib import Path
           raw = os.environ.get("AIFLOW_WHEEL_PATH", "")
@@ -255,7 +271,7 @@ jobs:
 
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.11"
+          python-version: ${{ vars.AIFLOW_PYTHON_VERSION || '3.11' }}
 
       - name: Attach PR head branch
         env:
@@ -274,11 +290,98 @@ jobs:
       - name: Install target repository dependencies
         env:
           AIFLOW_INSTALL_SPEC: ${{ needs.ai-flow-preflight.outputs.aiflow_spec }}
+          AIFLOW_PYTHON_VERSION: ${{ vars.AIFLOW_PYTHON_VERSION }}
         shell: bash
         run: |
           set -euo pipefail
+          python -I -c 'import os, re, sys
+          raw = os.environ.get("AIFLOW_PYTHON_VERSION", "")
+          if raw:
+              if any(ch.isspace() for ch in raw) or not re.fullmatch(
+                  r"3\.(?:1[1-9]|[2-9][0-9])(?:\.(?:0|[1-9][0-9]*))?", raw
+              ):
+                  raise SystemExit("AIFLOW_PYTHON_VERSION must be a Python >=3.11 version")
+              parts = tuple(int(p) for p in raw.split("."))
+              if sys.version_info[:len(parts)] != parts:
+                  raise SystemExit("Running Python does not match AIFLOW_PYTHON_VERSION")
+          if sys.version_info < (3, 11) or sys.version_info.releaselevel != "final":
+              raise SystemExit("A final Python >=3.11 interpreter is required")'
           python -m pip install --upgrade pip
-          python -m pip install -e ".[dev]"
+          install_mode=$(python -I -c 'import os, re, stat, tomllib
+          p = "pyproject.toml"
+          try:
+              st = os.lstat(p)
+              reparse = getattr(st, "st_file_attributes", 0) & getattr(
+                  stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400
+              )
+              if not stat.S_ISREG(st.st_mode) or reparse:
+                  raise SystemExit("pyproject.toml must be a regular file")
+              flags = (
+                  os.O_RDONLY
+                  | getattr(os, "O_NOFOLLOW", 0)
+                  | getattr(os, "O_BINARY", 0)
+              )
+              fd = os.open(p, flags)
+              try:
+                  if not stat.S_ISREG(os.fstat(fd).st_mode):
+                      raise SystemExit("pyproject.toml must be a regular file")
+              except BaseException:
+                  os.close(fd)
+                  raise
+              with os.fdopen(fd, "rb") as fh:
+                  raw_bytes = fh.read()
+              data = tomllib.loads(raw_bytes.decode("utf-8"))
+          except (OSError, UnicodeError, tomllib.TOMLDecodeError) as err:
+              raise SystemExit(f"Unable to read pyproject.toml: {err}") from err
+          if not isinstance(data, dict):
+              raise SystemExit("pyproject.toml must decode to a TOML table")
+          def find_dev(table, section):
+              if table is None:
+                  return False
+              if not isinstance(table, dict):
+                  raise SystemExit(f"[{section}] must be a TOML table")
+              hits = [k for k in table if re.sub(r"[-_.]+", "-", k).lower() == "dev"]
+              if len(hits) > 1:
+                  raise SystemExit(f"Duplicate normalized dev entry in [{section}]")
+              if not hits:
+                  return False
+              if not isinstance(table[hits[0]], list):
+                  raise SystemExit(f"[{section}].{hits[0]} must be a list")
+              return True
+          proj = data.get("project")
+          if proj is not None and not isinstance(proj, dict):
+              raise SystemExit("[project] must be a TOML table")
+          has_extra = find_dev(
+              proj.get("optional-dependencies") if isinstance(proj, dict) else None,
+              "project.optional-dependencies",
+          )
+          has_group = find_dev(data.get("dependency-groups"), "dependency-groups")
+          if has_extra and has_group:
+              print("both")
+          elif has_group:
+              print("group")
+          elif has_extra:
+              print("extra")
+          else:
+              print("none")')
+          case "$install_mode" in
+            both)
+              python -m pip install -e ".[dev]" --group dev
+              ;;
+            group)
+              python -m pip install -e . --group dev
+              ;;
+            extra)
+              python -m pip install -e ".[dev]"
+              ;;
+            none)
+              python -m pip install -e .
+              ;;
+            *)
+              echo "Unexpected install mode: $install_mode" >&2
+              exit 1
+              ;;
+          esac
           (
             cd "$RUNNER_TEMP"
             python -m pip install -- "$AIFLOW_INSTALL_SPEC"
@@ -338,7 +441,7 @@ jobs:
       - uses: actions/setup-python@v7
         if: needs.ai-flow-preflight.outputs.task_state != 'MERGED'
         with:
-          python-version: "3.11"
+          python-version: ${{ vars.AIFLOW_PYTHON_VERSION || '3.11' }}
 
       - name: Attach PR head branch
         if: needs.ai-flow-preflight.outputs.task_state != 'MERGED'
@@ -359,11 +462,24 @@ jobs:
         id: verifier
         if: needs.ai-flow-preflight.outputs.task_state != 'MERGED'
         env:
+          AIFLOW_PYTHON_VERSION: ${{ vars.AIFLOW_PYTHON_VERSION }}
           AIFLOW_WHEEL_PATH: ${{ vars.AIFLOW_WHEEL_PATH }}
           WORKSPACE_ROOT: ${{ github.workspace }}
         shell: bash
         run: |
           set -euo pipefail
+          python -I -c 'import os, re, sys
+          raw = os.environ.get("AIFLOW_PYTHON_VERSION", "")
+          if raw:
+              if any(ch.isspace() for ch in raw) or not re.fullmatch(
+                  r"3\.(?:1[1-9]|[2-9][0-9])(?:\.(?:0|[1-9][0-9]*))?", raw
+              ):
+                  raise SystemExit("AIFLOW_PYTHON_VERSION must be a Python >=3.11 version")
+              parts = tuple(int(p) for p in raw.split("."))
+              if sys.version_info[:len(parts)] != parts:
+                  raise SystemExit("Running Python does not match AIFLOW_PYTHON_VERSION")
+          if sys.version_info < (3, 11) or sys.version_info.releaselevel != "final":
+              raise SystemExit("A final Python >=3.11 interpreter is required")'
           spec=$(python -I -c 'import os, re
           from pathlib import Path
           raw = os.environ.get("AIFLOW_WHEEL_PATH", "")

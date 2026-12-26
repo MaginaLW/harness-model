@@ -1,0 +1,45 @@
+{
+  "base_commit": "03cf2a94020fdcb7a48ec579988a42868bce3a89",
+  "branch": "codex/task-0241-external-adoption-compat",
+  "classification_input_sha256": "d1371d6904db6046dfee225cd2f4742f0da284614bf12c504cf0b182f1263cb8",
+  "content": {
+    "allowed_scope": [
+      "src/aiflow/initialization.py",
+      "src/aiflow/initialization_manage.py",
+      "examples/adoption/external-python-ci.yml",
+      "tests/unit/test_render_python_policy.py",
+      "tests/unit/test_initialization_manage.py",
+      "tests/integration/test_external_python_verify.py"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Improve external Python adoption compatibility: omit harness-model-only src/aiflow/** from rendered external hard-rules.yaml, support vars.AIFLOW_PYTHON_VERSION (default 3.11) in external-python-ci.yml, and support PEP 735 [dependency-groups].dev alongside [project.optional-dependencies].dev in ai-flow-verify.",
+        "impact_scope": [
+          "src/aiflow/initialization.py",
+          "src/aiflow/initialization_manage.py",
+          "examples/adoption/external-python-ci.yml",
+          "tests/unit/test_render_python_policy.py",
+          "tests/unit/test_initialization_manage.py",
+          "tests/integration/test_external_python_verify.py"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "goal": "Improve external Python adoption compatibility: omit harness-model-only src/aiflow/** from rendered external hard-rules.yaml, support vars.AIFLOW_PYTHON_VERSION (default 3.11) in external-python-ci.yml, and support PEP 735 [dependency-groups].dev alongside [project.optional-dependencies].dev in ai-flow-verify.",
+    "route": "REVIEW",
+    "verification_level": "V1"
+  },
+  "context_sha256": "433a074974bc7aea1bfeb8a8f8a6fc2fba6c2979f3d48eb8a2d77c262fce1dec",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "design",
+  "schema_version": "1.0",
+  "spec_sha256": "160c88e9d15b3167a150b86e39c701574d76325b1f0cb06b8c74b9468e608ded",
+  "task_id": "TASK-0241"
+}

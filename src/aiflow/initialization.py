@@ -1191,6 +1191,45 @@ def _render_verification_policy(
     )
 
 
+def _render_hard_rules_policy(raw_bytes: bytes) -> bytes:
+    try:
+        doc = yaml.load(raw_bytes.decode("utf-8"), Loader=_pol.UniqueKeyLoader)
+    except (UnicodeError, yaml.YAMLError, RecursionError) as err:
+        raise _error("BUNDLE_OR_POLICY_INVALID") from err
+    if not isinstance(doc, dict) or not isinstance(doc.get("rules"), list):
+        raise _error("BUNDLE_OR_POLICY_INVALID")
+    gov_rules = [
+        rule
+        for rule in doc["rules"]
+        if isinstance(rule, dict) and rule.get("id") == "HARD-REVIEW-GOVERNANCE-SURFACE"
+    ]
+    if len(gov_rules) != 1 or not isinstance(gov_rules[0].get("conditions"), list):
+        raise _error("BUNDLE_OR_POLICY_INVALID")
+    overlap_conds = [
+        cond
+        for cond in gov_rules[0]["conditions"]
+        if isinstance(cond, dict)
+        and cond.get("field") == "impact_scope"
+        and cond.get("operator") == "overlaps_paths"
+    ]
+    if len(overlap_conds) != 1 or not isinstance(overlap_conds[0].get("value"), list):
+        raise _error("BUNDLE_OR_POLICY_INVALID")
+    paths = overlap_conds[0]["value"]
+    if not all(isinstance(item, str) and item for item in paths):
+        raise _error("BUNDLE_OR_POLICY_INVALID")
+    if paths.count("src/aiflow/**") != 1:
+        raise _error("BUNDLE_OR_POLICY_INVALID")
+    rendered = [item for item in paths if item != "src/aiflow/**"]
+    if not rendered:
+        raise _error("BUNDLE_OR_POLICY_INVALID")
+    overlap_conds[0]["value"] = rendered
+    return (
+        yaml.safe_dump(doc, sort_keys=False, allow_unicode=True)
+        .replace("\r\n", "\n")
+        .encode("utf-8")
+    )
+
+
 def render_python_policy(
     output_dir: Path, *, cov_target: str, sources: Sequence[str], bundle_root: Path | None = None
 ) -> dict[str, Any]:
@@ -1219,8 +1258,15 @@ def render_python_policy(
     verif = _render_verification_policy(
         res["policy/verification-levels.yaml"], cov_target=val_cov, sources=uniq_srcs
     )
+    hard_rules = _render_hard_rules_policy(res["policy/hard-rules.yaml"])
     pols = {
-        fn: verif if fn == "verification-levels.yaml" else res["policy/" + fn]
+        fn: (
+            verif
+            if fn == "verification-levels.yaml"
+            else hard_rules
+            if fn == "hard-rules.yaml"
+            else res["policy/" + fn]
+        )
         for fn in _pol.POLICY_FILES
     }
     with tempfile.TemporaryDirectory() as sdir:

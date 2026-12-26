@@ -1,0 +1,31 @@
+[
+  {
+    "actor": "project-owner",
+    "approval_type": "spec",
+    "approved_at": "2026-12-26T13:18:08Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "03cf2a94020fdcb7a48ec579988a42868bce3a89",
+    "decision_unit_id": "DU-001",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权: TASK-0241 valid facts, REVIEW/V1 classification on main@03cf2a94, frozen spec 160c88e9, independent design review REV-0001 APPROVE (0 open findings), no owner-only items; authorizes scoped implementation only.",
+    "schema_version": "1.0",
+    "spec_sha256": "160c88e9d15b3167a150b86e39c701574d76325b1f0cb06b8c74b9468e608ded",
+    "subject_commit": "03cf2a94020fdcb7a48ec579988a42868bce3a89",
+    "task_id": "TASK-0241"
+  },
+  {
+    "actor": "project-owner",
+    "approval_type": "code",
+    "approved_at": "2026-12-26T14:16:14Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "03cf2a94020fdcb7a48ec579988a42868bce3a89",
+    "decision_unit_id": "DU-001",
+    "evidence_sha256": "a28215679a47ad1c3f01c45595323b66957a6f76b0349137cf281dfbb5437280",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权: TASK-0241 current subject dbacfe3a passed full local V1 (10/10, 1365 passed, 93% total / 87.21% branch / 100% diff coverage) and independent implementation review REV-0002 APPROVE (0 open findings), no owner-only items; Gate determines merge readiness.",
+    "schema_version": "1.0",
+    "spec_sha256": "160c88e9d15b3167a150b86e39c701574d76325b1f0cb06b8c74b9468e608ded",
+    "subject_commit": "dbacfe3ae098b103896ff6e1c0365bb9de94769b",
+    "task_id": "TASK-0241"
+  }
+]
