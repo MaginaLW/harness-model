@@ -1,0 +1,204 @@
+{
+  "base_commit": "03cf2a94020fdcb7a48ec579988a42868bce3a89",
+  "branch": "codex/task-0241-external-adoption-compat",
+  "classification_input_sha256": "d1371d6904db6046dfee225cd2f4742f0da284614bf12c504cf0b182f1263cb8",
+  "content": {
+    "allowed_scope": [
+      "src/aiflow/initialization.py",
+      "src/aiflow/initialization_manage.py",
+      "examples/adoption/external-python-ci.yml",
+      "tests/unit/test_render_python_policy.py",
+      "tests/unit/test_initialization_manage.py",
+      "tests/integration/test_external_python_verify.py"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Improve external Python adoption compatibility: omit harness-model-only src/aiflow/** from rendered external hard-rules.yaml, support vars.AIFLOW_PYTHON_VERSION (default 3.11) in external-python-ci.yml, and support PEP 735 [dependency-groups].dev alongside [project.optional-dependencies].dev in ai-flow-verify.",
+        "impact_scope": [
+          "src/aiflow/initialization.py",
+          "src/aiflow/initialization_manage.py",
+          "examples/adoption/external-python-ci.yml",
+          "tests/unit/test_render_python_policy.py",
+          "tests/unit/test_initialization_manage.py",
+          "tests/integration/test_external_python_verify.py"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "diff_summary": {
+      "changed_paths": [
+        ".ai/tasks/TASK-0241/approvals.json",
+        ".ai/tasks/TASK-0241/classification.json",
+        ".ai/tasks/TASK-0241/events.jsonl",
+        ".ai/tasks/TASK-0241/review-contexts/433a074974bc7aea1bfeb8a8f8a6fc2fba6c2979f3d48eb8a2d77c262fce1dec.json",
+        ".ai/tasks/TASK-0241/reviews/REV-0001-r0001.json",
+        ".ai/tasks/TASK-0241/spec.md",
+        ".ai/tasks/TASK-0241/task.yaml",
+        "examples/adoption/external-python-ci.yml",
+        "src/aiflow/initialization.py",
+        "src/aiflow/initialization_manage.py",
+        "tests/integration/test_external_python_verify.py",
+        "tests/unit/test_initialization_manage.py",
+        "tests/unit/test_render_python_policy.py"
+      ],
+      "files": [
+        {
+          "additions": 16,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0241/approvals.json"
+        },
+        {
+          "additions": 64,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0241/classification.json"
+        },
+        {
+          "additions": 8,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0241/events.jsonl"
+        },
+        {
+          "additions": 45,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0241/review-contexts/433a074974bc7aea1bfeb8a8f8a6fc2fba6c2979f3d48eb8a2d77c262fce1dec.json"
+        },
+        {
+          "additions": 13,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0241/reviews/REV-0001-r0001.json"
+        },
+        {
+          "additions": 77,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0241/spec.md"
+        },
+        {
+          "additions": 80,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0241/task.yaml"
+        },
+        {
+          "additions": 123,
+          "binary": false,
+          "deletions": 5,
+          "path": "examples/adoption/external-python-ci.yml"
+        },
+        {
+          "additions": 47,
+          "binary": false,
+          "deletions": 1,
+          "path": "src/aiflow/initialization.py"
+        },
+        {
+          "additions": 120,
+          "binary": false,
+          "deletions": 4,
+          "path": "src/aiflow/initialization_manage.py"
+        },
+        {
+          "additions": 11,
+          "binary": false,
+          "deletions": 0,
+          "path": "tests/integration/test_external_python_verify.py"
+        },
+        {
+          "additions": 282,
+          "binary": false,
+          "deletions": 11,
+          "path": "tests/unit/test_initialization_manage.py"
+        },
+        {
+          "additions": 115,
+          "binary": false,
+          "deletions": 2,
+          "path": "tests/unit/test_render_python_policy.py"
+        }
+      ],
+      "totals": {
+        "additions": 1001,
+        "deletions": 23,
+        "files": 13
+      }
+    },
+    "goal": "Improve external Python adoption compatibility: omit harness-model-only src/aiflow/** from rendered external hard-rules.yaml, support vars.AIFLOW_PYTHON_VERSION (default 3.11) in external-python-ci.yml, and support PEP 735 [dependency-groups].dev alongside [project.optional-dependencies].dev in ai-flow-verify.",
+    "route": "REVIEW",
+    "verification_level": "V1",
+    "verification_summary": {
+      "reproduce_command": [
+        "python",
+        "-m",
+        "aiflow",
+        "verify",
+        "TASK-0241",
+        "--actor",
+        "implementer"
+      ],
+      "required_checks": [
+        {
+          "check_id": "contract",
+          "status": "passed"
+        },
+        {
+          "check_id": "coverage_xml",
+          "status": "passed"
+        },
+        {
+          "check_id": "diff_coverage",
+          "status": "passed"
+        },
+        {
+          "check_id": "mypy",
+          "status": "passed"
+        },
+        {
+          "check_id": "regression_tests",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_format_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "scope",
+          "status": "passed"
+        },
+        {
+          "check_id": "smoke",
+          "status": "passed"
+        },
+        {
+          "check_id": "unit_tests",
+          "status": "passed"
+        }
+      ],
+      "unverified_scenarios": [],
+      "verification_level": "V1"
+    }
+  },
+  "context_sha256": "95dc96a372735ece0ed1f57c2be05e9ffc3632717888d5ffde07fc59b87baba3",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "evidence_sha256": "a28215679a47ad1c3f01c45595323b66957a6f76b0349137cf281dfbb5437280",
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "implementation",
+  "schema_version": "1.0",
+  "spec_sha256": "160c88e9d15b3167a150b86e39c701574d76325b1f0cb06b8c74b9468e608ded",
+  "subject_commit": "dbacfe3ae098b103896ff6e1c0365bb9de94769b",
+  "task_id": "TASK-0241"
+}
