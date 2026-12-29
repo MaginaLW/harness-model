@@ -10,7 +10,7 @@ allowed_scope:
 base_commit: f6959c345ffdbd95de15356791bbc82c84895113
 branch: codex/review-approval-binding
 created_at: '2026-12-29T17:09:34Z'
-current_state: APPROVED_FOR_MERGE
+current_state: MERGED
 decision_units:
 - business_direction_count: 1
   change_characteristics:
@@ -77,6 +77,6 @@ schema_version: '1.0'
 spec_frozen_at: '2026-12-29T17:10:20Z'
 subject_commit: a469bfc22fb5e883bb514fa24513aca6a4cf9a3e
 task_id: TASK-0247
-updated_at: '2026-12-29T18:30:36Z'
+updated_at: '2026-12-29T18:42:16Z'
 worktree_dirty: false
 worktree_dirty_paths: []
