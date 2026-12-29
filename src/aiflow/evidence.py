@@ -111,7 +111,9 @@ def _version_complete(f: EvidenceFacts) -> bool:
 def decide_evidence_conclusion(
     checks: Sequence[Mapping[str, object]], *, provisional: bool, version_complete: bool
 ) -> Literal["passed", "failed", "provisional"]:
-    """Return the sole overall conclusion: required failures take precedence over provisional."""
+    """Return the sole overall conclusion: cleanup uncertainty and required failures win."""
+    if any(c.get("reason_code") == "RUNNER_CLEANUP_UNCONFIRMED" for c in checks):
+        return "failed"
     if not version_complete or not checks or not any(c.get("required") is True for c in checks):
         return "failed"
     if any(c.get("required") is True and c.get("status") != "passed" for c in checks):
@@ -197,15 +199,17 @@ def _check_entry(
         rcode = "VERIFICATION_TOOL_MISSING" if miss else "VERIFICATION_NO_RESULT"
         unv.add(f"check:{chk.check_id}:result-unavailable")
     else:
+        unconfirmed = res.reason_code == "RUNNER_CLEANUP_UNCONFIRMED"
         bad = (
-            res.timed_out
+            unconfirmed
+            or res.timed_out
             or res.returncode is None
             or res.returncode != 0
             or res.conclusion == "failed"
         )
         status, ec, tout, dur = (
             "failed" if bad else "passed",
-            res.returncode,
+            None if unconfirmed else res.returncode,
             res.timed_out,
             res.duration_ms,
         )
@@ -215,6 +219,8 @@ def _check_entry(
         else:
             oref = _log_ref(facts, res.stdout_log_ref) if res.stdout_log_ref else None
             eref = _log_ref(facts, res.stderr_log_ref) if res.stderr_log_ref else None
+            if status == "failed" and (not res.stdout_log_ref or not res.stderr_log_ref):
+                unv.add(f"check:{chk.check_id}:RUNNER_LOG_WRITE_FAILED")
         if status == "failed" and rcode is None:
             rcode = (
                 "RUNNER_TIMEOUT"

@@ -123,10 +123,15 @@ def _mut_from_facts(
 
 
 def _targeted_mut(
-    root: Path, tid: str, subj: str, collect: bool
+    root: Path,
+    tid: str,
+    subj: str,
+    collect: bool,
+    *,
+    missing_reason: str = "MUTATION_EVIDENCE_MISSING",
 ) -> tuple[dict[str, object], TargetedMutationFacts]:
     if not collect:
-        return _mut_from_facts(tid, None, "MUTATION_EVIDENCE_MISSING")
+        return _mut_from_facts(tid, None, missing_reason)
     try:
         return _mut_from_facts(tid, _v2_targeted_mutation_artifact(root, tid, subj))
     except AiflowError as err:
@@ -358,10 +363,18 @@ def _upgrade_v2_pre_evidence(
         for c in chks
         if isinstance(c, dict)
     )
+    cleanup_unconfirmed = any(
+        isinstance(c, Mapping) and c.get("reason_code") == "RUNNER_CLEANUP_UNCONFIRMED"
+        for c in chks
+    )
     conc = (
-        "provisional"
-        if prov_ids and sel_ok and role_ok and ok_m
-        else ("passed" if not prov_ids and req_ok else "failed")
+        "failed"
+        if cleanup_unconfirmed
+        else (
+            "provisional"
+            if prov_ids and sel_ok and role_ok and ok_m
+            else ("passed" if not prov_ids and req_ok else "failed")
+        )
     )
     ev.update(
         schema_version="2.0",
@@ -386,16 +399,17 @@ def _execute_plan(root: Path, plan: VerificationPlan) -> list[ProcessResult]:
     out: list[ProcessResult] = []
     for seq, ex in enumerate(plan.executions, 1):
         if not any(i in missing for i in ex.check_ids):
-            out.extend(
-                run_execution(
-                    ex,
-                    by_id,
-                    run_dir=plan.run_dir,
-                    allowed_run_root=plan.run_dir.parent,
-                    repository_root=root,
-                    sequence=seq,
-                )
+            batch = run_execution(
+                ex,
+                by_id,
+                run_dir=plan.run_dir,
+                allowed_run_root=plan.run_dir.parent,
+                repository_root=root,
+                sequence=seq,
             )
+            out.extend(batch)
+            if any(r.reason_code == "RUNNER_CLEANUP_UNCONFIRMED" for r in batch):
+                break
     return out
 
 
@@ -950,15 +964,21 @@ def verify_task(
     if not ci:
         _start_local_verification(root, tid, rec, act_s)
     results = _execute_plan(root, exec_plan)
+    cleanup_unconfirmed = any(r.reason_code == "RUNNER_CLEANUP_UNCONFIRMED" for r in results)
     mut_proj: dict[str, object] | None = None
     mut_facts: TargetedMutationFacts | None = None
     if lvl == "V2":
         results.append(_independent_verifier_result())
-        mut_proj, mut_facts = (
-            (ci_v2[4], ci_v2[5])
-            if ci and ci_v2
-            else _targeted_mut(root, tid, subj, not check_ids or "targeted_mutation" in check_ids)
-        )
+        if ci and ci_v2:
+            mut_proj, mut_facts = ci_v2[4], ci_v2[5]
+        elif cleanup_unconfirmed:
+            mut_proj, mut_facts = _targeted_mut(
+                root, tid, subj, False, missing_reason="RUNNER_CLEANUP_UNCONFIRMED"
+            )
+        else:
+            mut_proj, mut_facts = _targeted_mut(
+                root, tid, subj, not check_ids or "targeted_mutation" in check_ids
+            )
     versions = {
         c.check_id: _MUT_VER
         if c.check_id in _V2_CH11_IDS

@@ -10,6 +10,8 @@ import time
 from dataclasses import replace
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import SimpleNamespace
+from typing import Any
+from unittest import mock
 
 import pytest
 
@@ -188,47 +190,126 @@ def test_timeout_kills_child_process_tree(tmp_path: Path) -> None:
     assert not sentinel.exists()
 
 
+def _observe_posix_popen(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[list[dict[str, Any]], list[int | None]]:
+    """Observe real Popen/communicate arguments on POSIX without blocking auxiliary calls."""
+    real_popen = process_runner.subprocess.Popen
+    calls: list[dict[str, Any]] = []
+    timeouts: list[int | None] = []
+
+    def launch(argv: Any, **kwargs: Any) -> Any:
+        calls.append({"argv": argv, **kwargs})
+        proc = real_popen(argv, **kwargs)
+        real_communicate = proc.communicate
+
+        def communicate(*cargs: Any, **ckwargs: Any) -> Any:
+            timeouts.append(ckwargs.get("timeout", cargs[0] if cargs else None))
+            return real_communicate(*cargs, **ckwargs)
+
+        proc.communicate = communicate  # type: ignore[method-assign]
+        return proc
+
+    monkeypatch.setattr(process_runner.subprocess, "Popen", launch)
+    return calls, timeouts
+
+
+def _observe_windows_create(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+    """Verify Windows generic runs never call Popen and capture real CreateProcessW inputs."""
+    monkeypatch.setattr(
+        process_runner.subprocess,
+        "Popen",
+        lambda *_a, **_k: pytest.fail("Windows generic runner must not call Popen"),
+    )
+    real_kernel, real_last_error = process_runner._node_kernel()
+    observed: list[dict[str, Any]] = []
+    orig_create = real_kernel.CreateProcessW
+
+    class _CreateSpy:
+        def __init__(self) -> None:
+            self.restype: Any = None
+            self.argtypes: Any = None
+
+        def __call__(self, *cargs: Any) -> Any:
+            orig_create.restype, orig_create.argtypes = self.restype, self.argtypes
+            env_block = cargs[6][:]
+            env_map = dict(
+                entry.split("=", 1) for entry in env_block.split("\0") if entry and "=" in entry
+            )
+            observed.append(
+                {
+                    "app": cargs[0],
+                    "cmd": cargs[1].value,
+                    "inherit": cargs[4],
+                    "flags": cargs[5],
+                    "env": env_map,
+                    "cwd": cargs[7],
+                }
+            )
+            return orig_create(*cargs)
+
+    class _KernelSpy:
+        CreateProcessW = _CreateSpy()
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real_kernel, name)
+
+    monkeypatch.setattr(process_runner, "_node_kernel", lambda: (_KernelSpy(), real_last_error))
+    return observed
+
+
 def test_runner_minimal_env_and_path_hiding_without_changing_execution(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    repo, run_dir = tmp_path / "repo", tmp_path / "logs/run"
+    repo, run_dir = tmp_path / "repo 中文", tmp_path / "logs/run dir"
     repo.mkdir()
+    args = (
+        "ordinary-check",
+        f"--root={repo / 'config.toml'}",
+        f"--cov-report=xml:{run_dir / 'coverage.xml'}",
+        "--run-dir",
+        str(run_dir),
+        "",
+        'a "quoted" value',
+        "ending in space and slash \\",
+        "%SystemRoot% & $PATH | *",
+    )
+    script = (
+        "import json, os, sys; assert sys.argv[-1] == '--token=top-secret'; "
+        "print(json.dumps([os.getcwd(), sys.argv[1:-1], dict(os.environ)]))"
+    )
     item = replace(
         check(
-            (
-                sys.executable,
-                "-c",
-                "print('ordinary-check')",
-                f"--root={repo / 'config.toml'}",
-                f"--cov-report=xml:{run_dir / 'coverage.xml'}",
-                "--run-dir",
-                str(run_dir),
-                "--token=top-secret",
-            ),
+            (sys.executable, "-I", "-B", "-c", script, *args, "--token=top-secret"),
             environment={"COVERAGE_FILE": str(run_dir / ".coverage")},
         ),
         cwd=repo,
     )
-    received: dict[str, object] = {}
+    posix_calls: list[dict[str, Any]] = []
+    posix_timeouts: list[int | None] = []
+    win_calls: list[dict[str, Any]] = []
+    if os.name == "nt":
+        win_calls = _observe_windows_create(monkeypatch)
+        win_job_ctx = mock.patch.object(
+            process_runner, "_run_win32_job", wraps=process_runner._run_win32_job
+        )
+    else:
+        posix_calls, posix_timeouts = _observe_posix_popen(monkeypatch)
+        win_job_ctx = mock.MagicMock()
 
-    class OKProc:
-        returncode = 0
+    with (
+        mock.patch.object(process_runner, "_run_child", wraps=process_runner._run_child) as launch,
+        win_job_ctx as win_job,
+    ):
+        res = _run(item, tmp_path, run_dir=run_dir, repo=repo, sensitive=["top-secret"])
 
-        def communicate(self, *, timeout: int) -> tuple[str, str]:
-            assert timeout == item.timeout_seconds
-            return "ordinary-check\n", ""
+    launch.assert_called_once_with(item.argv, repo.resolve(), mock.ANY, item.timeout_seconds)
+    child_cwd, child_args, child_env = json.loads((run_dir / res.stdout_log_ref).read_text("utf-8"))
+    assert res.conclusion == "passed" and res.returncode == 0 and not res.timed_out
+    assert child_cwd == str(repo.resolve()) and child_args == list(args)
+    assert (run_dir / res.stderr_log_ref).read_bytes() == b""
 
-    monkeypatch.setattr(
-        process_runner.subprocess,
-        "Popen",
-        lambda argv, **kw: received.update(kw, argv=argv) or OKProc(),
-    )
-    res = _run(item, tmp_path, run_dir=run_dir, repo=repo, sensitive=["top-secret"])
-    env = received["env"]
-    assert (
-        isinstance(env, dict) and received["argv"] == list(item.argv) and received["shell"] is False
-    )
-    assert set(env) <= {
+    allowed_keys = {
         "PATH",
         "SystemRoot",
         "ProgramData",
@@ -237,6 +318,30 @@ def test_runner_minimal_env_and_path_hiding_without_changing_execution(
         "TMP",
         "TMPDIR",
     }
+    if os.name == "nt":
+        assert len(win_calls) == 1
+        actual = win_calls[0]
+        assert actual["app"] == sys.executable and actual["inherit"] is True
+        assert actual["flags"] == 0x08080604 and actual["cwd"] == str(repo.resolve())
+        env = actual["env"]
+        assert isinstance(env, dict) and env == launch.call_args.args[2]
+        assert win_job.call_args.kwargs["timeout_seconds"] == item.timeout_seconds
+        assert {k.upper() for k in child_env} <= {k.upper() for k in allowed_keys}
+        assert child_env["COVERAGE_FILE"] == str(run_dir / ".coverage")
+    else:
+        assert len(posix_calls) == 1 and posix_timeouts == [item.timeout_seconds]
+        actual = posix_calls[0]
+        assert actual["argv"] == list(item.argv) and actual["shell"] is False
+        assert actual["start_new_session"] is True
+        env = actual["env"]
+        assert isinstance(env, dict) and env == launch.call_args.args[2]
+        extra = set(child_env) - set(env)
+        assert extra <= {"LC_CTYPE"}
+        if "LC_CTYPE" in extra:
+            assert child_env["LC_CTYPE"].upper() in {"C.UTF-8", "C.UTF8", "POSIX.UTF-8"}
+        assert {k: v for k, v in child_env.items() if k not in extra} == env
+
+    assert set(env) <= allowed_keys
     defaults = {
         os.path.realpath(e) if os.name == "posix" and os.path.isabs(e) else e
         for e in os.defpath.split(os.pathsep)
@@ -263,6 +368,77 @@ def test_runner_minimal_env_and_path_hiding_without_changing_execution(
         "ordinary-check",
     ):
         assert token in res.command_summary
+
+
+def test_runner_keeps_both_large_streams_and_parses_before_redaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Split a UTF-8 character and a sensitive value across successive 16 KiB boundaries.
+    script = r"""
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+Path("started").touch(exist_ok=False)
+def emit(stream, pad, tail):
+    data = pad * 16383 + b"\xe4\xb8\xad" + pad * 16378 + b"cut-across"
+    data += b"\xff\r\nTOKEN=hidden\rprivate-123\n" + pad * (1024 * 1024) + tail
+    stream.buffer.write(data)
+    stream.buffer.flush()
+
+with ThreadPoolExecutor(max_workers=2) as pool:
+    out = pool.submit(emit, sys.stdout, b"A", b"stdout-end\r\n")
+    err = pool.submit(emit, sys.stderr, b"B", b"TOTAL 95.25%\r\n")
+    out.result()
+    err.result()
+"""
+    run_dir = tmp_path / "logs/run"
+    item = replace(
+        check((sys.executable, "-I", "-B", "-c", script), timeout=15),
+        cwd=tmp_path,
+        result_parser="diff_cover",
+        threshold=90,
+    )
+    strict = replace(item, check_id="strict", threshold=96)
+    checks = {item.check_id: item, strict.check_id: strict}
+    if os.name == "nt":
+        monkeypatch.setattr(
+            process_runner.subprocess,
+            "Popen",
+            lambda *_a, **_k: pytest.fail("Windows generic runner must not call Popen"),
+        )
+        posix_calls: list[dict[str, Any]] = []
+    else:
+        posix_calls, _ = _observe_posix_popen(monkeypatch)
+    passed, failed = run_execution(
+        replace(execution(item), check_ids=tuple(checks)),
+        checks,
+        run_dir=run_dir,
+        allowed_run_root=tmp_path / "logs",
+        repository_root=tmp_path,
+        sequence=7,
+        sensitive_values=("cut-across", "95.25%"),
+        extra_redaction_patterns=(r"private-\d+",),
+    )
+    if os.name != "nt":
+        assert len(posix_calls) == 1 and posix_calls[0]["shell"] is False
+    assert (tmp_path / "started").is_file()
+    assert passed.conclusion == "passed" and passed.reason_code is None
+    assert failed.conclusion == "failed"
+    assert failed.reason_code == "VERIFICATION_DIFF_COVERAGE_BELOW_THRESHOLD"
+    assert failed == replace(
+        passed, check_id="strict", conclusion="failed", reason_code=failed.reason_code
+    )
+    assert passed.returncode == 0 and not passed.timed_out
+    assert passed.stdout_log_ref == "check-007.stdout.log"
+    assert passed.stderr_log_ref == "check-007.stderr.log"
+    for ref, pad, tail in (
+        (passed.stdout_log_ref, "A", "stdout-end\n"),
+        (passed.stderr_log_ref, "B", "TOTAL [REDACTED]\n"),
+    ):
+        expected = pad * 16383 + "中" + pad * 16378 + "[REDACTED]\ufffd\n"
+        expected += "TOKEN=[REDACTED]\n[REDACTED]\n" + pad * (1024 * 1024) + tail
+        assert (run_dir / ref).read_bytes() == expected.encode("utf-8")
 
 
 @pytest.mark.parametrize("git_in_defaults", [False, True])
@@ -424,7 +600,7 @@ def test_runner_rejects_temp_and_policy_env_failures(
 
     monkeypatch.setattr(process_runner.tempfile, "mkdtemp", unavailable)
     monkeypatch.setattr(
-        process_runner.subprocess, "Popen", lambda *_a, **_k: pytest.fail("reached launch")
+        process_runner, "_run_child", lambda *_a, **_k: pytest.fail("reached launch")
     )
     with pytest.raises(ContractError) as caught:
         _run(check((sys.executable, "-c", "print('must not execute')")), tmp_path)
@@ -437,7 +613,7 @@ def test_runner_rejects_temp_and_policy_env_failures(
     monkeypatch.undo()
 
     monkeypatch.setattr(
-        process_runner.subprocess, "Popen", lambda *_a, **_k: pytest.fail("reached process")
+        process_runner, "_run_child", lambda *_a, **_k: pytest.fail("reached process")
     )
     for key in ("TEMP", "TMP", "TMPDIR", "PYTHONPATH"):
         with pytest.raises(ContractError, match="environment"):
@@ -478,7 +654,7 @@ def test_runner_rejects_invalid_explicit_temp_before_probe(
         pytest.fail("invalid explicit temp reached a probe, mkdir or process")
 
     for target, attr in [
-        (process_runner.subprocess, "Popen"),
+        (process_runner, "_run_child"),
         (os, "mkdir"),
         (tempfile, "gettempdir"),
         (tempfile, "mkdtemp"),
