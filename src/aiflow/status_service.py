@@ -25,7 +25,7 @@ from aiflow import (
 )
 from aiflow.decision_units import parse_decision_units
 from aiflow.freshness import V2_CODE_APPROVAL_FACTS, evaluate_freshness
-from aiflow.gate import classification_matches_policy
+from aiflow.gate import classification_matches_policy, current_approval_types
 from aiflow.git_context import collect_git_context
 from aiflow.policy import load_policy_bundle
 from aiflow.storage import canonical_sha256, read_task_json, resolve_task_path
@@ -496,6 +496,7 @@ def _approval_status(
     *,
     classification: dict[str, Any] | None,
     state: str,
+    events: Sequence[Mapping[str, Any]],
 ) -> str:
     if not resolve_task_path(root, tid, "approvals.json").is_file():
         return "not_available"
@@ -525,18 +526,10 @@ def _approval_status(
     req = {"spec"} | (
         {"code"} if state in {"WAITING_FOR_FINAL_REVIEW", "APPROVED_FOR_MERGE", "MERGED"} else set()
     )
-    covered: dict[str, set[str]] = {k: set() for k in req}
-    for item in relevant:
-        kind = item["approval_type"]
-        if (
-            kind in req
-            and evaluate_freshness(
-                "spec_approval" if kind == "spec" else "code_approval", item, app_facts
-            ).status
-            == "fresh"
-        ):
-            covered[kind].add(item["decision_unit_id"])
-    return "current" if all(review_ids.issubset(c) for c in covered.values()) else "stale"
+    valid = current_approval_types(
+        root, tid, relevant, app_facts, review_ids=review_ids, events=events, state=state
+    )
+    return "current" if req.issubset(valid) else "stale"
 
 
 _artifact_digest = canonical_sha256
@@ -667,7 +660,9 @@ def summarize_task(repository_root: Path, task_id: str) -> StatusSummary:
             except errors.AiflowError:
                 pass
     ev_status = "stale" if ev_inv else _evidence_status(ev_val, current)
-    app_status = _approval_status(root, tid, current, ev_val, classification=cls_val, state=st_val)
+    app_status = _approval_status(
+        root, tid, current, ev_val, classification=cls_val, state=st_val, events=record.events
+    )
     readiness = _merge_readiness(
         state=st_val,
         route=route,

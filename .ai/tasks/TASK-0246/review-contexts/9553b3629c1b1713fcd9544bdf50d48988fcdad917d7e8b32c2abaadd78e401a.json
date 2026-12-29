@@ -1,0 +1,51 @@
+{
+  "base_commit": "f6959c345ffdbd95de15356791bbc82c84895113",
+  "branch": "codex/fix-review-freshness",
+  "classification_input_sha256": "b08179595591f3250d31adab683db0a9994940509e24733b58af2166ae482462",
+  "content": {
+    "allowed_scope": [
+      "src/aiflow/gate.py",
+      "src/aiflow/status_service.py",
+      "src/aiflow/advisory_service.py",
+      "src/aiflow/review_service.py",
+      "tests/integration/test_gate_command.py",
+      "tests/integration/test_advise_command.py",
+      "tests/integration/test_gate_parity.py",
+      "tests/integration/test_status_command.py",
+      "tests/unit/test_advisory_service.py"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Reject superseded REVIEW approvals in local and CI Gate and keep read-only status and advice consistent with current staged reviews.",
+        "impact_scope": [
+          "src/aiflow/gate.py",
+          "src/aiflow/status_service.py",
+          "src/aiflow/advisory_service.py",
+          "src/aiflow/review_service.py",
+          "tests/integration/test_gate_command.py",
+          "tests/integration/test_advise_command.py",
+          "tests/integration/test_gate_parity.py",
+          "tests/integration/test_status_command.py",
+          "tests/unit/test_advisory_service.py"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "goal": "Reject superseded REVIEW approvals in local and CI Gate and keep read-only status and advice consistent with current staged reviews.",
+    "route": "REVIEW",
+    "verification_level": "V1"
+  },
+  "context_sha256": "9553b3629c1b1713fcd9544bdf50d48988fcdad917d7e8b32c2abaadd78e401a",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "design",
+  "schema_version": "1.0",
+  "spec_sha256": "01f52a6bae1e6e4f055f63f3bd0529c7c76b8bd5a0c41a36a59b939ee685aba9",
+  "task_id": "TASK-0246"
+}

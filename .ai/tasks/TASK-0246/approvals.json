@@ -1,0 +1,16 @@
+[
+  {
+    "actor": "project-owner",
+    "approval_type": "spec",
+    "approved_at": "2026-12-29T16:34:04Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "f6959c345ffdbd95de15356791bbc82c84895113",
+    "decision_unit_id": "DU-001",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权，REV-0001 独立设计审查 APPROVE，未决严重与高危事项均为零。仅授权冻结规格内的实现与回归。",
+    "schema_version": "1.0",
+    "spec_sha256": "01f52a6bae1e6e4f055f63f3bd0529c7c76b8bd5a0c41a36a59b939ee685aba9",
+    "subject_commit": "f6959c345ffdbd95de15356791bbc82c84895113",
+    "task_id": "TASK-0246"
+  }
+]

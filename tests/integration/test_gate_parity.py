@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 import pytest
+from test_advise_command import _assert_advise
 from test_approve_command import _record_review, review_package
 from test_gate_command import _prepare_gate
 from test_start_command import create_repository
@@ -15,8 +16,10 @@ from aiflow import cli, verification_service
 from aiflow import gate as gate_service
 from aiflow.gate import GateFacts, evaluate_gate, evaluate_gate_facts
 from aiflow.mutation_evidence import TargetedMutationFacts
+from aiflow.review_service import resolve_review_finding
 from aiflow.status_service import summarize_task
 from aiflow.storage import atomic_write_json, read_task_json, resolve_task_path
+from tests.e2e.scenario_support import record_review_doc, snap_tree
 from tools.ci import resolve_task
 
 TABLE = Path(__file__).resolve().parents[2] / "tests/fixtures/parity/decision-table.json"
@@ -117,6 +120,101 @@ def test_ambiguous_task_and_checkout_independent_identity(
         "TASK-0001",
         "TASK-0001",
     ]
+
+
+def test_superseded_design_blocks_final_approval_advice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _prepare_gate(tmp_path, monkeypatch, review=True)
+    record_review_doc(repo, stage="design", review_id="REV-0002", outcome="REJECT")
+    capsys.readouterr()
+    assert "GATE_SPEC_APPROVAL_STALE" in evaluate_gate(repo, "TASK-0001").reason_codes
+    items = _assert_advise(repo, capsys, "WAITING_FOR_FINAL_REVIEW")["advice_items"]
+    assert [i["condition"] for i in items] == ["design_review", "approval_revalidation"]
+    assert items[0]["evidence_refs"] == ["reviews:REV-0002-r0001"]
+
+
+@pytest.mark.parametrize(
+    ("stage", "reason"),
+    [("design", "GATE_SPEC_APPROVAL_STALE"), ("implementation", "GATE_CODE_APPROVAL_STALE")],
+)
+def test_later_review_invalidates_approval_across_gate_status_and_advice(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    stage: str,
+    reason: str,
+) -> None:
+    tid = "TASK-0001"
+    repo = _prepare_gate(tmp_path, monkeypatch, review=True)
+    _approve_current_review_implementation(repo, tmp_path)
+    ci = tmp_path / "ci"
+    ci.mkdir()
+    external = ci / "evidence.json"
+    assert (
+        cli.main(["verify", tid, "--ci", "--ci-run-dir", str(ci), "--output", str(external)]) == 0
+    )
+    assert evaluate_gate(repo, tid).passed
+    assert evaluate_gate(repo, tid, evidence_path=external).passed
+    capsys.readouterr()
+
+    def assert_blocked(revision: int | None) -> None:
+        before = snap_tree(repo / ".ai")
+        decision = evaluate_gate(repo, tid)
+        assert decision.reason_codes == (reason,)
+        assert evaluate_gate(repo, tid, evidence_path=external) == decision
+        assert all("approve" not in cmd for cmd in decision.recovery_argv)
+        status = summarize_task(repo, tid)
+        assert (status.approvals, status.merge_readiness) == ("stale", "reverification_required")
+        items = _assert_advise(repo, capsys, "APPROVED_FOR_MERGE")["advice_items"]
+        by_condition = {item["condition"]: item for item in items}
+        assert "external_merge" not in by_condition and "status_gate_mismatch" not in by_condition
+        assert by_condition["approval_revalidation"]["requires_human"]
+        if revision is None:
+            assert f"{stage}_review" not in by_condition
+        else:
+            item = by_condition[f"{stage}_review"]
+            assert item["category"] == "repair_in_scope"
+            assert item["evidence_refs"] == [f"reviews:REV-0004-r{revision:04d}"]
+        assert snap_tree(repo / ".ai") == before
+
+    # Lower IDs registered later supersede the approved review, even with identical context.
+    record_review_doc(
+        repo,
+        stage=stage,
+        review_id="REV-0004",
+        outcome="REQUEST_CHANGES",
+        findings=[
+            {
+                "finding_id": "RF-001",
+                "severity": "high",
+                "status": "open",
+                "title": "Incorrect result",
+                "location": {"path": "spec.md"},
+                "evidence_refs": ["spec.md"],
+            }
+        ],
+    )
+    assert_blocked(1)
+    resolve_review_finding(
+        repo,
+        tid,
+        review_id="REV-0004",
+        finding_id="RF-001",
+        actor="reviewer",
+        reason="Fixed in scope",
+    )
+    assert_blocked(2)
+    record_review_doc(repo, stage=stage, review_id="REV-0003")
+    assert_blocked(None)
+    if stage == "implementation":
+        assert cli.main(["verify", tid, "--actor", "verifier"]) == 0
+        record_review_doc(repo, stage=stage, review_id="REV-0002")
+        assert (
+            cli.main(["approve", tid, "--type", "code", "--actor", "r", "--reason", "fresh"]) == 0
+        )
+        assert summarize_task(repo, tid).approvals == "current"
+        assert evaluate_gate(repo, tid).passed
 
 
 def test_status_merge_readiness_matches_evaluate_gate_across_drift_and_native_v2(
