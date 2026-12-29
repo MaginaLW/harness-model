@@ -1,0 +1,16 @@
+[
+  {
+    "actor": "project-owner",
+    "approval_type": "spec",
+    "approved_at": "2026-12-29T17:12:11Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "f6959c345ffdbd95de15356791bbc82c84895113",
+    "decision_unit_id": "DU-001",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权，独立设计复审 REV-0001 为 APPROVE，未决严重和高危事项均为零。限重新冻结的修复、夹具及前序记录保留范围。",
+    "schema_version": "1.0",
+    "spec_sha256": "2a8e3f519d9314994ff2f5c05a8f8a941ec8d6835bfa22d51ed55ff24160e294",
+    "subject_commit": "f6959c345ffdbd95de15356791bbc82c84895113",
+    "task_id": "TASK-0247"
+  }
+]

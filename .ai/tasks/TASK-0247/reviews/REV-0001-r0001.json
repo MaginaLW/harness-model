@@ -1,0 +1,13 @@
+{
+  "context_sha256": "a326a36d072834f922ac859123a019e54a57df49c3ba3acc04250caa6b3926a5",
+  "findings": [],
+  "outcome": "APPROVE",
+  "recorded_at": "2026-12-29T17:12:09Z",
+  "review_id": "REV-0001",
+  "review_stage": "design",
+  "reviewer": "codex-design247",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "已核验设计上下文与冻结规格摘要。REVIEW/V1 分类、主线复核范围和保留 BLOCKED 前序记录的方案符合治理要求。规格覆盖三项退回意见及两处夹具，现有只读接口可支持实现。验收时应区分恢复路径，设计退回必须先合法取得新规格批准，仅重验和代码重批不能恢复。实施评审仍须核实前序记录未改、完整差异及验证证据。",
+  "task_id": "TASK-0247"
+}
