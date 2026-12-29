@@ -1,0 +1,278 @@
+{
+  "base_commit": "f6959c345ffdbd95de15356791bbc82c84895113",
+  "branch": "codex/review-approval-binding",
+  "classification_input_sha256": "68020f30745392b6327a681bffdf8368615d2efb6d2158d570c88c9dfaa0aa63",
+  "content": {
+    "allowed_scope": [
+      "src/aiflow/advisory_service.py",
+      "src/aiflow/gate.py",
+      "src/aiflow/status_service.py",
+      "tests/integration/test_gate_command.py",
+      "tests/integration/test_gate_parity.py",
+      "tests/integration/test_status_command.py",
+      "tests/integration/test_verification_evidence_flow.py",
+      ".ai/tasks/TASK-0246/**"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Bind V0/V1 REVIEW approvals to the latest registered review in Gate, status and advice, address all TASK-0246 findings, and use real design approvals in both verification fixtures. Retain the blocked predecessor unchanged.",
+        "impact_scope": [
+          "src/aiflow/advisory_service.py",
+          "src/aiflow/gate.py",
+          "src/aiflow/status_service.py",
+          "tests/integration/test_gate_command.py",
+          "tests/integration/test_gate_parity.py",
+          "tests/integration/test_status_command.py",
+          "tests/integration/test_verification_evidence_flow.py",
+          ".ai/tasks/TASK-0246/**"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "diff_summary": {
+      "changed_paths": [
+        ".ai/tasks/TASK-0246/approvals.json",
+        ".ai/tasks/TASK-0246/classification.json",
+        ".ai/tasks/TASK-0246/events.jsonl",
+        ".ai/tasks/TASK-0246/evidence.json",
+        ".ai/tasks/TASK-0246/review-contexts/9553b3629c1b1713fcd9544bdf50d48988fcdad917d7e8b32c2abaadd78e401a.json",
+        ".ai/tasks/TASK-0246/reviews/REV-0001-r0001.json",
+        ".ai/tasks/TASK-0246/spec.md",
+        ".ai/tasks/TASK-0246/task.yaml",
+        ".ai/tasks/TASK-0247/approvals.json",
+        ".ai/tasks/TASK-0247/classification.json",
+        ".ai/tasks/TASK-0247/events.jsonl",
+        ".ai/tasks/TASK-0247/predecessor-review.md",
+        ".ai/tasks/TASK-0247/review-contexts/a326a36d072834f922ac859123a019e54a57df49c3ba3acc04250caa6b3926a5.json",
+        ".ai/tasks/TASK-0247/reviews/REV-0001-r0001.json",
+        ".ai/tasks/TASK-0247/spec.md",
+        ".ai/tasks/TASK-0247/task.yaml",
+        "src/aiflow/advisory_service.py",
+        "src/aiflow/gate.py",
+        "src/aiflow/status_service.py",
+        "tests/integration/test_gate_command.py",
+        "tests/integration/test_gate_parity.py",
+        "tests/integration/test_status_command.py",
+        "tests/integration/test_verification_evidence_flow.py"
+      ],
+      "files": [
+        {
+          "additions": 16,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0246/approvals.json"
+        },
+        {
+          "additions": 74,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0246/classification.json"
+        },
+        {
+          "additions": 12,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0246/events.jsonl"
+        },
+        {
+          "additions": 170,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0246/evidence.json"
+        },
+        {
+          "additions": 51,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0246/review-contexts/9553b3629c1b1713fcd9544bdf50d48988fcdad917d7e8b32c2abaadd78e401a.json"
+        },
+        {
+          "additions": 13,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0246/reviews/REV-0001-r0001.json"
+        },
+        {
+          "additions": 34,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0246/spec.md"
+        },
+        {
+          "additions": 82,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0246/task.yaml"
+        },
+        {
+          "additions": 16,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0247/approvals.json"
+        },
+        {
+          "additions": 74,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0247/classification.json"
+        },
+        {
+          "additions": 8,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0247/events.jsonl"
+        },
+        {
+          "additions": 15,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0247/predecessor-review.md"
+        },
+        {
+          "additions": 49,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0247/review-contexts/a326a36d072834f922ac859123a019e54a57df49c3ba3acc04250caa6b3926a5.json"
+        },
+        {
+          "additions": 13,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0247/reviews/REV-0001-r0001.json"
+        },
+        {
+          "additions": 36,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0247/spec.md"
+        },
+        {
+          "additions": 82,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0247/task.yaml"
+        },
+        {
+          "additions": 35,
+          "binary": false,
+          "deletions": 1,
+          "path": "src/aiflow/advisory_service.py"
+        },
+        {
+          "additions": 133,
+          "binary": false,
+          "deletions": 15,
+          "path": "src/aiflow/gate.py"
+        },
+        {
+          "additions": 9,
+          "binary": false,
+          "deletions": 14,
+          "path": "src/aiflow/status_service.py"
+        },
+        {
+          "additions": 89,
+          "binary": false,
+          "deletions": 16,
+          "path": "tests/integration/test_gate_command.py"
+        },
+        {
+          "additions": 122,
+          "binary": false,
+          "deletions": 1,
+          "path": "tests/integration/test_gate_parity.py"
+        },
+        {
+          "additions": 1,
+          "binary": false,
+          "deletions": 1,
+          "path": "tests/integration/test_status_command.py"
+        },
+        {
+          "additions": 13,
+          "binary": false,
+          "deletions": 7,
+          "path": "tests/integration/test_verification_evidence_flow.py"
+        }
+      ],
+      "totals": {
+        "additions": 1147,
+        "deletions": 55,
+        "files": 23
+      }
+    },
+    "goal": "Bind V0/V1 REVIEW approvals to the latest registered review in Gate, status and advice, address all TASK-0246 findings, and use real design approvals in both verification fixtures. Retain the blocked predecessor unchanged.",
+    "route": "REVIEW",
+    "verification_level": "V1",
+    "verification_summary": {
+      "reproduce_command": [
+        "python",
+        "-m",
+        "aiflow",
+        "verify",
+        "TASK-0247",
+        "--actor",
+        "implementer"
+      ],
+      "required_checks": [
+        {
+          "check_id": "contract",
+          "status": "passed"
+        },
+        {
+          "check_id": "coverage_xml",
+          "status": "passed"
+        },
+        {
+          "check_id": "diff_coverage",
+          "status": "passed"
+        },
+        {
+          "check_id": "mypy",
+          "status": "passed"
+        },
+        {
+          "check_id": "regression_tests",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_format_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "scope",
+          "status": "passed"
+        },
+        {
+          "check_id": "smoke",
+          "status": "passed"
+        },
+        {
+          "check_id": "unit_tests",
+          "status": "passed"
+        }
+      ],
+      "unverified_scenarios": [],
+      "verification_level": "V1"
+    }
+  },
+  "context_sha256": "3e4e1ac21da78425d74cf5da1151cfe684736bc2b19cc4dfb13f111cfd96d948",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "evidence_sha256": "6d2f63b3d6d9ce8ae92c6a3d0c624d45e00d7c8f87e3754b25718d5ac92caac3",
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "implementation",
+  "schema_version": "1.0",
+  "spec_sha256": "2a8e3f519d9314994ff2f5c05a8f8a941ec8d6835bfa22d51ed55ff24160e294",
+  "subject_commit": "644bce6a41cdb8450641e1fa86fed9aaed32d412",
+  "task_id": "TASK-0247"
+}

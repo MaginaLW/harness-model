@@ -1,0 +1,48 @@
+{
+  "context_sha256": "3e4e1ac21da78425d74cf5da1151cfe684736bc2b19cc4dfb13f111cfd96d948",
+  "findings": [
+    {
+      "evidence_refs": [
+        "src/aiflow/gate.py:251-278",
+        "src/aiflow/approval.py:941-981",
+        "src/aiflow/approval.py:1018-1022",
+        ".ai/tasks/TASK-0247/spec.md",
+        ".ai/tasks/TASK-0247/predecessor-review.md"
+      ],
+      "finding_id": "RF-001",
+      "location": {
+        "line": 254,
+        "path": "src/aiflow/gate.py"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "多单元批准只按首项推断整批，混入历史批准仍能通过本地和外部证据 Gate。两单元同批身份 A1、A2 和同一批准人但授权模式不同的 B2 均在批准文件时，事件 [A1,B2] 通过且 status 为 current，倒序却拒绝。重复 [A1,A1] 也通过。需逐项校验同批逻辑身份和单元唯一性，保留仅记录新增项及忽略 approved_at 的去重语义。"
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/advisory_service.py:573-604",
+        "src/aiflow/advisory_service.py:641-680",
+        "src/aiflow/advisory_service.py:826-859",
+        "tests/integration/test_gate_parity.py:126-157",
+        ".ai/tasks/TASK-0247/spec.md"
+      ],
+      "finding_id": "RF-002",
+      "location": {
+        "line": 573,
+        "path": "src/aiflow/advisory_service.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "设计退回叠加越界或分类失效时，建议会回落到推进分支。越界时待合并状态提示验证后重复批准，等待最终审查时提示实施评审和代码批准。分类失效时 VERIFYING 仍提示 finalize，FAILED 仍提示 begin 重试。需保留范围、分类和强制升级提示，并阻止回落到这些推进建议。"
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-29T17:39:38Z",
+  "review_id": "REV-0002",
+  "review_stage": "implementation",
+  "reviewer": "codex-impl247",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "完整差异、冻结规格和证据摘要一致，TASK-0246 保持原样。V1 十项检查通过，1343 项测试通过、38 项跳过，核心综合覆盖率 92.55%，分支 86.75%，差异 65/67。两处夹具及正常退回、恢复路径符合规格，RF-003 的 Gate 建议已修复。独立只读内存复核发现 RF-001 的混批误放行及 RF-002 的并发阻断建议仍未闭环，需修复并复审。",
+  "task_id": "TASK-0247"
+}

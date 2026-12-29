@@ -10,7 +10,7 @@ allowed_scope:
 base_commit: f6959c345ffdbd95de15356791bbc82c84895113
 branch: codex/review-approval-binding
 created_at: '2026-12-29T17:09:34Z'
-current_state: IMPLEMENTING
+current_state: WAITING_FOR_FINAL_REVIEW
 decision_units:
 - business_direction_count: 1
   change_characteristics:
@@ -77,6 +77,6 @@ schema_version: '1.0'
 spec_frozen_at: '2026-12-29T17:10:20Z'
 subject_commit: 644bce6a41cdb8450641e1fa86fed9aaed32d412
 task_id: TASK-0247
-updated_at: '2026-12-29T17:13:45Z'
+updated_at: '2026-12-29T17:39:38Z'
 worktree_dirty: false
 worktree_dirty_paths: []
