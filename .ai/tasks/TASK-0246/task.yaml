@@ -75,8 +75,8 @@ goal: Reject superseded REVIEW approvals in local and CI Gate and keep read-only
 repository_id: b85e5a53-4935-4436-bdbc-c26a241bfae8
 schema_version: '1.0'
 spec_frozen_at: '2026-12-29T16:31:52Z'
-subject_commit: f6959c345ffdbd95de15356791bbc82c84895113
+subject_commit: 32459d92adaec2a9a89a71a5856a92a71836f99e
 task_id: TASK-0246
-updated_at: '2026-12-29T16:34:05Z'
+updated_at: '2026-12-29T16:44:35Z'
 worktree_dirty: false
 worktree_dirty_paths: []
