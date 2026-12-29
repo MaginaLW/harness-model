@@ -1,1 +1,16 @@
-[]
+[
+  {
+    "actor": "project-owner",
+    "approval_type": "spec",
+    "approved_at": "2026-12-29T16:05:14Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "f6959c345ffdbd95de15356791bbc82c84895113",
+    "decision_unit_id": "DU-001",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权: TASK-0245 valid facts, REVIEW/V2 classification on main@f6959c34, frozen spec 7ef240bd (incorporating 2026-12-29 direct owner authorization for Stage C single local Windows x64 V2), independent design review REV-0001 APPROVE (0 open findings), no owner-only items; authorizes scoped 6-file implementation only.",
+    "schema_version": "1.0",
+    "spec_sha256": "7ef240bd1cdd819ba604a2d4493d79bfe90688fafef552e18e9e71ac74273241",
+    "subject_commit": "f6959c345ffdbd95de15356791bbc82c84895113",
+    "task_id": "TASK-0245"
+  }
+]
