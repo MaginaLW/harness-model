@@ -2,21 +2,25 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from test_advise_command import _assert_advise
 from test_approve_command import _record_review, review_package
-from test_gate_command import _prepare_gate
+from test_gate_command import _build_gate_seed, _prepare_gate
 from test_start_command import create_repository
 from test_status_command import _approve_current_review_implementation, _prepare_native_v2
 
+from aiflow import advisory_service, cli, status_service, verification_service
 from aiflow import approval as approval_service
-from aiflow import cli, verification_service
 from aiflow import gate as gate_service
 from aiflow.gate import GateFacts, evaluate_gate, evaluate_gate_facts
 from aiflow.mutation_evidence import TargetedMutationFacts
+from aiflow.review_service import resolve_review_finding
 from aiflow.status_service import summarize_task
 from aiflow.storage import atomic_write_json, read_task_json, resolve_task_path
+from tests.e2e.scenario_support import record_review_doc, snap_tree
 from tools.ci import resolve_task
 
 TABLE = Path(__file__).resolve().parents[2] / "tests/fixtures/parity/decision-table.json"
@@ -117,6 +121,190 @@ def test_ambiguous_task_and_checkout_independent_identity(
         "TASK-0001",
         "TASK-0001",
     ]
+
+
+def test_multi_unit_approval_requires_one_consistent_batch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tid = "TASK-0001"
+    repo = _build_gate_seed(
+        tmp_path / "repository",
+        review_level="V1",
+        implementation_path=None,
+        unit_ids=("DU-001", "DU-002"),
+    )
+    monkeypatch.chdir(repo)
+    _approve_current_review_implementation(repo, tmp_path)
+    record = gate_service.read_task_record_strict(repo, tid)
+    payload = record.events[-1]["payload"]
+    first, second = payload["approvals"]
+    other = {**second, "authorization_mode": "standing_delegation"}
+    path = resolve_task_path(repo, tid, "approvals.json")
+    apps = read_task_json(repo, tid, "approvals.json")
+    atomic_write_json(path, [*apps, other])
+    for service in (gate_service, status_service):
+        monkeypatch.setattr(service, "read_task_record_strict", lambda *_: record)
+    # A deduplicated event can contain just the additions, in any order.
+    for batch in ([first, second], [second, first], [second]):
+        payload["approvals"] = batch
+        assert evaluate_gate(repo, tid).passed
+        assert summarize_task(repo, tid).approvals == "current"
+    for batch in ([first, other], [other, first], [first, first], [second, other]):
+        payload["approvals"] = batch
+        assert evaluate_gate(repo, tid).reason_codes == ("GATE_CODE_APPROVAL_STALE",)
+        assert summarize_task(repo, tid).approvals == "stale"
+    payload["approvals"] = [first]
+    atomic_write_json(path, [app for app in apps if app != second] + [other])
+    assert evaluate_gate(repo, tid).reason_codes == ("GATE_CODE_APPROVAL_STALE",)
+
+
+@pytest.mark.parametrize("approved", [False, True])
+def test_design_return_with_scope_stop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    approved: bool,
+) -> None:
+    repo = _prepare_gate(tmp_path, monkeypatch, review=True)
+    if approved:
+        _approve_current_review_implementation(repo, tmp_path)
+    record_review_doc(repo, stage="design", review_id="REV-0002", outcome="REQUEST_CHANGES")
+    (repo / "outside.txt").write_text("outside scope\n", encoding="utf-8")
+    capsys.readouterr()
+    state = "APPROVED_FOR_MERGE" if approved else "WAITING_FOR_FINAL_REVIEW"
+    items = _assert_advise(repo, capsys, state)["advice_items"]
+    assert [item["condition"] for item in items] == [
+        "worktree_dirty_out_of_scope",
+        "design_review",
+        "approval_revalidation",
+    ]
+    assert items[1]["evidence_refs"] == ["reviews:REV-0002-r0001"]
+    assert all("aiflow approve" not in item["suggested_next_step"] for item in items)
+
+
+def test_superseded_design_blocks_final_approval_advice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _prepare_gate(tmp_path, monkeypatch, review=True)
+    record_review_doc(repo, stage="design", review_id="REV-0002", outcome="REJECT")
+    capsys.readouterr()
+    tid = "TASK-0001"
+    decision = evaluate_gate(repo, tid)
+    assert "GATE_SPEC_APPROVAL_STALE" in decision.reason_codes
+    assert decision.recovery_argv == (("aiflow", "advise", tid),)
+    status = summarize_task(repo, tid)
+    for state, condition, run_state in (
+        ("WAITING_FOR_FINAL_REVIEW", "code_approval", "passed"),
+        ("IMPLEMENTING", "implementation_result", "not_started"),
+        ("VERIFYING", "verification_result", "verifying"),
+        ("FAILED", "retry_reason_or_escalation", "failed"),
+    ):
+        summary = replace(
+            status,
+            current_state=state,
+            missing_conditions=(condition,),
+            verification_run_state=run_state,
+            verification_drift_reason=(
+                "VERIFICATION_NOT_STARTED_UNVERIFIED_SUBJECT"
+                if run_state == "not_started"
+                else None
+            ),
+        )
+        monkeypatch.setattr(advisory_service, "summarize_task", lambda *_: summary)
+        items = _assert_advise(repo, capsys, state)["advice_items"]
+        assert [i["condition"] for i in items] == ["design_review", "approval_revalidation"]
+        assert items[0]["evidence_refs"] == ["reviews:REV-0002-r0001"]
+        summary = replace(summary, classification="stale")
+        items = _assert_advise(repo, capsys, state)["advice_items"]
+        assert [i["condition"] for i in items] == [
+            "classification_stale",
+            "design_review",
+            "approval_revalidation",
+        ]
+        assert items[1]["evidence_refs"] == ["reviews:REV-0002-r0001"]
+
+
+@pytest.mark.parametrize(
+    ("stage", "reason"),
+    [("design", "GATE_SPEC_APPROVAL_STALE"), ("implementation", "GATE_CODE_APPROVAL_STALE")],
+)
+def test_later_review_invalidates_approval_across_gate_status_and_advice(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    stage: str,
+    reason: str,
+) -> None:
+    tid = "TASK-0001"
+    repo = _prepare_gate(tmp_path, monkeypatch, review=True)
+    _approve_current_review_implementation(repo, tmp_path)
+    ci = tmp_path / "ci"
+    ci.mkdir()
+    external = ci / "evidence.json"
+    assert (
+        cli.main(["verify", tid, "--ci", "--ci-run-dir", str(ci), "--output", str(external)]) == 0
+    )
+    assert evaluate_gate(repo, tid).passed
+    assert evaluate_gate(repo, tid, evidence_path=external).passed
+    capsys.readouterr()
+
+    def assert_blocked(revision: int | None) -> None:
+        before = snap_tree(repo / ".ai")
+        decision = evaluate_gate(repo, tid)
+        assert decision.reason_codes == (reason,)
+        assert evaluate_gate(repo, tid, evidence_path=external) == decision
+        assert all("approve" not in cmd for cmd in decision.recovery_argv)
+        status = summarize_task(repo, tid)
+        assert (status.approvals, status.merge_readiness) == ("stale", "reverification_required")
+        items = _assert_advise(repo, capsys, "APPROVED_FOR_MERGE")["advice_items"]
+        by_condition = {item["condition"]: item for item in items}
+        assert "external_merge" not in by_condition and "status_gate_mismatch" not in by_condition
+        assert by_condition["approval_revalidation"]["requires_human"]
+        if revision is None:
+            assert f"{stage}_review" not in by_condition
+        else:
+            item = by_condition[f"{stage}_review"]
+            assert item["category"] == "repair_in_scope"
+            assert item["evidence_refs"] == [f"reviews:REV-0004-r{revision:04d}"]
+        assert snap_tree(repo / ".ai") == before
+
+    # Lower IDs registered later supersede the approved review, even with identical context.
+    record_review_doc(
+        repo,
+        stage=stage,
+        review_id="REV-0004",
+        outcome="REQUEST_CHANGES",
+        findings=[
+            {
+                "finding_id": "RF-001",
+                "severity": "high",
+                "status": "open",
+                "title": "Incorrect result",
+                "location": {"path": "spec.md"},
+                "evidence_refs": ["spec.md"],
+            }
+        ],
+    )
+    assert_blocked(1)
+    resolve_review_finding(
+        repo,
+        tid,
+        review_id="REV-0004",
+        finding_id="RF-001",
+        actor="reviewer",
+        reason="Fixed in scope",
+    )
+    assert_blocked(2)
+    record_review_doc(repo, stage=stage, review_id="REV-0003")
+    assert_blocked(None)
+    if stage == "implementation":
+        assert cli.main(["verify", tid, "--actor", "verifier"]) == 0
+        record_review_doc(repo, stage=stage, review_id="REV-0002")
+        assert (
+            cli.main(["approve", tid, "--type", "code", "--actor", "r", "--reason", "fresh"]) == 0
+        )
+        assert summarize_task(repo, tid).approvals == "current"
+        assert evaluate_gate(repo, tid).passed
 
 
 def test_status_merge_readiness_matches_evaluate_gate_across_drift_and_native_v2(

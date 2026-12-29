@@ -1,0 +1,49 @@
+{
+  "base_commit": "f6959c345ffdbd95de15356791bbc82c84895113",
+  "branch": "codex/review-approval-binding",
+  "classification_input_sha256": "68020f30745392b6327a681bffdf8368615d2efb6d2158d570c88c9dfaa0aa63",
+  "content": {
+    "allowed_scope": [
+      "src/aiflow/advisory_service.py",
+      "src/aiflow/gate.py",
+      "src/aiflow/status_service.py",
+      "tests/integration/test_gate_command.py",
+      "tests/integration/test_gate_parity.py",
+      "tests/integration/test_status_command.py",
+      "tests/integration/test_verification_evidence_flow.py",
+      ".ai/tasks/TASK-0246/**"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Bind V0/V1 REVIEW approvals to the latest registered review in Gate, status and advice, address all TASK-0246 findings, and use real design approvals in both verification fixtures. Retain the blocked predecessor unchanged.",
+        "impact_scope": [
+          "src/aiflow/advisory_service.py",
+          "src/aiflow/gate.py",
+          "src/aiflow/status_service.py",
+          "tests/integration/test_gate_command.py",
+          "tests/integration/test_gate_parity.py",
+          "tests/integration/test_status_command.py",
+          "tests/integration/test_verification_evidence_flow.py",
+          ".ai/tasks/TASK-0246/**"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "goal": "Bind V0/V1 REVIEW approvals to the latest registered review in Gate, status and advice, address all TASK-0246 findings, and use real design approvals in both verification fixtures. Retain the blocked predecessor unchanged.",
+    "route": "REVIEW",
+    "verification_level": "V1"
+  },
+  "context_sha256": "a326a36d072834f922ac859123a019e54a57df49c3ba3acc04250caa6b3926a5",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "design",
+  "schema_version": "1.0",
+  "spec_sha256": "2a8e3f519d9314994ff2f5c05a8f8a941ec8d6835bfa22d51ed55ff24160e294",
+  "task_id": "TASK-0247"
+}

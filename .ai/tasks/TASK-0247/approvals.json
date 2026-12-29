@@ -1,0 +1,31 @@
+[
+  {
+    "actor": "project-owner",
+    "approval_type": "spec",
+    "approved_at": "2026-12-29T17:12:11Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "f6959c345ffdbd95de15356791bbc82c84895113",
+    "decision_unit_id": "DU-001",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权，独立设计复审 REV-0001 为 APPROVE，未决严重和高危事项均为零。限重新冻结的修复、夹具及前序记录保留范围。",
+    "schema_version": "1.0",
+    "spec_sha256": "2a8e3f519d9314994ff2f5c05a8f8a941ec8d6835bfa22d51ed55ff24160e294",
+    "subject_commit": "f6959c345ffdbd95de15356791bbc82c84895113",
+    "task_id": "TASK-0247"
+  },
+  {
+    "actor": "project-owner",
+    "approval_type": "code",
+    "approved_at": "2026-12-29T18:30:35Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "f6959c345ffdbd95de15356791bbc82c84895113",
+    "decision_unit_id": "DU-001",
+    "evidence_sha256": "370f64841ea5ed943bb1f8c83b0dfafc046101fb12d98e127ab34226e8ed8075",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权，主体 a469bfc2 经独立实施复审 REV-0003 APPROVE，REV-0002 两项均已解决，无未决严重或高危事项。正式 V1 十项检查通过，综合、分支和差异覆盖率达标，未涉及仅限所有者的变更。",
+    "schema_version": "1.0",
+    "spec_sha256": "2a8e3f519d9314994ff2f5c05a8f8a941ec8d6835bfa22d51ed55ff24160e294",
+    "subject_commit": "a469bfc22fb5e883bb514fa24513aca6a4cf9a3e",
+    "task_id": "TASK-0247"
+  }
+]

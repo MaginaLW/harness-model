@@ -398,7 +398,7 @@ def _rev_app_status(
     atomic_write_json(td / "approvals.json", apps)
     cls = {"classifications": [{"decision_unit_id": d, "route": "REVIEW"} for d in req]}
     return status_service._approval_status(
-        repository, TID, cur_doc, ev, classification=cls, state=state
+        repository, TID, cur_doc, ev, classification=cls, state=state, events=()
     )
 
 

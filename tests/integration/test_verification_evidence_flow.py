@@ -220,15 +220,21 @@ def _prepare_real_policy_plan(
         }
     task["decision_units"] = [unit]
     atomic_write_yaml(resolve_task_path(repo, "TASK-0001", "task.yaml"), task)
-    make_ready(repo, route="REVIEW" if review else "AUTO", valid_approval=review)
-    cls = read_task_json(repo, "TASK-0001", "classification.json", contract_name="classification")
-    if not review:
+    if review:
+        assert _m("classify", "TASK-0001", "--actor", "classifier") == 0
+        assert _m("freeze", "TASK-0001", "--actor", "specifier") == 0
+        _record_structured_review(repo, stage="design")
+        assert (
+            _m("approve", "TASK-0001", "--type", "spec", "--actor", "reviewer", "--reason", "ready")
+            == 0
+        )
+    else:
+        make_ready(repo)
+        cls = read_task_json(
+            repo, "TASK-0001", "classification.json", contract_name="classification"
+        )
         cls["effective_verification_level"] = cls["classifications"][0]["verification_level"] = "V0"
         atomic_write_json(resolve_task_path(repo, "TASK-0001", "classification.json"), cls)
-    else:
-        approvals = read_task_json(repo, "TASK-0001", "approvals.json")
-        approvals[0]["base_commit"] = task["base_commit"]
-        atomic_write_json(resolve_task_path(repo, "TASK-0001", "approvals.json"), approvals)
     assert _m("begin", "TASK-0001", "--actor", "implementer") == 0
     return repo
 

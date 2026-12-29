@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from aiflow.errors import AiflowError, ContractError
-from aiflow.gate import GateDecision, evaluate_gate
+from aiflow.gate import GateDecision, evaluate_gate, needs_design_reapproval
 from aiflow.review_service import (
     latest_review_assessment,
     latest_review_event_from_log,
@@ -95,6 +95,13 @@ Run `aiflow verify {task_id} --actor <ACTOR>`.|status:evidence,task:evidence.jso
 reverify_approval|HD|Approvals are stale ({approvals}); fresh approval needed.|\
 After verify, run `aiflow approve {task_id}` (or standing_delegation).|\
 status:approvals,task:approvals.json|1
+renew_code_approval|HD|The code approval no longer covers the current review.|\
+Verify again, obtain a current implementation review and seek separate code approval.|\
+gate:GATE_CODE_APPROVAL_STALE,task:approvals.json|1
+renew_design_approval|HD|The design approval no longer covers the current review.|\
+Reopen spec review via authorized escalation and reclassification or start a new task. \
+Obtain a current design review and separate spec approval before continuing.|\
+gate:GATE_SPEC_APPROVAL_STALE,task:approvals.json|1
 reverify_fallback|ME|Merge readiness is {merge_readiness}; reverification needed.|\
 Inspect stale bindings and run `aiflow verify {task_id}`.|status:merge_readiness|0
 merged|CM|Task is already in terminal state MERGED{merge_note}.|\
@@ -563,6 +570,26 @@ def _add_condition_advice(
         b.emit("design_review_stop")
         return
     block_verify = s.verification_run_state == "not_started" or scope_blocked or not policy_known
+    # Scope and classification blockers must not hide a lost design approval.
+    renew_design = needs_design_reapproval(s.current_state, s.verification_level, codes)
+    renew_code = (
+        s.verification_level in {"V0", "V1"}
+        and s.classification == "fresh"
+        and s.current_state == "APPROVED_FOR_MERGE"
+        and not block_verify
+        and s.evidence == "passed"
+        and "GATE_CODE_APPROVAL_STALE" in codes
+    )
+    if renew_design:
+        add_review("design")
+    if renew_code:
+        add_review("implementation")
+    if renew_design or renew_code:
+        b.emit(
+            "renew_design_approval" if renew_design else "renew_code_approval",
+            "approval_revalidation",
+        )
+        return
     for cond in s.missing_conditions:
         if cond == "ask_answer":
             b.emit(cond)
@@ -703,6 +730,7 @@ def advise_task(repository_root: Path, task_id: str) -> dict[str, Any]:
         None,
     )
     codes = list(gate.reason_codes) if gate is not None else []
+    renew_design = needs_design_reapproval(s.current_state, s.verification_level, codes)
     dirty_oos = _dirty_oos(s, rec.task, repository_root)
     unknown_dirty = s.worktree_dirty and not s.dirty_paths and not s.worktree_scope_paths
     committed_oos = s.committed_scope_oos
@@ -776,7 +804,7 @@ def advise_task(repository_root: Path, task_id: str) -> dict[str, Any]:
             assert gate is not None
             if _is_mismatch(s, gate):
                 b.emit("status_gate_mismatch", gate_passed=gate.passed)
-            if "reverification" not in s.missing_conditions and not new_task_only:
+            if ("reverification" not in s.missing_conditions or renew_design) and not new_task_only:
                 if s.classification == "stale" and s.current_state not in {"NEW", "MERGED"}:
                     b.emit("classification_stale")
                 if "GATE_SPEC_STALE" in gate.reason_codes and frozen_sha is not None:
@@ -794,6 +822,7 @@ def advise_task(repository_root: Path, task_id: str) -> dict[str, Any]:
             not stopped
             and not scope_blocked
             and policy_known
+            and not renew_design
             and s.verification_run_state == "not_started"
             and s.verification_drift_reason is not None
         ):
