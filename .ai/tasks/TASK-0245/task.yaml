@@ -1,0 +1,75 @@
+schema_version: '1.0'
+task_id: TASK-0245
+goal: "\u4FEE\u590D Windows \u901A\u7528\u9A8C\u8BC1\u6267\u884C\u5668\u8D85\u65F6\
+  \u540E\u8FDB\u7A0B\u6811\u6E05\u7406\u4E0D\u53EF\u9760\u7684\u95EE\u9898\uFF0C\u6E05\
+  \u7406\u65E0\u6CD5\u786E\u8BA4\u65F6\u505C\u6B62\u540E\u7EED\u6D3E\u53D1\u5E76\u4FDD\
+  \u7559\u5931\u8D25\u8BC1\u636E\u3002"
+repository_id: b85e5a53-4935-4436-bdbc-c26a241bfae8
+branch: codex/task-0245-windows-runner-v2
+base_commit: f6959c345ffdbd95de15356791bbc82c84895113
+subject_commit: f6959c345ffdbd95de15356791bbc82c84895113
+worktree_dirty: false
+worktree_dirty_paths: []
+allowed_scope: &id001
+- src/aiflow/process_runner.py
+- src/aiflow/verification_service.py
+- src/aiflow/evidence.py
+- tests/unit/test_process_runner.py
+- tests/unit/test_runner_windows_contract.py
+- tests/unit/test_cleanup_unconfirmed_contract.py
+forbidden_actions:
+- deploy
+- delete
+- secret_export
+- paid_external_call
+current_state: WAITING_FOR_SPEC_REVIEW
+created_at: '2026-12-29T15:58:52Z'
+updated_at: '2026-12-29T16:00:01Z'
+decision_units:
+- schema_version: '1.0'
+  task_id: TASK-0245
+  decision_unit_id: DU-001
+  goal: "\u4FEE\u590D Windows \u901A\u7528\u9A8C\u8BC1\u6267\u884C\u5668\u8D85\u65F6\
+    \u540E\u8FDB\u7A0B\u6811\u6E05\u7406\u4E0D\u53EF\u9760\u7684\u95EE\u9898\uFF0C\
+    \u6E05\u7406\u65E0\u6CD5\u786E\u8BA4\u65F6\u505C\u6B62\u540E\u7EED\u6D3E\u53D1\
+    \u5E76\u4FDD\u7559\u5931\u8D25\u8BC1\u636E\u3002"
+  inputs: []
+  planned_actions:
+  - Implement the bounded task objective
+  impact_scope: *id001
+  reversibility: reversible
+  verification_methods:
+  - Define and run executable verification
+  external_side_effects: []
+  permission_requirements:
+  - spec_approval
+  - code_approval
+  - action_approval
+  business_direction_count: 1
+  change_characteristics:
+    behavior_changed: true
+    code_modified: true
+    error_detectability: low
+    interaction_scope: cross_module
+    mechanical: false
+    regression_risk: true
+  controlled_actions: []
+  impact:
+    level: high
+  impact_categories:
+  - ci
+  protections:
+    dry_run: false
+    verified_backup: true
+  scope:
+    clear: true
+  verification:
+    automatic: true
+    tools_missing: false
+  verification_requirements:
+    acceptance_required: true
+    independent_verifier_required: true
+    integration_required: true
+    targeted_mutation_required: true
+frozen_spec_sha256: 7ef240bd1cdd819ba604a2d4493d79bfe90688fafef552e18e9e71ac74273241
+spec_frozen_at: '2026-12-29T16:00:01Z'
