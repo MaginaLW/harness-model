@@ -75,8 +75,8 @@ goal: Bind V0/V1 REVIEW approvals to the latest registered review in Gate, statu
 repository_id: b85e5a53-4935-4436-bdbc-c26a241bfae8
 schema_version: '1.0'
 spec_frozen_at: '2026-12-29T17:10:20Z'
-subject_commit: 644bce6a41cdb8450641e1fa86fed9aaed32d412
+subject_commit: a469bfc22fb5e883bb514fa24513aca6a4cf9a3e
 task_id: TASK-0247
-updated_at: '2026-12-29T17:39:38Z'
+updated_at: '2026-12-29T17:43:30Z'
 worktree_dirty: false
 worktree_dirty_paths: []
