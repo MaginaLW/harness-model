@@ -20,6 +20,7 @@ from aiflow import gate as gate_service
 from aiflow import verification_service
 from aiflow.cli import main
 from aiflow.mutation_evidence import TargetedMutationFacts
+from aiflow.review_service import resolve_review_finding
 from aiflow.storage import (
     atomic_write_json,
     atomic_write_yaml,
@@ -29,6 +30,7 @@ from aiflow.storage import (
 )
 from aiflow.task_service import freeze_task, load_task_record, transition_task_record
 from tests._support import seed_tree_sha256
+from tests.e2e.scenario_support import record_review_doc
 
 _GATE_SEED_BASE_DIR: Path | None = None
 _GATE_SEED_ENTRIES: dict[tuple[bool, str | None], tuple[Path, str]] = {}
@@ -55,38 +57,42 @@ def _gate_module_seed_guard(tmp_path_factory: pytest.TempPathFactory) -> Iterato
         _GATE_SEED_BASE_DIR = None
 
 
-def _build_gate_seed(repository: Path, *, review: bool, implementation_path: str | None) -> Path:
+def _build_gate_seed(
+    repository: Path, *, review_level: str | None, implementation_path: str | None
+) -> Path:
     create_repository(repository)
     with pytest.MonkeyPatch.context() as mp:
         start(repository, mp)
         task = read_task_yaml(repository, "TASK-0001", "task.yaml", contract_name="task")
         assert isinstance(task, dict)
         unit = _auto_unit("TASK-0001")
-        if review:
+        if review_level:
             unit["impact"] = {"level": "medium"}
+        if review_level == "V1":
             unit["change_characteristics"].update(
                 {"mechanical": False, "behavior_changed": True, "code_modified": True}
             )
         task["decision_units"] = [unit]
         atomic_write_yaml(resolve_task_path(repository, "TASK-0001", "task.yaml"), task)
-        make_ready(repository, route="REVIEW" if review else "AUTO", valid_approval=review)
-        cls = read_task_json(
-            repository, "TASK-0001", "classification.json", contract_name="classification"
-        )
-        assert isinstance(cls, dict)
-        if not review:
+        if review_level:
+            assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 0
+            assert main(["freeze", "TASK-0001", "--actor", "author"]) == 0
+            record_review_doc(repository, stage="design", review_id="REV-9000")
+            assert (
+                main(["approve", "TASK-0001", "--type", "spec", "--actor", "r", "--reason", "ok"])
+                == 0
+            )
+        else:
+            make_ready(repository)
+            cls = read_task_json(
+                repository, "TASK-0001", "classification.json", contract_name="classification"
+            )
+            assert isinstance(cls, dict)
             cls["effective_verification_level"] = cls["classifications"][0][
                 "verification_level"
             ] = "V0"
             atomic_write_json(
                 resolve_task_path(repository, "TASK-0001", "classification.json"), cls
-            )
-        else:
-            approvals = read_task_json(repository, "TASK-0001", "approvals.json")
-            assert isinstance(approvals, list)
-            approvals[0]["base_commit"] = task["base_commit"]
-            atomic_write_json(
-                resolve_task_path(repository, "TASK-0001", "approvals.json"), approvals
             )
         assert main(["begin", "TASK-0001", "--actor", "implementer"]) == 0
         if implementation_path is not None:
@@ -124,7 +130,9 @@ def _get_gate_seed(review: bool, implementation_path: str | None) -> Path:
     else:
         base = _GATE_SEED_BASE_DIR
     seed_repo = base / f"seed-{len(_GATE_SEED_ENTRIES)}" / "repository"
-    _build_gate_seed(seed_repo, review=review, implementation_path=implementation_path)
+    _build_gate_seed(
+        seed_repo, review_level="V1" if review else None, implementation_path=implementation_path
+    )
     _GATE_SEED_ENTRIES[key] = (seed_repo, seed_tree_sha256(seed_repo))
     return seed_repo
 
@@ -242,6 +250,49 @@ def test_review_and_action_approval_gate_behavior(
         == 0
     )
     assert _gate_json(capsys, 0)["passed"] is True
+
+
+def test_v0_review_requires_exact_approval_reference(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tid = "TASK-0001"
+    repo = _build_gate_seed(tmp_path / "repository", review_level="V0", implementation_path=None)
+    monkeypatch.chdir(repo)
+    resolve_task_path(repo, tid, "review-package.md").write_text(review_package(), encoding="utf-8")
+    record_review_doc(
+        repo,
+        stage="implementation",
+        review_id="REV-0001",
+        outcome="APPROVE_WITH_CONDITIONS",
+        findings=[
+            {
+                "finding_id": "RF-001",
+                "severity": "low",
+                "status": "open",
+                "title": "Clarify result",
+                "location": {"path": "spec.md"},
+                "evidence_refs": ["spec.md"],
+            }
+        ],
+    )
+    assert main(["approve", tid, "--type", "code", "--actor", "r", "--reason", "ok"]) == 0
+    assert _gate_json(capsys, 0)["verification_level"] == "V0"
+    # Exercise absent and malformed references without editing the ledger on disk.
+    with monkeypatch.context() as mp:
+        record = load_task_record(repo, tid)
+        mp.setattr(gate_service, "read_task_record_strict", lambda *_: record)
+        payload = record.events[-1]["payload"]
+        ref = payload.pop("structured_review")
+        assert _gate_json(capsys, 2)["reason_codes"] == ["GATE_CODE_APPROVAL_STALE"]
+        payload["structured_review"] = {**ref, "revision": True}
+        assert _gate_json(capsys, 2)["reason_codes"] == ["GATE_CODE_APPROVAL_STALE"]
+        payload["structured_review"] = {**ref, "context_sha256": "0" * 64}
+        assert _gate_json(capsys, 2)["reason_codes"] == ["GATE_CODE_APPROVAL_STALE"]
+    # Resolving a low finding preserves the approvable outcome but changes the bound revision.
+    resolve_review_finding(
+        repo, tid, review_id="REV-0001", finding_id="RF-001", actor="reviewer", reason="Clarified"
+    )
+    assert _gate_json(capsys, 2)["reason_codes"] == ["GATE_CODE_APPROVAL_STALE"]
 
 
 def test_gate_binds_co_matched_ask_to_its_decision_unit(

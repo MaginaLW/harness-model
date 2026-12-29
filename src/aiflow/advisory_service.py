@@ -95,6 +95,13 @@ Run `aiflow verify {task_id} --actor <ACTOR>`.|status:evidence,task:evidence.jso
 reverify_approval|HD|Approvals are stale ({approvals}); fresh approval needed.|\
 After verify, run `aiflow approve {task_id}` (or standing_delegation).|\
 status:approvals,task:approvals.json|1
+renew_code_approval|HD|The code approval no longer covers the current review.|\
+Verify again, obtain a current implementation review and seek separate code approval.|\
+gate:GATE_CODE_APPROVAL_STALE,task:approvals.json|1
+renew_design_approval|HD|The design approval no longer covers the current review.|\
+Reopen spec review via authorized escalation and reclassification or start a new task. \
+Obtain a current design review and separate spec approval before continuing.|\
+gate:GATE_SPEC_APPROVAL_STALE,task:approvals.json|1
 reverify_fallback|ME|Merge readiness is {merge_readiness}; reverification needed.|\
 Inspect stale bindings and run `aiflow verify {task_id}`.|status:merge_readiness|0
 merged|CM|Task is already in terminal state MERGED{merge_note}.|\
@@ -563,6 +570,41 @@ def _add_condition_advice(
         b.emit("design_review_stop")
         return
     block_verify = s.verification_run_state == "not_started" or scope_blocked or not policy_known
+    review_active = (
+        s.verification_level in {"V0", "V1"}
+        and s.classification == "fresh"
+        and policy_known
+        and not scope_blocked
+    )
+    renew_design = (
+        review_active
+        and s.current_state
+        in {
+            "READY_TO_IMPLEMENT",
+            "IMPLEMENTING",
+            "VERIFIED",
+            "WAITING_FOR_FINAL_REVIEW",
+            "APPROVED_FOR_MERGE",
+        }
+        and "GATE_SPEC_APPROVAL_STALE" in codes
+    )
+    renew_code = (
+        review_active
+        and s.current_state == "APPROVED_FOR_MERGE"
+        and not block_verify
+        and s.evidence == "passed"
+        and "GATE_CODE_APPROVAL_STALE" in codes
+    )
+    if renew_design:
+        add_review("design")
+    if renew_code:
+        add_review("implementation")
+    if renew_design or renew_code:
+        b.emit(
+            "renew_design_approval" if renew_design else "renew_code_approval",
+            "approval_revalidation",
+        )
+        return
     for cond in s.missing_conditions:
         if cond == "ask_answer":
             b.emit(cond)
