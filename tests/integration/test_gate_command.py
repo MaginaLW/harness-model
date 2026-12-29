@@ -288,6 +288,28 @@ def test_v0_review_requires_exact_approval_reference(
         assert _gate_json(capsys, 2)["reason_codes"] == ["GATE_CODE_APPROVAL_STALE"]
         payload["structured_review"] = {**ref, "context_sha256": "0" * 64}
         assert _gate_json(capsys, 2)["reason_codes"] == ["GATE_CODE_APPROVAL_STALE"]
+        payload["structured_review"] = ref
+        app = payload["approvals"][0]
+        for bad in ([], [{**app, "decision_unit_id": "DU-002"}], [{**app, "reason": "other"}]):
+            payload["approvals"] = bad
+            assert _gate_json(capsys, 2)["reason_codes"] == ["GATE_CODE_APPROVAL_STALE"]
+        payload["approvals"] = [{**app, "approved_at": "2026-01-01T00:00:00Z"}]
+        assert _gate_json(capsys, 0)["passed"] is True
+        # An event cannot grant approval for a review that had not yet been registered.
+        prior, approval = record.events[-2:]
+        later = dict(
+            prior,
+            sequence=approval["sequence"],
+            from_state="APPROVED_FOR_MERGE",
+            to_state="APPROVED_FOR_MERGE",
+        )
+        reordered = (*record.events[:-2], dict(approval, sequence=prior["sequence"]), later)
+        mp.setattr(
+            gate_service,
+            "read_task_record_strict",
+            lambda *_: SimpleNamespace(task=record.task, events=reordered),
+        )
+        assert _gate_json(capsys, 2)["reason_codes"] == ["GATE_CODE_APPROVAL_STALE"]
     # Resolving a low finding preserves the approvable outcome but changes the bound revision.
     resolve_review_finding(
         repo, tid, review_id="REV-0001", finding_id="RF-001", actor="reviewer", reason="Clarified"

@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from aiflow.approval import logical_identity
 from aiflow.contracts import require_valid_contract
 from aiflow.decision_units import parse_decision_units
 from aiflow.errors import ContractError
@@ -17,7 +18,7 @@ from aiflow.freshness import current_classification_input_digest, evaluate_fresh
 from aiflow.git_context import collect_git_context, commits_are_ancestral
 from aiflow.mutation_evidence import consume_targeted_mutation_evidence
 from aiflow.policy import PolicyBundle, is_node_policy, is_node_policy_candidate, load_policy_bundle
-from aiflow.review_service import latest_review_assessment
+from aiflow.review_service import latest_review_assessment, latest_review_event_from_log
 from aiflow.routing import ROUTE_ORDER, entry_requires_ask, route_task
 from aiflow.scope import (
     AutoPreflightFacts,
@@ -130,6 +131,24 @@ class GateDecision:
         )
 
 
+def needs_design_reapproval(state: str, level: str, codes: Sequence[str]) -> bool:
+    """Identify a lost design approval after entering the implementation lifecycle."""
+    return (
+        level in {"V0", "V1"}
+        and "GATE_SPEC_APPROVAL_STALE" in codes
+        and state
+        in {
+            "READY_TO_IMPLEMENT",
+            "IMPLEMENTING",
+            "VERIFYING",
+            "FAILED",
+            "VERIFIED",
+            "WAITING_FOR_FINAL_REVIEW",
+            "APPROVED_FOR_MERGE",
+        }
+    )
+
+
 def evaluate_gate_facts(facts: GateFacts) -> GateDecision:
     """Apply the sole merge decision table without reading or mutating files."""
     f, tid = facts, facts.task_id
@@ -138,11 +157,8 @@ def evaluate_gate_facts(facts: GateFacts) -> GateDecision:
     bad_rt = f.route not in ROUTE_ORDER or f.verification_level not in {"V0", "V1", "V2"}
     blk = f.unresolved_block_or_escalation or f.route == "BLOCK"
     ask = (f.route == "ASK" or f.ask_required) and not f.ask_answered
-    spec_app: tuple[str, ...] = ("aiflow", "approve", tid, "--type", "spec")
-    code_app: tuple[str, ...] = ("aiflow", "approve", tid, "--type", "code")
-    if not v2 and f.current_state == "APPROVED_FOR_MERGE":
-        # Repeating approve here is idempotent and cannot bind a new review.
-        spec_app = code_app = ("aiflow", "advise", tid)
+    spec_app = ("aiflow", "approve", tid, "--type", "spec")
+    code_app = ("aiflow", "approve", tid, "--type", "code")
     rules: tuple[tuple[str, bool, tuple[str, ...]], ...] = (
         ("GATE_BLOCKED", blk, ("aiflow", "resolve", tid)),
         ("GATE_DESIGN_REVIEW_STOP", f.design_review_stop, ("aiflow", "status", tid)),
@@ -171,11 +187,14 @@ def evaluate_gate_facts(facts: GateFacts) -> GateDecision:
     )
     hit = {code: cmd for code, bad, cmd in rules if bad}
     ordered = tuple(c for c in _REASON_ORDER if c in hit)
-    rec = (
-        (hit["GATE_DESIGN_REVIEW_STOP"],)
-        if f.design_review_stop
-        else tuple(dict.fromkeys(hit[c] for c in ordered))
-    )
+    rec = tuple(dict.fromkeys(hit[c] for c in ordered))
+    if f.design_review_stop:
+        rec = (hit["GATE_DESIGN_REVIEW_STOP"],)
+    elif needs_design_reapproval(f.current_state, f.verification_level, ordered) or (
+        not v2 and f.current_state == "APPROVED_FOR_MERGE" and "GATE_CODE_APPROVAL_STALE" in hit
+    ):
+        # An approval retry here is invalid or idempotent and cannot bind a new review.
+        rec = (("aiflow", "advise", tid),)
     return GateDecision(tid, not ordered, f.route, f.verification_level, ordered, rec)
 
 
@@ -207,17 +226,50 @@ def _read_approvals(repository_root: Path, task_id: str) -> tuple[dict[str, Any]
 
 
 def _review_matches_approval(
-    root: Path, tid: str, kind: str, events: Sequence[Mapping[str, Any]], review_ids: set[str]
+    root: Path,
+    tid: str,
+    kind: str,
+    events: Sequence[Mapping[str, Any]],
+    review_ids: set[str],
+    fresh: Sequence[Mapping[str, Any]],
 ) -> bool:
     """Match the latest approval event to the latest approvable revision of its stage."""
-    event = next((e for e in reversed(events) if e["event_type"] == f"{kind}_approved"), None)
-    if event is None or event["payload"].get("approval_type") != kind:
+    index = next(
+        (i for i in reversed(range(len(events))) if events[i]["event_type"] == f"{kind}_approved"),
+        None,
+    )
+    if index is None:
         return False
-    ref = event["payload"].get("structured_review")
+    event = events[index]
+    payload = event["payload"]
+    ref = payload.get("structured_review")
     if not isinstance(ref, Mapping) or type(ref.get("revision")) is not int:
         return False
+    recorded = payload.get("approvals")
+    if payload.get("approval_type") != kind or not isinstance(recorded, list) or not recorded:
+        return False
+    identities = {logical_identity(app) for app in fresh if app["task_id"] == tid}
     stage = "design" if kind == "spec" else "implementation"
     try:
+        for app in recorded:
+            require_valid_contract("approval", app)
+            if (
+                app["decision_unit_id"] not in review_ids
+                or app["actor"] != event["actor"]
+                or logical_identity(app) not in identities
+            ):
+                return False
+        # approve may log only additions. The same approval must exist for every REVIEW unit.
+        if any(
+            logical_identity({**recorded[0], "decision_unit_id": uid}) not in identities
+            for uid in review_ids
+        ):
+            return False
+        if latest_review_event_from_log(events[:index], stage) != (
+            ref.get("review_id"),
+            ref["revision"],
+        ):
+            return False
         # Even with external CI evidence the approval binds the local review context.
         review = latest_review_assessment(root, tid, stage, decision_unit_ids=sorted(review_ids))
     except ContractError:
@@ -238,7 +290,7 @@ def current_approval_types(
     state: str,
 ) -> set[str]:
     """Require current approvals for all REVIEW units and their shared stage review."""
-    covered: dict[str, set[str]] = {"spec": set(), "code": set()}
+    covered: dict[str, list[Mapping[str, Any]]] = {"spec": [], "code": []}
     for app in approvals:
         kind = app.get("approval_type")
         if kind not in covered:
@@ -247,8 +299,12 @@ def current_approval_types(
             "spec_approval" if kind == "spec" else "code_approval", app, current
         )
         if report.status == "fresh":
-            covered[kind].add(app["decision_unit_id"])
-    valid = {kind for kind, ids in covered.items() if review_ids.issubset(ids)}
+            covered[kind].append(app)
+    valid = {
+        kind
+        for kind, apps in covered.items()
+        if review_ids.issubset(app["decision_unit_id"] for app in apps)
+    }
     if not review_ids or state == "MERGED" or current.get("verification_level") not in ("V0", "V1"):
         return valid
     # Legacy preparation records may predate structured reviews. They cannot authorize merge.
@@ -256,7 +312,11 @@ def current_approval_types(
         e["event_type"] in {"review_recorded", "spec_approved", "code_approved"} for e in events
     ):
         return valid
-    return {kind for kind in valid if _review_matches_approval(root, tid, kind, events, review_ids)}
+    return {
+        kind
+        for kind in valid
+        if _review_matches_approval(root, tid, kind, events, review_ids, covered[kind])
+    }
 
 
 def _read_local_evidence(repository_root: Path, task_id: str) -> dict[str, Any] | None:

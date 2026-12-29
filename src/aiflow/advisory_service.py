@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from aiflow.errors import AiflowError, ContractError
-from aiflow.gate import GateDecision, evaluate_gate
+from aiflow.gate import GateDecision, evaluate_gate, needs_design_reapproval
 from aiflow.review_service import (
     latest_review_assessment,
     latest_review_event_from_log,
@@ -576,17 +576,8 @@ def _add_condition_advice(
         and policy_known
         and not scope_blocked
     )
-    renew_design = (
-        review_active
-        and s.current_state
-        in {
-            "READY_TO_IMPLEMENT",
-            "IMPLEMENTING",
-            "VERIFIED",
-            "WAITING_FOR_FINAL_REVIEW",
-            "APPROVED_FOR_MERGE",
-        }
-        and "GATE_SPEC_APPROVAL_STALE" in codes
+    renew_design = review_active and needs_design_reapproval(
+        s.current_state, s.verification_level, codes
     )
     renew_code = (
         review_active
@@ -836,6 +827,7 @@ def advise_task(repository_root: Path, task_id: str) -> dict[str, Any]:
             not stopped
             and not scope_blocked
             and policy_known
+            and not needs_design_reapproval(s.current_state, s.verification_level, codes)
             and s.verification_run_state == "not_started"
             and s.verification_drift_reason is not None
         ):

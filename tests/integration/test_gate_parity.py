@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -11,8 +12,8 @@ from test_gate_command import _prepare_gate
 from test_start_command import create_repository
 from test_status_command import _approve_current_review_implementation, _prepare_native_v2
 
+from aiflow import advisory_service, cli, verification_service
 from aiflow import approval as approval_service
-from aiflow import cli, verification_service
 from aiflow import gate as gate_service
 from aiflow.gate import GateFacts, evaluate_gate, evaluate_gate_facts
 from aiflow.mutation_evidence import TargetedMutationFacts
@@ -128,10 +129,32 @@ def test_superseded_design_blocks_final_approval_advice(
     repo = _prepare_gate(tmp_path, monkeypatch, review=True)
     record_review_doc(repo, stage="design", review_id="REV-0002", outcome="REJECT")
     capsys.readouterr()
-    assert "GATE_SPEC_APPROVAL_STALE" in evaluate_gate(repo, "TASK-0001").reason_codes
-    items = _assert_advise(repo, capsys, "WAITING_FOR_FINAL_REVIEW")["advice_items"]
-    assert [i["condition"] for i in items] == ["design_review", "approval_revalidation"]
-    assert items[0]["evidence_refs"] == ["reviews:REV-0002-r0001"]
+    tid = "TASK-0001"
+    decision = evaluate_gate(repo, tid)
+    assert "GATE_SPEC_APPROVAL_STALE" in decision.reason_codes
+    assert decision.recovery_argv == (("aiflow", "advise", tid),)
+    status = summarize_task(repo, tid)
+    for state, condition, run_state in (
+        ("WAITING_FOR_FINAL_REVIEW", "code_approval", "passed"),
+        ("IMPLEMENTING", "implementation_result", "not_started"),
+        ("VERIFYING", "verification_result", "verifying"),
+        ("FAILED", "retry_reason_or_escalation", "failed"),
+    ):
+        summary = replace(
+            status,
+            current_state=state,
+            missing_conditions=(condition,),
+            verification_run_state=run_state,
+            verification_drift_reason=(
+                "VERIFICATION_NOT_STARTED_UNVERIFIED_SUBJECT"
+                if run_state == "not_started"
+                else None
+            ),
+        )
+        monkeypatch.setattr(advisory_service, "summarize_task", lambda *_: summary)
+        items = _assert_advise(repo, capsys, state)["advice_items"]
+        assert [i["condition"] for i in items] == ["design_review", "approval_revalidation"]
+        assert items[0]["evidence_refs"] == ["reviews:REV-0002-r0001"]
 
 
 @pytest.mark.parametrize(
