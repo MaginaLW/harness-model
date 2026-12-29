@@ -8,11 +8,11 @@ from pathlib import Path
 import pytest
 from test_advise_command import _assert_advise
 from test_approve_command import _record_review, review_package
-from test_gate_command import _prepare_gate
+from test_gate_command import _build_gate_seed, _prepare_gate
 from test_start_command import create_repository
 from test_status_command import _approve_current_review_implementation, _prepare_native_v2
 
-from aiflow import advisory_service, cli, verification_service
+from aiflow import advisory_service, cli, status_service, verification_service
 from aiflow import approval as approval_service
 from aiflow import gate as gate_service
 from aiflow.gate import GateFacts, evaluate_gate, evaluate_gate_facts
@@ -123,6 +123,65 @@ def test_ambiguous_task_and_checkout_independent_identity(
     ]
 
 
+def test_multi_unit_approval_requires_one_consistent_batch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tid = "TASK-0001"
+    repo = _build_gate_seed(
+        tmp_path / "repository",
+        review_level="V1",
+        implementation_path=None,
+        unit_ids=("DU-001", "DU-002"),
+    )
+    monkeypatch.chdir(repo)
+    _approve_current_review_implementation(repo, tmp_path)
+    record = gate_service.read_task_record_strict(repo, tid)
+    payload = record.events[-1]["payload"]
+    first, second = payload["approvals"]
+    other = {**second, "authorization_mode": "standing_delegation"}
+    path = resolve_task_path(repo, tid, "approvals.json")
+    apps = read_task_json(repo, tid, "approvals.json")
+    atomic_write_json(path, [*apps, other])
+    for service in (gate_service, status_service):
+        monkeypatch.setattr(service, "read_task_record_strict", lambda *_: record)
+    # A deduplicated event can contain just the additions, in any order.
+    for batch in ([first, second], [second, first], [second]):
+        payload["approvals"] = batch
+        assert evaluate_gate(repo, tid).passed
+        assert summarize_task(repo, tid).approvals == "current"
+    for batch in ([first, other], [other, first], [first, first], [second, other]):
+        payload["approvals"] = batch
+        assert evaluate_gate(repo, tid).reason_codes == ("GATE_CODE_APPROVAL_STALE",)
+        assert summarize_task(repo, tid).approvals == "stale"
+    payload["approvals"] = [first]
+    atomic_write_json(path, [app for app in apps if app != second] + [other])
+    assert evaluate_gate(repo, tid).reason_codes == ("GATE_CODE_APPROVAL_STALE",)
+
+
+@pytest.mark.parametrize("approved", [False, True])
+def test_design_return_with_scope_stop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    approved: bool,
+) -> None:
+    repo = _prepare_gate(tmp_path, monkeypatch, review=True)
+    if approved:
+        _approve_current_review_implementation(repo, tmp_path)
+    record_review_doc(repo, stage="design", review_id="REV-0002", outcome="REQUEST_CHANGES")
+    (repo / "outside.txt").write_text("outside scope\n", encoding="utf-8")
+    capsys.readouterr()
+    state = "APPROVED_FOR_MERGE" if approved else "WAITING_FOR_FINAL_REVIEW"
+    items = _assert_advise(repo, capsys, state)["advice_items"]
+    assert [item["condition"] for item in items] == [
+        "worktree_dirty_out_of_scope",
+        "design_review",
+        "approval_revalidation",
+    ]
+    assert items[1]["evidence_refs"] == ["reviews:REV-0002-r0001"]
+    assert all("aiflow approve" not in item["suggested_next_step"] for item in items)
+
+
 def test_superseded_design_blocks_final_approval_advice(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -155,6 +214,14 @@ def test_superseded_design_blocks_final_approval_advice(
         items = _assert_advise(repo, capsys, state)["advice_items"]
         assert [i["condition"] for i in items] == ["design_review", "approval_revalidation"]
         assert items[0]["evidence_refs"] == ["reviews:REV-0002-r0001"]
+        summary = replace(summary, classification="stale")
+        items = _assert_advise(repo, capsys, state)["advice_items"]
+        assert [i["condition"] for i in items] == [
+            "classification_stale",
+            "design_review",
+            "approval_revalidation",
+        ]
+        assert items[1]["evidence_refs"] == ["reviews:REV-0002-r0001"]
 
 
 @pytest.mark.parametrize(

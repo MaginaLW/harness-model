@@ -58,7 +58,11 @@ def _gate_module_seed_guard(tmp_path_factory: pytest.TempPathFactory) -> Iterato
 
 
 def _build_gate_seed(
-    repository: Path, *, review_level: str | None, implementation_path: str | None
+    repository: Path,
+    *,
+    review_level: str | None,
+    implementation_path: str | None,
+    unit_ids: tuple[str, ...] = ("DU-001",),
 ) -> Path:
     create_repository(repository)
     with pytest.MonkeyPatch.context() as mp:
@@ -72,7 +76,7 @@ def _build_gate_seed(
             unit["change_characteristics"].update(
                 {"mechanical": False, "behavior_changed": True, "code_modified": True}
             )
-        task["decision_units"] = [unit]
+        task["decision_units"] = [{**unit, "decision_unit_id": uid} for uid in unit_ids]
         atomic_write_yaml(resolve_task_path(repository, "TASK-0001", "task.yaml"), task)
         if review_level:
             assert main(["classify", "TASK-0001", "--actor", "classifier"]) == 0

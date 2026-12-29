@@ -253,16 +253,13 @@ def _review_matches_approval(
     try:
         for app in recorded:
             require_valid_contract("approval", app)
-            if (
-                app["decision_unit_id"] not in review_ids
-                or app["actor"] != event["actor"]
-                or logical_identity(app) not in identities
-            ):
-                return False
-        # approve may log only additions. The same approval must exist for every REVIEW unit.
-        if any(
-            logical_identity({**recorded[0], "decision_unit_id": uid}) not in identities
-            for uid in review_ids
+        # The event may log only additions, but each must belong to one complete batch.
+        logged = {logical_identity(app) for app in recorded}
+        batch = {logical_identity({**recorded[0], "decision_unit_id": uid}) for uid in review_ids}
+        if (
+            recorded[0]["actor"] != event["actor"]
+            or len(logged) != len(recorded)
+            or not logged <= batch <= identities
         ):
             return False
         if latest_review_event_from_log(events[:index], stage) != (

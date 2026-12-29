@@ -570,17 +570,11 @@ def _add_condition_advice(
         b.emit("design_review_stop")
         return
     block_verify = s.verification_run_state == "not_started" or scope_blocked or not policy_known
-    review_active = (
+    # Scope and classification blockers must not hide a lost design approval.
+    renew_design = needs_design_reapproval(s.current_state, s.verification_level, codes)
+    renew_code = (
         s.verification_level in {"V0", "V1"}
         and s.classification == "fresh"
-        and policy_known
-        and not scope_blocked
-    )
-    renew_design = review_active and needs_design_reapproval(
-        s.current_state, s.verification_level, codes
-    )
-    renew_code = (
-        review_active
         and s.current_state == "APPROVED_FOR_MERGE"
         and not block_verify
         and s.evidence == "passed"
@@ -736,6 +730,7 @@ def advise_task(repository_root: Path, task_id: str) -> dict[str, Any]:
         None,
     )
     codes = list(gate.reason_codes) if gate is not None else []
+    renew_design = needs_design_reapproval(s.current_state, s.verification_level, codes)
     dirty_oos = _dirty_oos(s, rec.task, repository_root)
     unknown_dirty = s.worktree_dirty and not s.dirty_paths and not s.worktree_scope_paths
     committed_oos = s.committed_scope_oos
@@ -809,7 +804,7 @@ def advise_task(repository_root: Path, task_id: str) -> dict[str, Any]:
             assert gate is not None
             if _is_mismatch(s, gate):
                 b.emit("status_gate_mismatch", gate_passed=gate.passed)
-            if "reverification" not in s.missing_conditions and not new_task_only:
+            if ("reverification" not in s.missing_conditions or renew_design) and not new_task_only:
                 if s.classification == "stale" and s.current_state not in {"NEW", "MERGED"}:
                     b.emit("classification_stale")
                 if "GATE_SPEC_STALE" in gate.reason_codes and frozen_sha is not None:
@@ -827,7 +822,7 @@ def advise_task(repository_root: Path, task_id: str) -> dict[str, Any]:
             not stopped
             and not scope_blocked
             and policy_known
-            and not needs_design_reapproval(s.current_state, s.verification_level, codes)
+            and not renew_design
             and s.verification_run_state == "not_started"
             and s.verification_drift_reason is not None
         ):
