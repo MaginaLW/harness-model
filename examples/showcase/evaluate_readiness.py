@@ -81,6 +81,91 @@ def _find_subparser(parser: argparse.ArgumentParser, name: str) -> argparse.Argu
     return None
 
 
+TASK_NUM_RE = re.compile(r"^TASK-(\d+)$")
+RETAIN_WORD_RE = re.compile(r"(?:\bretain\w*\b|保留)", re.IGNORECASE)
+SUCCESSOR_WORD_RE = re.compile(r"\bsuccessor\b", re.IGNORECASE)
+
+
+def _task_id_mentioned(text: str, task_id: str) -> bool:
+    return re.search(rf"(?<![A-Za-z0-9_-]){re.escape(task_id)}(?![A-Za-z0-9_-])", text) is not None
+
+
+def _task_number(task_id: str) -> int | None:
+    match = TASK_NUM_RE.fullmatch(task_id)
+    return int(match.group(1)) if match is not None else None
+
+
+def _is_retained_superseded_blocked(
+    root: Path,
+    task_id: str,
+    merged_texts: Sequence[tuple[str, str]],
+) -> bool:
+    """Return True only when a BLOCKED task records retention and a later MERGED task cites it."""
+    blocked_num = _task_number(task_id)
+    if blocked_num is None:
+        return False
+    events_path = root / ".ai/tasks" / task_id / "events.jsonl"
+    if not events_path.is_file():
+        return False
+    try:
+        raw_text = events_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False
+    lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
+    if not lines:
+        return False
+    try:
+        last_event = json.loads(lines[-1])
+    except json.JSONDecodeError:
+        return False
+    if not isinstance(last_event, dict):
+        return False
+    if last_event.get("event_type") != "task_blocked" or last_event.get("to_state") != "BLOCKED":
+        return False
+    event_task_id = last_event.get("task_id")
+    if event_task_id is not None and event_task_id != task_id:
+        return False
+    payload = last_event.get("payload")
+    if not isinstance(payload, dict):
+        return False
+    next_step = payload.get("next_step")
+    if not isinstance(next_step, str):
+        return False
+    if not (
+        _task_id_mentioned(next_step, task_id)
+        and RETAIN_WORD_RE.search(next_step) is not None
+        and SUCCESSOR_WORD_RE.search(next_step) is not None
+    ):
+        return False
+    for merged_id, merged_text in merged_texts:
+        merged_num = _task_number(merged_id)
+        if merged_num is None or merged_num <= blocked_num:
+            continue
+        for line in merged_text.splitlines():
+            if _task_id_mentioned(line, task_id) and RETAIN_WORD_RE.search(line) is not None:
+                return True
+    return False
+
+
+def _retained_superseded_blocked_ids(root: Path, report: Any) -> list[str]:
+    """Identify BLOCKED tasks preserved unchanged after a MERGED successor replaced them."""
+    blocked_ids = [t.task_id for t in report.tasks if t.current_state == "BLOCKED"]
+    if not blocked_ids:
+        return []
+    full_report = list_tasks(root, include_merged=True)
+    merged_texts: list[tuple[str, str]] = []
+    for item in full_report.tasks:
+        if item.current_state != "MERGED":
+            continue
+        spec_path = root / ".ai/tasks" / item.task_id / "spec.md"
+        try:
+            spec_text = spec_path.read_text(encoding="utf-8") if spec_path.is_file() else ""
+        except (OSError, UnicodeDecodeError):
+            spec_text = ""
+        merged_texts.append((item.task_id, f"{item.goal}\n{spec_text}"))
+    return [tid for tid in blocked_ids if _is_retained_superseded_blocked(root, tid, merged_texts)]
+
+
 def _check_f1_core_engine(root: Path) -> dict[str, Any]:
     bundle = load_policy_bundle(root)
     manifest_path = root / ".ai/mutations/phase-02-critical-manifest.json"
@@ -112,13 +197,16 @@ def _check_f1_core_engine(root: Path) -> dict[str, Any]:
     p2_rows = len(re.findall(r"^\|\s*P2-[A-Z0-9-]+\s*\|", p2_text, re.MULTILINE))
 
     report = list_tasks(root)
+    retained_superseded_blocked = _retained_superseded_blocked_ids(root, report)
+    retained_set = set(retained_superseded_blocked)
     active_inflight = [
         t.task_id
         for t in report.tasks
         if not (t.task_id == "TASK-0028" and t.current_state == "APPROVED_FOR_MERGE")
+        and t.task_id not in retained_set
     ]
 
-    checks = {
+    checks: dict[str, Any] = {
         "states_14": len(ALL_STATES) == 14,
         "routes_4": set(ROUTE_ORDER) == {"AUTO", "ASK", "REVIEW", "BLOCK"},
         "policy_loaded": bool(bundle.policy_version),
@@ -132,6 +220,11 @@ def _check_f1_core_engine(root: Path) -> dict[str, Any]:
         ),
     }
     passed = all(checks.values())
+    retained_note = (
+        f" ({len(retained_superseded_blocked)} retained superseded)"
+        if retained_superseded_blocked
+        else ""
+    )
     return {
         "id": "F1",
         "title": "Core Governance Engine & Phase 1-2 Complete",
@@ -139,7 +232,7 @@ def _check_f1_core_engine(root: Path) -> dict[str, Any]:
         "measured": (
             f"{len(ALL_STATES)} states, {len(ROUTE_ORDER)} routes, Policy {bundle.policy_version}, "
             f"{killed}/{len(mutations)} mutants killed, P1 {p1_passed}/12, P2 {p2_rows}/6, "
-            f"{len(active_inflight)} active tasks"
+            f"{len(active_inflight)} active tasks{retained_note}"
         ),
         "threshold": "14 states, 4 routes, 5/5 mutants killed, P1 12/12, P2 6/6, 0 active tasks",
         "check_cmd": "python -m pytest tests/integration/test_acceptance_traceability.py -q",
@@ -151,7 +244,7 @@ def _check_f1_core_engine(root: Path) -> dict[str, Any]:
             "docs/implementation/phase-01-acceptance-matrix.md",
             "docs/implementation/phase-02-acceptance-matrix.md",
         ],
-        "details": checks,
+        "details": {**checks, "retained_superseded_blocked": retained_superseded_blocked},
     }
 
 

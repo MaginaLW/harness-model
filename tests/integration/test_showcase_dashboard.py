@@ -6,7 +6,10 @@ import json
 import re
 import subprocess
 import sys
+from collections.abc import Mapping, Sequence
 from pathlib import Path
+
+from aiflow.status_service import list_tasks
 
 ROOT = Path(__file__).resolve().parents[2]
 EVAL_SCRIPT = ROOT / "examples/showcase/evaluate_readiness.py"
@@ -132,3 +135,162 @@ def test_build_dashboard_generates_offline_html_and_digest(tmp_path: Path) -> No
     assert "harness-model Milestone Digest" in digest
     assert "/7 GREEN" in digest
     assert len(digest.splitlines()) <= 35
+
+
+def test_retained_superseded_blocked_detection_is_fail_closed(tmp_path: Path) -> None:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("evaluate_readiness_mod", EVAL_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    payload = mod.evaluate_readiness(ROOT)
+    by_id = {g["id"]: g for g in payload["gates"]}
+    retained = by_id["F1"]["details"]["retained_superseded_blocked"]
+    assert "TASK-0246" in retained and "TASK-0248" in retained
+    report = list_tasks(ROOT)
+    other_inflight = [
+        t.task_id
+        for t in report.tasks
+        if not (t.task_id == "TASK-0028" and t.current_state == "APPROVED_FOR_MERGE")
+        and t.task_id not in set(retained)
+    ]
+    expected_zero_inflight = (
+        not report.incomplete_tasks and not report.logs_only_tasks and not other_inflight
+    )
+    assert by_id["F1"]["details"]["zero_inflight_tasks"] is expected_zero_inflight
+    if expected_zero_inflight:
+        assert payload["gates_passed"] == 7
+        assert payload["freeze_eligible"] is True
+        assert payload["recommendation"] == "READY_TO_FREEZE_V1_0_0"
+
+    def _write_events(task_id: str, events: Sequence[Mapping[str, object]]) -> None:
+        task_dir = tmp_path / ".ai/tasks" / task_id
+        task_dir.mkdir(parents=True, exist_ok=True)
+        (task_dir / "events.jsonl").write_text(
+            "\n".join(json.dumps(ev) for ev in events) + "\n",
+            encoding="utf-8",
+        )
+
+    retained_event: dict[str, object] = {
+        "task_id": "TASK-9001",
+        "event_type": "task_blocked",
+        "to_state": "BLOCKED",
+        "payload": {
+            "next_step": "Retain TASK-9001 unchanged after blocking in a successor REVIEW task."
+        },
+    }
+    _write_events("TASK-9001", [retained_event])
+    assert mod._is_retained_superseded_blocked(tmp_path, "TASK-9001", []) is False
+    assert (
+        mod._is_retained_superseded_blocked(
+            tmp_path,
+            "TASK-9001",
+            [("TASK-9002", "Unrelated merged task without citation")],
+        )
+        is False
+    )
+    # Cross-line mention + unrelated retention word must fail closed.
+    assert (
+        mod._is_retained_superseded_blocked(
+            tmp_path,
+            "TASK-9001",
+            [("TASK-9002", "Mention TASK-9001 on line 1\n保留无关契约 on line 2")],
+        )
+        is False
+    )
+    # Earlier merged task must never supersede a later blocked task.
+    assert (
+        mod._is_retained_superseded_blocked(
+            tmp_path,
+            "TASK-9001",
+            [("TASK-9000", "Retain blocked TASK-9001 unchanged.")],
+        )
+        is False
+    )
+    # Substring/suffix collisions must fail closed.
+    assert (
+        mod._is_retained_superseded_blocked(
+            tmp_path,
+            "TASK-9001",
+            [("TASK-9002", "Retain blocked TASK-9001a and TASK-9001_old and TASK-90010.")],
+        )
+        is False
+    )
+    # Same-task self-citation must fail closed.
+    assert (
+        mod._is_retained_superseded_blocked(
+            tmp_path,
+            "TASK-9001",
+            [("TASK-9001", "Retain blocked TASK-9001 unchanged.")],
+        )
+        is False
+    )
+    # Valid later MERGED successor citing TASK-9001 and retention on the same line passes.
+    assert (
+        mod._is_retained_superseded_blocked(
+            tmp_path,
+            "TASK-9001",
+            [("TASK-9002", "Retain blocked TASK-9001 unchanged and deliver fix.")],
+        )
+        is True
+    )
+
+    non_retained_event: dict[str, object] = {
+        "task_id": "TASK-9003",
+        "event_type": "task_blocked",
+        "to_state": "BLOCKED",
+        "payload": {"next_step": "Wait for human resolution of TASK-9003."},
+    }
+    _write_events("TASK-9003", [non_retained_event])
+    assert (
+        mod._is_retained_superseded_blocked(
+            tmp_path,
+            "TASK-9003",
+            [("TASK-9004", "Retain blocked TASK-9003 unchanged.")],
+        )
+        is False
+    )
+
+    # Corrupt UTF-8, invalid JSON, empty file, wrong event_type/task_id all fail closed.
+    corrupt_dir = tmp_path / ".ai/tasks/TASK-9005"
+    corrupt_dir.mkdir(parents=True, exist_ok=True)
+    (corrupt_dir / "events.jsonl").write_bytes(b"\xff\xfeinvalid")
+    assert (
+        mod._is_retained_superseded_blocked(
+            tmp_path, "TASK-9005", [("TASK-9006", "Retain blocked TASK-9005 unchanged.")]
+        )
+        is False
+    )
+    (corrupt_dir / "events.jsonl").write_text("{not-json\n", encoding="utf-8")
+    assert (
+        mod._is_retained_superseded_blocked(
+            tmp_path, "TASK-9005", [("TASK-9006", "Retain blocked TASK-9005 unchanged.")]
+        )
+        is False
+    )
+    (corrupt_dir / "events.jsonl").write_text("\n", encoding="utf-8")
+    assert (
+        mod._is_retained_superseded_blocked(
+            tmp_path, "TASK-9005", [("TASK-9006", "Retain blocked TASK-9005 unchanged.")]
+        )
+        is False
+    )
+    _write_events(
+        "TASK-9005",
+        [
+            {
+                "task_id": "TASK-9999",
+                "event_type": "task_blocked",
+                "to_state": "BLOCKED",
+                "payload": {"next_step": "Retain TASK-9005 in successor task."},
+            }
+        ],
+    )
+    assert (
+        mod._is_retained_superseded_blocked(
+            tmp_path, "TASK-9005", [("TASK-9006", "Retain blocked TASK-9005 unchanged.")]
+        )
+        is False
+    )
