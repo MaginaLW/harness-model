@@ -16,6 +16,7 @@ from aiflow import (
     freshness,
     git_context,
     policy,
+    routing,
     scope,
     specification,
     state,
@@ -758,6 +759,44 @@ def specification_is_current(repository_root: Path, task_id: str) -> bool:
     return _spec_current(repository_root, task_id, load_task_record(repository_root, task_id).task)
 
 
+def ask_answer_status(
+    classification: Mapping[str, Any],
+    events: Sequence[Mapping[str, Any]],
+    *,
+    spec_sha256: str,
+    policy_sha256: str,
+) -> tuple[bool, bool]:
+    """Return whether ASK is required and whether the current round satisfies it."""
+    required = [
+        entry["decision_unit_id"]
+        for entry in classification["classifications"]
+        if routing.entry_requires_ask(entry)
+    ]
+    if not required:
+        # An aggregate ASK without an identifiable unit cannot be satisfied.
+        ask_route = classification.get("effective_route") == "ASK"
+        return ask_route, not ask_route
+    # Each ASK round accepts exactly one answer. Reverting the spec must not revive
+    # a choice superseded by a later round, even when the old digest matches.
+    for event in reversed(events):
+        if event["event_type"] == "ask_required":
+            break
+        if event["event_type"] != "ask_answered":
+            continue
+        payload = event["payload"]
+        options = payload.get("options")
+        return True, (
+            isinstance(options, Mapping)
+            and options.get("task_id", event["task_id"]) == event["task_id"]
+            and required == [options.get("decision_unit_id")]
+            and payload.get("specification_sha256") == spec_sha256
+            and payload.get("policy_sha256") == policy_sha256
+            and payload.get("classification_input_sha256")
+            == classification["classification_input_sha256"]
+        )
+    return True, False
+
+
 def _require_ready_artifacts(
     root: Path, tid: str, rec: TaskRecord
 ) -> tuple[list[dict[str, Any]], dict[str, Any], policy.PolicyBundle, tuple[dict[str, Any], ...]]:
@@ -808,6 +847,14 @@ def _require_ready_artifacts(
         not any(isinstance(e, Mapping) and e.get("route") == "BLOCK" for e in entries),
         "Blocked classification",
         "BEGIN_CLASSIFICATION_BLOCKED",
+    )
+    _, answered = ask_answer_status(
+        cls, rec.events, spec_sha256=rec.task["frozen_spec_sha256"], policy_sha256=bundle.sha256
+    )
+    _need(
+        answered,
+        f"ASK answer is missing or stale. Run `aiflow advise {tid}` before implementation.",
+        "BEGIN_ASK_UNANSWERED",
     )
     rev_entries = [e for e in entries if isinstance(e, Mapping) and e.get("route") == "REVIEW"]
     if rev_entries:

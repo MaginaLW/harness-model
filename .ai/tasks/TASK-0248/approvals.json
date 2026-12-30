@@ -1,0 +1,16 @@
+[
+  {
+    "actor": "project-owner",
+    "approval_type": "spec",
+    "approved_at": "2026-12-30T00:06:25Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "229b2355a87030bc4172f115a6e15eabb5ff722c",
+    "decision_unit_id": "DU-001",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权，独立设计审核 REV-0001 为 APPROVE，无未决严重或高危事项。限冻结范围内的 ASK 答复判定、恢复提示和回归验证，不代替用户作 ASK 选择。",
+    "schema_version": "1.0",
+    "spec_sha256": "cde975f68d040cf43fd87e11493386f1af142fa0e2e4a8936fd01f7affd095cf",
+    "subject_commit": "229b2355a87030bc4172f115a6e15eabb5ff722c",
+    "task_id": "TASK-0248"
+  }
+]

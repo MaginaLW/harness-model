@@ -1,0 +1,253 @@
+{
+  "base_commit": "229b2355a87030bc4172f115a6e15eabb5ff722c",
+  "branch": "codex/ask-refreeze-recovery",
+  "classification_input_sha256": "d33052d1791d03aceb4a9a35c29aa202e4920f7df16b1fc881bda1caa4135863",
+  "content": {
+    "allowed_scope": [
+      "src/aiflow/task_service.py",
+      "src/aiflow/gate.py",
+      "src/aiflow/advisory_service.py",
+      "tests/integration/test_answer_command.py",
+      "tests/integration/test_begin_close_commands.py",
+      ".ai/tasks/TASK-0248/**"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Require the current ASK answer after spec refreeze, align begin, Gate and advice, test pure and mixed recovery and prepare the shared ASK fixture through real classification and answer. Retain blocked TASK-0248 unchanged.",
+        "impact_scope": [
+          "src/aiflow/task_service.py",
+          "src/aiflow/gate.py",
+          "src/aiflow/advisory_service.py",
+          "tests/integration/test_answer_command.py",
+          "tests/integration/test_begin_close_commands.py",
+          ".ai/tasks/TASK-0248/**"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "diff_summary": {
+      "changed_paths": [
+        ".ai/tasks/TASK-0248/approvals.json",
+        ".ai/tasks/TASK-0248/classification.json",
+        ".ai/tasks/TASK-0248/events.jsonl",
+        ".ai/tasks/TASK-0248/evidence.json",
+        ".ai/tasks/TASK-0248/review-contexts/7a801e766d8e2a09e85460b9e5ddf545332d1e498c641166f4a46ebcbcf4b798.json",
+        ".ai/tasks/TASK-0248/reviews/REV-0001-r0001.json",
+        ".ai/tasks/TASK-0248/spec.md",
+        ".ai/tasks/TASK-0248/task.yaml",
+        ".ai/tasks/TASK-0249/approvals.json",
+        ".ai/tasks/TASK-0249/classification.json",
+        ".ai/tasks/TASK-0249/events.jsonl",
+        ".ai/tasks/TASK-0249/review-contexts/08f3b618de364162de2ddb41b9e5eb179f615aedaa470248da4082ef8a57c8c3.json",
+        ".ai/tasks/TASK-0249/reviews/REV-0001-r0001.json",
+        ".ai/tasks/TASK-0249/spec.md",
+        ".ai/tasks/TASK-0249/task.yaml",
+        "src/aiflow/advisory_service.py",
+        "src/aiflow/gate.py",
+        "src/aiflow/task_service.py",
+        "tests/integration/test_answer_command.py",
+        "tests/integration/test_begin_close_commands.py"
+      ],
+      "files": [
+        {
+          "additions": 16,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0248/approvals.json"
+        },
+        {
+          "additions": 74,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0248/classification.json"
+        },
+        {
+          "additions": 12,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0248/events.jsonl"
+        },
+        {
+          "additions": 170,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0248/evidence.json"
+        },
+        {
+          "additions": 41,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0248/review-contexts/7a801e766d8e2a09e85460b9e5ddf545332d1e498c641166f4a46ebcbcf4b798.json"
+        },
+        {
+          "additions": 13,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0248/reviews/REV-0001-r0001.json"
+        },
+        {
+          "additions": 34,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0248/spec.md"
+        },
+        {
+          "additions": 74,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0248/task.yaml"
+        },
+        {
+          "additions": 16,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0249/approvals.json"
+        },
+        {
+          "additions": 74,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0249/classification.json"
+        },
+        {
+          "additions": 8,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0249/events.jsonl"
+        },
+        {
+          "additions": 45,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0249/review-contexts/08f3b618de364162de2ddb41b9e5eb179f615aedaa470248da4082ef8a57c8c3.json"
+        },
+        {
+          "additions": 13,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0249/reviews/REV-0001-r0001.json"
+        },
+        {
+          "additions": 37,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0249/spec.md"
+        },
+        {
+          "additions": 78,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0249/task.yaml"
+        },
+        {
+          "additions": 8,
+          "binary": false,
+          "deletions": 1,
+          "path": "src/aiflow/advisory_service.py"
+        },
+        {
+          "additions": 21,
+          "binary": false,
+          "deletions": 22,
+          "path": "src/aiflow/gate.py"
+        },
+        {
+          "additions": 47,
+          "binary": false,
+          "deletions": 0,
+          "path": "src/aiflow/task_service.py"
+        },
+        {
+          "additions": 135,
+          "binary": false,
+          "deletions": 2,
+          "path": "tests/integration/test_answer_command.py"
+        },
+        {
+          "additions": 29,
+          "binary": false,
+          "deletions": 0,
+          "path": "tests/integration/test_begin_close_commands.py"
+        }
+      ],
+      "totals": {
+        "additions": 945,
+        "deletions": 25,
+        "files": 20
+      }
+    },
+    "goal": "Require the current ASK answer after spec refreeze, align begin, Gate and advice, test pure and mixed recovery and prepare the shared ASK fixture through real classification and answer. Retain blocked TASK-0248 unchanged.",
+    "route": "REVIEW",
+    "verification_level": "V1",
+    "verification_summary": {
+      "reproduce_command": [
+        "python",
+        "-m",
+        "aiflow",
+        "verify",
+        "TASK-0249",
+        "--actor",
+        "implementer"
+      ],
+      "required_checks": [
+        {
+          "check_id": "contract",
+          "status": "passed"
+        },
+        {
+          "check_id": "coverage_xml",
+          "status": "passed"
+        },
+        {
+          "check_id": "diff_coverage",
+          "status": "passed"
+        },
+        {
+          "check_id": "mypy",
+          "status": "passed"
+        },
+        {
+          "check_id": "regression_tests",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_format_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "scope",
+          "status": "passed"
+        },
+        {
+          "check_id": "smoke",
+          "status": "passed"
+        },
+        {
+          "check_id": "unit_tests",
+          "status": "passed"
+        }
+      ],
+      "unverified_scenarios": [],
+      "verification_level": "V1"
+    }
+  },
+  "context_sha256": "6cf9bdeda089b76857636cde0226699b89430a82bbd4e8fc356ae8854e475855",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "evidence_sha256": "004a2f0200b69a233509c9a692b865d85326c7fb1c6f5831fb050dc0988a0be5",
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "implementation",
+  "schema_version": "1.0",
+  "spec_sha256": "aea108d0d17b62969e41c3339dc2611ccd4a16b2ec27546d393f1497c5ea1bc0",
+  "subject_commit": "455e36454b25ab6d5179bf5951c45ea2b77a67b7",
+  "task_id": "TASK-0249"
+}

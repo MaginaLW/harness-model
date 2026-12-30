@@ -7,15 +7,17 @@ import json
 from pathlib import Path
 
 import pytest
+from test_advise_command import _assert_advise
 from test_begin_close_commands import classification as base_classification
 from test_begin_close_commands import create_repository, start
 
-from aiflow import ask_service
+from aiflow import ask_service, gate, task_service
 from aiflow.ask_service import prepare_answer, target_state_after_answer, validate_ask_options
 from aiflow.classification_service import _stable_input
 from aiflow.cli import main
 from aiflow.decision_units import parse_decision_units
 from aiflow.errors import ContractError, StateTransitionError, StorageError
+from aiflow.gate import evaluate_gate
 from aiflow.policy import load_policy_bundle
 from aiflow.storage import (
     atomic_write_json,
@@ -25,7 +27,14 @@ from aiflow.storage import (
     resolve_task_path,
 )
 from aiflow.task_service import load_task_record, specification_is_current, transition_task_record
-from tests.e2e.scenario_support import base_unit, cli_fail, cli_ok, snap_files
+from tests.e2e.scenario_support import (
+    base_unit,
+    cli_fail,
+    cli_ok,
+    record_review_doc,
+    snap_files,
+    snap_tree,
+)
 
 ANSWERED_AT = "2026-08-21T00:00:00Z"
 
@@ -300,6 +309,130 @@ def test_answer_cli_persists_decision_freeze_and_state(
     if not mixed:
         cli_ok("begin TASK-0001 --actor implementer")
         assert load_task_record(repo, "TASK-0001").task["current_state"] == "IMPLEMENTING"
+
+
+def test_begin_and_gate_reject_mismatched_ask_bindings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tid = "TASK-0001"
+    repo, op = _prepare_repository(tmp_path, monkeypatch)
+    cli_ok(f"answer {tid} --options-file {op} --select OPT-01 --actor operator --reason choice")
+    record = load_task_record(repo, tid)
+    original = record.events[-1]["payload"]
+    before = snap_tree(repo / ".ai")
+    # Exercise invalid bindings in memory without rewriting the ledger.
+    monkeypatch.setattr(task_service, "load_task_record", lambda *_: record)
+    monkeypatch.setattr(gate, "read_task_record_strict", lambda *_: record)
+    for change in (
+        {"options": None},
+        {"options": {**original["options"], "task_id": "TASK-0002"}},
+        {"options": {**original["options"], "decision_unit_id": "DU-002"}},
+        {"policy_sha256": "0" * 64},
+        {"classification_input_sha256": "0" * 64},
+    ):
+        record.events[-1]["payload"] = {**original, **change}
+        with pytest.raises(ContractError) as error:
+            task_service.begin_task(repo, tid, actor="implementer")
+        assert error.value.code == "BEGIN_ASK_UNANSWERED"
+        assert "GATE_ASK_UNANSWERED" in evaluate_gate(repo, tid).reason_codes
+    assert snap_tree(repo / ".ai") == before
+
+
+@pytest.mark.parametrize("mode", ["pure", "mixed", "co-matched"])
+def test_refrozen_ask_requires_a_current_answer_before_begin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], mode: str
+) -> None:
+    tid = "TASK-0001"
+    repo = create_repository(tmp_path / "repository")
+    start(repo, monkeypatch)
+    td = resolve_task_path(repo, tid)
+    task = load_task_record(repo, tid).task
+    unit = _co_matched_unit() if mode == "co-matched" else base_unit(business_direction_count=2)
+    task["decision_units"] = [unit]
+    if mode == "mixed":
+        task["decision_units"].append(
+            base_unit(decision_unit_id="DU-002", impact_categories=["ci"])
+        )
+    atomic_write_yaml(td / "task.yaml", task)
+    spec = td / "spec.md"
+    spec.write_text(specification(), encoding="utf-8")
+    op = tmp_path / "options.json"
+    atomic_write_json(op, options())
+
+    def answer(selection: str) -> None:
+        cli_ok(f"classify {tid} --actor classifier")
+        assert load_task_record(repo, tid).task["current_state"] == "WAITING_FOR_ASK"
+        assert "GATE_ASK_UNANSWERED" in evaluate_gate(repo, tid).reason_codes
+        cli_ok(
+            "answer",
+            tid,
+            "--options-file",
+            str(op),
+            "--select",
+            selection,
+            "--actor",
+            "operator",
+            "--reason",
+            "choice",
+        )
+
+    def review(review_id: str) -> None:
+        record_review_doc(repo, stage="design", review_id=review_id)
+        cli_ok(f"approve {tid} --type spec --actor reviewer --reason reviewed")
+
+    def assert_reanswer(state: str) -> None:
+        before = snap_tree(td)
+        decision = evaluate_gate(repo, tid)
+        assert "GATE_ASK_UNANSWERED" in decision.reason_codes
+        assert decision.recovery_argv == (("aiflow", "advise", tid),)
+        capsys.readouterr()
+        items = _assert_advise(repo, capsys, state)["advice_items"]
+        assert [i["condition"] for i in items] == ["ask_answer"]
+        assert items[0]["requires_human"] and "WAITING_FOR_ASK" in items[0]["suggested_next_step"]
+        assert snap_tree(td) == before
+
+    answer("OPT-01")
+    original = spec.read_text("utf-8")
+    revised = original.replace("## 目标", "## 目标\nRevised requirement.")
+    spec.write_text(revised, encoding="utf-8")
+    cli_ok(f"freeze {tid} --actor author")
+    if mode != "pure":
+        assert_reanswer("WAITING_FOR_SPEC_REVIEW")
+        review("REV-0001")  # Even a current design approval cannot substitute for ASK.
+    before = snap_tree(td)
+    cli_fail(f"begin {tid} --actor implementer")
+    assert before == snap_tree(td)
+    assert_reanswer("READY_TO_IMPLEMENT")
+
+    (td / "resolution.md").write_text("Renew the decision.\n", encoding="utf-8")
+    route = "ASK" if mode == "pure" else "REVIEW"
+    cli_ok(
+        f"escalate {tid} --to {route} --reason-code spec_changed --impact binding "
+        "--next-step renew --actor operator"
+    )
+    cli_ok(
+        f"resolve {tid} --condition spec_changed --evidence-ref resolution.md "
+        "--reason renewed --actor operator"
+    )
+    answer("OPT-02")
+    current = spec.read_text("utf-8")
+    assert "Revised requirement." in current and "OPT-02" in current
+    assert (td / "events.jsonl").read_bytes().startswith(before["events.jsonl"])
+    assert "GATE_ASK_UNANSWERED" not in evaluate_gate(repo, tid).reason_codes
+    if mode != "pure":
+        assert load_task_record(repo, tid).task["current_state"] == "WAITING_FOR_SPEC_REVIEW"
+        cli_fail(f"begin {tid} --actor implementer")
+        review("REV-0002")
+    else:
+        # Restoring the bytes from an earlier decision must not resurrect that answer.
+        spec.write_text(original, encoding="utf-8")
+        cli_ok(f"freeze {tid} --actor author")
+        cli_fail(f"begin {tid} --actor implementer")
+        assert_reanswer("READY_TO_IMPLEMENT")
+        spec.write_text(current, encoding="utf-8")
+    cli_ok(f"freeze {tid} --actor author")
+    cli_ok(f"begin {tid} --actor implementer")
+    assert load_task_record(repo, tid).task["current_state"] == "IMPLEMENTING"
 
 
 def test_answer_cli_rejects_bad_rules_or_selection_and_recovers(

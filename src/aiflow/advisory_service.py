@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from aiflow.errors import AiflowError, ContractError
-from aiflow.gate import GateDecision, evaluate_gate, needs_design_reapproval
+from aiflow.gate import GateDecision, evaluate_gate, needs_ask_renewal, needs_design_reapproval
 from aiflow.review_service import (
     latest_review_assessment,
     latest_review_event_from_log,
@@ -109,6 +109,10 @@ No ledger steps remain (execution_allowed=false).|status:MERGED|0
 ask_answer|HD|Task is WAITING_FOR_ASK; explicit selection required.|\
 Run `aiflow answer {task_id} --options-file <F> --select <O> ...`.|\
 status:ask_answer,status:WAITING_FOR_ASK|1
+renew_ask|HD|The current specification lacks a matching ASK answer.|\
+Escalate the changed specification on the current route (spec_changed), record the resolution, \
+then reclassify. Obtain a new human selection in WAITING_FOR_ASK and complete any required \
+design review and spec approval.|gate:GATE_ASK_UNANSWERED,task:events.jsonl|1
 verification_result|CM|Task is VERIFYING and awaits verification completion.|\
 Run `aiflow verify {task_id} --finalize --actor <ACTOR>`.|\
 status:VERIFYING,status:verification_result|0
@@ -568,6 +572,9 @@ def _add_condition_advice(
             for cond in s.missing_conditions:
                 _add_blocked_advice(b, s, events, cond)
         b.emit("design_review_stop")
+        return
+    if needs_ask_renewal(s.current_state, codes):
+        b.emit("renew_ask", "ask_answer")
         return
     block_verify = s.verification_run_state == "not_started" or scope_blocked or not policy_known
     # Scope and classification blockers must not hide a lost design approval.
