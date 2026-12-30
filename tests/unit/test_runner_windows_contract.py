@@ -788,7 +788,7 @@ def test_generic_windows_cleanup_budget_includes_writer_close_and_clamps_remaini
 
     def record_sleep(seconds: float) -> None:
         sleeps.append(seconds)
-        generic_kernel.sleep(seconds)
+        generic_kernel.clock += seconds
 
     generic_kernel.call = slow_writer_close  # type: ignore[method-assign]
     monkeypatch.setattr(runner, "sleep", record_sleep)
