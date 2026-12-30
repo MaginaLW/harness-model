@@ -1,0 +1,16 @@
+{
+  "decision_unit_id": "DU-001",
+  "classification_input_sha256": "195e177d4dec9fe9a5fee4a26b304dc6d26984819e7aaa7b8822a87755d05e04",
+  "action_type": "targeted_mutation_v2",
+  "target": "TASK-0245",
+  "parameter_summary": "Round-3 standing delegation authorized single-use local Windows x64 V2 native targeted mutation on updated governed Windows runner cleanup candidate 6bb82333 (base f6959c34, 5 phase-02-critical declarations serially), after resolving independent implementation review REV-0002 findings RF-001 (5s cleanup budget start/check/sleep clamp) and RF-002 (Node max_output_bytes pre-launch strict int validation).",
+  "subject_commit": "6bb823330c44ba9874f90465be934f9eceddcecd",
+  "conditions": [
+    "Require frozen TASK-0245 specification (7ef240bd1cdd819ba604a2d4493d79bfe90688fafef552e18e9e71ac74273241), policy bundle 2.6.0 (d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff), independent design review REV-0001 APPROVE (6d3b38c3e963444cf8d88ec38f48dd07b96c785f214014611189b7f0677732ee), spec approval, and resolved REV-0002 findings RF-001..002. Retain prior consumed receipts action-use-41ba71e5e7b52cd766b98dbd4b11ffee202eb0fc5b0c387a324951caaf39f61b.md and action-use-02dfddbd7109c63da7a8fc443f08f56b18c9e80a6fc93a8dabe248a1a7c96dcf.md unchanged. Match 291 canonical materials with materials_sha256 54f943a7b269077dd2ee72a0f1fc8996c1fbe443c3fc84a72822626b84124309, manifest SHA-256 1dac9624e5a221784d56dc189e5bb225662334b550238b13ecf7587c96d277c0, and runner SHA-256 1e82888aff38325160a1da6a015fcbf0185db31322c8a2560d0832916329d8af.",
+    "Start only after explicit project-owner confirmation within one complete Round-3 local aiflow verify TASK-0245 --actor <independent-verifier> invocation in an isolated local Windows x64 worktree (branch codex/task-0245-windows-runner-v2, Python 3.11, pytest 9.1.1, locked environment, verifier actor distinct from impl45, short temporary root <=12 chars with no .git ancestor). One shared full-coverage pytest run is bounded to 3000 seconds; the eight ordinary process limits sum to 3750 seconds.",
+    "Pre-consumption Windows Job probe is bounded to 10 seconds. For each of the five phase-02-critical declarations (MUT-V2-001..005) allow one baseline and one mutant, each bounded to 60 seconds and 16 KiB per stream. Follow the native contract for early failure or unconfirmed cleanup.",
+    "Stop after completion, failure, or interruption. No automatic retries, cross-repository writes, unauthorized external transfers of logs/secrets, paid external calls, or local machine paths/usernames."
+  ],
+  "expires_at": "2027-01-01T18:00:00Z",
+  "single_use": true
+}
