@@ -1,0 +1,381 @@
+{
+  "base_commit": "f6959c345ffdbd95de15356791bbc82c84895113",
+  "branch": "codex/task-0245-windows-runner-v2",
+  "classification_input_sha256": "195e177d4dec9fe9a5fee4a26b304dc6d26984819e7aaa7b8822a87755d05e04",
+  "content": {
+    "allowed_scope": [
+      "src/aiflow/process_runner.py",
+      "src/aiflow/verification_service.py",
+      "src/aiflow/evidence.py",
+      "tests/unit/test_process_runner.py",
+      "tests/unit/test_runner_windows_contract.py",
+      "tests/unit/test_cleanup_unconfirmed_contract.py"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "修复 Windows 通用验证执行器超时后进程树清理不可靠的问题，清理无法确认时停止后续派发并保留失败证据。",
+        "impact_scope": [
+          "src/aiflow/process_runner.py",
+          "src/aiflow/verification_service.py",
+          "src/aiflow/evidence.py",
+          "tests/unit/test_process_runner.py",
+          "tests/unit/test_runner_windows_contract.py",
+          "tests/unit/test_cleanup_unconfirmed_contract.py"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "diff_summary": {
+      "changed_paths": [
+        ".ai/tasks/TASK-0245/action-use-02dfddbd7109c63da7a8fc443f08f56b18c9e80a6fc93a8dabe248a1a7c96dcf.md",
+        ".ai/tasks/TASK-0245/action-use-41ba71e5e7b52cd766b98dbd4b11ffee202eb0fc5b0c387a324951caaf39f61b.md",
+        ".ai/tasks/TASK-0245/action-v2-targeted-mutation-01.json",
+        ".ai/tasks/TASK-0245/action-v2-targeted-mutation-02.json",
+        ".ai/tasks/TASK-0245/approvals.json",
+        ".ai/tasks/TASK-0245/classification.json",
+        ".ai/tasks/TASK-0245/events.jsonl",
+        ".ai/tasks/TASK-0245/evidence.json",
+        ".ai/tasks/TASK-0245/logs/MUTRUN-20261230T140726Z-db1bf6230d278281/targeted-mutation/evidence.json",
+        ".ai/tasks/TASK-0245/logs/MUTRUN-20261230T140726Z-db1bf6230d278281/targeted-mutation/logs/MUT-V2-001.json",
+        ".ai/tasks/TASK-0245/logs/MUTRUN-20261230T140726Z-db1bf6230d278281/targeted-mutation/logs/MUT-V2-002.json",
+        ".ai/tasks/TASK-0245/logs/MUTRUN-20261230T140726Z-db1bf6230d278281/targeted-mutation/logs/MUT-V2-003.json",
+        ".ai/tasks/TASK-0245/logs/MUTRUN-20261230T140726Z-db1bf6230d278281/targeted-mutation/logs/MUT-V2-004.json",
+        ".ai/tasks/TASK-0245/logs/MUTRUN-20261230T140726Z-db1bf6230d278281/targeted-mutation/logs/MUT-V2-005.json",
+        ".ai/tasks/TASK-0245/logs/MUTRUN-20261230T153425Z-ad3a2334dfcfd407/targeted-mutation/evidence.json",
+        ".ai/tasks/TASK-0245/logs/MUTRUN-20261230T153425Z-ad3a2334dfcfd407/targeted-mutation/logs/MUT-V2-001.json",
+        ".ai/tasks/TASK-0245/logs/MUTRUN-20261230T153425Z-ad3a2334dfcfd407/targeted-mutation/logs/MUT-V2-002.json",
+        ".ai/tasks/TASK-0245/logs/MUTRUN-20261230T153425Z-ad3a2334dfcfd407/targeted-mutation/logs/MUT-V2-003.json",
+        ".ai/tasks/TASK-0245/logs/MUTRUN-20261230T153425Z-ad3a2334dfcfd407/targeted-mutation/logs/MUT-V2-004.json",
+        ".ai/tasks/TASK-0245/logs/MUTRUN-20261230T153425Z-ad3a2334dfcfd407/targeted-mutation/logs/MUT-V2-005.json",
+        ".ai/tasks/TASK-0245/logs/action-launch-02dfddbd7109c63da7a8fc443f08f56b18c9e80a6fc93a8dabe248a1a7c96dcf.json",
+        ".ai/tasks/TASK-0245/logs/action-launch-41ba71e5e7b52cd766b98dbd4b11ffee202eb0fc5b0c387a324951caaf39f61b.json",
+        ".ai/tasks/TASK-0245/review-contexts/6d3b38c3e963444cf8d88ec38f48dd07b96c785f214014611189b7f0677732ee.json",
+        ".ai/tasks/TASK-0245/review-contexts/ebb9a0222d1a7b618141fb55c9111e6a0dfbecd57eafa83d3c66d611ce3bd841.json",
+        ".ai/tasks/TASK-0245/review-package.md",
+        ".ai/tasks/TASK-0245/reviews/REV-0001-r0001.json",
+        ".ai/tasks/TASK-0245/reviews/REV-0002-r0001.json",
+        ".ai/tasks/TASK-0245/spec.md",
+        ".ai/tasks/TASK-0245/task.yaml",
+        ".ai/tasks/TASK-0245/verifier-contexts/e3195bd7ab47a78508bba693e6e00fc75408d84282eda3f8e0c46b2ba5c45bb9.json",
+        "src/aiflow/evidence.py",
+        "src/aiflow/process_runner.py",
+        "src/aiflow/verification_service.py",
+        "tests/unit/test_cleanup_unconfirmed_contract.py",
+        "tests/unit/test_process_runner.py",
+        "tests/unit/test_runner_windows_contract.py"
+      ],
+      "files": [
+        {
+          "additions": 25,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0245/action-use-02dfddbd7109c63da7a8fc443f08f56b18c9e80a6fc93a8dabe248a1a7c96dcf.md"
+        },
+        {
+          "additions": 25,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0245/action-use-41ba71e5e7b52cd766b98dbd4b11ffee202eb0fc5b0c387a324951caaf39f61b.md"
+        },
+        {
+          "additions": 16,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0245/action-v2-targeted-mutation-01.json"
+        },
+        {
+          "additions": 16,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0245/action-v2-targeted-mutation-02.json"
+        },
+        {
+          "additions": 50,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0245/approvals.json"
+        },
+        {
+          "additions": 62,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0245/classification.json"
+        },
+        {
+          "additions": 21,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0245/events.jsonl"
+        },
+        {
+          "additions": 268,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0245/evidence.json"
+        },
+        {
+          "additions": 109,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0245/logs/MUTRUN-20261230T140726Z-db1bf6230d278281/targeted-mutation/evidence.json"
+        },
+        {
+          "additions": 47,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0245/logs/MUTRUN-20261230T140726Z-db1bf6230d278281/targeted-mutation/logs/MUT-V2-001.json"
+        },
+        {
+          "additions": 47,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0245/logs/MUTRUN-20261230T140726Z-db1bf6230d278281/targeted-mutation/logs/MUT-V2-002.json"
+        },
+        {
+          "additions": 47,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0245/logs/MUTRUN-20261230T140726Z-db1bf6230d278281/targeted-mutation/logs/MUT-V2-003.json"
+        },
+        {
+          "additions": 47,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0245/logs/MUTRUN-20261230T140726Z-db1bf6230d278281/targeted-mutation/logs/MUT-V2-004.json"
+        },
+        {
+          "additions": 47,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0245/logs/MUTRUN-20261230T140726Z-db1bf6230d278281/targeted-mutation/logs/MUT-V2-005.json"
+        },
+        {
+          "additions": 109,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0245/logs/MUTRUN-20261230T153425Z-ad3a2334dfcfd407/targeted-mutation/evidence.json"
+        },
+        {
+          "additions": 47,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0245/logs/MUTRUN-20261230T153425Z-ad3a2334dfcfd407/targeted-mutation/logs/MUT-V2-001.json"
+        },
+        {
+          "additions": 47,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0245/logs/MUTRUN-20261230T153425Z-ad3a2334dfcfd407/targeted-mutation/logs/MUT-V2-002.json"
+        },
+        {
+          "additions": 47,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0245/logs/MUTRUN-20261230T153425Z-ad3a2334dfcfd407/targeted-mutation/logs/MUT-V2-003.json"
+        },
+        {
+          "additions": 47,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0245/logs/MUTRUN-20261230T153425Z-ad3a2334dfcfd407/targeted-mutation/logs/MUT-V2-004.json"
+        },
+        {
+          "additions": 47,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0245/logs/MUTRUN-20261230T153425Z-ad3a2334dfcfd407/targeted-mutation/logs/MUT-V2-005.json"
+        },
+        {
+          "additions": 1,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0245/logs/action-launch-02dfddbd7109c63da7a8fc443f08f56b18c9e80a6fc93a8dabe248a1a7c96dcf.json"
+        },
+        {
+          "additions": 1,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0245/logs/action-launch-41ba71e5e7b52cd766b98dbd4b11ffee202eb0fc5b0c387a324951caaf39f61b.json"
+        },
+        {
+          "additions": 45,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0245/review-contexts/6d3b38c3e963444cf8d88ec38f48dd07b96c785f214014611189b7f0677732ee.json"
+        },
+        {
+          "additions": 220,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0245/review-contexts/ebb9a0222d1a7b618141fb55c9111e6a0dfbecd57eafa83d3c66d611ce3bd841.json"
+        },
+        {
+          "additions": 54,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0245/review-package.md"
+        },
+        {
+          "additions": 13,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0245/reviews/REV-0001-r0001.json"
+        },
+        {
+          "additions": 42,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0245/reviews/REV-0002-r0001.json"
+        },
+        {
+          "additions": 76,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0245/spec.md"
+        },
+        {
+          "additions": 81,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0245/task.yaml"
+        },
+        {
+          "additions": 80,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0245/verifier-contexts/e3195bd7ab47a78508bba693e6e00fc75408d84282eda3f8e0c46b2ba5c45bb9.json"
+        },
+        {
+          "additions": 9,
+          "binary": false,
+          "deletions": 3,
+          "path": "src/aiflow/evidence.py"
+        },
+        {
+          "additions": 335,
+          "binary": false,
+          "deletions": 98,
+          "path": "src/aiflow/process_runner.py"
+        },
+        {
+          "additions": 39,
+          "binary": false,
+          "deletions": 19,
+          "path": "src/aiflow/verification_service.py"
+        },
+        {
+          "additions": 1047,
+          "binary": false,
+          "deletions": 0,
+          "path": "tests/unit/test_cleanup_unconfirmed_contract.py"
+        },
+        {
+          "additions": 207,
+          "binary": false,
+          "deletions": 31,
+          "path": "tests/unit/test_process_runner.py"
+        },
+        {
+          "additions": 820,
+          "binary": false,
+          "deletions": 0,
+          "path": "tests/unit/test_runner_windows_contract.py"
+        }
+      ],
+      "totals": {
+        "additions": 4241,
+        "deletions": 151,
+        "files": 36
+      }
+    },
+    "goal": "修复 Windows 通用验证执行器超时后进程树清理不可靠的问题，清理无法确认时停止后续派发并保留失败证据。",
+    "route": "REVIEW",
+    "verification_level": "V2",
+    "verification_summary": {
+      "reproduce_command": [
+        "python",
+        "-m",
+        "aiflow",
+        "verify",
+        "TASK-0245",
+        "--actor",
+        "verifier45"
+      ],
+      "required_checks": [
+        {
+          "check_id": "acceptance",
+          "status": "passed"
+        },
+        {
+          "check_id": "contract",
+          "status": "passed"
+        },
+        {
+          "check_id": "coverage_xml",
+          "status": "passed"
+        },
+        {
+          "check_id": "diff_coverage",
+          "status": "passed"
+        },
+        {
+          "check_id": "independent_verifier",
+          "status": "passed"
+        },
+        {
+          "check_id": "integration",
+          "status": "passed"
+        },
+        {
+          "check_id": "mypy",
+          "status": "passed"
+        },
+        {
+          "check_id": "regression_tests",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_format_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "scope",
+          "status": "passed"
+        },
+        {
+          "check_id": "smoke",
+          "status": "passed"
+        },
+        {
+          "check_id": "targeted_mutation",
+          "status": "passed"
+        },
+        {
+          "check_id": "unit_tests",
+          "status": "passed"
+        }
+      ],
+      "unverified_scenarios": [],
+      "verification_level": "V2"
+    }
+  },
+  "context_sha256": "8501a97b98f3a4ff142eae89b7fbf53398b77d40c4fa3ff4c30fa3acf5e2838e",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "implementation",
+  "schema_version": "2.0",
+  "spec_sha256": "7ef240bd1cdd819ba604a2d4493d79bfe90688fafef552e18e9e71ac74273241",
+  "subject_commit": "6bb823330c44ba9874f90465be934f9eceddcecd",
+  "task_id": "TASK-0245",
+  "verification_snapshot_sha256": "013a81db937eb6e674b84b9df9a2fdacfbc840c32d4b9dbfa9fbd7b3611f523e"
+}
