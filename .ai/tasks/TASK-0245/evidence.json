@@ -206,7 +206,7 @@
   ],
   "generated_at": "2026-12-30T16:33:00Z",
   "mode": "local",
-  "phase": "pre_implementation_review",
+  "phase": "final",
   "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
   "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
   "reproduce_command": [
@@ -222,6 +222,10 @@
     "design": {
       "context_sha256": "6d3b38c3e963444cf8d88ec38f48dd07b96c785f214014611189b7f0677732ee",
       "review_id": "REV-0001"
+    },
+    "implementation": {
+      "context_sha256": "8501a97b98f3a4ff142eae89b7fbf53398b77d40c4fa3ff4c30fa3acf5e2838e",
+      "review_id": "REV-0003"
     }
   },
   "schema_version": "2.0",
