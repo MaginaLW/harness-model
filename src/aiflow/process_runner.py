@@ -769,6 +769,7 @@ def _run_win32_job(
     finally:
         if proc.process and cln != "confirmed":
             stage = "cleanup"
+            stop_dl = monotonic() + 5
             try:
                 rec["terminate_requested"] = True
                 if not (
@@ -779,18 +780,20 @@ def _run_win32_job(
                     exec_err = True
                     err_cls = err_cls or "OSError"
                 close_writers(best_effort=True)
-                stop_dl = monotonic() + 5
-                while not completed():
+                while True:
                     progressed = drain()
-                    if monotonic() >= stop_dl:
+                    done = completed()
+                    now = monotonic()
+                    if now >= stop_dl:
                         exec_err = True
                         err_cls = err_cls or "TimeoutError"
                         break
+                    if done:
+                        if not handle_close_err:
+                            cln = "confirmed"
+                        break
                     if not progressed:
-                        sleep(0.005)
-                else:
-                    if not handle_close_err:
-                        cln = "confirmed"
+                        sleep(min(0.005, stop_dl - now))
             except Exception as err:
                 exec_err = True
                 err_cls = err_cls or err.__class__.__name__
@@ -839,6 +842,8 @@ def run_node_process(
     max_output_bytes: int = 1024 * 1024,
 ) -> NodeProcessResult:
     """Run a caller-authenticated command in a new Windows Job with bounded output."""
+    if type(max_output_bytes) is not int or not 0 < max_output_bytes <= 1024 * 1024:
+        return NodeProcessResult(None, False, b"", b"", False, False, "not_started", True, None)
     collector = _BoundedCollector(max_output_bytes)
     out = _run_win32_job(
         argv,

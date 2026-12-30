@@ -721,3 +721,100 @@ def test_generic_windows_persistent_writer_close_failure_maps_to_unconfirmed_in_
     assert 13 in generic_kernel.closed and generic_kernel.handles == {11}
     assert len(generic_kernel.closed) == len(set(generic_kernel.closed))
     assert generic_kernel.counts["DeleteProcThreadAttributeList"] == 1
+
+
+@pytest.mark.parametrize("bad_limit", [None, False, True, 0, -1, 1024 * 1024 + 1, "1024"])
+def test_node_process_rejects_invalid_max_output_bytes_before_launch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, bad_limit: Any
+) -> None:
+    def forbidden_kernel() -> Any:
+        raise AssertionError("kernel must not be loaded on invalid max_output_bytes")
+
+    monkeypatch.setattr(runner, "_node_kernel", forbidden_kernel)
+    res = runner.run_node_process(
+        (sys.executable, "-I", "-B", "-c", "pass"),
+        cwd=tmp_path,
+        environment={},
+        timeout_seconds=1,
+        max_output_bytes=bad_limit,
+    )
+    assert res.returncode is None and res.timed_out is False
+    assert res.stdout == b"" and res.stderr == b""
+    assert res.stdout_overflow is False and res.stderr_overflow is False
+    assert res.cleanup == "not_started" and res.execution_error is True and res.receipt is None
+
+
+def test_generic_windows_cleanup_budget_includes_termination_and_rejects_over_budget_completion(
+    generic_kernel: GenericFakeKernel, tmp_path: Path
+) -> None:
+    # TerminateJobObject itself consumes the entire 5s cleanup budget even though the process exits;
+    # completion observed at/after the deadline must not confirm cleanup or wait another 5s.
+    generic_kernel.alive = True
+    orig = generic_kernel.call
+
+    def slow_terminate(name: str, args: tuple[Any, ...]) -> Any:
+        res = orig(name, args)
+        if name == "TerminateJobObject":
+            generic_kernel.clock += 5.0
+        return res
+
+    generic_kernel.call = slow_terminate  # type: ignore[method-assign]
+    (res,) = _run_generic(tmp_path, _generic_check(tmp_path, timeout=1))
+    assert res.conclusion == "failed" and res.reason_code == "RUNNER_CLEANUP_UNCONFIRMED"
+    assert res.timed_out is True and res.returncode is None
+    assert generic_kernel.clock == pytest.approx(6.0)
+    assert generic_kernel.counts["TerminateJobObject"] == 1
+    _assert_clean_handles(generic_kernel)
+
+
+def test_generic_windows_cleanup_budget_includes_writer_close_and_clamps_remaining_sleep(
+    generic_kernel: GenericFakeKernel,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    # Assign failure enters cleanup with lingering writer handles; writer close consumes 4.998s,
+    # so the final cleanup sleep must clamp to <= 0.002s instead of oversleeping to 5.003s.
+    generic_kernel.alive = True
+    generic_kernel.fail = ("AssignProcessToJobObject", 1)
+    generic_kernel.termination_effective = False
+    orig = generic_kernel.call
+    sleeps: list[float] = []
+
+    def slow_writer_close(name: str, args: tuple[Any, ...]) -> Any:
+        res = orig(name, args)
+        if name == "CloseHandle" and generic_kernel.handle(args[0]) == 11:
+            generic_kernel.clock += 4.998
+        return res
+
+    def record_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        generic_kernel.sleep(seconds)
+
+    generic_kernel.call = slow_writer_close  # type: ignore[method-assign]
+    monkeypatch.setattr(runner, "sleep", record_sleep)
+    outcome = runner._run_child((sys.executable, "-I", "-B", "-c", "pass"), tmp_path, {}, 2)
+    assert outcome.cleanup == "unknown" and outcome.exec_error is True
+    assert outcome.returncode is None
+    assert sleeps and sleeps[-1] == pytest.approx(0.002)
+    assert generic_kernel.clock == pytest.approx(5.0)
+    _assert_clean_handles(generic_kernel)
+
+
+def test_generic_windows_cleanup_confirms_when_termination_finishes_within_shared_budget(
+    generic_kernel: GenericFakeKernel, tmp_path: Path
+) -> None:
+    generic_kernel.alive = True
+    orig = generic_kernel.call
+
+    def bounded_terminate(name: str, args: tuple[Any, ...]) -> Any:
+        res = orig(name, args)
+        if name == "TerminateJobObject":
+            generic_kernel.clock += 4.99
+        return res
+
+    generic_kernel.call = bounded_terminate  # type: ignore[method-assign]
+    (res,) = _run_generic(tmp_path, _generic_check(tmp_path, timeout=1))
+    assert res.conclusion == "failed" and res.reason_code == "RUNNER_TIMEOUT"
+    assert res.timed_out is True and res.returncode is None
+    assert generic_kernel.clock == pytest.approx(5.99)
+    _assert_clean_handles(generic_kernel)
