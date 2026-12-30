@@ -71,8 +71,8 @@ goal: Require the current ASK answer after spec refreeze, align begin, Gate and 
 repository_id: b85e5a53-4935-4436-bdbc-c26a241bfae8
 schema_version: '1.0'
 spec_frozen_at: '2026-12-30T00:38:07Z'
-subject_commit: 229b2355a87030bc4172f115a6e15eabb5ff722c
+subject_commit: 455e36454b25ab6d5179bf5951c45ea2b77a67b7
 task_id: TASK-0249
-updated_at: '2026-12-30T00:40:28Z'
+updated_at: '2026-12-30T00:43:06Z'
 worktree_dirty: false
 worktree_dirty_paths: []
