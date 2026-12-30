@@ -12,5 +12,20 @@
     "spec_sha256": "aea108d0d17b62969e41c3339dc2611ccd4a16b2ec27546d393f1497c5ea1bc0",
     "subject_commit": "229b2355a87030bc4172f115a6e15eabb5ff722c",
     "task_id": "TASK-0249"
+  },
+  {
+    "actor": "project-owner",
+    "approval_type": "code",
+    "approved_at": "2026-12-30T01:08:21Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "229b2355a87030bc4172f115a6e15eabb5ff722c",
+    "decision_unit_id": "DU-001",
+    "evidence_sha256": "004a2f0200b69a233509c9a692b865d85326c7fb1c6f5831fb050dc0988a0be5",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权，当前实施提交 455e3645 及其正式 V1 证据经独立实施审查 REV-0002 批准，无未决严重或高危事项。10 项检查通过，前序任务与失败证据原样保留。合并须另行核验 Gate 与当前 PR 头的必需检查。",
+    "schema_version": "1.0",
+    "spec_sha256": "aea108d0d17b62969e41c3339dc2611ccd4a16b2ec27546d393f1497c5ea1bc0",
+    "subject_commit": "455e36454b25ab6d5179bf5951c45ea2b77a67b7",
+    "task_id": "TASK-0249"
   }
 ]
