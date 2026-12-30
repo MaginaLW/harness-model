@@ -13,6 +13,8 @@ from typing import Any
 
 import pytest
 
+from aiflow.ask_service import answer_task
+from aiflow.classification_service import classify_task
 from aiflow.cli import main
 from aiflow.decision_units import classification_input_digest, parse_decision_units
 from aiflow.policy import load_policy_bundle
@@ -20,6 +22,12 @@ from aiflow.status_service import summarize_task
 from aiflow.storage import atomic_write_json, atomic_write_yaml, read_task_json, resolve_task_path
 from aiflow.task_service import freeze_task, load_task_record, transition_task_record
 from tests._support import run_git, seed_tree_sha256
+from tests.e2e.scenario_support import (
+    complete_spec,
+    scenario_expected,
+    scenario_input,
+    write_options,
+)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 REPOSITORY_ID = "123e4567-e89b-42d3-a456-426614174000"
@@ -103,6 +111,27 @@ def make_ready(
     repository: Path, *, route: str = "AUTO", freeze_spec: bool = True, valid_approval: bool = False
 ) -> None:
     td = repository / ".ai/tasks/TASK-0001"
+    if route == "ASK" and freeze_spec:
+        scenario = "ask-conflict-strategy"
+        unit = scenario_input(scenario)
+        unit["impact_scope"] = ["src/app/conflicts.py"]
+        unit["change_characteristics"]["code_modified"] = True
+        task = load_task_record(repository, "TASK-0001").task
+        task["decision_units"] = [unit]
+        atomic_write_yaml(td / "task.yaml", task)
+        (td / "spec.md").write_text(complete_spec(unit), encoding="utf-8")
+        classified = classify_task(repository, "TASK-0001", actor="tester")
+        assert classified["effective_route"] == "ASK"
+        assert classified["effective_verification_level"] == "V1"
+        answer_task(
+            repository,
+            "TASK-0001",
+            options_file=write_options(repository, scenario_expected(scenario)),
+            selected_option_id="OPT-01",
+            actor="tester",
+            reason="Use Markdown in the test repository",
+        )
+        return
     transition_task_record(
         repository,
         "TASK-0001",
