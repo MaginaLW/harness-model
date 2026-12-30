@@ -12,5 +12,22 @@
     "spec_sha256": "7ef240bd1cdd819ba604a2d4493d79bfe90688fafef552e18e9e71ac74273241",
     "subject_commit": "f6959c345ffdbd95de15356791bbc82c84895113",
     "task_id": "TASK-0245"
+  },
+  {
+    "action_sha256": "41ba71e5e7b52cd766b98dbd4b11ffee202eb0fc5b0c387a324951caaf39f61b",
+    "actor": "project-owner",
+    "approval_type": "action",
+    "approved_at": "2026-12-30T13:22:31Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "f6959c345ffdbd95de15356791bbc82c84895113",
+    "decision_unit_id": "DU-001",
+    "expires_at": "2027-01-01T14:00:00Z",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权: independent reviewer (mcp-toolchain-reviewer) verified and approved action-v2-targeted-mutation-01.json (PASS, 0 open findings, canonical_action_sha256=41ba71e5e7b52cd766b98dbd4b11ffee202eb0fc5b0c387a324951caaf39f61b) for single-use TASK-0245 DU-001 local Windows x64 V2 targeted mutation on subject_commit 140a0aa6, implementing the 2026-12-29 direct project-owner authorization for Stage C.",
+    "schema_version": "1.0",
+    "single_use": true,
+    "spec_sha256": "7ef240bd1cdd819ba604a2d4493d79bfe90688fafef552e18e9e71ac74273241",
+    "subject_commit": "140a0aa67644fc86ecc1d88b1c426d6bd187b253",
+    "task_id": "TASK-0245"
   }
 ]
