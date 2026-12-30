@@ -31,8 +31,8 @@
 
 ## 证据
 
-- **阶段 B 轻量定向与三代实机**：`uv lock --check`、`uv sync --locked --all-extras --offline --check`、`uv pip check`、导入路径校验、Ruff、格式化、mypy、`git diff --check` 与 `resolve_task.py --route` 全绿；受影响 3 个单测 + `test_node_process.py` 共 `120 passed in 33.10s`；忽略区三代实机用例 `build/local/preparation/test_windows_writer.py` 带 `conftest`（`2 passed in 8.33s`）与 `--noconftest`（`2 passed in 8.28s`）均证实父/子/写者返回瞬态与 3 秒后全退 `138` 且无残留标记。
-- **阶段 C 第 2 轮正式本地 Windows x64 V2（独立验证者 `verifier45`，动作 `02dfddbd`，运行 `run-20261230T150940232783Z`）**：
+- **已验证（阶段 B 轻量定向与三代实机）**：`uv lock --check`、`uv sync --locked --all-extras --offline --check`、`uv pip check`、导入路径校验、Ruff、格式化、mypy、`git diff --check` 与 `resolve_task.py --route` 全绿；受影响 3 个单测 + `test_node_process.py` 共 `120 passed in 33.10s`；忽略区三代实机用例 `build/local/preparation/test_windows_writer.py` 带 `conftest`（`2 passed in 8.33s`）与 `--noconftest`（`2 passed in 8.28s`）均证实父/子/写者返回瞬态与 3 秒后全退 `138` 且无残留标记。
+- **已验证（阶段 C 第 2 轮正式本地 Windows x64 V2，独立验证者 `verifier45`，动作 `02dfddbd`，运行 `run-20261230T150940232783Z`）**：
   - 14/14 必需检查全过，`conclusion = "passed"`，`verification_snapshot_sha256 = e37782709ebacebda75e9e454f68b2b73d37f63c62f6f6e73160e15bcde9961d`；
   - 共享全量覆盖率 pytest：`1,440 passed, 12 skipped, 0 failed in 1,475.49s`；核心综合覆盖率 `93%`（分支 `88.44%`），差异覆盖率 `96%`（`evidence.py` `100%`、`process_runner.py` `96.1%`、`verification_service.py` `100%`）；
   - 定向变异 `MUTRUN-20261230T153425Z-ad3a2334dfcfd407`：`MUT-V2-001..005` `5/5 killed`（`mutation_evidence_sha256 = 9bed6de4c91ed2a453654323e4054afad49cbbbdccce6e40c2f2f2adcac5149e`），`consume_targeted_mutation_evidence` 独立重放通过；
