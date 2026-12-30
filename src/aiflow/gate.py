@@ -19,7 +19,7 @@ from aiflow.git_context import collect_git_context, commits_are_ancestral
 from aiflow.mutation_evidence import consume_targeted_mutation_evidence
 from aiflow.policy import PolicyBundle, is_node_policy, is_node_policy_candidate, load_policy_bundle
 from aiflow.review_service import latest_review_assessment, latest_review_event_from_log
-from aiflow.routing import ROUTE_ORDER, entry_requires_ask, route_task
+from aiflow.routing import ROUTE_ORDER, route_task
 from aiflow.scope import (
     AutoPreflightFacts,
     assess_auto_scope,
@@ -31,7 +31,7 @@ from aiflow.scope import (
 )
 from aiflow.storage import read_task_json, resolve_task_path
 from aiflow.task_limits import design_only
-from aiflow.task_service import read_task_record_strict
+from aiflow.task_service import ask_answer_status, read_task_record_strict
 from aiflow.verification_level import verification_for_task
 from aiflow.verifier_service import (
     base_freshness,
@@ -131,6 +131,13 @@ class GateDecision:
         )
 
 
+def needs_ask_renewal(state: str, codes: Sequence[str]) -> bool:
+    """An answer can only be recorded after returning to WAITING_FOR_ASK."""
+    return state in {"READY_TO_IMPLEMENT", "WAITING_FOR_SPEC_REVIEW"} and (
+        "GATE_ASK_UNANSWERED" in codes
+    )
+
+
 def needs_design_reapproval(state: str, level: str, codes: Sequence[str]) -> bool:
     """Identify a lost design approval after entering the implementation lifecycle."""
     return (
@@ -190,10 +197,14 @@ def evaluate_gate_facts(facts: GateFacts) -> GateDecision:
     rec = tuple(dict.fromkeys(hit[c] for c in ordered))
     if f.design_review_stop:
         rec = (hit["GATE_DESIGN_REVIEW_STOP"],)
-    elif needs_design_reapproval(f.current_state, f.verification_level, ordered) or (
-        not v2 and f.current_state == "APPROVED_FOR_MERGE" and "GATE_CODE_APPROVAL_STALE" in hit
+    elif (
+        needs_ask_renewal(f.current_state, ordered)
+        or needs_design_reapproval(f.current_state, f.verification_level, ordered)
+        or (
+            not v2 and f.current_state == "APPROVED_FOR_MERGE" and "GATE_CODE_APPROVAL_STALE" in hit
+        )
     ):
-        # An approval retry here is invalid or idempotent and cannot bind a new review.
+        # Retrying answer or approve here cannot bind a new decision.
         rec = (("aiflow", "advise", tid),)
     return GateDecision(tid, not ordered, f.route, f.verification_level, ordered, rec)
 
@@ -600,11 +611,9 @@ def evaluate_gate(
         "evidence_current": loc_fresh,
     }
     entries = cls["classifications"]
-    ask_ids = {
-        str(e["decision_unit_id"])
-        for e in entries
-        if isinstance(e, Mapping) and entry_requires_ask(e)
-    }
+    ask_required, ask_answered = ask_answer_status(
+        cls, rec.events, spec_sha256=spec_sha, policy_sha256=policy.sha256
+    )
     rev_ids = {
         str(e["decision_unit_id"])
         for e in entries
@@ -623,16 +632,6 @@ def evaluate_gate(
     auto_ok = str(cls.get("effective_route")) != "AUTO" or _auto_preflight_ok(
         root, task_id, task, units, policy, ch.committed, tuple(allowed), spec_sha, cls_cur
     )
-    ans_ids = {
-        str(opts.get("decision_unit_id"))
-        for e in rec.events
-        if e.get("event_type") == "ask_answered"
-        and isinstance((p := e.get("payload")), Mapping)
-        and isinstance((opts := p.get("options")), Mapping)
-        and p.get("specification_sha256") == spec_sha
-        and p.get("policy_sha256") == policy.sha256
-        and p.get("classification_input_sha256") == cls.get("classification_input_sha256")
-    }
     ext_v2 = level == "V2" and ext_ev is not None
     loc_v2_ok = not ext_v2 or (
         loc_fresh
@@ -670,13 +669,13 @@ def evaluate_gate(
             str(task.get("current_state")),
             str(cls.get("effective_route")),
             str(level),
-            bool(ask_ids),
+            ask_required,
             bool(rev_ids),
             repo_ok,
             c_sc.passed and g_sc.passed and auto_ok,
             cls_cur,
             task.get("frozen_spec_sha256") == spec_sha,
-            ask_ids.issubset(ans_ids),
+            ask_answered,
             "spec" in app_cur,
             ev_cur,
             ev_pass,

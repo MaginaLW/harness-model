@@ -1,0 +1,41 @@
+{
+  "base_commit": "229b2355a87030bc4172f115a6e15eabb5ff722c",
+  "branch": "codex/ask-current-spec",
+  "classification_input_sha256": "e03bf29dc479ff1614a732f301e841963f4050ac8969c524ec7849f5b1f81b85",
+  "content": {
+    "allowed_scope": [
+      "src/aiflow/task_service.py",
+      "src/aiflow/gate.py",
+      "src/aiflow/advisory_service.py",
+      "tests/integration/test_answer_command.py"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Require a current ASK answer before implementation after a spec refreeze. Align begin and Gate, guide users to re-answer, and test pure ASK, mixed and co-matched REVIEW recovery.",
+        "impact_scope": [
+          "src/aiflow/task_service.py",
+          "src/aiflow/gate.py",
+          "src/aiflow/advisory_service.py",
+          "tests/integration/test_answer_command.py"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "goal": "Require a current ASK answer before implementation after a spec refreeze. Align begin and Gate, guide users to re-answer, and test pure ASK, mixed and co-matched REVIEW recovery.",
+    "route": "REVIEW",
+    "verification_level": "V1"
+  },
+  "context_sha256": "7a801e766d8e2a09e85460b9e5ddf545332d1e498c641166f4a46ebcbcf4b798",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "design",
+  "schema_version": "1.0",
+  "spec_sha256": "cde975f68d040cf43fd87e11493386f1af142fa0e2e4a8936fd01f7affd095cf",
+  "task_id": "TASK-0248"
+}
