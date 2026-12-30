@@ -67,8 +67,8 @@ goal: Require a current ASK answer before implementation after a spec refreeze. 
 repository_id: b85e5a53-4935-4436-bdbc-c26a241bfae8
 schema_version: '1.0'
 spec_frozen_at: '2026-12-30T00:05:06Z'
-subject_commit: 229b2355a87030bc4172f115a6e15eabb5ff722c
+subject_commit: 9f97cbdc4fd83dc7a38740ea95ac2f1f7bccd0bd
 task_id: TASK-0248
-updated_at: '2026-12-30T00:06:26Z'
+updated_at: '2026-12-30T00:12:04Z'
 worktree_dirty: false
 worktree_dirty_paths: []
