@@ -132,3 +132,78 @@ def test_build_dashboard_generates_offline_html_and_digest(tmp_path: Path) -> No
     assert "harness-model Milestone Digest" in digest
     assert "/7 GREEN" in digest
     assert len(digest.splitlines()) <= 35
+
+
+def test_retained_superseded_blocked_detection_is_fail_closed(tmp_path: Path) -> None:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("evaluate_readiness_mod", EVAL_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    payload = mod.evaluate_readiness(ROOT)
+    by_id = {g["id"]: g for g in payload["gates"]}
+    retained = by_id["F1"]["details"]["retained_superseded_blocked"]
+    assert "TASK-0246" in retained and "TASK-0248" in retained
+    assert by_id["F1"]["details"]["zero_inflight_tasks"] is True
+    assert payload["gates_passed"] == 7
+    assert payload["freeze_eligible"] is True
+    assert payload["recommendation"] == "READY_TO_FREEZE_V1_0_0"
+
+    def _write_events(task_id: str, events: list[dict[str, object]]) -> None:
+        task_dir = tmp_path / ".ai/tasks" / task_id
+        task_dir.mkdir(parents=True, exist_ok=True)
+        (task_dir / "events.jsonl").write_text(
+            "\n".join(json.dumps(ev) for ev in events) + "\n",
+            encoding="utf-8",
+        )
+
+    retained_event = {
+        "event_type": "task_blocked",
+        "to_state": "BLOCKED",
+        "payload": {
+            "next_step": "Retain TASK-9001 unchanged after blocking in a successor REVIEW task."
+        },
+    }
+    _write_events("TASK-9001", [retained_event])
+    assert mod._is_retained_superseded_blocked(tmp_path, "TASK-9001", []) is False
+    assert (
+        mod._is_retained_superseded_blocked(
+            tmp_path,
+            "TASK-9001",
+            [("TASK-9002", "Unrelated merged task without citation")],
+        )
+        is False
+    )
+    assert (
+        mod._is_retained_superseded_blocked(
+            tmp_path,
+            "TASK-9001",
+            [("TASK-9002", "Retain blocked TASK-9001 unchanged and deliver fix.")],
+        )
+        is True
+    )
+
+    non_retained_event = {
+        "event_type": "task_blocked",
+        "to_state": "BLOCKED",
+        "payload": {"next_step": "Wait for human resolution of TASK-9003."},
+    }
+    _write_events("TASK-9003", [non_retained_event])
+    assert (
+        mod._is_retained_superseded_blocked(
+            tmp_path,
+            "TASK-9003",
+            [("TASK-9004", "Retain blocked TASK-9003 unchanged.")],
+        )
+        is False
+    )
+    assert (
+        mod._is_retained_superseded_blocked(
+            tmp_path,
+            "TASK-9001",
+            [("TASK-9001", "Retain blocked TASK-9001 unchanged.")],
+        )
+        is False
+    )

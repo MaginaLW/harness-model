@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- **展示就绪评分卡 `F1` 留档前序识别与文档同步（安全面）**：更新 `examples/showcase/evaluate_readiness.py`，在 `F1` 的 `zero_inflight_tasks` 判定中 fail-closed 识别由 `MERGED` 后继明确取代并保留的 `BLOCKED` 前序任务（当前为 `TASK-0246` / `TASK-0248`，未获后继合入引用的 `BLOCKED` 任务仍保持阻断），并在 `tests/integration/test_showcase_dashboard.py` 补齐正负向回归；同步 `README.md` 工程足迹与 `CHANGELOG.md` 近期合并记录。
+- **规格重冻后强制要求当期 ASK 答复（`TASK-0249`，`PR #352` / `#353`）**：在 `src/aiflow/task_service.py` 与 `src/aiflow/gate.py` 共享只读判定，阻止规格变更重冻后沿用旧 ASK 答复启动实施，对齐 `aiflow begin`、`aiflow gate` 与 `aiflow advise` 恢复指引，并通过真实分类与答复修复共享 ASK 夹具（保留前序阻塞账本 `TASK-0248` 原样不变）。
+- **评审取代或修订更新后失效旧 V0/V1 REVIEW 批准（`TASK-0247`，`PR #350` / `#351`）**：在 `src/aiflow/gate.py`、`src/aiflow/status_service.py` 与 `src/aiflow/advisory_service.py` 将 V0/V1 `REVIEW` 批准严格绑定至当前有效评审阶段、编号、整数修订与上下文摘要，防止设计或实现评审退回或被取代后误沿用旧批准，并补齐真实设计批准夹具（保留前序阻塞账本 `TASK-0246` 原样不变）。
+
 ## 0.6.3 - 2026-12-26
 
 - **版本基线升级（`TASK-0242`）**：源码包、`__version__`、`CLI_VERSION`、`uv.lock`、`README.md` 及展示回退标签由 `0.6.2` 升级至 `0.6.3`，收敛纳入 `TASK-0226`–`TASK-0241` 共 8 项功能与治理加固（CLI 帮助与 `observe` 编码安全、便携外部 Python CI 3-Job 加固与 `closeout_check` 严格模式、Git/路径/评审摘要边界加固、`advise` 复审修复、`--stop-after design-review`、公开仓回执验证器核对、Windows 禁硬链目录排他发布、外仓 Python Policy 与 PEP 735 兼容）及测试维护 `PR #345`（Windows Job 溢出退出码 `138` 兼容）；`POLICY_VERSION` 保持 `2.6.0`、`BUNDLE_VERSION` 保持 `1.0`，第三方依赖零变更；`v0.6.3` annotated tag 与 GitHub Release 留待合入 `main` 后由项目所有者执行。
