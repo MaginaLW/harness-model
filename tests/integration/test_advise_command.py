@@ -8,6 +8,7 @@ import sys
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -37,6 +38,38 @@ SPEC_TEXT = (
     "## 非目标\n- None\n\n## 验收条件\n- Pass\n\n## 禁止动作\n- None\n\n"
     "## 错误行为\n- Fail closed\n\n## 回滚\n- Revert\n"
 )
+
+
+def _assert_compact(repo: Path, capsys: pytest.CaptureFixture[str], full: dict[str, Any]) -> None:
+    before = snap_tree(repo / ".ai")
+    with patch("aiflow.cli.advise_task", wraps=advisory_service.advise_task) as query:
+        assert main(["advise", full["task_id"], "--format", "compact"]) == 0
+        query.assert_called_once_with(repo, full["task_id"])
+    out = capsys.readouterr()
+    assert not out.err and out.out.count("\n") == 1
+    assert snap_tree(repo / ".ai") == before
+    compact = json.loads(out.out)
+    assert compact["execution_allowed"] is False
+    assert len(out.out.encode()) < len(json.dumps(full, ensure_ascii=False).encode())
+    expected = deepcopy(full)
+    for key in (
+        "schema_version",
+        "design_version",
+        "mode",
+        "purpose",
+        "probability_status",
+        "permission_effect",
+        "ledger_effect",
+        "repository_id",
+    ):
+        del expected[key]
+    for key in ("base_commit", "frozen_spec_sha256", "policy_sha256"):
+        del expected["bindings"][key]
+    for item in expected["advice_items"]:
+        del item["item_id"]
+        if full["lifecycle_state"] not in {"BLOCKED", "ESCALATED"}:
+            del item["reason"]
+    assert compact == expected
 
 
 def _assert_advise(repo: Path, capsys: pytest.CaptureFixture[str], state: str) -> dict[str, Any]:
@@ -132,6 +165,8 @@ def test_advise_across_review_lifecycle_and_deep_subdirectory(
     assert main(["start", "--objective", "bounded review lifecycle", "--allow", "tracked.txt"]) == 0
     capsys.readouterr()
     new_rep = _assert_advise(repo, capsys, "NEW")
+    assert new_rep["native_constraints"]["gate_passed"] is None
+    _assert_compact(repo, capsys, new_rep)
     assert [i["category"] for i in new_rep["advice_items"]] == ["continue_mechanical"] and new_rep[
         "bindings"
     ]["policy_sha256"] is None
@@ -171,6 +206,7 @@ def test_advise_across_review_lifecycle_and_deep_subdirectory(
     capsys.readouterr()
 
     spec_rev = _assert_advise(repo, capsys, "WAITING_FOR_SPEC_REVIEW")
+    _assert_compact(repo, capsys, spec_rev)
     assert [(i["category"], i["condition"]) for i in spec_rev["advice_items"]] == [
         ("continue_mechanical", "design_review"),
         ("residual_human_decision", "spec_approval"),
@@ -316,6 +352,7 @@ def test_advise_across_review_lifecycle_and_deep_subdirectory(
     assert main(["approve", "TASK-0001", "--type", "code", "--actor", "po", "--reason", "ok"]) == 0
     capsys.readouterr()
     fresh = _assert_advise(repo, capsys, "APPROVED_FOR_MERGE")
+    _assert_compact(repo, capsys, fresh)
     assert fresh["native_constraints"]["gate_passed"] is True and (
         fresh["advice_items"][0]["category"],
         fresh["advice_items"][0]["condition"],
@@ -327,6 +364,7 @@ def test_advise_across_review_lifecycle_and_deep_subdirectory(
     stale_app[-1]["subject_commit"] = "0" * 40
     atomic_write_json(app_p, stale_app)
     stale_rep = _assert_advise(repo, capsys, "APPROVED_FOR_MERGE")
+    _assert_compact(repo, capsys, stale_rep)
     assert stale_rep["native_constraints"]["gate_passed"] is False and any(
         i["category"] == "residual_human_decision" for i in stale_rep["advice_items"]
     )
@@ -367,10 +405,15 @@ def test_advise_waiting_for_ask_blocked_and_missing(
 ) -> None:
     repo = create_test_repo(tmp_path / "repo")
     monkeypatch.chdir(repo)
-    assert (
-        main(["advise", "TASK-9999", "--format", "json"]) == 1
-        and {"code", "message"} <= json.loads(capsys.readouterr().err).keys()
-    )
+    for fmt in ("json", "compact"):
+        assert main(["advise", "TASK-9999", "--format", fmt]) == 1
+        error = capsys.readouterr()
+        assert not error.out and {"code", "message"} <= json.loads(error.err).keys()
+    for command, fmt in (("advise", "invalid"), ("status", "compact")):
+        with pytest.raises(SystemExit) as exc:
+            main([command, "TASK-0001", "--format", fmt])
+        assert exc.value.code == 2
+        assert not capsys.readouterr().out
     assert main(["start", "--objective", "ask and block", "--allow", "tracked.txt"]) == 0
     resolve_task_path(repo, "TASK-0001", "spec.md").write_text(SPEC_TEXT, encoding="utf-8")
     task_p = resolve_task_path(repo, "TASK-0001", "task.yaml")
@@ -413,6 +456,7 @@ def test_advise_waiting_for_ask_blocked_and_missing(
     )
     capsys.readouterr()
     blk = _assert_advise(repo, capsys, "BLOCKED")
+    _assert_compact(repo, capsys, blk)
     assert (blk["advice_items"][0]["category"], blk["advice_items"][0]["condition"]) == (
         "repair_in_scope",
         "block_resolution",
@@ -493,6 +537,7 @@ def test_advise_terminal_merged_after_branch_deleted_and_error_visibility(
     assert main(["advise", "TASK-0001", "--format", "json"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert "native_constraints" in payload
+    _assert_compact(repo, capsys, payload)
     assert [(i["category"], i["condition"]) for i in payload["advice_items"]] == [
         ("continue_mechanical", "merged")
     ]
@@ -586,6 +631,7 @@ def test_advise_issue_293_unstarted_verification_drift_and_rec11_contrast(
     # no conflicting legacy implementation_result / subject_sync verify advice leaks.
     (repo / "tracked.txt").write_text("edit-1\n", encoding="utf-8")
     r_dirty = _assert_advise(repo, capsys, "IMPLEMENTING")
+    _assert_compact(repo, capsys, r_dirty)
     assert (
         r_dirty["native_constraints"]["verification_run_state"] == "not_started"
         and r_dirty["native_constraints"]["verification_drift_reason"]
@@ -1091,6 +1137,7 @@ def test_advise_issue_293_unstarted_verification_drift_and_rec11_contrast(
         (r_mix / "tracked.txt").write_text(orig_tracked, encoding="utf-8")
         capsys.readouterr()
         del_unstaged = _assert_advise(r_mix, capsys, state)
+        _assert_compact(r_mix, capsys, del_unstaged)
         assert [i["condition"] for i in del_unstaged["advice_items"]] == [
             "verification_not_started"
         ]
@@ -1140,6 +1187,7 @@ def test_advise_issue_293_unstarted_verification_drift_and_rec11_contrast(
         (r_mix / ".ai/tasks/TASK-0002/task.yaml").unlink()
         capsys.readouterr()
         fr_rep = _assert_advise(r_mix, capsys, state)
+        _assert_compact(r_mix, capsys, fr_rep)
         assert [i["condition"] for i in fr_rep["advice_items"]] == ["verification_not_started"]
         fr_step = fr_rep["advice_items"][0]["suggested_next_step"]
         assert (
@@ -1173,6 +1221,13 @@ def test_advise_issue_293_unstarted_verification_drift_and_rec11_contrast(
             payload=pl,
             satisfied_preconditions=pre,
         )
+    (r_mix / "tracked.txt").write_text("changed after failure\n", encoding="utf-8")
+    capsys.readouterr()
+    failed = _assert_advise(r_mix, capsys, "FAILED")
+    _assert_compact(r_mix, capsys, failed)
+    assert failed["advice_items"][0]["condition"] == "verification_not_started"
+    assert "aiflow escalate" in failed["advice_items"][0]["suggested_next_step"]
+    (r_mix / "tracked.txt").write_text(orig_tracked, encoding="utf-8")
     oth_esc = r_mix / ".ai/tasks/TASK-0002/task.yaml"
     oth_esc.parent.mkdir(parents=True, exist_ok=True)
     oth_esc.write_text("schema_version: '1.0'\n# esc\n", encoding="utf-8")
