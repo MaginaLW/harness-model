@@ -21,7 +21,7 @@ from tests._support import run_git
 
 ROOT = Path(__file__).resolve().parents[2]
 GATE_CODE_COUNT_RE = re.compile(
-    r"(?:\b(\d+)-code\b(?=[^\n]*\bgate\b)|\bgate\b[^\n]*?\(\s*(\d+)\s+fail-closed codes\b)",
+    r"(?:\b(\d+)-code\b(?=[^\n]*\bgate\b)|\bgate\b[^\n]*?\([ \t]*(\d+)[ \t]+fail-closed codes\b)",
     flags=re.IGNORECASE,
 )
 TEST_PATH_RE = re.compile(r"\btests/[A-Za-z0-9_./-]+\.py\b")
@@ -250,6 +250,9 @@ def test_version_metrics_and_gate_counts_match_source(monkeypatch: pytest.Monkey
     assert f"`v{version}` · Policy `{policy_version}`" in readme
     assert f"v{version} · Policy {policy_version}" in readme
     assert f"`{core_modules}` modules" in readme
+
+    assert GATE_CODE_COUNT_RE.search("Gate (\n20 fail-closed codes)") is None
+    assert GATE_CODE_COUNT_RE.search("19-code unrelated phrase without target") is None
 
     for rel, expected_claims in (
         ("README.md", 3),
