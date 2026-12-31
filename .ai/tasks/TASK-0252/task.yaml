@@ -64,8 +64,8 @@ goal: Provide an opt-in compact JSON format for aiflow advise that preserves all
 repository_id: b85e5a53-4935-4436-bdbc-c26a241bfae8
 schema_version: '1.0'
 spec_frozen_at: '2026-12-31T12:37:00Z'
-subject_commit: 300b5c884ed5ef861db52c1be29f7dd91bad0bba
+subject_commit: 2a6a223bf06bd9c0a09e32193914f97b602a523a
 task_id: TASK-0252
-updated_at: '2026-12-31T12:38:43Z'
+updated_at: '2026-12-31T12:42:52Z'
 worktree_dirty: false
 worktree_dirty_paths: []
