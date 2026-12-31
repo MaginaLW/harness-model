@@ -7,11 +7,13 @@ import math
 import re
 import subprocess
 import sys
+import xml.etree.ElementTree as ET
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
 DEFAULT_DOMAINS: tuple[tuple[str, str], ...] = (("core", "src/aiflow"),)
+_MIN_COVERAGE = 85
 _BASE_SHA_RE = re.compile(r"[0-9a-f]{40}")
 _DOMAIN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 
@@ -55,6 +57,21 @@ def _validate_domains(domains: Sequence[tuple[str, str]]) -> tuple[tuple[str, st
     return tuple(out)
 
 
+def _branch_counts(xml: Path, name: str) -> tuple[int, int]:
+    """Use exact domain counts because coverage.py rounds the XML branch-rate."""
+    root = ET.parse(xml).getroot()
+    _req(root.tag == "coverage", f"{name}: expected a coverage report")
+    covered = root.get("branches-covered", "")
+    valid = root.get("branches-valid", "")
+    _req(
+        all(re.fullmatch(r"[0-9]+", value) for value in (covered, valid)),
+        f"{name}: missing or invalid branch counts",
+    )
+    hits, possible = int(covered), int(valid)
+    _req(hits <= possible, f"{name}: covered branches exceed valid branches")
+    return hits, possible
+
+
 def check_coverage(
     repository: Path,
     run_dir: Path,
@@ -64,7 +81,7 @@ def check_coverage(
     coverage_factory: Callable[..., Any] | None = None,
     run_subprocess: Callable[..., subprocess.CompletedProcess[Any]] | None = None,
 ) -> int:
-    """Report all domain files, then check each domain's changed lines."""
+    """Enforce total, branch and changed-line coverage independently per domain."""
     _req(
         _BASE_SHA_RE.fullmatch(base) is not None, "base must be a complete lowercase Git commit SHA"
     )
@@ -96,14 +113,22 @@ def check_coverage(
     for name, _ in validated:
         print(f"Coverage domain: {name}", flush=True)
         total = cov.report(morfs=inventories[name], include=[], omit=[], ignore_errors=False)
-        if not math.isfinite(total) or total < 85:
-            print(f"{name}: total coverage is below 85 percent", file=sys.stderr)
+        if not math.isfinite(total) or total < _MIN_COVERAGE:
+            print(f"{name}: total coverage is below {_MIN_COVERAGE} percent", file=sys.stderr)
             failed = True
         xml = rdir / f"coverage-{name}.xml"
         _req(xml.resolve().parent == rdir, "coverage report path escapes the run directory")
         cov.xml_report(
             morfs=inventories[name], outfile=str(xml), include=[], omit=[], ignore_errors=False
         )
+        covered, valid = _branch_counts(xml, name)
+        # A branch-enabled domain with no possible branches (0/0) satisfies this check.
+        if covered * 100 < valid * _MIN_COVERAGE:
+            print(
+                f"{name}: branch coverage is below {_MIN_COVERAGE} percent ({covered}/{valid})",
+                file=sys.stderr,
+            )
+            failed = True
         cmd = [
             sys.executable,
             "-m",

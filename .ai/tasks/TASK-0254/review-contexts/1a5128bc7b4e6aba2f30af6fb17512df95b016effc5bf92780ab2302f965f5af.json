@@ -1,0 +1,41 @@
+{
+  "base_commit": "7be586070470dfce87c44a590db5be1159dcd94e",
+  "branch": "codex/branch-coverage-gate",
+  "classification_input_sha256": "90cacb2ea79a2f01d69baecefed092ca929f1527c95cdbd8e0fe404330751966",
+  "content": {
+    "allowed_scope": [
+      "src/aiflow/coverage_check.py",
+      "tests/unit/test_coverage_check.py",
+      "tests/unit/test_check_coverage.py",
+      "tests/integration/test_coverage_gates.py"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Enforce the independent 85 percent branch coverage floor for each Python source domain even when total and diff coverage pass. Preserve thresholds and exercise both coverage entry points with regression tests.",
+        "impact_scope": [
+          "src/aiflow/coverage_check.py",
+          "tests/unit/test_coverage_check.py",
+          "tests/unit/test_check_coverage.py",
+          "tests/integration/test_coverage_gates.py"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "goal": "Enforce the independent 85 percent branch coverage floor for each Python source domain even when total and diff coverage pass. Preserve thresholds and exercise both coverage entry points with regression tests.",
+    "route": "REVIEW",
+    "verification_level": "V1"
+  },
+  "context_sha256": "1a5128bc7b4e6aba2f30af6fb17512df95b016effc5bf92780ab2302f965f5af",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "design",
+  "schema_version": "1.0",
+  "spec_sha256": "b3322048dd64dee8bae7546a92159103812df7628b9d23855b17ad09d88a92de",
+  "task_id": "TASK-0254"
+}

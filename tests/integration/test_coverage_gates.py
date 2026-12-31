@@ -1,4 +1,4 @@
-"""Exercise both coverage gates with real Git diffs and branch coverage data."""
+"""Exercise coverage gates with real Git diffs and branch coverage data."""
 
 from __future__ import annotations
 
@@ -116,6 +116,50 @@ def test_coverage_gates_accept_no_added_measurable_lines(tmp_path: Path, change:
     assert _reported(repo, run_dir / "coverage-core.xml") == {
         p.resolve() for p in (repo / "src/aiflow").rglob("*.py")
     }
+
+
+@pytest.mark.parametrize("flag,hits,expected", [(True, 1, 1), (False, 2, 0)])
+def test_branch_gate_when_total_and_diff_pass(
+    tmp_path: Path, flag: bool, hits: int, expected: int
+) -> None:
+    repo, run_dir, _ = _repository(tmp_path)
+    module = repo / MODULES[0]
+    source = "def choose(flag):\n    if flag:\n        return 1\n    return 0\n\nchoose(True)\n"
+    module.write_text(source, encoding="utf-8")
+    base = _commit(repo, "define two branch exits before the diff")
+    module.write_text(source + f"observed = choose({flag})\n", encoding="utf-8")
+    _commit(repo, "execute the added line")
+
+    core = _collect_and_check(repo, run_dir, base)
+    portable = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-m",
+            "aiflow.coverage_check",
+            "--run-dir",
+            str(run_dir),
+            "--base",
+            base,
+            "--source",
+            DOMAINS[0],
+        ],
+        cwd=repo,
+        env={**_env(), "PYTHONPATH": str(CHECKER.parents[2] / "src")},
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=110,
+    )
+    for name, result in (("core", core), ("target", portable)):
+        counts = ET.parse(run_dir / f"coverage-{name}.xml").getroot().attrib
+        assert (int(counts["branches-covered"]), int(counts["branches-valid"])) == (hits, 2)
+        assert (int(counts["lines-covered"]) + hits) / (int(counts["lines-valid"]) + 2) >= 0.85
+        assert MODULES[0] in result.stdout and "Coverage: 100%" in result.stdout
+        assert result.returncode == expected, result.stderr
+        if expected:
+            assert f"{name}: branch coverage is below 85 percent (1/2)" in result.stderr
+    assert run_git(repo, "status", "--porcelain", env=_env()) == ""
 
 
 def test_coverage_gates_map_changed_and_fail_thresholds(tmp_path: Path) -> None:

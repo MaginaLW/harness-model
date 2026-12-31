@@ -1,0 +1,13 @@
+{
+  "context_sha256": "1a5128bc7b4e6aba2f30af6fb17512df95b016effc5bf92780ab2302f965f5af",
+  "findings": [],
+  "outcome": "APPROVE",
+  "recorded_at": "2026-12-31T15:36:03Z",
+  "review_id": "REV-0001",
+  "review_stage": "design",
+  "reviewer": "codex-design254",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "两个入口共用 coverage_check 中的综合和差异检查，现有 has_arcs 仅确认采集。逐域读取已有 XML 根节点计数并用整数比较可落实独立分支要求，同时保持原清单与 85% 综合、85% 分支和 90% 差异门槛。冻结验收包含边界、无分支、无效报告、多域失败累计和双入口真实回归，REVIEW/V1 分类合适。建议使用分行 if 两出口，核实 1/2 和 2/2 及实际新增行，显式指定候选源码。无阻断发现。",
+  "task_id": "TASK-0254"
+}

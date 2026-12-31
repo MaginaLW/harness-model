@@ -1,0 +1,16 @@
+[
+  {
+    "actor": "project-owner",
+    "approval_type": "spec",
+    "approved_at": "2026-12-31T15:36:07Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "7be586070470dfce87c44a590db5be1159dcd94e",
+    "decision_unit_id": "DU-001",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "依据 AGENTS.md 常设授权，TASK-0254 冻结规格已获 REV-0001 独立设计审查 APPROVE，无未决发现或所有者专属变更。仅批准范围内独立分支校验及回归测试，不授予外传或合并权限。",
+    "schema_version": "1.0",
+    "spec_sha256": "b3322048dd64dee8bae7546a92159103812df7628b9d23855b17ad09d88a92de",
+    "subject_commit": "7be586070470dfce87c44a590db5be1159dcd94e",
+    "task_id": "TASK-0254"
+  }
+]
