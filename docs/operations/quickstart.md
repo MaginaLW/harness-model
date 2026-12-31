@@ -244,6 +244,11 @@ python -m aiflow advise TASK-0252 --format compact
 
 `advise` 只读且不评分，对 `.ai/` 零写入。两种 JSON 格式中，`execution_allowed` 始终为 `false`。查询成功不授予执行权限。`compact` 在 UTF-8 管道中直接输出 Unicode，在其他编码下使用 ASCII 转义。任务缺失等领域错误会写入标准错误流，包含 `code` 和 `message`，退出码为 `1`。
 
+一次查询中，`advise` 会在读取任务状态和评估 Gate 时分别检查仓库。遇到以下情况，命令以 `1` 退出，标准输出为空。`json` 和 `compact` 会把错误码写入标准错误流。
+
+- `ADVISE_GIT_DRIFT` 表示两次观测不一致。检查当前分支、HEAD、工作区和暂存区的变化，等状态稳定后重新查询。
+- `ADVISE_GIT_RECHECK_FAILED` 表示第二次读取 Git 状态失败。先确认 Git 能正常读取当前仓库，再重新查询。
+
 ## REVIEW 双阶段审核与 V2 验证
 
 - **任务判定与授权**：是否需要 task 及常设授权范围以 [AGENTS.md](../../AGENTS.md) 为唯一权威。

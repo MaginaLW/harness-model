@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **`aiflow advise` 减少重复的 Git 查询（`TASK-0253`，`PR #363`）**。单次查询会复用同一仓库中相同起止提交之间已成功读取的路径差异。工作区和索引仍会复核。若观测不一致或复核失败，命令将[停止输出建议](docs/operations/quickstart.md#只读-observation-与-advise)。
+
 - **`aiflow advise` 新增精简 JSON 输出（`TASK-0252`，`PR #360`）**。使用 [`--format compact`](docs/operations/quickstart.md#只读-observation-与-advise) 可在一行中读取任务状态、Gate 判定、缺失条件、恢复指引和证据引用。默认文本及原有 JSON 格式保持兼容。精简查询沿用只读限制，保留先升级和暂停复核等要求。
 
 - **安全面文档漂移修复、Showcase 复用与卫生/打包清单契约固化（安全面，`PR #358`）**：将 `README.md`（3 处）与 `examples/showcase/build_dashboard.py`（2 处）中陈旧的 `19-code` 门禁原因码计数同步为实际 `20` 项（对齐 `aiflow.gate._REASON_ORDER`）；修复 `examples/showcase/evaluate_readiness.py` 的 `F3.check_cmd` 失效路径（`tests/integration/test_init_manage.py` → `tests/unit/test_initialization_manage.py`）并提升公共 `git_stdout` 供 `build_dashboard.py` 复用（移除重复 `_git` 及硬编码 `"v0.6.3"` 兜底标签，改为 `f"v{__version__}"`）；在 `tests/integration/test_doc_hygiene.py` 将 AST 安全检查（禁 `shell=True`、限定安全 YAML Loader）扩展至 `setup.py` 与 `examples/**`，并新增版本号/Policy 版本/核心模块数/单行上下文限定 Gate 计数、`latest_tag` 动态兜底行为验证与 `quickstart.md`/`evaluate_readiness.py` 引用路径存在性测试；在 `tests/unit/test_resource_bundle.py` 新增 `MANIFEST.in`、`resource_bundle`、`contracts`、`policy` 白名单与版本四方一致性测试。经跨家族独立审查（`codex-cli 0.177.3` / `gpt-6.3-astra`：R1 `e208e650` `REQUEST_CHANGES` `R1-001`+`R1-002`、R2 `210f825d` 闭环 `R1-001` 余低危 `R1-002`、授权 R3 `f50cfc57` `APPROVE`，0 项未决）、本机 Windows x64 全量 `pytest`（`1,466 passed / 11 env-skipped / 0 failed`，`src/aiflow` 综合覆盖率 `93%`、分支约 `88.46%`、`src/aiflow/` 零改动）与远端 `ubuntu-latest` `ai-quality-gate`（`PR #358` 全量 `1,439 passed / 38 env-skipped / 0 failed`、核心综合覆盖率 `93%`、Ruff/format/mypy 全绿）以 merge commit 合入（`d093bd66`）。
