@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **Python 覆盖率检查会单独校验分支覆盖率（`TASK-0254`，`PR #366`）**。仓库 CI 和便携入口都按源码域检查实际分支命中数。即使综合和变更覆盖率达标，分支覆盖率低于 85% 仍会失败。三项[覆盖率门槛](docs/operations/quickstart.md#阶段二基线重放)保持不变。
+
 - **`aiflow advise` 减少重复的 Git 查询（`TASK-0253`，`PR #363`）**。单次查询会复用同一仓库中相同起止提交之间已成功读取的路径差异。工作区和索引仍会复核。若观测不一致或复核失败，命令将[停止输出建议](docs/operations/quickstart.md#只读-observation-与-advise)。
 
 - **`aiflow advise` 新增精简 JSON 输出（`TASK-0252`，`PR #360`）**。使用 [`--format compact`](docs/operations/quickstart.md#只读-observation-与-advise) 可在一行中读取任务状态、Gate 判定、缺失条件、恢复指引和证据引用。默认文本及原有 JSON 格式保持兼容。精简查询沿用只读限制，保留先升级和暂停复核等要求。
