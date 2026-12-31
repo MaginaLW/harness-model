@@ -15,7 +15,7 @@ Prompts ask AI agents to follow engineering discipline; `aiflow` enforces it wit
 | Failure Mode in AI-Assisted Repos | Fail-Closed Mechanism in `aiflow` | Authoritative Source |
 |---|---|---|
 | Prompt-only rules silently drift across long sessions and retries | Deterministic routing (`AUTO` / `ASK` / `REVIEW` / `BLOCK`) + append-only 14-state event-sourced ledger | [routing.yaml](.ai/policy/routing.yaml) · [state.py](src/aiflow/state.py) |
-| Passing unit tests still miss subtle policy, scope, or spec regressions | Staged independent review (`design` + `implementation`), commit-bound freshness checks, and a 19-code merge gate with local/CI parity | [review_service.py](src/aiflow/review_service.py) · [gate.py](src/aiflow/gate.py) |
+| Passing unit tests still miss subtle policy, scope, or spec regressions | Staged independent review (`design` + `implementation`), commit-bound freshness checks, and a 20-code merge gate with local/CI parity | [review_service.py](src/aiflow/review_service.py) · [gate.py](src/aiflow/gate.py) |
 | Agents can weaken verification tests alongside governed code edits | V2 single-use OS-inode-tracked action receipts + 5 targeted safeguard mutants verifying the guardrails themselves | [mutation_evidence.py](src/aiflow/mutation_evidence.py) · [manifest](.ai/mutations/phase-02-critical-manifest.json) |
 
 ## Governance Architecture
@@ -35,7 +35,7 @@ flowchart LR
     Impl --> Verify["4. Controlled Verification (V0 / V1 cov>=85%/90% / V2 5/5 mutants)"]
     Verify -- "REVIEW path" --> FinalRev["5. Independent Code Review + Version-Bound Approval"]
     Verify -- "AUTO / ASK" --> Gate
-    FinalRev --> Gate{"6. Shared Merge Gate (19 fail-closed codes, Local == CI)"}
+    FinalRev --> Gate{"6. Shared Merge Gate (20 fail-closed codes, Local == CI)"}
     Gate -- "PASS (exit 0)" --> Merge["External PR Merge + Post-Merge Closeout"]
     Gate -- "REJECT (exit 2)" --> Fix["In-Scope Fix -> Re-sync -> Re-verify -> Re-review"]
     Fix --> Verify
@@ -138,7 +138,7 @@ python -m aiflow codex rollback --format json
 |---|---|
 | 14-state event-sourced ledger, 4 deterministic routes (`AUTO`/`ASK`/`REVIEW`/`BLOCK`), dynamic escalation & evidence-backed resolution | **Phase 3 / Phase 4 research**: `V3` verification, confidence auto-scoring, automatic model routing, and human-cost telemetry (`not_started`) |
 | V0 (`5` checks), V1 (`10` checks, `85%` core branch / `90%` diff coverage), and V2 (`14` checks, independent verifier + `5/5` targeted safeguard mutants) | **External Node Stage B** & **Dedicated Private Replay GitHub App (`TASK-0188`)**: explicitly paused / `HOLD` |
-| Staged structured reviews (`design` + `implementation`), version-bound approvals, and 19-code local/CI parity Gate | **OS-level sandboxing & authenticated external `push`/`merge` enforcement**: documented runtime gap (`pre_command.py` logs and denies only; `actor` is a task-local audit label; only `targeted_mutation_v2` is single-use code-enforced) |
+| Staged structured reviews (`design` + `implementation`), version-bound approvals, and 20-code local/CI parity Gate | **OS-level sandboxing & authenticated external `push`/`merge` enforcement**: documented runtime gap (`pre_command.py` logs and denies only; `actor` is a task-local audit label; only `targeted_mutation_v2` is single-use code-enforced) |
 | Turnkey Python cross-repo `init install / upgrade / uninstall`, `aiflow codex render\|check\|activate\|rollback` (offline preview `prepared_only_not_activated`, TOML conflict checker, and controlled repo-local `.codex/` activation with verified rollback), portable `aiflow.coverage_check` / `aiflow.closeout_check`, showcase demo & HTML Control Plane | **Removing Maintenance Mode (`.ai/bootstrap-mode.yaml`)**: strictly project-owner-only decision |
 
 ## Navigation & Governance

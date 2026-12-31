@@ -45,7 +45,7 @@ INIT_SUBCOMMANDS = (
 )
 
 
-def _git_stdout(repo_root: Path, *args: str) -> str:
+def git_stdout(repo_root: Path, *args: str, timeout: int = 20) -> str:
     res = subprocess.run(
         ["git", *args],
         cwd=repo_root,
@@ -54,7 +54,7 @@ def _git_stdout(repo_root: Path, *args: str) -> str:
         encoding="utf-8",
         errors="replace",
         check=False,
-        timeout=15,
+        timeout=timeout,
     )
     return res.stdout.strip() if res.returncode == 0 else ""
 
@@ -364,7 +364,7 @@ def _check_f3_distribution(root: Path) -> dict[str, Any]:
             f"{len(init_choices)} init subcommands · portable CI & coverage/closeout modules"
         ),
         "threshold": "install/upgrade/uninstall CLI + portable coverage/closeout + external CI",
-        "check_cmd": "python -m pytest tests/integration/test_init_manage.py -q",
+        "check_cmd": "python -m pytest tests/unit/test_initialization_manage.py -q",
         "source_refs": list(req_files),
         "details": checks,
     }
@@ -587,7 +587,7 @@ def _check_f7_cli_ergonomics(root: Path) -> dict[str, Any]:
 def evaluate_readiness(repo_root: Path | None = None) -> dict[str, Any]:
     """Evaluate all 7 binary v1.0 freeze readiness gates against the repository."""
     root = (repo_root or REPO_ROOT).resolve()
-    head_commit = _git_stdout(root, "rev-parse", "HEAD") or "unknown"
+    head_commit = git_stdout(root, "rev-parse", "HEAD") or "unknown"
     evaluated_at = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
     gates = [
         _check_f1_core_engine(root),

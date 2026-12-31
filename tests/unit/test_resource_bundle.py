@@ -10,6 +10,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tomllib
 import warnings
 import zipfile
 from contextlib import contextmanager
@@ -17,6 +18,7 @@ from copy import deepcopy
 from pathlib import Path
 
 import pytest
+import yaml
 
 import aiflow
 from aiflow.contracts import SCHEMA_FILES
@@ -330,3 +332,30 @@ def test_builder_limits_zip_duplicates_and_invalid_manifest(
             (r / "manifest.json").write_text(json.dumps(man), encoding="utf-8")
         with pytest.raises(ValueError):
             read_bundle(r)
+
+
+def test_manifest_in_contracts_policy_and_bundle_allowlists_stay_aligned() -> None:
+    assert len(resource_bundle.SCHEMAS) == len(set(resource_bundle.SCHEMAS))
+    assert set(resource_bundle.SCHEMAS) == set(SCHEMA_FILES)
+    assert resource_bundle.POLICIES == dict(POLICY_FILES)
+    assert set(resource_bundle.RESOURCE_KINDS) == PATHS
+
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert pyproject["project"]["version"] == aiflow.__version__ == resource_bundle.CLI_VERSION
+
+    for name in POLICY_FILES:
+        doc = yaml.safe_load((ROOT / ".ai/policy" / name).read_text(encoding="utf-8"))
+        assert isinstance(doc, dict)
+        assert doc.get("policy_version") == resource_bundle.POLICY_VERSION
+
+    included: list[str] = []
+    for raw_line in (ROOT / "MANIFEST.in").read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        assert line.startswith("include "), f"Unexpected MANIFEST.in directive: {line}"
+        included.append(line.removeprefix("include ").strip())
+
+    assert len(included) == len(set(included)), "Duplicate entries in MANIFEST.in"
+    expected_manifest = {f".ai/{rel}" for rel in resource_bundle.RESOURCE_KINDS} | {"README.md"}
+    assert set(included) == expected_manifest
