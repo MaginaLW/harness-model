@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes as c
 import os
 import re
@@ -43,6 +44,11 @@ def _rreq(ok: bool, code: str) -> None:
         raise ContractError(_ERR_MSGS[code], code=code)
 
 
+_CleanupState = Literal["confirmed", "unknown", "not_started"]
+_WIN32_NODE_FLAGS = 0x08080404
+_WIN32_GENERIC_FLAGS = 0x08080604
+
+
 @dataclass(frozen=True)
 class ProcessResult:
     """One structured, replayable process outcome with only relative log references."""
@@ -71,9 +77,71 @@ class NodeProcessResult:
     stderr: bytes
     stdout_overflow: bool
     stderr_overflow: bool
-    cleanup: Literal["confirmed", "unknown", "not_started"]
+    cleanup: _CleanupState
     execution_error: bool
     receipt: Mapping[str, object] | None = None
+
+
+@dataclass(frozen=True)
+class _ChildOutcome:
+    """Internal generic child observation, including cleanup certainty."""
+
+    returncode: int | None
+    timed_out: bool
+    exec_error: bool
+    stdout: str
+    stderr: str
+    cleanup: _CleanupState
+    diagnostic: Mapping[str, object] | None = None
+
+
+@dataclass(frozen=True)
+class _Win32JobOutcome:
+    returncode: int | None
+    timed_out: bool
+    stdout: bytes
+    stderr: bytes
+    cleanup: _CleanupState
+    execution_error: bool
+    receipt: dict[str, object] | None
+    stage: str
+    error_class: str | None
+
+
+class _BoundedCollector:
+    def __init__(self, max_bytes: int) -> None:
+        self.max_bytes = max_bytes
+        self.streams = [bytearray(), bytearray()]
+        self.overflow = [False, False]
+
+    def read_size(self, index: int, available: int) -> int:
+        rem = self.max_bytes - len(self.streams[index])
+        return min(available, 16384, 16384 if self.overflow[index] else rem + 1)
+
+    def record(self, index: int, data: bytes) -> None:
+        rem = self.max_bytes - len(self.streams[index])
+        self.streams[index].extend(data[: min(len(data), rem)])
+        self.overflow[index] |= len(data) > rem
+
+    def stop_requested(self) -> bool:
+        return any(self.overflow)
+
+
+class _UnboundedCollector:
+    def __init__(self) -> None:
+        self.streams = [bytearray(), bytearray()]
+
+    def read_size(self, _index: int, available: int) -> int:
+        return min(available, 16384)
+
+    def record(self, index: int, data: bytes) -> None:
+        self.streams[index].extend(data)
+
+    def stop_requested(self) -> bool:
+        return False
+
+
+_StreamCollector = _BoundedCollector | _UnboundedCollector
 
 
 def _summary_paths(summary: str, *, repository_root: Path, run_dir: Path) -> str:
@@ -166,34 +234,27 @@ def _resolved_argv(argv: tuple[str, ...]) -> tuple[str, ...]:
     return (prog, *argv[1:]) if prog is not None else argv
 
 
+def _decode_generic_stream(data: bytes) -> str:
+    return data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _use_windows_runner() -> bool:
+    return os.name == "nt"
+
+
 def _kill_tree(proc: subprocess.Popen[str]) -> None:
-    if os.name == "nt":
-        tk = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "taskkill.exe"
-        try:
-            r = subprocess.run(
-                [str(tk), "/PID", str(proc.pid), "/T", "/F"],
-                capture_output=True,
-                timeout=5,
-                check=False,
-                shell=False,
-            )
-            if r.returncode != 0:
-                proc.kill()
-        except (OSError, subprocess.TimeoutExpired):
-            proc.kill()
-    else:
-        kpg, ksig = getattr(os, "killpg", None), getattr(signal, "SIGKILL", signal.SIGTERM)
-        kpg(proc.pid, ksig) if callable(kpg) else proc.kill()
+    kpg, ksig = getattr(os, "killpg", None), getattr(signal, "SIGKILL", signal.SIGTERM)
+    kpg(proc.pid, ksig) if callable(kpg) else proc.kill()
 
 
-def _run_child(
+def _run_child_posix(
     argv: tuple[str, ...], cwd: Path, env: dict[str, str], timeout: int
-) -> tuple[int | None, bool, bool, str, str]:
+) -> _ChildOutcome:
     rc: int | None = None
     timed_out = exec_err = False
     stdout = stderr = ""
+    cleanup: _CleanupState = "confirmed"
     try:
-        cf = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP") if os.name == "nt" else 0
         kw: dict[str, Any] = dict(
             cwd=cwd,
             env=env,
@@ -203,8 +264,8 @@ def _run_child(
             encoding="utf-8",
             errors="replace",
             shell=False,
-            start_new_session=os.name != "nt",
-            creationflags=cf,
+            start_new_session=True,
+            creationflags=0,
         )
         proc = subprocess.Popen(list(_resolved_argv(argv)), **kw)
         try:
@@ -215,8 +276,79 @@ def _run_child(
             _kill_tree(proc)
             stdout, stderr = proc.communicate()
     except OSError as err:
-        exec_err, stderr = True, f"process execution unavailable: {err.__class__.__name__}"
-    return rc, timed_out, exec_err, stdout, stderr
+        exec_err, cleanup = True, "not_started"
+        stderr = f"process execution unavailable: {err.__class__.__name__}"
+    return _ChildOutcome(rc, timed_out, exec_err, stdout, stderr, cleanup)
+
+
+def _run_child_windows(
+    argv: tuple[str, ...], cwd: Path, env: dict[str, str], timeout: int
+) -> _ChildOutcome:
+    out = _run_win32_job(
+        _resolved_argv(argv),
+        cwd=cwd,
+        environment=env,
+        timeout_seconds=timeout,
+        collector=_UnboundedCollector(),
+        creation_flags=_WIN32_GENERIC_FLAGS,
+        deadline_includes_setup=False,
+        collect_identity=False,
+    )
+    unconfirmed = out.cleanup == "unknown"
+    rc = None if (unconfirmed or out.timed_out or out.execution_error) else out.returncode
+    rec = out.receipt or {}
+    diag: dict[str, object] = {
+        "stage": out.stage,
+        "error_class": out.error_class,
+        "cleanup": out.cleanup,
+        "timed_out": out.timed_out,
+        "job_empty": bool(rec.get("job_empty", False)),
+        "stdout_eof": bool(rec.get("stdout_eof", False)),
+        "stderr_eof": bool(rec.get("stderr_eof", False)),
+        "closed": bool(rec.get("closed", False)),
+        "terminate_requested": bool(rec.get("terminate_requested", False)),
+    }
+    return _ChildOutcome(
+        rc,
+        out.timed_out,
+        out.execution_error,
+        _decode_generic_stream(out.stdout),
+        _decode_generic_stream(out.stderr),
+        out.cleanup,
+        diag,
+    )
+
+
+def _run_child(
+    argv: tuple[str, ...], cwd: Path, env: dict[str, str], timeout: int
+) -> _ChildOutcome:
+    if _use_windows_runner():
+        return _run_child_windows(argv, cwd, env, timeout)
+    return _run_child_posix(argv, cwd, env, timeout)
+
+
+def _write_log(
+    run_dir: Path,
+    ref: str,
+    text: str,
+    *,
+    sensitive_values: Sequence[str],
+    extra_patterns: Sequence[str],
+) -> tuple[str, bool]:
+    target = run_dir / ref
+    created = False
+    try:
+        with target.open("x", encoding="utf-8", newline="\n") as handle:
+            created = True
+            handle.write(
+                redact_text(text, sensitive_values=sensitive_values, extra_patterns=extra_patterns)
+            )
+        return ref, False
+    except OSError:
+        if created:
+            with contextlib.suppress(OSError):
+                target.unlink(missing_ok=True)
+        return "", True
 
 
 def run_execution(
@@ -247,41 +379,49 @@ def run_execution(
     troot, d = _temporary_root(), _validate_run_dir(run_dir, allowed_run_root)
     env, (o_r, e_r) = _environment(sel[0], d, troot), _log_refs(sel[0].check_id, sequence)
     sa, st = utc_timestamp(), monotonic()
-    rc, to, e_err, out_s, err_s = _run_child(e.argv, rcwd, env, e.timeout_seconds)
-    dur, fa, l_err = round((monotonic() - st) * 1000), utc_timestamp(), False
+    outcome = _run_child(e.argv, rcwd, env, e.timeout_seconds)
+    dur, fa = round((monotonic() - st) * 1000), utc_timestamp()
     sv, ep = sensitive_values, extra_redaction_patterns
-    try:
-        for ref, txt in ((o_r, out_s), (e_r, err_s)):
-            with (d / ref).open("x", encoding="utf-8", newline="\n") as h:
-                h.write(redact_text(txt, sensitive_values=sv, extra_patterns=ep))
-    except OSError:
-        l_err = True
+    o_ref, o_err = _write_log(d, o_r, outcome.stdout, sensitive_values=sv, extra_patterns=ep)
+    e_ref, e_err = _write_log(d, e_r, outcome.stderr, sensitive_values=sv, extra_patterns=ep)
+    l_err = o_err or e_err
     s = _summary_paths(
         redact_command_summary(e.argv, sensitive_values=sv, extra_patterns=ep),
         repository_root=cr,
         run_dir=d,
     )
-    cov, eid, out_list = (d / "coverage.xml").is_file(), e.execution_id, []
+    cov, eid = (d / "coverage.xml").is_file(), e.execution_id
+    out_list: list[ProcessResult] = []
+    unconfirmed, to, e_err_flag = (
+        outcome.cleanup == "unknown",
+        outcome.timed_out,
+        outcome.exec_error,
+    )
+    rc = None if (unconfirmed or to or e_err_flag) else outcome.returncode
     for chk in sel:
-        p = (
-            None
-            if to or e_err
-            else parse_check_result(
-                chk, returncode=rc, output=f"{out_s}\n{err_s}", coverage_xml_exists=cov
+        if unconfirmed or to or e_err_flag:
+            conc = "failed"
+            r_c: str | None = (
+                "RUNNER_CLEANUP_UNCONFIRMED"
+                if unconfirmed
+                else ("RUNNER_TIMEOUT" if to else "RUNNER_EXECUTION_FAILED")
             )
-        )
-        conc = "failed" if to or e_err or l_err else (p.conclusion if p else "failed")
-        r_c = (
-            "RUNNER_TIMEOUT"
-            if to
-            else (
-                "RUNNER_EXECUTION_FAILED"
-                if e_err
-                else ("RUNNER_LOG_WRITE_FAILED" if l_err else (p.reason_code if p else None))
+        else:
+            p = parse_check_result(
+                chk,
+                returncode=rc,
+                output=f"{outcome.stdout}\n{outcome.stderr}",
+                coverage_xml_exists=cov,
             )
-        )
+            if p.conclusion != "passed":
+                conc, r_c = "failed", p.reason_code
+            elif l_err:
+                conc, r_c = "failed", "RUNNER_LOG_WRITE_FAILED"
+            else:
+                conc, r_c = p.conclusion, p.reason_code
+        out_o, out_e = ("", "") if r_c == "RUNNER_LOG_WRITE_FAILED" else (o_ref, e_ref)
         out_list.append(
-            ProcessResult(eid, chk.check_id, s, sa, fa, dur, rc, to, o_r, e_r, conc, r_c)
+            ProcessResult(eid, chk.check_id, s, sa, fa, dur, rc, to, out_o, out_e, conc, r_c)
         )
     return tuple(out_list)
 
@@ -397,8 +537,12 @@ def _require_win(ok: object) -> None:
         raise OSError("Windows process operation failed")
 
 
-def _valid_node_args(
-    argv: tuple[str, ...], cwd: Path, env: Mapping[str, str], to: int, max_b: int
+def _valid_win_args(
+    argv: tuple[str, ...],
+    cwd: Path,
+    env: Mapping[str, str],
+    to: int,
+    max_b: int | None,
 ) -> bool:
     if (
         type(argv) is not tuple
@@ -413,7 +557,9 @@ def _valid_node_args(
         or "\0" in str(cwd)
     ):
         return False
-    if type(to) is not int or to <= 0 or type(max_b) is not int or not 0 < max_b <= 1024 * 1024:
+    if type(to) is not int or to <= 0:
+        return False
+    if max_b is not None and (type(max_b) is not int or not 0 < max_b <= 1024 * 1024):
         return False
     if not isinstance(env, Mapping) or len({k.casefold() for k in env}) != len(env):
         return False
@@ -423,32 +569,41 @@ def _valid_node_args(
     )
 
 
-def run_node_process(
+def _run_win32_job(
     argv: tuple[str, ...],
     *,
     cwd: Path,
     environment: Mapping[str, str],
     timeout_seconds: int,
-    max_output_bytes: int = 1024 * 1024,
-) -> NodeProcessResult:
-    """Run a caller-authenticated command in a new Windows Job with bounded output."""
-    unavail = NodeProcessResult(None, False, b"", b"", False, False, "not_started", True)
+    collector: _StreamCollector,
+    creation_flags: int,
+    deadline_includes_setup: bool,
+    collect_identity: bool,
+    max_output_bytes: int | None = None,
+) -> _Win32JobOutcome:
+    """Shared Windows Job lifecycle for both Node bounded and generic verification runs."""
     try:
-        if not _valid_node_args(argv, cwd, environment, timeout_seconds, max_output_bytes):
-            return unavail
+        if not _valid_win_args(argv, cwd, environment, timeout_seconds, max_output_bytes):
+            return _Win32JobOutcome(
+                None, False, b"", b"", "not_started", True, None, "validate", "ValueError"
+            )
         if len((cmd_text := subprocess.list2cmdline(argv)).encode("utf-16-le")) > 65532:
-            return unavail
+            return _Win32JobOutcome(
+                None, False, b"", b"", "not_started", True, None, "validate", "ValueError"
+            )
         env_text = "\0".join(f"{k}={environment[k]}" for k in sorted(environment, key=str.casefold))
         (env_text + str(cwd)).encode("utf-16-le")
-        deadline = monotonic() + timeout_seconds
+        deadline: float | None = monotonic() + timeout_seconds if deadline_includes_setup else None
         kernel, last_error = _node_kernel()
         win: dict[str, Any] = {}
         for name, (restype, argtypes) in _WIN32_SPECS.items():
             fn = getattr(kernel, name)
             fn.restype, fn.argtypes = restype, argtypes
             win[name] = fn
-    except Exception:
-        return unavail
+    except Exception as err:
+        return _Win32JobOutcome(
+            None, False, b"", b"", "not_started", True, None, "load_kernel", err.__class__.__name__
+        )
 
     def cw(name: str, *args: Any) -> Any:
         res = win[name](*args)
@@ -459,10 +614,12 @@ def run_node_process(
     job = null = attrs = None
     reads: list[int] = []
     writes: list[int] = []
-    attrs_init = asgn = exec_err = tout = False
+    attrs_init = asgn = exec_err = tout = handle_close_err = False
     proc, cln = _ProcInfo(), "not_started"
-    ovf, outs, eof = [False, False], [bytearray(), bytearray()], [False, False]
+    eof = [False, False]
     rc: int | None = None
+    stage = "prepare"
+    err_cls: str | None = None
     rkeys = (
         "created_suspended assigned initial_membership resumed job_empty "
         "stdout_eof stderr_eof terminate_requested closed"
@@ -478,7 +635,8 @@ def run_node_process(
         rec["job_empty"] = info.active == 0
         return int(info.active)
 
-    def drain() -> None:
+    def drain() -> bool:
+        progressed = False
         for idx, rh in enumerate(reads):
             if eof[idx]:
                 continue
@@ -486,16 +644,17 @@ def run_node_process(
             if not win["PeekNamedPipe"](rh, None, 0, None, ref(avail), None):
                 if last_error() == 109:
                     eof[idx] = True
+                    progressed = True
                     continue
                 raise OSError("Pipe observation failed")
             if avail.value:
-                rem = max_output_bytes - len(outs[idx])
-                cnt = min(avail.value, 16384, 16384 if ovf[idx] else rem + 1)
+                cnt = collector.read_size(idx, avail.value)
                 buf, got = c.create_string_buffer(cnt), _DW()
                 cw("ReadFile", rh, buf, cnt, ref(got), None)
                 _require_win(0 < got.value <= cnt)
-                outs[idx].extend(buf.raw[: min(got.value, rem)])
-                ovf[idx] |= got.value > rem
+                collector.record(idx, buf.raw[: got.value])
+                progressed = True
+        return progressed
 
     def completed() -> bool:
         nonlocal rc
@@ -508,18 +667,30 @@ def run_node_process(
             return True
         return False
 
-    def close_writers() -> None:
-        while writes:
-            cw("CloseHandle", writes[-1])
-            writes.pop()
+    def close_writers(*, best_effort: bool = False) -> None:
+        nonlocal exec_err, err_cls, handle_close_err
+        errors: list[Exception] = []
+        for handle in list(writes):
+            try:
+                cw("CloseHandle", handle)
+                writes.remove(handle)
+            except Exception as err:
+                exec_err = True
+                err_cls = err_cls or err.__class__.__name__
+                handle_close_err = True
+                errors.append(err)
+        if errors and not best_effort:
+            raise errors[0]
 
     try:
+        stage = "create_job"
         job = cw("CreateJobObjectW", None, None)
         limits, obs = _ExtLimit(), _ExtLimit()
         limits.basic.flags = 0x2000
         cw("SetInformationJobObject", job, 9, ref(limits), szof(limits))
         cw("QueryInformationJobObject", job, 9, ref(obs), szof(obs), None)
         _require_win(obs.basic.flags == 0x2000)
+        stage = "create_handles"
         sec = _SecAttr(szof(_SecAttr), None, True)
         for _ in range(2):
             rd, wr = _H(), _H()
@@ -548,20 +719,23 @@ def run_node_process(
             None,
             None,
             True,
-            0x08080404,
+            creation_flags,
             ubuf(env_text + "\0\0"),
             str(cwd),
             ref(si.startup),
             ref(proc),
         )
+        stage = "create_process"
         cw("CreateProcessW", *a)
         cln, rec["created_suspended"], rec["process_id"] = "unknown", True, int(proc.process_id)
         _require_win(proc.process_id)
-        cr, ex, kt, ut = (_FileTime() for _ in range(4))
-        cw("GetProcessTimes", proc.process, ref(cr), ref(ex), ref(kt), ref(ut))
-        ctime = (int(cr.high) << 32) | int(cr.low)
-        _require_win(ctime)
-        rec["creation_time_filetime"] = ctime
+        if collect_identity:
+            cr, ex, kt, ut = (_FileTime() for _ in range(4))
+            cw("GetProcessTimes", proc.process, ref(cr), ref(ex), ref(kt), ref(ut))
+            ctime = (int(cr.high) << 32) | int(cr.low)
+            _require_win(ctime)
+            rec["creation_time_filetime"] = ctime
+        stage = "assign_job"
         cw("AssignProcessToJobObject", job, proc.process)
         asgn = rec["assigned"] = True
         mem = _B()
@@ -569,27 +743,34 @@ def run_node_process(
         _require_win(mem.value and active_count() == 1)
         rec["initial_membership"] = True
         close_writers()
-        if monotonic() >= deadline:
+        stage = "resume"
+        if deadline is None:
+            deadline = monotonic() + timeout_seconds
+        elif monotonic() >= deadline:
             tout = True
             raise TimeoutError("Process preparation exhausted the deadline")
         _require_win(win["ResumeThread"](proc.thread) == 1)
         rec["resumed"] = True
+        stage = "wait"
         while True:
-            drain()
+            progressed = drain()
             done = completed()
             tout |= monotonic() >= deadline
-            if tout or any(ovf):
+            if tout or collector.stop_requested():
                 break
             if done:
                 cln = "confirmed"
                 break
-            sleep(0.005)
-    except Exception:
+            if not progressed:
+                sleep(0.005)
+    except Exception as err:
         exec_err = True
+        err_cls = err.__class__.__name__
     finally:
         if proc.process and cln != "confirmed":
+            stage = "cleanup"
+            stop_dl = monotonic() + 5
             try:
-                close_writers()
                 rec["terminate_requested"] = True
                 if not (
                     win["TerminateJobObject"](job, 138)
@@ -597,24 +778,33 @@ def run_node_process(
                     else win["TerminateProcess"](proc.process, 138)
                 ):
                     exec_err = True
-                stop_dl = monotonic() + 5
-                while not completed():
-                    drain()
-                    if monotonic() >= stop_dl:
+                    err_cls = err_cls or "OSError"
+                close_writers(best_effort=True)
+                while True:
+                    progressed = drain()
+                    done = completed()
+                    now = monotonic()
+                    if now >= stop_dl:
                         exec_err = True
+                        err_cls = err_cls or "TimeoutError"
                         break
-                    sleep(0.005)
-                else:
-                    cln = "confirmed"
-            except Exception:
+                    if done:
+                        if not handle_close_err:
+                            cln = "confirmed"
+                        break
+                    if not progressed:
+                        sleep(min(0.005, stop_dl - now))
+            except Exception as err:
                 exec_err = True
+                err_cls = err_cls or err.__class__.__name__
         all_closed = True
         for item in (*writes, *reads, null, proc.thread, proc.process, job):
             if item and item != _VP(-1).value:
                 try:
                     cw("CloseHandle", item)
-                except Exception:
+                except Exception as err:
                     exec_err = True
+                    err_cls = err_cls or err.__class__.__name__
                     if proc.process:
                         cln = "unknown"
                     try:
@@ -624,11 +814,58 @@ def run_node_process(
         if attrs_init:
             try:
                 win["DeleteProcThreadAttributeList"](attrs)
-            except Exception:
+            except Exception as err:
                 exec_err, all_closed = True, False
+                err_cls = err_cls or err.__class__.__name__
+                if proc.process:
+                    cln = "unknown"
         rec["stdout_eof"], rec["stderr_eof"], rec["closed"] = *eof, all_closed
+    return _Win32JobOutcome(
+        rc,
+        tout,
+        bytes(collector.streams[0]),
+        bytes(collector.streams[1]),
+        cast_cleanup(cln),
+        exec_err,
+        rec,
+        stage,
+        err_cls,
+    )
+
+
+def run_node_process(
+    argv: tuple[str, ...],
+    *,
+    cwd: Path,
+    environment: Mapping[str, str],
+    timeout_seconds: int,
+    max_output_bytes: int = 1024 * 1024,
+) -> NodeProcessResult:
+    """Run a caller-authenticated command in a new Windows Job with bounded output."""
+    if type(max_output_bytes) is not int or not 0 < max_output_bytes <= 1024 * 1024:
+        return NodeProcessResult(None, False, b"", b"", False, False, "not_started", True, None)
+    collector = _BoundedCollector(max_output_bytes)
+    out = _run_win32_job(
+        argv,
+        cwd=cwd,
+        environment=environment,
+        timeout_seconds=timeout_seconds,
+        collector=collector,
+        creation_flags=_WIN32_NODE_FLAGS,
+        deadline_includes_setup=True,
+        collect_identity=True,
+        max_output_bytes=max_output_bytes,
+    )
     return NodeProcessResult(
-        rc, tout, bytes(outs[0]), bytes(outs[1]), ovf[0], ovf[1], cast_cleanup(cln), exec_err, rec
+        out.returncode,
+        out.timed_out,
+        out.stdout,
+        out.stderr,
+        collector.overflow[0],
+        collector.overflow[1],
+        out.cleanup,
+        out.execution_error,
+        out.receipt,
     )
 
 

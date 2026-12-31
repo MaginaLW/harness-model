@@ -1,0 +1,45 @@
+{
+  "base_commit": "f6959c345ffdbd95de15356791bbc82c84895113",
+  "branch": "codex/task-0245-windows-runner-v2",
+  "classification_input_sha256": "195e177d4dec9fe9a5fee4a26b304dc6d26984819e7aaa7b8822a87755d05e04",
+  "content": {
+    "allowed_scope": [
+      "src/aiflow/process_runner.py",
+      "src/aiflow/verification_service.py",
+      "src/aiflow/evidence.py",
+      "tests/unit/test_process_runner.py",
+      "tests/unit/test_runner_windows_contract.py",
+      "tests/unit/test_cleanup_unconfirmed_contract.py"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "修复 Windows 通用验证执行器超时后进程树清理不可靠的问题，清理无法确认时停止后续派发并保留失败证据。",
+        "impact_scope": [
+          "src/aiflow/process_runner.py",
+          "src/aiflow/verification_service.py",
+          "src/aiflow/evidence.py",
+          "tests/unit/test_process_runner.py",
+          "tests/unit/test_runner_windows_contract.py",
+          "tests/unit/test_cleanup_unconfirmed_contract.py"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "goal": "修复 Windows 通用验证执行器超时后进程树清理不可靠的问题，清理无法确认时停止后续派发并保留失败证据。",
+    "route": "REVIEW",
+    "verification_level": "V2"
+  },
+  "context_sha256": "6d3b38c3e963444cf8d88ec38f48dd07b96c785f214014611189b7f0677732ee",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "design",
+  "schema_version": "1.0",
+  "spec_sha256": "7ef240bd1cdd819ba604a2d4493d79bfe90688fafef552e18e9e71ac74273241",
+  "task_id": "TASK-0245"
+}

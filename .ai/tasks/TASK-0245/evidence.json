@@ -1,0 +1,272 @@
+{
+  "base_commit": "f6959c345ffdbd95de15356791bbc82c84895113",
+  "branch": "codex/task-0245-windows-runner-v2",
+  "checks": [
+    {
+      "category": "contract",
+      "check_id": "contract",
+      "command_summary": "${PYTHON} -m aiflow validate TASK-0245",
+      "duration_ms": 328,
+      "exit_code": 0,
+      "reason_code": null,
+      "required": true,
+      "status": "passed",
+      "stderr_log_ref": "logs/run-20261230T161156170568Z/contract-001.stderr.log",
+      "stdout_log_ref": "logs/run-20261230T161156170568Z/contract-001.stdout.log",
+      "timed_out": false,
+      "tool_version": "aiflow-local"
+    },
+    {
+      "category": "scope",
+      "check_id": "scope",
+      "command_summary": "${PYTHON} -m aiflow scope TASK-0245",
+      "duration_ms": 547,
+      "exit_code": 0,
+      "reason_code": null,
+      "required": true,
+      "status": "passed",
+      "stderr_log_ref": "logs/run-20261230T161156170568Z/scope-002.stderr.log",
+      "stdout_log_ref": "logs/run-20261230T161156170568Z/scope-002.stdout.log",
+      "timed_out": false,
+      "tool_version": "aiflow-local"
+    },
+    {
+      "category": "ruff_check",
+      "check_id": "ruff_check",
+      "command_summary": "${PYTHON} -m ruff check .",
+      "duration_ms": 93,
+      "exit_code": 0,
+      "reason_code": null,
+      "required": true,
+      "status": "passed",
+      "stderr_log_ref": "logs/run-20261230T161156170568Z/ruff_check-003.stderr.log",
+      "stdout_log_ref": "logs/run-20261230T161156170568Z/ruff_check-003.stdout.log",
+      "timed_out": false,
+      "tool_version": "ruff:0.16.1"
+    },
+    {
+      "category": "ruff_format_check",
+      "check_id": "ruff_format_check",
+      "command_summary": "${PYTHON} -m ruff format --check .",
+      "duration_ms": 110,
+      "exit_code": 0,
+      "reason_code": null,
+      "required": true,
+      "status": "passed",
+      "stderr_log_ref": "logs/run-20261230T161156170568Z/ruff_format_check-004.stderr.log",
+      "stdout_log_ref": "logs/run-20261230T161156170568Z/ruff_format_check-004.stdout.log",
+      "timed_out": false,
+      "tool_version": "ruff:0.16.1"
+    },
+    {
+      "category": "smoke",
+      "check_id": "smoke",
+      "command_summary": "${PYTHON} -m aiflow --help",
+      "duration_ms": 235,
+      "exit_code": 0,
+      "reason_code": null,
+      "required": true,
+      "status": "passed",
+      "stderr_log_ref": "logs/run-20261230T161156170568Z/smoke-005.stderr.log",
+      "stdout_log_ref": "logs/run-20261230T161156170568Z/smoke-005.stdout.log",
+      "timed_out": false,
+      "tool_version": "aiflow-local"
+    },
+    {
+      "category": "unit_tests",
+      "check_id": "unit_tests",
+      "command_summary": "${PYTHON} -m pytest --cov=aiflow --cov-branch --cov-report=xml:${RUN_DIR}/coverage.xml",
+      "duration_ms": 1239594,
+      "exit_code": 0,
+      "reason_code": null,
+      "required": true,
+      "status": "passed",
+      "stderr_log_ref": "logs/run-20261230T161156170568Z/unit_tests-006.stderr.log",
+      "stdout_log_ref": "logs/run-20261230T161156170568Z/unit_tests-006.stdout.log",
+      "timed_out": false,
+      "tool_version": "pytest:9.1.1"
+    },
+    {
+      "category": "regression_tests",
+      "check_id": "regression_tests",
+      "command_summary": "${PYTHON} -m pytest --cov=aiflow --cov-branch --cov-report=xml:${RUN_DIR}/coverage.xml",
+      "duration_ms": 1239594,
+      "exit_code": 0,
+      "reason_code": null,
+      "required": true,
+      "status": "passed",
+      "stderr_log_ref": "logs/run-20261230T161156170568Z/unit_tests-006.stderr.log",
+      "stdout_log_ref": "logs/run-20261230T161156170568Z/unit_tests-006.stdout.log",
+      "timed_out": false,
+      "tool_version": "pytest:9.1.1"
+    },
+    {
+      "category": "mypy",
+      "check_id": "mypy",
+      "command_summary": "${PYTHON} -m mypy",
+      "duration_ms": 250,
+      "exit_code": 0,
+      "reason_code": null,
+      "required": true,
+      "status": "passed",
+      "stderr_log_ref": "logs/run-20261230T161156170568Z/mypy-007.stderr.log",
+      "stdout_log_ref": "logs/run-20261230T161156170568Z/mypy-007.stdout.log",
+      "timed_out": false,
+      "tool_version": "mypy:1.20.2"
+    },
+    {
+      "category": "coverage_xml",
+      "check_id": "coverage_xml",
+      "command_summary": "${PYTHON} -m pytest --cov=aiflow --cov-branch --cov-report=xml:${RUN_DIR}/coverage.xml",
+      "duration_ms": 1239594,
+      "exit_code": 0,
+      "reason_code": null,
+      "required": true,
+      "status": "passed",
+      "stderr_log_ref": "logs/run-20261230T161156170568Z/unit_tests-006.stderr.log",
+      "stdout_log_ref": "logs/run-20261230T161156170568Z/unit_tests-006.stdout.log",
+      "timed_out": false,
+      "tool_version": "pytest:9.1.1"
+    },
+    {
+      "category": "diff_coverage",
+      "check_id": "diff_coverage",
+      "command_summary": "${PYTHON} tools/ci/check_coverage.py --run-dir ${RUN_DIR} --base f6959c345ffdbd95de15356791bbc82c84895113",
+      "duration_ms": 2516,
+      "exit_code": 0,
+      "reason_code": null,
+      "required": true,
+      "status": "passed",
+      "stderr_log_ref": "logs/run-20261230T161156170568Z/diff_coverage-008.stderr.log",
+      "stdout_log_ref": "logs/run-20261230T161156170568Z/diff_coverage-008.stdout.log",
+      "timed_out": false,
+      "tool_version": "python.exe:available"
+    },
+    {
+      "category": "acceptance",
+      "check_id": "acceptance",
+      "command_summary": "${PYTHON} -m pytest --cov=aiflow --cov-branch --cov-report=xml:${RUN_DIR}/coverage.xml",
+      "duration_ms": 1239594,
+      "exit_code": 0,
+      "reason_code": null,
+      "required": true,
+      "status": "passed",
+      "stderr_log_ref": "logs/run-20261230T161156170568Z/unit_tests-006.stderr.log",
+      "stdout_log_ref": "logs/run-20261230T161156170568Z/unit_tests-006.stdout.log",
+      "timed_out": false,
+      "tool_version": "pytest:9.1.1"
+    },
+    {
+      "category": "integration",
+      "check_id": "integration",
+      "command_summary": "${PYTHON} -m pytest --cov=aiflow --cov-branch --cov-report=xml:${RUN_DIR}/coverage.xml",
+      "duration_ms": 1239594,
+      "exit_code": 0,
+      "reason_code": null,
+      "required": true,
+      "status": "passed",
+      "stderr_log_ref": "logs/run-20261230T161156170568Z/unit_tests-006.stderr.log",
+      "stdout_log_ref": "logs/run-20261230T161156170568Z/unit_tests-006.stdout.log",
+      "timed_out": false,
+      "tool_version": "pytest:9.1.1"
+    },
+    {
+      "category": "targeted_mutation",
+      "check_id": "targeted_mutation",
+      "command_summary": "loader-validated targeted mutation evidence",
+      "duration_ms": 0,
+      "exit_code": 0,
+      "reason_code": null,
+      "required": true,
+      "status": "passed",
+      "stderr_log_ref": null,
+      "stdout_log_ref": null,
+      "timed_out": false,
+      "tool_version": "aiflow-mutation-evidence-v2"
+    },
+    {
+      "category": "independent_verifier",
+      "check_id": "independent_verifier",
+      "command_summary": "task-local implementer and verifier actor labels differ; identity is unauthenticated",
+      "duration_ms": 0,
+      "exit_code": 0,
+      "reason_code": null,
+      "required": true,
+      "status": "passed",
+      "stderr_log_ref": null,
+      "stdout_log_ref": null,
+      "timed_out": false,
+      "tool_version": "aiflow-local"
+    }
+  ],
+  "classification_input_sha256": "195e177d4dec9fe9a5fee4a26b304dc6d26984819e7aaa7b8822a87755d05e04",
+  "conclusion": "passed",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "generated_at": "2026-12-30T16:33:00Z",
+  "mode": "local",
+  "phase": "final",
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "reproduce_command": [
+    "python",
+    "-m",
+    "aiflow",
+    "verify",
+    "TASK-0245",
+    "--actor",
+    "verifier45"
+  ],
+  "review_refs": {
+    "design": {
+      "context_sha256": "6d3b38c3e963444cf8d88ec38f48dd07b96c785f214014611189b7f0677732ee",
+      "review_id": "REV-0001"
+    },
+    "implementation": {
+      "context_sha256": "8501a97b98f3a4ff142eae89b7fbf53398b77d40c4fa3ff4c30fa3acf5e2838e",
+      "review_id": "REV-0003"
+    }
+  },
+  "schema_version": "2.0",
+  "spec_sha256": "7ef240bd1cdd819ba604a2d4493d79bfe90688fafef552e18e9e71ac74273241",
+  "subject_commit": "6bb823330c44ba9874f90465be934f9eceddcecd",
+  "targeted_mutation": {
+    "evidence_ref": ".ai/tasks/TASK-0245/logs/MUTRUN-20261230T163242Z-2e45c5147fd34d4e/targeted-mutation/evidence.json",
+    "manifest_ref": ".ai/mutations/phase-02-critical-manifest.json",
+    "mutation_evidence_sha256": "3af8d2761d7eb5f4f8349c1379658048f65da3b5e556612b8c0410a9f8db3bb1",
+    "results": [
+      {
+        "log_ref": ".ai/tasks/TASK-0245/logs/MUTRUN-20261230T163242Z-2e45c5147fd34d4e/targeted-mutation/logs/MUT-V2-001.json",
+        "mutation_id": "MUT-V2-001",
+        "outcome": "killed"
+      },
+      {
+        "log_ref": ".ai/tasks/TASK-0245/logs/MUTRUN-20261230T163242Z-2e45c5147fd34d4e/targeted-mutation/logs/MUT-V2-002.json",
+        "mutation_id": "MUT-V2-002",
+        "outcome": "killed"
+      },
+      {
+        "log_ref": ".ai/tasks/TASK-0245/logs/MUTRUN-20261230T163242Z-2e45c5147fd34d4e/targeted-mutation/logs/MUT-V2-003.json",
+        "mutation_id": "MUT-V2-003",
+        "outcome": "killed"
+      },
+      {
+        "log_ref": ".ai/tasks/TASK-0245/logs/MUTRUN-20261230T163242Z-2e45c5147fd34d4e/targeted-mutation/logs/MUT-V2-004.json",
+        "mutation_id": "MUT-V2-004",
+        "outcome": "killed"
+      },
+      {
+        "log_ref": ".ai/tasks/TASK-0245/logs/MUTRUN-20261230T163242Z-2e45c5147fd34d4e/targeted-mutation/logs/MUT-V2-005.json",
+        "mutation_id": "MUT-V2-005",
+        "outcome": "killed"
+      }
+    ]
+  },
+  "task_id": "TASK-0245",
+  "unverified_scenarios": [],
+  "verification_level": "V2",
+  "verification_snapshot_sha256": "013a81db937eb6e674b84b9df9a2fdacfbc840c32d4b9dbfa9fbd7b3611f523e",
+  "verifier_actor": "verifier45",
+  "verifier_context_sha256": "cf8ce6567e665a7249ba00294243247ae7ffb4548fb97fccbb172fb58f0a4d69"
+}

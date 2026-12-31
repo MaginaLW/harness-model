@@ -1,0 +1,220 @@
+{
+  "base_commit": "f6959c345ffdbd95de15356791bbc82c84895113",
+  "branch": "codex/task-0245-windows-runner-v2",
+  "classification_input_sha256": "195e177d4dec9fe9a5fee4a26b304dc6d26984819e7aaa7b8822a87755d05e04",
+  "content": {
+    "allowed_scope": [
+      "src/aiflow/process_runner.py",
+      "src/aiflow/verification_service.py",
+      "src/aiflow/evidence.py",
+      "tests/unit/test_process_runner.py",
+      "tests/unit/test_runner_windows_contract.py",
+      "tests/unit/test_cleanup_unconfirmed_contract.py"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "修复 Windows 通用验证执行器超时后进程树清理不可靠的问题，清理无法确认时停止后续派发并保留失败证据。",
+        "impact_scope": [
+          "src/aiflow/process_runner.py",
+          "src/aiflow/verification_service.py",
+          "src/aiflow/evidence.py",
+          "tests/unit/test_process_runner.py",
+          "tests/unit/test_runner_windows_contract.py",
+          "tests/unit/test_cleanup_unconfirmed_contract.py"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "diff_summary": {
+      "changed_paths": [
+        ".ai/tasks/TASK-0245/approvals.json",
+        ".ai/tasks/TASK-0245/classification.json",
+        ".ai/tasks/TASK-0245/events.jsonl",
+        ".ai/tasks/TASK-0245/review-contexts/6d3b38c3e963444cf8d88ec38f48dd07b96c785f214014611189b7f0677732ee.json",
+        ".ai/tasks/TASK-0245/reviews/REV-0001-r0001.json",
+        ".ai/tasks/TASK-0245/spec.md",
+        ".ai/tasks/TASK-0245/task.yaml",
+        "src/aiflow/evidence.py",
+        "src/aiflow/process_runner.py",
+        "src/aiflow/verification_service.py",
+        "tests/unit/test_cleanup_unconfirmed_contract.py",
+        "tests/unit/test_process_runner.py",
+        "tests/unit/test_runner_windows_contract.py"
+      ],
+      "files": [
+        {
+          "additions": 16,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0245/approvals.json"
+        },
+        {
+          "additions": 62,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0245/classification.json"
+        },
+        {
+          "additions": 8,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0245/events.jsonl"
+        },
+        {
+          "additions": 45,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0245/review-contexts/6d3b38c3e963444cf8d88ec38f48dd07b96c785f214014611189b7f0677732ee.json"
+        },
+        {
+          "additions": 13,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0245/reviews/REV-0001-r0001.json"
+        },
+        {
+          "additions": 76,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0245/spec.md"
+        },
+        {
+          "additions": 81,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0245/task.yaml"
+        },
+        {
+          "additions": 9,
+          "binary": false,
+          "deletions": 3,
+          "path": "src/aiflow/evidence.py"
+        },
+        {
+          "additions": 326,
+          "binary": false,
+          "deletions": 94,
+          "path": "src/aiflow/process_runner.py"
+        },
+        {
+          "additions": 39,
+          "binary": false,
+          "deletions": 19,
+          "path": "src/aiflow/verification_service.py"
+        },
+        {
+          "additions": 1047,
+          "binary": false,
+          "deletions": 0,
+          "path": "tests/unit/test_cleanup_unconfirmed_contract.py"
+        },
+        {
+          "additions": 207,
+          "binary": false,
+          "deletions": 31,
+          "path": "tests/unit/test_process_runner.py"
+        },
+        {
+          "additions": 723,
+          "binary": false,
+          "deletions": 0,
+          "path": "tests/unit/test_runner_windows_contract.py"
+        }
+      ],
+      "totals": {
+        "additions": 2652,
+        "deletions": 147,
+        "files": 13
+      }
+    },
+    "goal": "修复 Windows 通用验证执行器超时后进程树清理不可靠的问题，清理无法确认时停止后续派发并保留失败证据。",
+    "route": "REVIEW",
+    "verification_level": "V2",
+    "verification_summary": {
+      "reproduce_command": [
+        "python",
+        "-m",
+        "aiflow",
+        "verify",
+        "TASK-0245",
+        "--actor",
+        "verifier45"
+      ],
+      "required_checks": [
+        {
+          "check_id": "acceptance",
+          "status": "passed"
+        },
+        {
+          "check_id": "contract",
+          "status": "passed"
+        },
+        {
+          "check_id": "coverage_xml",
+          "status": "passed"
+        },
+        {
+          "check_id": "diff_coverage",
+          "status": "passed"
+        },
+        {
+          "check_id": "independent_verifier",
+          "status": "passed"
+        },
+        {
+          "check_id": "integration",
+          "status": "passed"
+        },
+        {
+          "check_id": "mypy",
+          "status": "passed"
+        },
+        {
+          "check_id": "regression_tests",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_format_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "scope",
+          "status": "passed"
+        },
+        {
+          "check_id": "smoke",
+          "status": "passed"
+        },
+        {
+          "check_id": "targeted_mutation",
+          "status": "passed"
+        },
+        {
+          "check_id": "unit_tests",
+          "status": "passed"
+        }
+      ],
+      "unverified_scenarios": [],
+      "verification_level": "V2"
+    }
+  },
+  "context_sha256": "ebb9a0222d1a7b618141fb55c9111e6a0dfbecd57eafa83d3c66d611ce3bd841",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "implementation",
+  "schema_version": "2.0",
+  "spec_sha256": "7ef240bd1cdd819ba604a2d4493d79bfe90688fafef552e18e9e71ac74273241",
+  "subject_commit": "140a0aa67644fc86ecc1d88b1c426d6bd187b253",
+  "task_id": "TASK-0245",
+  "verification_snapshot_sha256": "e37782709ebacebda75e9e454f68b2b73d37f63c62f6f6e73160e15bcde9961d"
+}
