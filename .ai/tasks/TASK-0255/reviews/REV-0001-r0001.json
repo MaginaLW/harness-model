@@ -1,0 +1,214 @@
+{
+  "context_sha256": "1c137f83f2a051ed54a9a2afe4751d09a0434bb65d6f93428bc835b06ec98784",
+  "findings": [
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0255/spec.md:30-33",
+        ".ai/tasks/TASK-0255/spec.md:61",
+        "src/aiflow/mutation_runner.py:399-422"
+      ],
+      "finding_id": "RF-001",
+      "location": {
+        "line": 33,
+        "path": ".ai/tasks/TASK-0255/spec.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "必须保留并核验原始目录项。现有 _retry_remove_child 在调用清理原语前已经 resolve，且先执行 Git worktree 删除，后续 lstat 无法证明原始入口符合拒绝链接及 junction 的契约。应将入口核验前置并覆盖完整调用链。"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0255/spec.md:22-31",
+        "src/aiflow/process_runner.py:213-219",
+        "src/aiflow/codex_permissions.py:1181-1207",
+        "src/aiflow/codex_permissions.py:1221-1245"
+      ],
+      "finding_id": "RF-002",
+      "location": {
+        "line": 30,
+        "path": ".ai/tasks/TASK-0255/spec.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "清理契约缺少目录身份连续性保证。仅保存 tdir 路径并在重试时检查存在性，无法确认仍是创建时的目录。应绑定创建时的目录身份，在权限恢复及每次删除前维持身份约束，无法确认时保留目录并返回 False。"
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/process_runner.py:297-319",
+        "src/aiflow/process_runner.py:395-408",
+        "src/aiflow/process_runner.py:769-821",
+        "src/aiflow/mutation_runner.py:775-783",
+        "src/aiflow/mutation_runner.py:841-853",
+        "tests/unit/test_runner_windows_contract.py:393-447"
+      ],
+      "finding_id": "RF-003",
+      "location": {
+        "line": 31,
+        "path": ".ai/tasks/TASK-0255/spec.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "run_execution 无条件清理临时目录，遗漏 cleanup 为 unknown 的进程生命周期。此时 Windows Job 可能仍有活动进程。应明确清理未确认时的目录保留策略，并验证 RUNNER_CLEANUP_UNCONFIRMED 的优先级及原有结果不变。"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0255/spec.md:27-31",
+        ".ai/tasks/TASK-0255/spec.md:63-64",
+        "pyproject.toml:12",
+        "CPython 3.11.9 Lib/pathlib.py:981-1006",
+        "CPython 3.12.10 Lib/pathlib.py:1228-1253",
+        "CPython 3.11.9 Lib/shutil.py:610-638"
+      ],
+      "finding_id": "RF-004",
+      "location": {
+        "line": 30,
+        "path": ".ai/tasks/TASK-0255/spec.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "仅捕获 OSError 不能保证 finally 保留原始异常。Python 3.11 和 3.12 的 Path.resolve 遇到链接循环会抛 RuntimeError，3.11 的递归 rmtree 还可能抛 RecursionError。应明确处理这些清理异常，并验证成功、超时及原始 ContractError 均不被覆盖。"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0255/spec.md:36",
+        ".ai/tasks/TASK-0255/spec.md:61",
+        "src/aiflow/mutation_runner.py:417-434",
+        "CPython 3.11.9 Lib/ntpath.py:268-274",
+        "CPython 3.11.9 Lib/posixpath.py:174-180"
+      ],
+      "finding_id": "RF-005",
+      "location": {
+        "line": 30,
+        "path": ".ai/tasks/TASK-0255/spec.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "lexists 返回 False 不能证明删除完成。实测 ntpath 和 posixpath 均会吞掉 PermissionError 与一般 I/O 错误并返回 False。应使用可区分错误的 lstat，仅将已验证范围内的 FileNotFoundError 视为完成，同时明确 Git 已删除工作树后的幂等成功语义。"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0255/spec.md:27-29",
+        ".ai/tasks/TASK-0255/spec.md:61-63",
+        "src/aiflow/initialization.py:171-176",
+        "src/aiflow/resource_bundle.py:120",
+        "tests/_support.py:23"
+      ],
+      "finding_id": "RF-006",
+      "location": {
+        "line": 28,
+        "path": ".ai/tasks/TASK-0255/spec.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "权限恢复统一给普通文件增加写权限，未考虑多重硬链接共享文件属性。POSIX 删除普通文件通常只需恢复父目录权限，应避免修改文件自身权限。Windows 修改只读属性前也应确认文件具有独占归属，并增加共享文件属性保持不变的测试。"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0255/spec.md:29-30",
+        ".ai/tasks/TASK-0255/spec.md:36",
+        ".ai/tasks/TASK-0255/spec.md:48",
+        "CPython 3.11.9 Lib/shutil.py:663-683",
+        "CPython 3.12.10 Lib/shutil.py:667-703",
+        "CPython 3.13.15 Lib/shutil.py:663-707"
+      ],
+      "finding_id": "RF-007",
+      "location": {
+        "line": 29,
+        "path": ".ai/tasks/TASK-0255/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "os.open 权限恢复后直接返回，默认三轮重试不足以递归回收三层嵌套的不可读目录。使用 Python 3.11、3.12、3.13 标准库的文件描述符遍历逻辑进行内存模拟，均在第四轮才完成。应将逐层权限恢复与瞬时失败重试预算分开，并加入嵌套目录测试。"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0255/spec.md:24-25",
+        ".ai/tasks/TASK-0255/spec.md:36",
+        ".ai/tasks/TASK-0255/spec.md:63",
+        "CPython 3.11.9、3.12.10、3.13.15 短元组异常重抛实测"
+      ],
+      "finding_id": "RF-008",
+      "location": {
+        "line": 24,
+        "path": ".ai/tasks/TASK-0255/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "短元组解包规则仍会产生 TypeError。长度不足二的元组原样赋给 err，随后 raise err 必然失败。应先验证解包结果为 BaseException，对畸形回调参数定义可由清理边界处理的异常，并明确测试预期。"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0255/spec.md:21",
+        ".ai/tasks/TASK-0255/spec.md:27-30",
+        ".ai/tasks/TASK-0255/spec.md:36",
+        "CPython 3.11.9 Lib/ntpath.py:692-734",
+        "CPython 3.12.10 Lib/ntpath.py:723-765"
+      ],
+      "finding_id": "RF-009",
+      "location": {
+        "line": 27,
+        "path": ".ai/tasks/TASK-0255/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "Windows 设备路径的前缀一致性假设不成立。实测 Python 3.11 至 3.13 对现存本地目录执行 resolve 会移除 \\\\.\\ 前缀，却保留 \\\\?\\ 前缀，导致混合表示的同一父子目录比较失败。应统一比较所用路径表示，并增加真实 Windows 解析后的断言。"
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/mutation_evidence.py:77-90",
+        "src/aiflow/mutation_evidence.py:1225-1244",
+        "src/aiflow/mutation_materials.py:293-363",
+        "tests/integration/test_mutation_manifest_contract.py:70-99",
+        "tests/unit/test_mutation_runner.py:621"
+      ],
+      "finding_id": "RF-010",
+      "location": {
+        "line": 50,
+        "path": ".ai/tasks/TASK-0255/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "验收条件将装饰器限制和清单测试等同于 loaded_engine_matches 通过，缺少候选版本的真实身份校验。实测默认解释器加载的两个模块内容与基线一致，但引擎身份检查失败，显式加载当前工作树源码后才通过。应使用候选提交的 subject_materials 实际执行该只读检查。"
+    },
+    {
+      "evidence_refs": [
+        "AGENTS.md:7-8",
+        ".ai/policy/hard-rules.yaml:103-125",
+        ".ai/tasks/TASK-0255/task.yaml:11-15",
+        ".ai/tasks/TASK-0255/spec.md:9-16"
+      ],
+      "finding_id": "RF-011",
+      "location": {
+        "line": 11,
+        "path": ".ai/tasks/TASK-0255/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "四文件范围与规格一致，但将两个单测和受治理源码同任务交付的依据仍需澄清。AGENTS.md 明示安全面与治理面分开，历史先例本身不能建立规则例外。应确认紧耦合验收测试的现行治理依据，或按规则拆分且保持每个候选独立满足覆盖率门槛。"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0255/spec.md:67-69",
+        ".ai/tasks/TASK-0255/task.yaml:7-15",
+        "AGENTS.md:23-25"
+      ],
+      "finding_id": "RF-012",
+      "location": {
+        "line": 69,
+        "path": ".ai/tasks/TASK-0255/spec.md"
+      },
+      "severity": "low",
+      "status": "open",
+      "title": "合入后直接从 base_commit 恢复四个完整文件可能覆盖之后合入的无关修改。应明确逆向 PR 只撤销本任务引入的差异，保留后续变更及追加式账本，并重新执行适用验证。"
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-31T17:52:51Z",
+  "review_id": "REV-0001",
+  "review_stage": "design",
+  "reviewer": "codex-design255",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "已直接核查九份指定文件并重建评审上下文，哈希一致。REVIEW/V1 与登记事实一致，四文件范围匹配设计，避开全部五份已核验的锁定输入，不新增模块。基线引擎身份校验通过，85% 综合、85% 分支、90% 差异覆盖率门禁均保留，未发现本机隐私标识。目录生命周期、异常保留、权限恢复及验收设计仍有缺陷，要求修改后重新独立评审。本次未执行实施阶段全量 V1。",
+  "task_id": "TASK-0255"
+}

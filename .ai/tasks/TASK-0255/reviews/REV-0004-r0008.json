@@ -1,0 +1,181 @@
+{
+  "context_sha256": "f603250a7ff16c15015f48e3914aec03fd94b51dd046282e8303d7275b95f467",
+  "findings": [
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0255/spec.md:37-40",
+        ".ai/tasks/TASK-0255/spec.md:80",
+        ".ai/tasks/TASK-0255/spec.md:88",
+        "Python stat.S_ISVTX"
+      ],
+      "finding_id": "RF-001",
+      "location": {
+        "line": 38,
+        "path": ".ai/tasks/TASK-0255/spec.md"
+      },
+      "resolution": {
+        "actor": "implementer",
+        "reason": "spec.md 限定 POSIX 粘滞父目录所有者必须为可信主体 parent_st.st_uid in (0, os.geteuid())，拒绝其他普通用户拥有的 0o1777 粘滞父目录并补测异 UID 目录所有者场景。",
+        "resolved_at": "2026-12-31T18:29:10Z"
+      },
+      "severity": "high",
+      "status": "resolved",
+      "title": "上轮 RF-002 仍接受其他普通用户拥有的 0o1777 父目录。粘滞位允许父目录所有者移动子项。若其将运行用户的另一空目录移到原名，父目录身份不变，运行用户仍可误删该目录。应限定粘滞父目录的可信所有者，并补测父目录归其他普通用户所有的情况。"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0255/spec.md:30-31",
+        ".ai/tasks/TASK-0255/spec.md:57",
+        ".ai/tasks/TASK-0255/spec.md:62-67",
+        ".ai/tasks/TASK-0255/spec.md:88",
+        "pyproject.toml:12",
+        "CPython 3.11.9 tempfile.py:385, os.mkdir.__doc__"
+      ],
+      "finding_id": "RF-002",
+      "location": {
+        "line": 62,
+        "path": ".ai/tasks/TASK-0255/spec.md"
+      },
+      "resolution": {
+        "actor": "implementer",
+        "reason": "spec.md 新增 create_private_dir 在 Windows 上通过受保护 SDDL D:P(A;OICI;GA;;;{user_sid})(A;OICI;GA;;;SY)(A;OICI;GA;;;BA) + CreateDirectoryW 排他建目录并在已开句柄上经 GetSecurityInfo 核验 SE_DACL_PROTECTED 与非宽松写权限，无法确认即停止不删。",
+        "resolved_at": "2026-12-31T18:29:11Z"
+      },
+      "severity": "high",
+      "status": "resolved",
+      "title": "上轮 RF-004 所依赖的 Windows 私有工作区未经证明。受支持的 Windows Python 3.11.9 会忽略 mkdir 的 0o700，mkdtemp 可能继承共享父目录的宽松权限。捕获身份只查目录类型、身份和空目录，不能保证其他用户无权创建子项。应在使用前建立或核验私有访问控制，无法确认时停止。"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0255/spec.md:66-71",
+        ".ai/tasks/TASK-0255/spec.md:81",
+        ".ai/tasks/TASK-0255/spec.md:88",
+        ".ai/tasks/TASK-0255/reviews/REV-0003-r0012.json:77-84",
+        "src/aiflow/mutation_runner.py:390-396",
+        "src/aiflow/mutation_runner.py:775-783"
+      ],
+      "finding_id": "RF-003",
+      "location": {
+        "line": 67,
+        "path": ".ai/tasks/TASK-0255/spec.md"
+      },
+      "resolution": {
+        "actor": "implementer",
+        "reason": "spec.md 改为在 git worktree add 前先经 create_private_dir 排他预建空目录 wt 并立即持有 wt_pin，跨 add 与 checkout 复核 wt_pin 连续性与双向 .git；归属或连续性核验失败时撤销清树权限、绝不将暂存 wt_id 交清树并置 preserve_ws。",
+        "resolved_at": "2026-12-31T18:29:12Z"
+      },
+      "severity": "high",
+      "status": "resolved",
+      "title": "上轮 RF-004 的空目录复用仍可通过全部检查。缺失检查后、Git 建树前出现的空目录可被 Git 复用，新增注册、单链接双向回指、仅含 .git 及 checkout 前后身份一致均会成立。应先排他创建并绑定 wt，跨 add 和 checkout 复核。归属核验失败时不得把暂存的 wt_id 交给第 70 行清树。"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0255/spec.md:29-35",
+        ".ai/tasks/TASK-0255/spec.md:57-58",
+        ".ai/tasks/TASK-0255/spec.md:62-67",
+        ".ai/tasks/TASK-0255/spec.md:88",
+        ".ai/tasks/TASK-0255/spec.md:105"
+      ],
+      "finding_id": "RF-004",
+      "location": {
+        "line": 31,
+        "path": ".ai/tasks/TASK-0255/spec.md"
+      },
+      "resolution": {
+        "actor": "implementer",
+        "reason": "spec.md 新增不可继承 PinnedDir 持续持有创建期目录描述符/句柄直至清理复核（POSIX 持 O_CLOEXEC dir_fd 并校验 fstat.st_nlink > 0 杜绝数值 inode 复用；Windows 持无 FILE_SHARE_DELETE 的 0x81 句柄），并在 finally 无条件关闭防泄漏，补测原对象失效但数值 inode 复用场景。",
+        "resolved_at": "2026-12-31T18:29:12Z"
+      },
+      "severity": "high",
+      "status": "resolved",
+      "title": "创建期只传递设备号和 inode，未要求保留原目录描述符。POSIX 上原目录在子进程运行期间被移除后，同名新目录可能复用 inode，退出后的所有身份比较都会通过。这发生在最终 stat 之前，不在第 88 行例外内。应把创建期描述符保留至清理复核，覆盖原对象已失效而数值身份复用的情形。"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0255/spec.md:69-71",
+        ".ai/tasks/TASK-0255/spec.md:88",
+        "src/aiflow/mutation_runner.py:255-271",
+        "git-worktree(1) remove, --force"
+      ],
+      "finding_id": "RF-005",
+      "location": {
+        "line": 71,
+        "path": ".ai/tasks/TASK-0255/spec.md"
+      },
+      "resolution": {
+        "actor": "implementer",
+        "reason": "spec.md 新增 _freeze_ws_for_unregister 在缺失注销前冻结 ws（POSIX fchmod 0o500 / Windows 受保护拒绝 FILE_ADD_FILE|FILE_ADD_SUBDIRECTORY DACL），冻结后先用 verify_owned_child_absent 确认缺失才调 git worktree remove --force，冻结前若入口已恢复或冻结失败即中止注销并保留现场。",
+        "resolved_at": "2026-12-31T18:29:13Z"
+      },
+      "severity": "high",
+      "status": "resolved",
+      "title": "上轮 RF-006 已反转顺序，但缺失确认无法约束后续 Git 命令。持有父目录描述符或禁止共享删除都不禁止新建子项。若查询注册期间原路径恢复为带有效 .git 的工作树，remove --force 仍会删除未经过受控原语检查的文件。应在注销期间保证入口持续缺失，无法保证时保留注册并报清理失败，补测注销前入口恢复。"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0255/spec.md:33",
+        ".ai/tasks/TASK-0255/spec.md:67-72",
+        ".ai/tasks/TASK-0255/spec.md:105",
+        "src/aiflow/mutation_runner.py:255-271"
+      ],
+      "finding_id": "RF-006",
+      "location": {
+        "line": 71,
+        "path": ".ai/tasks/TASK-0255/spec.md"
+      },
+      "resolution": {
+        "actor": "implementer",
+        "reason": "spec.md 将失败 add 后的注册注销绑定到本次可核实凭据（git_add_launched=True、不在 pre_worktrees、HEAD==subject 且 admin gitdir 指向当前唯一 ws 内 wt/.git），证据不足即保留；同时新增独立无目标身份的 verify_owned_child_absent 专用检查函数。",
+        "resolved_at": "2026-12-31T18:29:14Z"
+      },
+      "severity": "high",
+      "status": "resolved",
+      "title": "上轮 RF-011 把快照后新增的同路径注册直接归给失败的 add。即使本次 Git 未启动，另一操作留下的同路径缺失注册也满足差集条件。应将注销绑定到本次操作可核实的注册凭据，证据不足时保留。无 wt_id 时还须定义只判缺失的独立检查，第 33 行的核验接口拒绝空身份。"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0255/spec.md:72-77",
+        ".ai/tasks/TASK-0255/spec.md:81",
+        ".ai/tasks/TASK-0255/spec.md:108",
+        "src/aiflow/mutation_runner.py:354-366"
+      ],
+      "finding_id": "RF-007",
+      "location": {
+        "line": 72,
+        "path": ".ai/tasks/TASK-0255/spec.md"
+      },
+      "resolution": {
+        "actor": "implementer",
+        "reason": "spec.md 严格限定 retained_worktrees 仅收录不在基线 snapshot.worktrees 且不在 pre_worktrees、确由本轮新增并刻意保留的记录；严禁纳入既有或外部新增注册，完整比对基线已有记录的 HEAD/分支/锁定变动并补测并发漂移报 MUTATION_MAIN_TREE_CHANGED。",
+        "resolved_at": "2026-12-31T18:29:14Z"
+      },
+      "severity": "medium",
+      "status": "resolved",
+      "title": "上轮 RF-010 将 pre_worktrees 中的既有注册也列入 retained_worktrees。若其他操作在基线快照后、add 前注册了该路径，第 72 行会保留它，第 76–77 行又可将这项真实漂移排除。应只忽略可证由本次新增并保留的记录，既有注册及其变动必须参与比较。"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0255/spec.md:33-35",
+        ".ai/tasks/TASK-0255/spec.md:42-51",
+        ".ai/tasks/TASK-0255/spec.md:105"
+      ],
+      "finding_id": "RF-008",
+      "location": {
+        "line": 105,
+        "path": ".ai/tasks/TASK-0255/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "上轮 RF-009 的轮末三分支已补齐，但核验函数的错误契约仍冲突。第 33 行要求非 FileNotFoundError 一律返回 None，第 105 行又要求对瞬时 OSError 重试并在耗尽时返回 False。应分开规定单次核验与删除重试的返回值，并明确首次打开句柄就遇共享冲突、尚未锁定对象时如何计数和复核。"
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-31T18:29:14Z",
+  "review_id": "REV-0004",
+  "review_stage": "design",
+  "reviewer": "codex-design255-r4",
+  "revision": 8,
+  "schema_version": "1.0",
+  "summary": "已复核上轮全部 11 项。冻结规格、重建上下文和基线双模块身份均匹配。上轮 RF-001、RF-003、RF-005、RF-007、RF-008 的核心修订成立，Windows Python 3.11.9 与 3.12.14 的身份比较实测通过。其余六项仍有缺口，要求修订后复审。本轮只读，未执行实施阶段 V1。",
+  "task_id": "TASK-0255"
+}

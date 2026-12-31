@@ -1,0 +1,251 @@
+{
+  "context_sha256": "71f5b0c7ced879846febe59fbcab5ad10a2314ff876d28554450764052d817af",
+  "findings": [
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0255/spec.md:27-31",
+        ".ai/tasks/TASK-0255/spec.md:55-59",
+        "src/aiflow/mutation_runner.py:370-387",
+        "src/aiflow/mutation_runner.py:722-730",
+        "src/aiflow/mutation_runner.py:775-783"
+      ],
+      "finding_id": "RF-001",
+      "location": {
+        "line": 56,
+        "path": ".ai/tasks/TASK-0255/spec.md"
+      },
+      "resolution": {
+        "actor": "implementer",
+        "reason": "spec.md 明确 _create_workspace_root 与 _validated_child 全程保留未解析路径，_retry_remove_child 移除提前 resolve，_run_one_mutation finally 移除跟随链接的 exists() 并补完整调用链测试。",
+        "resolved_at": "2026-12-31T18:07:40Z"
+      },
+      "severity": "high",
+      "status": "resolved",
+      "title": "前轮 RF-001 未覆盖完整路径来源。_create_workspace_root 在 mkdtemp 后立即 resolve，_validated_child 也在返回工作树和 scratch 路径前 resolve。即使移除 _retry_remove_child 的提前解析，已有的同父目录链接仍可能被转换为另一真实目录，后续 lstat 无法核验原始入口。应从创建和命名阶段保留未解析路径，并移除清理调用前会跟随链接的 exists() 判断，增加完整调用链回归测试。"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0255/spec.md:49",
+        ".ai/tasks/TASK-0255/spec.md:57-59",
+        ".ai/tasks/TASK-0255/spec.md:89",
+        "src/aiflow/mutation_runner.py:775-784",
+        "src/aiflow/mutation_runner.py:831-853"
+      ],
+      "finding_id": "RF-002",
+      "location": {
+        "line": 59,
+        "path": ".ai/tasks/TASK-0255/spec.md"
+      },
+      "resolution": {
+        "actor": "implementer",
+        "reason": "spec.md 新增外层保留标记 preserve_ws：子级拒删外来目录、部分创建发现未归属入口或 cleanup_unknown 均传播至 run_targeted_mutations，跳过外层 ws 递归清理并验证外来目录与标记文件完整留存。",
+        "resolved_at": "2026-12-31T18:07:40Z"
+      },
+      "severity": "high",
+      "status": "resolved",
+      "title": "子目录身份失配后的保留承诺会被外层工作区清理破坏。_run_one_mutation 拒删被替换的 wt 或 scratch 后仅设置 c_fail，run_targeted_mutations 的 finally 仍在 cleanup_unknown 为假时递归删除整个 ws。ws 自身身份完全可以保持不变，因而外来子目录仍会被删除。必须将拒删或归属不明状态传播至外层，禁止随后递归覆盖该决定，并验证最终目录及标记文件仍然存在。"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0255/spec.md:27-31",
+        ".ai/tasks/TASK-0255/spec.md:46-48",
+        ".ai/tasks/TASK-0255/spec.md:57-59",
+        "src/aiflow/mutation_runner.py:390-396",
+        "src/aiflow/mutation_runner.py:716-730",
+        "src/aiflow/mutation_runner.py:765-783"
+      ],
+      "finding_id": "RF-003",
+      "location": {
+        "line": 59,
+        "path": ".ai/tasks/TASK-0255/spec.md"
+      },
+      "resolution": {
+        "actor": "implementer",
+        "reason": "spec.md 明确 scratch_created/scratch_id 与 wt_registered/wt_id 分步创建状态与不可变身份取得时点，禁止对未取得身份的既有目录执行推断式清理，并要求 remove_owned_tree 显式传入创建期身份。",
+        "resolved_at": "2026-12-31T18:07:41Z"
+      },
+      "severity": "high",
+      "status": "resolved",
+      "title": "创建失败和部分创建路径缺少不可变归属凭据。wt 与 scratch 在创建前已赋值，scratch.mkdir 失败或 worktree add 成功后过滤器检查、checkout 失败时，清理可能尚未取得对应身份。expected_identity=None 又允许在清理时重新绑定当前目录，无法证明其由本次运行创建。应明确各创建步骤的成功状态、身份取得时点及失败处理，禁止对未取得创建身份的已有目录执行推断式清理，并覆盖部分创建失败。"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0255/spec.md:31-32",
+        ".ai/tasks/TASK-0255/spec.md:38-44",
+        ".ai/tasks/TASK-0255/spec.md:48-49",
+        ".ai/tasks/TASK-0255/spec.md:57",
+        "CPython 3.11.9 Lib/shutil.py:733-763",
+        "CPython 3.12.14 Lib/shutil.py:641-687"
+      ],
+      "finding_id": "RF-004",
+      "location": {
+        "line": 49,
+        "path": ".ai/tasks/TASK-0255/spec.md"
+      },
+      "resolution": {
+        "actor": "implementer",
+        "reason": "spec.md 将路径式 shutil.rmtree 替换为平台内核对象绑定迭代删除（POSIX dir_fd+O_NOFOLLOW+fstat+fchmod+O_PATH；Windows CreateFileW 无 FILE_SHARE_DELETE 锁定+GetFileInformationByHandle+SetFileInformationByHandle 句柄删除），并诚实界定外部 git 调用窗口与补充校验后替换回归。",
+        "resolved_at": "2026-12-31T18:07:42Z"
+      },
+      "severity": "high",
+      "status": "resolved",
+      "title": "前轮 RF-002 与 RF-006 的身份检查仍存在检查与实际操作分离的问题。按路径执行 lstat 后再交给 shutil.rmtree、os.chmod 或外部 Git，并未将实际操作绑定到先前验证的对象。标准库的描述符遍历只比较其自身取得的身份，无法验证调用方先前记录的 bound_identity。删除后观察到 absent 也无法追认被删除对象的身份。应明确平台适用的对象绑定或排他保护机制，在无法证明连续性时保留目录，并加入校验与操作之间发生身份变化的测试。"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0255/spec.md:51-53",
+        ".ai/tasks/TASK-0255/spec.md:65",
+        ".ai/tasks/TASK-0255/spec.md:92",
+        "src/aiflow/process_runner.py:250-281",
+        "src/aiflow/process_runner.py:322-327",
+        "src/aiflow/process_runner.py:380-408"
+      ],
+      "finding_id": "RF-005",
+      "location": {
+        "line": 53,
+        "path": ".ai/tasks/TASK-0255/spec.md"
+      },
+      "resolution": {
+        "actor": "implementer",
+        "reason": "spec.md 修复 _run_child_posix 分离 Popen 启动与启动后异常，启动后通信/终止失败须尝试终止并按实测回收结果返回 confirmed 或 unknown（绝不报 not_started）；run_execution 改为 fail-closed allow_cleanup，仅未启动或确认清理时删除 tdir。",
+        "resolved_at": "2026-12-31T18:07:42Z"
+      },
+      "severity": "high",
+      "status": "resolved",
+      "title": "前轮 RF-003 已覆盖显式 unknown，但 POSIX 启动后的异常仍可能触发过早清理。_run_child_posix 将 Popen、communicate 和终止操作放在同一 OSError 捕获范围，启动成功后的通信失败也会返回 cleanup='not_started'。只读模拟已复现该结果且未执行进程终止或等待。另有 _run_child 未返回 outcome 时 preserve_tdir 仍为 False 的路径。应区分确实未启动、已确认结束与启动后状态不明，只有前两者允许删除，并保证原始异常与结果优先级。"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0255/spec.md:25-30",
+        ".ai/tasks/TASK-0255/spec.md:47",
+        ".ai/tasks/TASK-0255/spec.md:89-92",
+        "src/aiflow/mutation_runner.py:399-413",
+        "src/aiflow/mutation_runner.py:678-684",
+        "CPython 3.12.14 Lib/pathlib.py:1228-1253",
+        "CPython 3.12.14 Lib/ntpath.py:614-661"
+      ],
+      "finding_id": "RF-006",
+      "location": {
+        "line": 25,
+        "path": ".ai/tasks/TASK-0255/spec.md"
+      },
+      "resolution": {
+        "actor": "implementer",
+        "reason": "spec.md 改用 strict=True 严格解析已验证存在对象，并在 _retry_remove_child、_cleanup_workspace_root 与 remove_owned_tree 全外围统一捕获 (OSError, RuntimeError)。",
+        "resolved_at": "2026-12-31T18:07:43Z"
+      },
+      "severity": "medium",
+      "status": "resolved",
+      "title": "规范比较采用默认非严格 Path.resolve()，与解析失败必须拒绝的错误契约不一致。实测 Windows Python 3.12 在 lstat 成功而最终路径解析遭遇 PermissionError 时，默认 resolve 仍返回路径，strict=True 才拒绝。另有 _retry_remove_child 和 _cleanup_workspace_root 在共享清理边界外解析父目录且只捕获 OSError，链接循环 RuntimeError 仍可能逸出 finally。应对已验证存在的对象使用严格解析，并覆盖所有外围解析的异常边界。"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0255/spec.md:28-32",
+        ".ai/tasks/TASK-0255/spec.md:48-50",
+        ".ai/tasks/TASK-0255/spec.md:89"
+      ],
+      "finding_id": "RF-007",
+      "location": {
+        "line": 32,
+        "path": ".ai/tasks/TASK-0255/spec.md"
+      },
+      "resolution": {
+        "actor": "implementer",
+        "reason": "spec.md 通过全程锁定 parent_fd/parent_h 并持续校验 parent_identity 维持父目录与直接子项约束，父级不可确认或消失时一律返回 False，绝不凭孤立 FileNotFoundError 误判已删。",
+        "resolved_at": "2026-12-31T18:07:44Z"
+      },
+      "severity": "medium",
+      "status": "resolved",
+      "title": "前轮 RF-005 的已删判定未维持父目录验证条件。初次核验要求父目录有效且两个入口均为 FileNotFoundError，后续 _root_removal_state 却仅凭单次根路径 FileNotFoundError 返回 absent。父目录被移动或消失也会产生相同异常，此时不能证明已绑定子目录被删除。应在重试及完成判定时维持父目录身份和直接子项约束，父级不可确认时返回 False。"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0255/spec.md:57",
+        ".ai/tasks/TASK-0255/spec.md:66",
+        "src/aiflow/mutation_runner.py:354-367",
+        "src/aiflow/mutation_runner.py:417-422",
+        "src/aiflow/mutation_runner.py:841-853"
+      ],
+      "finding_id": "RF-008",
+      "location": {
+        "line": 57,
+        "path": ".ai/tasks/TASK-0255/spec.md"
+      },
+      "resolution": {
+        "actor": "implementer",
+        "reason": "spec.md 明确区分文件系统已删与 Git 工作树注册解除，新增 _worktree_is_registered 解析 git worktree list --porcelain，仅在两者均确认且不触碰其他工作树时报告幂等成功。",
+        "resolved_at": "2026-12-31T18:07:44Z"
+      },
+      "severity": "medium",
+      "status": "resolved",
+      "title": "工作树入口已不存在不能单独证明 Git 工作树清理完成。规格要求在 Git 调用前观察到 absent 就直接成功，但已注册工作树的目录消失后仍可能保留 Git 管理记录，后续 worktree list 快照比较将失败。应区分文件系统已删与对应工作树注册已解除，仅在两者均已确认时报告工作树幂等成功，且不得清理其他工作树记录。"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0255/spec.md:37",
+        ".ai/tasks/TASK-0255/spec.md:44-50",
+        ".ai/tasks/TASK-0255/spec.md:64",
+        "CPython 3.11.9 Lib/shutil.py:663-683",
+        "CPython 3.12.14 Lib/shutil.py:657-703"
+      ],
+      "finding_id": "RF-009",
+      "location": {
+        "line": 50,
+        "path": ".ai/tasks/TASK-0255/spec.md"
+      },
+      "resolution": {
+        "actor": "implementer",
+        "reason": "spec.md 采用每轮捕获异常后先复核锁定父子身份、仅以实际权限位发生改变计为真实解锁进度（重复设置不计进度），并将解锁轮次与瞬时重试预算分离；迭代遍历同时彻底消除多轮 ENOTEMPTY 停滞。",
+        "resolved_at": "2026-12-31T18:07:45Z"
+      },
+      "severity": "medium",
+      "status": "resolved",
+      "title": "前轮 RF-007 仍缺少同一遍历轮次既产生解锁进度又抛出 OSError 时的明确优先级。使用 Python 3.11.9 与 3.12.14 标准库描述符遍历进行内存模拟，三层不可读目录的前三轮均先恢复 os.open 权限，再由父目录 os.rmdir 抛出 ENOTEMPTY，第四轮才完成。规格同时要求重抛非 PermissionError、外围捕获后返回 False、进度轮次不消耗预算。应明确在每轮内部接收该异常并在复核身份后优先处理真实解锁进度，同时禁止重复设置已有权限被计为新进度。"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0255/spec.md:78",
+        "src/aiflow/mutation_materials.py:132-172",
+        "src/aiflow/mutation_materials.py:293-363",
+        "src/aiflow/mutation_evidence.py:77-90",
+        "src/aiflow/mutation_evidence.py:1232-1244"
+      ],
+      "finding_id": "RF-010",
+      "location": {
+        "line": 78,
+        "path": ".ai/tasks/TASK-0255/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "前轮 RF-010 新增的实际身份检查仍可遗漏两个受改模块。loaded_engine_matches 仅枚举当前 sys.modules 中已加载的 aiflow 模块。使用工作树隔离解释器和真实基线 subject_materials 实测，仅导入 aiflow、aiflow.errors、aiflow.mutation_materials 时已返回 True。验收必须明确先导入并断言候选 process_runner 与 mutation_runner 均来自对应工作树源码，再执行身份检查，审查包留存提交、模块相对来源与结果。"
+    },
+    {
+      "evidence_refs": [
+        "AGENTS.md:7-8",
+        ".ai/policy/hard-rules.yaml:103-125",
+        ".ai/tasks/TASK-0255/task.yaml:11-15",
+        ".ai/tasks/TASK-0255/spec.md:9-18",
+        "tests/unit/test_process_runner.py:519-532",
+        "tests/unit/test_process_runner.py:565-578",
+        "tests/unit/test_mutation_runner.py:545-592"
+      ],
+      "finding_id": "RF-011",
+      "location": {
+        "line": 11,
+        "path": ".ai/tasks/TASK-0255/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "前轮 RF-011 给出了同交付的工程动机，但未建立现行治理例外。AGENTS.md 明确要求安全面与受治理变更分任务及 PR，全量测试和覆盖率要求同样有效，二者不能自行互相豁免。另经直接核查，test_mutation_runner.py 并未直接调用或 monkeypatch 被移除的 _clear_readonly_and_retry，其现有测试通过替换 shutil.rmtree 间接触发回调。应更正事实，并取得适用的明确治理依据，或制定保持各候选独立通过门禁的拆分方案。"
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-31T18:07:45Z",
+  "review_id": "REV-0002",
+  "review_stage": "design",
+  "reviewer": "codex-design255-r2",
+  "revision": 10,
+  "schema_version": "1.0",
+  "summary": "已直接核查指定八份文件及全部十二项历史解决记录，独立重建评审上下文与冻结规格哈希均一致。明确的 unknown 保留、短元组处理、Windows 混合前缀比较及定向回滚修订成立。目录身份连续性、外层递归清理、进程生命周期、异常隔离、重试语义及治理验收仍有缺口。只读实验另证实两个运行器均未加载时引擎身份检查仍可通过。要求修订后重新独立评审。本轮未执行实施阶段全量 V1。",
+  "task_id": "TASK-0255"
+}

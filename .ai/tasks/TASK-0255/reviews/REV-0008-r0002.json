@@ -1,0 +1,59 @@
+{
+  "context_sha256": "d60585337afe834e097c0de223b0defd9165ab2816678b6c1276bd713eaeafbe",
+  "findings": [
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0255/spec.md:45-49",
+        ".ai/tasks/TASK-0255/spec.md:54-56",
+        ".ai/tasks/TASK-0255/spec.md:76",
+        ".ai/tasks/TASK-0255/spec.md:83",
+        ".ai/tasks/TASK-0255/spec.md:87-88",
+        ".ai/tasks/TASK-0255/spec.md:99",
+        ".ai/tasks/TASK-0255/spec.md:121"
+      ],
+      "finding_id": "RF-001",
+      "location": {
+        "line": 76,
+        "path": ".ai/tasks/TASK-0255/spec.md"
+      },
+      "resolution": {
+        "actor": "implementer",
+        "reason": "Added on_tampering callback to remove_owned_tree fired immediately before returning False when post-delete absence verification observes a new/mismatched entry (POSIX or Windows), del_h handoff observes identity mismatch/reparse, or pin becomes unlinked/mismatched; caller latches main_tree_tampered=True and forbids retained_worktrees deduction even if the new entry disappears before return; added unit test.",
+        "resolved_at": "2026-12-31T19:06:23Z"
+      },
+      "severity": "high",
+      "status": "resolved",
+      "title": "若 POSIX rmdir 已成功，随后缺失复核看到不同身份的新 wt，remove_owned_tree 按身份失配返回 False。第 76 行将其与普通拒删合并，跳过冻结检查，原 admin_pin 和 gitdir 仍匹配时允许扣除注册，丢失已观测到的入口恢复。应将这项观测传给调用方，立即锁存 main_tree_tampered、禁止扣除，并补测新入口在原语返回前又消失时仍报 MUTATION_MAIN_TREE_CHANGED。"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0255/spec.md:43",
+        ".ai/tasks/TASK-0255/spec.md:70",
+        ".ai/tasks/TASK-0255/spec.md:81-83",
+        ".ai/tasks/TASK-0255/spec.md:87-88",
+        ".ai/tasks/TASK-0255/spec.md:92",
+        ".ai/tasks/TASK-0255/spec.md:121",
+        "src/aiflow/mutation_runner.py:134-138",
+        "src/aiflow/mutation_runner.py:354-366",
+        "src/aiflow/mutation_runner.py:848-853"
+      ],
+      "finding_id": "RF-002",
+      "location": {
+        "line": 87,
+        "path": ".ai/tasks/TASK-0255/spec.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "冻结失败时若 wt 缺失且 admin_pin 匹配，第 82 行允许保留注册。若随后在可写的 ws 中重建空 wt，第 87 行指定的最终复核只检查管理目录和 gitdir，二者仍匹配。扣除唯一新增注册后，快照可与基线相同，误报 MUTATION_WORKTREE_CLEANUP_FAILED。应标记清树成功后须保持缺失的记录，最终扣除前再次核验入口缺失，失败时锁存、禁扣并报 MUTATION_MAIN_TREE_CHANGED，补测冻结失败复核后重建的情形。"
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-31T19:06:23Z",
+  "review_id": "REV-0008",
+  "review_stage": "design",
+  "reviewer": "codex-design255-r8",
+  "revision": 2,
+  "schema_version": "1.0",
+  "summary": "冻结规格与重建的设计上下文一致。RF-001 的管理目录锚定已写入规格，Windows 下用 Python 3.11 至 3.13 只读核对了句柄身份。RF-002、RF-003 覆盖了上轮列举的场景，但内存推演发现两种入口重建时序仍可能把主树变动误报为清理失败。本轮仅审设计，未执行 V1。",
+  "task_id": "TASK-0255"
+}

@@ -1,0 +1,75 @@
+{
+  "context_sha256": "83cf514d75061f98c0d77ce0218a9b24b1831cb1a44f4ce2479cc16c873b1ee2",
+  "findings": [
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0255/spec.md:29-34",
+        ".ai/tasks/TASK-0255/spec.md:70",
+        ".ai/tasks/TASK-0255/spec.md:75-76",
+        ".ai/tasks/TASK-0255/spec.md:81-83"
+      ],
+      "finding_id": "RF-001",
+      "location": {
+        "line": 70,
+        "path": ".ai/tasks/TASK-0255/spec.md"
+      },
+      "resolution": {
+        "actor": "implementer",
+        "reason": "Added pin_existing_dir to hold an open admin_pin descriptor/handle on <repo_git_dir>/worktrees/<admin> from ownership proof through checkout, cleanup, unregister, and final snapshot check, verifying st_nlink>0 and directory-entry identity to prevent POSIX same-path inode reuse (with Windows handle closed only immediately before git worktree remove --force) and added unit test.",
+        "resolved_at": "2026-12-31T18:57:40Z"
+      },
+      "severity": "high",
+      "status": "resolved",
+      "title": "第 70 行只为管理目录记录路径和数值身份。POSIX 上若原目录被删除，同路径新目录复用其 inode 且 gitdir 仍回指原路径，wt_pin 和双向核验都能通过，可能误注销或从快照中扣除另一项注册。应从确权起持有原管理目录描述符，在清树、注销和快照扣除前复核 st_nlink 和目录项身份，并补测同路径同 inode 替换。"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0255/spec.md:81-83",
+        ".ai/tasks/TASK-0255/spec.md:87",
+        ".ai/tasks/TASK-0255/spec.md:116",
+        "src/aiflow/mutation_runner.py:354-366",
+        "src/aiflow/mutation_runner.py:848-853"
+      ],
+      "finding_id": "RF-002",
+      "location": {
+        "line": 81,
+        "path": ".ai/tasks/TASK-0255/spec.md"
+      },
+      "resolution": {
+        "actor": "implementer",
+        "reason": "Separated freeze-failure vs post-removal entry-reappearance vs admin-mismatch branches in frozen pre-unregister verification: entry reappearance after controlled remove_owned_tree unconditionally forbids retained_worktrees deduction and latches main_tree_tampered=True even when <admin> and gitdir remain unchanged; added unit test.",
+        "resolved_at": "2026-12-31T18:57:41Z"
+      },
+      "severity": "high",
+      "status": "resolved",
+      "title": "受控清树后若仅重建空 wt，原管理目录和 gitdir 回指仍匹配。第 81 行将入口恢复与冻结失败合并，仍允许按管理目录匹配扣除注册，第 87 行却明确禁止扣除。仅多出这条注册时，扣除会把 MUTATION_MAIN_TREE_CHANGED 变为 MUTATION_WORKTREE_CLEANUP_FAILED。应明确入口恢复一律禁止扣除，并单测管理目录未变的情形。"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0255/spec.md:75",
+        ".ai/tasks/TASK-0255/spec.md:81-83",
+        ".ai/tasks/TASK-0255/spec.md:116",
+        "src/aiflow/mutation_runner.py:134-138",
+        "src/aiflow/mutation_runner.py:354-366",
+        "src/aiflow/mutation_runner.py:841-853"
+      ],
+      "finding_id": "RF-003",
+      "location": {
+        "line": 75,
+        "path": ".ai/tasks/TASK-0255/spec.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "第 75 行依赖完整快照报告已发现的管理目录替换。若新注册在最终取样前又被移除，状态、工作树列表和文件摘要均可与基线相同。内存模拟确认此时即使不扣除任何注册，现有比较仍返回未变。应单独记录已观测的替换，在 c_unk 为假时优先报 MUTATION_MAIN_TREE_CHANGED，并补测最终列表恢复基线的情形。"
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-31T18:57:41Z",
+  "review_id": "REV-0007",
+  "review_stage": "design",
+  "reviewer": "codex-design255-r7",
+  "revision": 3,
+  "schema_version": "1.0",
+  "summary": "冻结规格与重建的设计上下文一致。前轮 RF-001、RF-002、RF-004、RF-005 的核心约束已落实。RF-003 仍有管理目录身份复用风险，另有两种情况可能漏报主树变动。本轮仅做只读设计复审和内存模拟，未执行 V1。",
+  "task_id": "TASK-0255"
+}

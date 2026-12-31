@@ -1,0 +1,119 @@
+{
+  "context_sha256": "7d2e39045281a55abe4387b0461083b205666759130ae1fbcf48dcd026da3784",
+  "findings": [
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0255/spec.md:42",
+        ".ai/tasks/TASK-0255/spec.md:65-70",
+        ".ai/tasks/TASK-0255/spec.md:79",
+        ".ai/tasks/TASK-0255/spec.md:112"
+      ],
+      "finding_id": "RF-001",
+      "location": {
+        "line": 70,
+        "path": ".ai/tasks/TASK-0255/spec.md"
+      },
+      "resolution": {
+        "actor": "implementer",
+        "reason": "Restricted owned_registration=False reclamation to require_empty=True only; non-empty wt preserves wt/ws without recursive delete or unregister and compares full snapshot.",
+        "resolved_at": "2026-12-31T18:48:01Z"
+      },
+      "severity": "high",
+      "status": "resolved",
+      "title": "上轮 RF-006 的并发场景仍可能误删文件。另一操作先在预建空目录 wt 内完成 add --no-checkout，本次 add 失败后 wt_pin 仍匹配，目录仅含对方的 .git。第 70 行允许递归回收这样的部分目录。归属未证实时应只用 require_empty=True 回收空目录，非空则保留并完整比较快照。"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0255/spec.md:67-72",
+        ".ai/tasks/TASK-0255/spec.md:77",
+        ".ai/tasks/TASK-0255/spec.md:83",
+        ".ai/tasks/TASK-0255/spec.md:112"
+      ],
+      "finding_id": "RF-002",
+      "location": {
+        "line": 72,
+        "path": ".ai/tasks/TASK-0255/spec.md"
+      },
+      "resolution": {
+        "actor": "implementer",
+        "reason": "Separated unexpected post-checkout absence/continuity loss (Case 3: no remove_owned_tree, no freeze/unregister, preserve scene) from controlled remove_owned_tree success (Case 4: freeze ws, verify absent and admin identity, then single-worktree unregister), aligned error behavior and tests.",
+        "resolved_at": "2026-12-31T18:48:02Z"
+      },
+      "severity": "high",
+      "status": "resolved",
+      "title": "上轮 RF-004 仍有相反指令。add 已确权，checkout 返回时原目录已被移除，POSIX 上 st_nlink 为 0 且缺失核验为真。第 72、77 行允许冻结后注销，第 112 行却要求连续性失效时保留现场并报清理失败。应区分 checkout 返回即缺失与受控清树后缺失，分别规定注销、保留和错误码并补测。"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0255/spec.md:67",
+        ".ai/tasks/TASK-0255/spec.md:71-79",
+        "src/aiflow/mutation_runner.py:354-366"
+      ],
+      "finding_id": "RF-003",
+      "location": {
+        "line": 77,
+        "path": ".ai/tasks/TASK-0255/spec.md"
+      },
+      "resolution": {
+        "actor": "implementer",
+        "reason": "Added _verify_owned_worktree_admin binding exact admin_dir_path and admin_dir_identity; required both wt_pin continuity and bidirectional .git/admin check before remove_owned_tree, and re-verified exact admin_dir_identity and gitdir back-link before unregister and before retained_worktrees snapshot deduction.",
+        "resolved_at": "2026-12-31T18:48:03Z"
+      },
+      "severity": "high",
+      "status": "resolved",
+      "title": "若 checkout 后 wt_pin 仍匹配但 .git 双向核验失败，第 71 行不适用，第 72 行仍要求清树。第 77 行只复查入口缺失，无法识别同路径注册已换成另一管理目录。应在清树前复核双向指向，注销和扣除快照前核对第 67 行记录的管理目录身份及 gitdir 回指，失配时禁止相应操作并完整比较快照。"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0255/spec.md:68-72",
+        ".ai/tasks/TASK-0255/spec.md:83",
+        "src/aiflow/mutation_runner.py:750-784",
+        "src/aiflow/mutation_runner.py:843-853",
+        "tests/unit/test_mutation_runner.py:704-768"
+      ],
+      "finding_id": "RF-004",
+      "location": {
+        "line": 68,
+        "path": ".ai/tasks/TASK-0255/spec.md"
+      },
+      "resolution": {
+        "actor": "implementer",
+        "reason": "Added top-priority cleanup_unknown (MUTATION_PROCESS_CLEANUP_UNKNOWN) guard ahead of the 4-case decision table skipping wt/scratch/ws cleanup and Git unregister across baseline and mutant phases while preserving test_mutation_runner.py:704-768 regressions.",
+        "resolved_at": "2026-12-31T18:48:04Z"
+      },
+      "severity": "high",
+      "status": "resolved",
+      "title": "四分支遗漏了检测器清理状态未知时的保护。此时注册可能已确权且 wt_pin 完好，第 72 行仍要求清树。只读模拟确认基线在原版或变异版检测返回 MUTATION_PROCESS_CLEANUP_UNKNOWN 时均跳过 wt 和 scratch 清理。应明确该状态优先于决策表，保留工作区，禁止清树和注销，并保留回归断言。"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0255/spec.md:36-40",
+        ".ai/tasks/TASK-0255/spec.md:53",
+        ".ai/tasks/TASK-0255/spec.md:82",
+        ".ai/tasks/TASK-0255/spec.md:107"
+      ],
+      "finding_id": "RF-005",
+      "location": {
+        "line": 38,
+        "path": ".ai/tasks/TASK-0255/spec.md"
+      },
+      "resolution": {
+        "actor": "implementer",
+        "reason": "Specified strict 3-step evaluation order in verify_owned_child_dir and verify_owned_child_absent: parent identity and lexical direct-child check first, pin liveness/identity check ahead of absent branch, and ('absent', None) only when pin is None and direct-child lstat raises FileNotFoundError; added unit tests.",
+        "resolved_at": "2026-12-31T18:48:04Z"
+      },
+      "severity": "medium",
+      "status": "resolved",
+      "title": "上轮 RF-009 已列出三种返回值，但缺失分支只检查父身份和 FileNotFoundError。非直接子路径也可满足这两个条件。传入的 pin 已失效且入口缺失时，第 38、39 行又分别指向缺失元组和 None。应将直接子项检查前置，明确失效 pin 与缺失并存时的优先级，并补单次核验测试。"
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-31T18:48:04Z",
+  "review_id": "REV-0006",
+  "review_stage": "design",
+  "reviewer": "codex-design255-r6",
+  "revision": 6,
+  "schema_version": "1.0",
+  "summary": "已逐项核对上轮九项，冻结规格和重建上下文一致。上轮 RF-001、002、003、005、007、008 已在设计层落实。Windows Python 3.11 和 3.12 只读实测两个新权限掩码均可读取 OWNER 和 DACL。RF-004、006 的清理与注册归属仍有冲突，RF-009 的缺失判定仍有歧义。四分支还遗漏了检测器清理状态未知时的保护。未执行实施阶段 V1。",
+  "task_id": "TASK-0255"
+}
