@@ -28,6 +28,9 @@ def setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     cov.get_data.return_value.measured_files.return_value = {str(path.resolve())}
     cov.get_data.return_value.has_arcs.return_value = True
     cov.report.side_effect = [100.0]
+    cov.xml_report.side_effect = lambda *, outfile, **_: Path(outfile).write_text(
+        '<coverage branches-covered="17" branches-valid="20"/>', encoding="utf-8"
+    )
     factory = Mock(return_value=cov)
     run = Mock(return_value=subprocess.CompletedProcess([], 0))
     monkeypatch.setattr(checker, "Coverage", factory)

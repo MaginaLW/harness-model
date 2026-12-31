@@ -1,0 +1,186 @@
+{
+  "base_commit": "7be586070470dfce87c44a590db5be1159dcd94e",
+  "branch": "codex/branch-coverage-gate",
+  "classification_input_sha256": "90cacb2ea79a2f01d69baecefed092ca929f1527c95cdbd8e0fe404330751966",
+  "content": {
+    "allowed_scope": [
+      "src/aiflow/coverage_check.py",
+      "tests/unit/test_coverage_check.py",
+      "tests/unit/test_check_coverage.py",
+      "tests/integration/test_coverage_gates.py"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Enforce the independent 85 percent branch coverage floor for each Python source domain even when total and diff coverage pass. Preserve thresholds and exercise both coverage entry points with regression tests.",
+        "impact_scope": [
+          "src/aiflow/coverage_check.py",
+          "tests/unit/test_coverage_check.py",
+          "tests/unit/test_check_coverage.py",
+          "tests/integration/test_coverage_gates.py"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "diff_summary": {
+      "changed_paths": [
+        ".ai/tasks/TASK-0254/approvals.json",
+        ".ai/tasks/TASK-0254/classification.json",
+        ".ai/tasks/TASK-0254/events.jsonl",
+        ".ai/tasks/TASK-0254/review-contexts/1a5128bc7b4e6aba2f30af6fb17512df95b016effc5bf92780ab2302f965f5af.json",
+        ".ai/tasks/TASK-0254/reviews/REV-0001-r0001.json",
+        ".ai/tasks/TASK-0254/spec.md",
+        ".ai/tasks/TASK-0254/task.yaml",
+        "src/aiflow/coverage_check.py",
+        "tests/integration/test_coverage_gates.py",
+        "tests/unit/test_check_coverage.py",
+        "tests/unit/test_coverage_check.py"
+      ],
+      "files": [
+        {
+          "additions": 16,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0254/approvals.json"
+        },
+        {
+          "additions": 74,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0254/classification.json"
+        },
+        {
+          "additions": 8,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0254/events.jsonl"
+        },
+        {
+          "additions": 41,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0254/review-contexts/1a5128bc7b4e6aba2f30af6fb17512df95b016effc5bf92780ab2302f965f5af.json"
+        },
+        {
+          "additions": 13,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0254/reviews/REV-0001-r0001.json"
+        },
+        {
+          "additions": 32,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0254/spec.md"
+        },
+        {
+          "additions": 74,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0254/task.yaml"
+        },
+        {
+          "additions": 28,
+          "binary": false,
+          "deletions": 3,
+          "path": "src/aiflow/coverage_check.py"
+        },
+        {
+          "additions": 45,
+          "binary": false,
+          "deletions": 1,
+          "path": "tests/integration/test_coverage_gates.py"
+        },
+        {
+          "additions": 3,
+          "binary": false,
+          "deletions": 0,
+          "path": "tests/unit/test_check_coverage.py"
+        },
+        {
+          "additions": 73,
+          "binary": false,
+          "deletions": 1,
+          "path": "tests/unit/test_coverage_check.py"
+        }
+      ],
+      "totals": {
+        "additions": 407,
+        "deletions": 5,
+        "files": 11
+      }
+    },
+    "goal": "Enforce the independent 85 percent branch coverage floor for each Python source domain even when total and diff coverage pass. Preserve thresholds and exercise both coverage entry points with regression tests.",
+    "route": "REVIEW",
+    "verification_level": "V1",
+    "verification_summary": {
+      "reproduce_command": [
+        "python",
+        "-m",
+        "aiflow",
+        "verify",
+        "TASK-0254",
+        "--actor",
+        "implementer"
+      ],
+      "required_checks": [
+        {
+          "check_id": "contract",
+          "status": "passed"
+        },
+        {
+          "check_id": "coverage_xml",
+          "status": "passed"
+        },
+        {
+          "check_id": "diff_coverage",
+          "status": "passed"
+        },
+        {
+          "check_id": "mypy",
+          "status": "passed"
+        },
+        {
+          "check_id": "regression_tests",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_format_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "scope",
+          "status": "passed"
+        },
+        {
+          "check_id": "smoke",
+          "status": "passed"
+        },
+        {
+          "check_id": "unit_tests",
+          "status": "passed"
+        }
+      ],
+      "unverified_scenarios": [],
+      "verification_level": "V1"
+    }
+  },
+  "context_sha256": "3170be9442b46c4314b466dcd55dafb41e91243f66288be97249ed91bdee8399",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "evidence_sha256": "b2ac970b9393f592fca0bd1177e79fa0d3a4bf7a81782c9f00ab62c177850056",
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "implementation",
+  "schema_version": "1.0",
+  "spec_sha256": "b3322048dd64dee8bae7546a92159103812df7628b9d23855b17ad09d88a92de",
+  "subject_commit": "e5f5aaa4c2cdb3d492132ae595edbaf3b67cf7ad",
+  "task_id": "TASK-0254"
+}

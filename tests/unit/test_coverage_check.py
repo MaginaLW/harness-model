@@ -17,7 +17,11 @@ BASE = "a" * 40
 
 
 def _setup_repo(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, source_rel: str = "src/sample_pkg"
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    source_rel: str = "src/sample_pkg",
+    report: str = '<coverage branches-covered="0" branches-valid="0"/>',
 ) -> tuple[Path, Path, Mock, Mock, Mock]:
     repo = tmp_path / "repository"
     path = repo / source_rel / "module.py"
@@ -30,6 +34,9 @@ def _setup_repo(
     cov.get_data.return_value.measured_files.return_value = {str(path.resolve())}
     cov.get_data.return_value.has_arcs.return_value = True
     cov.report.side_effect = [100.0]
+    cov.xml_report.side_effect = lambda *, outfile, **_: Path(outfile).write_text(
+        report, encoding="utf-8"
+    )
     monkeypatch.chdir(repo)
     return (
         repo,
@@ -102,6 +109,71 @@ def test_check_coverage_thresholds_and_invocation(
         assert cov.xml_report.call_args_list[0].kwargs["outfile"] == str(
             run_dir.resolve() / "coverage-target.xml"
         )
+
+
+@pytest.mark.parametrize(
+    "covered,valid,expected", [(0, 0, 0), (17, 20, 0), (84999, 100000, 1), (0, 2, 1)]
+)
+def test_branch_floor_uses_exact_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, covered: int, valid: int, expected: int
+) -> None:
+    report = f'<coverage branches-covered="{covered}" branches-valid="{valid}" branch-rate="0.85"/>'
+    repo, run_dir, _, factory, run = _setup_repo(tmp_path, monkeypatch, report=report)
+    assert _chk(repo, run_dir, BASE, factory, run) == expected
+    run.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "report",
+    [
+        "<coverage",
+        '<other branches-covered="2" branches-valid="2"/>',
+        '<coverage branches-covered="0"/>',
+        '<coverage branches-valid="0"/>',
+        '<coverage branches-covered="-1" branches-valid="2"/>',
+        '<coverage branches-covered="1" branches-valid="1.0"/>',
+        '<coverage branches-covered="０" branches-valid="0"/>',
+        '<coverage branches-covered="1" branches-valid="0"/>',
+    ],
+)
+def test_invalid_branch_report_blocks_diff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, report: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, run_dir, _, factory, run = _setup_repo(tmp_path, monkeypatch, report=report)
+    monkeypatch.setattr("coverage.Coverage", factory)
+    monkeypatch.setattr(subprocess, "run", run)
+    args = ["--run-dir", str(run_dir), "--base", BASE, "--source", "src/sample_pkg"]
+    assert coverage_check.main(args) == 1
+    assert "Coverage check failed:" in capsys.readouterr().err
+    run.assert_not_called()
+
+
+def test_branch_failure_is_per_domain_and_keeps_checking_diffs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo, run_dir, cov, factory, run = _setup_repo(tmp_path, monkeypatch)
+    other = repo / "src/other/module.py"
+    other.parent.mkdir()
+    other.write_text("value = 2\n", encoding="utf-8")
+    cov.get_data.return_value.measured_files.return_value.add(str(other))
+    cov.report.side_effect = [99.0, 100.0]
+
+    def write_report(*, outfile: str, **_: object) -> None:
+        covered, valid = (1, 2) if Path(outfile).name == "coverage-first.xml" else (100, 100)
+        Path(outfile).write_text(
+            f'<coverage branches-covered="{covered}" branches-valid="{valid}"/>', encoding="utf-8"
+        )
+
+    cov.xml_report.side_effect = write_report
+    domains = (("first", "src/sample_pkg"), ("second", "src/other"))
+    assert _chk(repo, run_dir, BASE, factory, run, domains) == 1
+    assert capsys.readouterr().err.splitlines() == [
+        "first: branch coverage is below 85 percent (1/2)"
+    ]
+    assert [Path(call.args[0][3]).name for call in run.call_args_list] == [
+        "coverage-first.xml",
+        "coverage-second.xml",
+    ]
 
 
 def test_check_coverage_rejects_invalid_inputs_and_measurements(
