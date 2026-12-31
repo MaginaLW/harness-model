@@ -1,0 +1,32 @@
+{
+  "context_sha256": "c587117c13386709265bc564e1d432dce3acd505525a597fc5ad6d234a51921b",
+  "findings": [
+    {
+      "evidence_refs": [
+        "src/aiflow/advisory_service.py:154-156",
+        "src/aiflow/advisory_service.py:441-466",
+        "src/aiflow/advisory_service.py:824-861",
+        "src/aiflow/task_service.py:1024-1032",
+        "tests/unit/test_advisory_service.py:788-839",
+        "tests/unit/test_advisory_service.py:1128-1180"
+      ],
+      "finding_id": "RF-001",
+      "location": {
+        "line": 10,
+        "path": ".ai/tasks/TASK-0252/spec.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "投影丢失 verification_not_started 的强制停止条件。FAILED 且 scope_expanded=true 时必须先升级，但与普通漂移一样只输出 complete_machine_evidence、requires_human=false 和相同状态引用，决定性区别只在将被删除的 suggested_next_step 中。已恢复未跟踪文件或净变更撤回时需要暂停复核的信息也会丢失。"
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-31T12:36:27Z",
+  "review_id": "REV-0001",
+  "review_stage": "design",
+  "reviewer": "codex-design252",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "冻结范围、REVIEW/V1 分类、单次查询和旧格式兼容方案可行。现有字段白名单会丢失强制升级与暂停复核条件，无法满足一次查询识别停止项的目标。建议在同次报告生成时复用既有分支，向 compact 提供结构化停止原因和相关证据引用，保留原有输出，禁止解析命令文案或另行查询。验收需对照普通漂移、强制升级、已撤回变更和已恢复未跟踪路径。",
+  "task_id": "TASK-0252"
+}

@@ -910,6 +910,26 @@ def advise_task(repository_root: Path, task_id: str) -> dict[str, Any]:
     }
 
 
+def compact_advisory(report: Mapping[str, Any]) -> dict[str, Any]:
+    """Project one report without recomputing decisions or losing recovery constraints."""
+    # The same condition can require escalation, reassessment, or a normal retry.
+    fields = ["category", "condition", "requires_human", "evidence_refs", "suggested_next_step"]
+    if report["lifecycle_state"] in {"BLOCKED", "ESCALATED"}:
+        fields.append("reason")
+    bindings = report["bindings"]
+    return {
+        "task_id": report["task_id"],
+        "lifecycle_state": report["lifecycle_state"],
+        "merge_readiness": report["merge_readiness"],
+        "effective_route": report["effective_route"],
+        "effective_verification_level": report["effective_verification_level"],
+        "execution_allowed": report["execution_allowed"],
+        "bindings": {key: bindings[key] for key in ("subject_commit", "worktree_dirty")},
+        "native_constraints": report["native_constraints"],
+        "advice_items": [{key: item[key] for key in fields} for item in report["advice_items"]],
+    }
+
+
 def format_advisory_text(report: Mapping[str, Any]) -> str:
     """Render an advisory report dict into concise, non-authorizing human-readable text."""
     r, c, b = report, report.get("native_constraints", {}), report.get("bindings", {})

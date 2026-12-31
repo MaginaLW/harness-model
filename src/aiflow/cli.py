@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, TextIO, cast
 
 from aiflow import __version__
-from aiflow.advisory_service import advise_task, format_advisory_text
+from aiflow.advisory_service import advise_task, compact_advisory, format_advisory_text
 from aiflow.approval import approve_task
 from aiflow.ask_service import answer_task
 from aiflow.classification_service import classify_task
@@ -74,6 +74,7 @@ _CHOICES: dict[str, list[str]] = {
     "stop": [DESIGN_REVIEW],
     "stage": ["design", "implementation"],
     "fmt": ["text", "json"],
+    "advise_fmt": ["text", "json", "compact"],
     "res": ["merged"],
     "atype": ["spec", "code", "action"],
     "auth": ["direct_human", "standing_delegation"],
@@ -148,7 +149,8 @@ list|list governed tasks without mutating files|--format:c=fmt:=text:h=output fo
 status|show a read-only task summary|task_id:h=target task ID|\
 --format:c=fmt:=text:h=output format (default: text)
 advise|show a read-only non-scoring advisory report|task_id:h=target task ID|\
---format:c=fmt:=text:h=output format (default: text)
+--format:c=advise_fmt:=text:h=output format (default: text). Use compact for one-line JSON \
+with constraints, guidance and evidence references.
 validate|validate governed task artifacts|task_id:h=target task ID
 scope|validate the final task Git scope|task_id:h=target task ID
 """.strip()
@@ -480,7 +482,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except AiflowError as err:
         msg = (
             json.dumps({"code": err.code, "message": err.message})
-            if args is not None and getattr(args, "format", None) == "json"
+            if args is not None and getattr(args, "format", None) in {"json", "compact"}
             else err.message
         )
         _write_line(msg, stream=sys.stderr)
@@ -749,7 +751,10 @@ def _dispatch(args: Namespace, root: Path) -> int:
         return 0 if cmd != "gate" or obj.passed else 2
     elif cmd == "advise":
         rep = advise_task(root, args.task_id)
-        _write_line(_jdump(rep) if args.format == "json" else format_advisory_text(rep))
+        if args.format == "compact":
+            _write_compact_json(compact_advisory(rep))
+        else:
+            _write_line(_jdump(rep) if args.format == "json" else format_advisory_text(rep))
     elif cmd == "observe":
         _need(
             args.task_id is not None and args.input is not None and args.mode is not None,

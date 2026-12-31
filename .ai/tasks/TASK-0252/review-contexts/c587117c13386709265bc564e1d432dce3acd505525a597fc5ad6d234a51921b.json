@@ -1,0 +1,39 @@
+{
+  "base_commit": "300b5c884ed5ef861db52c1be29f7dd91bad0bba",
+  "branch": "codex/advise-compact",
+  "classification_input_sha256": "284fd05ffb75c62a0caaa8e01bee63214d754703691c99724e38fc45e9b9d526",
+  "content": {
+    "allowed_scope": [
+      "src/aiflow/advisory_service.py",
+      "src/aiflow/cli.py",
+      "tests/integration/test_advise_command.py"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Provide an opt-in compact JSON format for aiflow advise that preserves all decision constraints and evidence references in one read-only report without authorizing execution.",
+        "impact_scope": [
+          "src/aiflow/advisory_service.py",
+          "src/aiflow/cli.py",
+          "tests/integration/test_advise_command.py"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "goal": "Provide an opt-in compact JSON format for aiflow advise that preserves all decision constraints and evidence references in one read-only report without authorizing execution.",
+    "route": "REVIEW",
+    "verification_level": "V1"
+  },
+  "context_sha256": "c587117c13386709265bc564e1d432dce3acd505525a597fc5ad6d234a51921b",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "design",
+  "schema_version": "1.0",
+  "spec_sha256": "660e5e67fbbce365e264b666e538ac67eda3c09b478a815bef8efe2b65736e1f",
+  "task_id": "TASK-0252"
+}
