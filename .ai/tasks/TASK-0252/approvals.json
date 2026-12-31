@@ -12,5 +12,20 @@
     "spec_sha256": "68b2fa54fdb005349c5b8c04c9fd6382fc1dce2665f5c8988ce76d53933573ce",
     "subject_commit": "300b5c884ed5ef861db52c1be29f7dd91bad0bba",
     "task_id": "TASK-0252"
+  },
+  {
+    "actor": "project-owner",
+    "approval_type": "code",
+    "approved_at": "2026-12-31T13:24:29Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "300b5c884ed5ef861db52c1be29f7dd91bad0bba",
+    "decision_unit_id": "DU-001",
+    "evidence_sha256": "d19ee2925d8c532010da2a63e49cfb55135743192e570e89f95cc3e33961bb51",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "依据 AGENTS.md 常设授权，实施提交 2a6a223b 的 V1 证据已绑定，10 项检查通过，综合、分支与差异覆盖率均达标。两位独立审查者在同一实施上下文给出 REV-0003 与 REV-0004 APPROVE，无未决发现或所有者专属变更。Gate 和当前 PR 必需检查仍须通过。",
+    "schema_version": "1.0",
+    "spec_sha256": "68b2fa54fdb005349c5b8c04c9fd6382fc1dce2665f5c8988ce76d53933573ce",
+    "subject_commit": "2a6a223bf06bd9c0a09e32193914f97b602a523a",
+    "task_id": "TASK-0252"
   }
 ]

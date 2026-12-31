@@ -1,0 +1,13 @@
+{
+  "context_sha256": "88ab070f44676510808ab112d1e67889673b1b22edaea0fd32138ccdd39e8f2c",
+  "findings": [],
+  "outcome": "APPROVE",
+  "recorded_at": "2026-12-31T13:24:16Z",
+  "review_id": "REV-0004",
+  "review_stage": "implementation",
+  "reviewer": "codex-peer252",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "只读核对了 `300b5c88..HEAD` 的源码/测试差异、冻结规格、`evidence.json`、`review-package.md`、实施上下文及未提交任务差异。实现仅新增 `advise --format compact` 投影，单次调用 `advise_task`，保留 `native_constraints`、状态/绑定、建议顺序、证据引用及 BLOCKED/ESCALATED 原因；默认格式与错误路径兼容，未见治理范围外改动或写入行为。实施上下文验证成功，10 项验证均记录通过，覆盖率声明满足门槛。",
+  "task_id": "TASK-0252"
+}
