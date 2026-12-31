@@ -6,7 +6,7 @@ allowed_scope:
 base_commit: 7be586070470dfce87c44a590db5be1159dcd94e
 branch: codex/branch-coverage-gate
 created_at: '2026-12-31T15:34:01Z'
-current_state: IMPLEMENTING
+current_state: APPROVED_FOR_MERGE
 decision_units:
 - business_direction_count: 1
   change_characteristics:
@@ -69,6 +69,6 @@ schema_version: '1.0'
 spec_frozen_at: '2026-12-31T15:34:49Z'
 subject_commit: e5f5aaa4c2cdb3d492132ae595edbaf3b67cf7ad
 task_id: TASK-0254
-updated_at: '2026-12-31T15:38:25Z'
+updated_at: '2026-12-31T16:12:32Z'
 worktree_dirty: false
 worktree_dirty_paths: []
