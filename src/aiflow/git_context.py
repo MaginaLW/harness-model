@@ -7,7 +7,9 @@ import re
 import stat
 import subprocess
 import uuid
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -463,8 +465,53 @@ def _parse_ls_files_hidden_flags(output: bytes) -> tuple[str, ...]:
     return tuple(sorted(hidden))
 
 
+class AdvisoryGitError(AiflowError):
+    """A second checkout observation cannot support the same advisory report."""
+
+
+@dataclass
+class _AdvisoryCheckout:
+    first: tuple[GitContext, str, bytes] | None = None
+
+
+_ADVISORY_CHECKOUT: ContextVar[_AdvisoryCheckout | None] = ContextVar(
+    "advisory_checkout", default=None
+)
+
+
+@contextmanager
+def guard_advisory_checkout() -> Iterator[None]:
+    """Require status and Gate to independently observe the same checkout."""
+    token = _ADVISORY_CHECKOUT.set(_AdvisoryCheckout())
+    try:
+        yield
+    finally:
+        _ADVISORY_CHECKOUT.reset(token)
+
+
 def collect_git_context(path: Path) -> GitContext:
     """Collect normalized repository facts without reading business file contents."""
+    check = _ADVISORY_CHECKOUT.get()
+    try:
+        current = _read_git_context(path)
+    except AiflowError as error:
+        if check is not None and check.first is not None:
+            raise AdvisoryGitError(
+                "Could not recheck Git state during advise", code="ADVISE_GIT_RECHECK_FAILED"
+            ) from error
+        raise
+    if check is not None:
+        # Normalized dirty paths alone hide changes such as staging an already dirty file.
+        if check.first is None:
+            check.first = current
+        elif current != check.first:
+            raise AdvisoryGitError(
+                "Git state changed during advise. Retry the query.", code="ADVISE_GIT_DRIFT"
+            )
+    return current[0]
+
+
+def _read_git_context(path: Path) -> tuple[GitContext, str, bytes]:
     root = resolve_repository_root(path)
     repo_id = _read_repository_id(root)
     try:
@@ -505,7 +552,7 @@ def collect_git_context(path: Path) -> GitContext:
     unverifiable = _parse_ls_files_hidden_flags(ls_out)
     all_dirty = tuple(sorted(set(dirty) | set(unverifiable)))
     all_scope = tuple(sorted(set(scope_paths) | set(unverifiable)))
-    return GitContext(
+    context = GitContext(
         repo_id,
         root.as_posix(),
         branch,
@@ -515,6 +562,7 @@ def collect_git_context(path: Path) -> GitContext:
         all_scope,
         unverifiable,
     )
+    return context, status, ls_out
 
 
 def _inspect_commits(repository_root: Path, shas: Sequence[str]) -> dict[str, _CommitKind]:

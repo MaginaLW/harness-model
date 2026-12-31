@@ -1,0 +1,16 @@
+[
+  {
+    "actor": "project-owner",
+    "approval_type": "spec",
+    "approved_at": "2026-12-31T14:13:58Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "75221816dba568e416819fa1001e0cd463d0a150",
+    "decision_unit_id": "DU-001",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "依据 AGENTS.md 常设授权，TASK-0253 冻结规格经 REV-0001 独立设计审查 APPROVE，无未决发现或所有者专属变更。仅批准范围内的单次查询优化、漂移阻断与回归，不授予外传或合并权限。",
+    "schema_version": "1.0",
+    "spec_sha256": "a1db4384004a0945b53ce02b982dfa95c00adc5ef8943760e404376e9585a7ee",
+    "subject_commit": "75221816dba568e416819fa1001e0cd463d0a150",
+    "task_id": "TASK-0253"
+  }
+]

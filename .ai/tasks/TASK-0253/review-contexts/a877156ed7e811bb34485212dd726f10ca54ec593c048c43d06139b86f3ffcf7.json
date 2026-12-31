@@ -1,0 +1,41 @@
+{
+  "base_commit": "75221816dba568e416819fa1001e0cd463d0a150",
+  "branch": "codex/advise-git-queries",
+  "classification_input_sha256": "c1f6e86ed5773aa70981744d335ffeaa558d26abec3584e3e2184f44d2ccca1e",
+  "content": {
+    "allowed_scope": [
+      "src/aiflow/advisory_service.py",
+      "src/aiflow/git_context.py",
+      "src/aiflow/scope.py",
+      "tests/integration/test_advise_command.py"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Reduce redundant Git queries within one advise invocation while retaining live repository checks, rejecting observed drift and preserving stable reports. Measure calls and elapsed time and cover drift with regression tests.",
+        "impact_scope": [
+          "src/aiflow/advisory_service.py",
+          "src/aiflow/git_context.py",
+          "src/aiflow/scope.py",
+          "tests/integration/test_advise_command.py"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "goal": "Reduce redundant Git queries within one advise invocation while retaining live repository checks, rejecting observed drift and preserving stable reports. Measure calls and elapsed time and cover drift with regression tests.",
+    "route": "REVIEW",
+    "verification_level": "V1"
+  },
+  "context_sha256": "a877156ed7e811bb34485212dd726f10ca54ec593c048c43d06139b86f3ffcf7",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "design",
+  "schema_version": "1.0",
+  "spec_sha256": "a1db4384004a0945b53ce02b982dfa95c00adc5ef8943760e404376e9585a7ee",
+  "task_id": "TASK-0253"
+}
