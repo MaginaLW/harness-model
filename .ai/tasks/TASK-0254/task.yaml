@@ -67,8 +67,8 @@ goal: Enforce the independent 85 percent branch coverage floor for each Python s
 repository_id: b85e5a53-4935-4436-bdbc-c26a241bfae8
 schema_version: '1.0'
 spec_frozen_at: '2026-12-31T15:34:49Z'
-subject_commit: 7be586070470dfce87c44a590db5be1159dcd94e
+subject_commit: e5f5aaa4c2cdb3d492132ae595edbaf3b67cf7ad
 task_id: TASK-0254
-updated_at: '2026-12-31T15:36:08Z'
+updated_at: '2026-12-31T15:38:25Z'
 worktree_dirty: false
 worktree_dirty_paths: []
