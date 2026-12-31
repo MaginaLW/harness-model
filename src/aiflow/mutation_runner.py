@@ -723,7 +723,7 @@ def _freeze_ws_for_unregister(ws_pin: PinnedDir) -> bool:
             sid = _win_current_user_sid()
             sddl = (
                 f"D:P(D;;0x00000006;;;{sid})(D;;0x00000006;;;BA)"
-                f"(A;;0x00060081;;;{sid})(A;;GA;;;SY)(A;;0x00060081;;;BA)"
+                f"(A;;0x001600A9;;;{sid})(A;;GA;;;SY)(A;;0x001600A9;;;BA)"
             )
             _win_set_protected_dacl(ws_pin.handle, sddl)
             return True
