@@ -255,7 +255,7 @@ python -m aiflow advise TASK-0252 --format compact
 - **JSON 错误与编码**：`list`、`status`、`advise`、`gate`、`review show` 在 `--format json` 下遇到领域错误向 stderr 输出 `{code, message}` JSON 并退出 `1`（Gate 未通过输出 stdout JSON 并退出 `2`）；JSON 输出统一 ASCII 转义以兼容 Windows 管道。
 - **双阶段审核与关闭**：设计审核（`review context --stage design` → `review record` → `approve --type spec`）后实施并 `sync`/`verify`；实现审核（`review context --stage implementation` → `review record` → `approve --type code`，可按需指定 `--authorization-mode direct_human|standing_delegation`）。外部合并完成后运行 `python -m aiflow close <TASK-ID> --result merged --merge-commit <MERGE-SHA> --actor <INTEGRATOR>`。
 - **V2 独立 Verifier**：V2 `--actor` 为 trim 后精确比较的 task-local 标签，不可与最近 `implementation_started`/`implementation_retried` actor 相同。完整顺序为 `verify --actor <VERIFIER>`（生成 pre evidence）→ `review context/record --stage implementation` → `verify --actor <VERIFIER> --finalize` → `approve --type code` → `gate`。
-- **共享覆盖率与临时目录**：active Policy `2.6.0` 下共享完整 pytest（3000 秒上限）与 `tools/ci/check_coverage.py`（核心域 `src/aiflow` 85% 分支 / 90% 变更覆盖率）；子进程临时根按 `TMPDIR`、`TEMP`、`TMP` 顺序校验绝对普通目录（拒绝符号链接/reparse point）。
+- 现行 Policy `2.6.0` 的**共享覆盖率检查**包括完整 pytest（3000 秒上限）与 `tools/ci/check_coverage.py`。核心域 `src/aiflow` 的综合和分支覆盖率各须达到 85%，变更覆盖率须达到 90%。子进程临时根按 `TMPDIR`、`TEMP`、`TMP` 顺序校验绝对普通目录（拒绝符号链接/reparse point）。
 
 ## 阶段二基线重放
 
@@ -291,4 +291,10 @@ finally {
 }
 ```
 
-检查器从 `$runDir/.coverage` 生成 `coverage-core.xml`，核心域须满足总分支覆盖率不低于 85%、相对 `$baseCommit` 的变更覆盖率不低于 90%。外部 Python 仓库接入便携验证时改用 `python -m aiflow.coverage_check --run-dir <run_dir> --base <base_commit> --source src/<target_pkg>`（安装与配置命令见 `python -m aiflow init --help`）。确认无需保留诊断信息后，仅以精确路径 `Remove-Item -LiteralPath $runDir -Recurse` 删除本次临时目录。重放历史 attestation 须在对应精确提交的隔离 checkout 中运行索引记录的命令与原 artifact，不改写旧 commit/hash，也不将 V2 扩大解释为 V3 或模型路由。
+检查器从 `$runDir/.coverage` 生成 `coverage-core.xml`。核心域须同时满足三项条件，综合覆盖率不低于 85%，总分支覆盖率不低于 85%，相对 `$baseCommit` 的变更覆盖率不低于 90%。
+
+外部 Python 仓库使用 `python -m aiflow.coverage_check --run-dir <run_dir> --base <base_commit> --source src/<target_pkg>`（安装与配置命令见 `python -m aiflow init --help`）。重复传入 `--source` 时，每个源码域都须分别达标。
+
+两个入口都用 XML 根节点的 `branches-covered` 和 `branches-valid` 精确判断分支覆盖率。例如，命中 17/20 个分支恰好达标。若报错显示 `(1/2)`，请补测未执行的分支，再重新采集覆盖率。启用分支采集且确实没有可测分支时，`0/0` 可通过分支检查，综合和变更覆盖率仍须达标。缺少分支数据或计数无效会导致检查失败。
+
+确认无需保留诊断信息后，仅以精确路径 `Remove-Item -LiteralPath $runDir -Recurse` 删除本次临时目录。重放历史 attestation 须在对应精确提交的隔离 checkout 中运行索引记录的命令与原 artifact，不改写旧 commit/hash，也不将 V2 扩大解释为 V3 或模型路由。

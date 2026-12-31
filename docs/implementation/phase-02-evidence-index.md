@@ -67,8 +67,8 @@ git diff --check
 
 覆盖率重放不得使用会在仓库根生成默认 `.coverage` 的简写命令。当前重放必须按
 [Quickstart 的“阶段二基线重放”](../operations/quickstart.md#阶段二基线重放)创建唯一的独立
-run directory，通过 `COVERAGE_FILE` 和显式 XML 路径隔离产物，并同时执行总分支覆盖率 85%
-与 `diff-cover` 变更覆盖率 90% 两项门槛。
+run directory，通过 `COVERAGE_FILE` 和显式 XML 路径隔离产物。核心域须同时满足综合覆盖率 85%、
+分支覆盖率 85% 与 `diff-cover` 变更覆盖率 90% 三项门槛。
 
 历史 Gate 只在索引指定的 code-approval attestation 隔离 checkout 中重放；当前 TASK-0028
 的 Gate 必须继续 fail closed，不能作为 Phase 2 文档基线的“修复”目标。bootstrap 自举例外
