@@ -10,7 +10,6 @@ from __future__ import annotations
 import argparse
 import json
 import re
-import subprocess
 import sys
 import tomllib
 import webbrowser
@@ -29,7 +28,7 @@ for candidate in (str(SRC_DIR), str(SCRIPT_DIR)):
     if candidate not in sys.path:
         sys.path.insert(0, candidate)
 
-from evaluate_readiness import evaluate_readiness  # noqa: E402
+from evaluate_readiness import evaluate_readiness, git_stdout  # noqa: E402
 
 from aiflow import __version__  # noqa: E402
 from aiflow.policy import load_policy_bundle  # noqa: E402
@@ -48,20 +47,6 @@ SHA_RE = re.compile(r"`([0-9a-f]{64})`")
 FIELD_RE = re.compile(r"^-\s*([a-z0-9_]+):\s*(.+)$", re.MULTILINE)
 
 
-def _git(root: Path, *args: str) -> str:
-    res = subprocess.run(
-        ["git", *args],
-        cwd=root,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-        timeout=20,
-    )
-    return res.stdout.strip() if res.returncode == 0 else ""
-
-
 def _non_blank_sloc(path: Path) -> int:
     return sum(1 for line in path.read_text(encoding="utf-8").splitlines() if line.strip())
 
@@ -76,11 +61,15 @@ def _collect_repo_meta(root: Path) -> dict[str, Any]:
         else {}
     )
     bootstrap_active = isinstance(bootstrap_data, dict) and bootstrap_data.get("status") == "active"
-    head_sha = _git(root, "rev-parse", "HEAD") or "unknown"
-    latest_tag = _git(root, "describe", "--tags", "--abbrev=0", "--match", "v*") or "v0.6.3"
-    commits = int(_git(root, "rev-list", "--count", "HEAD") or "0")
-    merges = int(_git(root, "rev-list", "--first-parent", "--merges", "--count", "HEAD") or "0")
-    tracked = [p for p in _git(root, "ls-files").splitlines() if p]
+    head_sha = git_stdout(root, "rev-parse", "HEAD") or "unknown"
+    latest_tag = git_stdout(root, "describe", "--tags", "--abbrev=0", "--match", "v*") or (
+        f"v{__version__}"
+    )
+    commits = int(git_stdout(root, "rev-list", "--count", "HEAD") or "0")
+    merges = int(
+        git_stdout(root, "rev-list", "--first-parent", "--merges", "--count", "HEAD") or "0"
+    )
+    tracked = [p for p in git_stdout(root, "ls-files").splitlines() if p]
     core_files = sorted((root / "src/aiflow").glob("*.py"))
     test_files = sorted((root / "tests").rglob("test_*.py"))
     core_sloc = sum(_non_blank_sloc(p) for p in core_files)
@@ -430,7 +419,7 @@ def _collect_quality_proof(
             "source_ref": "tests/integration/test_agent_entry_files.py",
         },
         {
-            "name": "19-Code Fail-Closed Local / CI Parity Merge Gate",
+            "name": "20-Code Fail-Closed Local / CI Parity Merge Gate",
             "source_ref": "src/aiflow/gate.py",
         },
         {
@@ -482,9 +471,9 @@ def _collect_iteration_delta(
     root: Path, meta: dict[str, Any], readiness: dict[str, Any]
 ) -> dict[str, Any]:
     tag = meta["latest_tag"]
-    commits_since = _git(root, "rev-list", "--count", f"{tag}..HEAD") or "0"
-    shortstat = _git(root, "diff", "--shortstat", f"{tag}..HEAD") or "0 files changed"
-    log_raw = _git(
+    commits_since = git_stdout(root, "rev-list", "--count", f"{tag}..HEAD") or "0"
+    shortstat = git_stdout(root, "diff", "--shortstat", f"{tag}..HEAD") or "0 files changed"
+    log_raw = git_stdout(
         root,
         "log",
         "--first-parent",
@@ -576,7 +565,7 @@ def collect_dashboard_data(
         "shipped": [
             "14-state append-only ledger & 4 deterministic routes (AUTO / ASK / REVIEW / BLOCK)",
             "V0 (5 checks), V1 (10 checks, >=85% / >=90% cov), V2 (14 checks + 5/5 mutants)",
-            "Staged structured review (design + implementation) & 19-code local/CI parity Gate",
+            "Staged structured review (design + implementation) & 20-code local/CI parity Gate",
             "Single-use OS-inode-tracked targeted_mutation_v2 approval enforcement",
             "Turnkey cross-repo init install / upgrade / uninstall + portable CI & closeout check",
             "60-second offline proof demo + single-file HTML Readiness & Audit Control Plane",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import importlib.util
 import re
 import tomllib
 from pathlib import Path
@@ -10,11 +11,16 @@ from pathlib import Path
 import pytest
 import yaml
 
-from aiflow.policy import UniqueKeyLoader
+import aiflow
+from aiflow import gate, resource_bundle
+from aiflow.contracts import SCHEMA_RELATIVE_DIRECTORY, schema_directory_context
+from aiflow.policy import UniqueKeyLoader, load_policy_bundle
 from aiflow.resource_bundle import _UniqueLoader
 from tests._support import run_git
 
 ROOT = Path(__file__).resolve().parents[2]
+GATE_CODE_COUNT_RE = re.compile(r"\b(\d+)(?:-code| fail-closed codes)\b", flags=re.IGNORECASE)
+TEST_PATH_RE = re.compile(r"\btests/[A-Za-z0-9_./-]+\.py\b")
 
 PRIVACY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("windows_drive_path", re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:\\")),
@@ -142,9 +148,12 @@ def test_code_safety_ast_checks() -> None:
     py_files = [
         rel
         for rel in _tracked_files()
-        if rel.endswith(".py") and rel.startswith(("src/", "tools/"))
+        if rel.endswith(".py")
+        and (rel == "setup.py" or rel.startswith(("src/", "tools/", "examples/")))
     ]
     assert py_files
+    assert "setup.py" in py_files
+    assert any(rel.startswith("examples/showcase/") for rel in py_files)
 
     violations: list[str] = []
     for rel in py_files:
@@ -219,3 +228,63 @@ def test_no_retired_squh_or_pruned_doc_references_in_active_docs_and_templates()
 def test_agents_byte_budget_and_no_unverified_skills() -> None:
     assert len((ROOT / "AGENTS.md").read_bytes()) <= 4500
     assert not (ROOT / ".agents" / "skills").exists()
+
+
+def test_version_metrics_and_gate_counts_match_source() -> None:
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    version = pyproject["project"]["version"]
+    assert version == aiflow.__version__ == resource_bundle.CLI_VERSION
+
+    with schema_directory_context(ROOT / SCHEMA_RELATIVE_DIRECTORY):
+        policy_version = load_policy_bundle(ROOT).policy_version
+    assert policy_version == resource_bundle.POLICY_VERSION
+
+    core_modules = len(list((ROOT / "src/aiflow").glob("*.py")))
+    gate_code_count = len(gate._REASON_ORDER)
+
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert f"`v{version}` · Policy `{policy_version}`" in readme
+    assert f"v{version} · Policy {policy_version}" in readme
+    assert f"`{core_modules}` modules" in readme
+
+    for rel in ("README.md", "examples/showcase/build_dashboard.py"):
+        text = (ROOT / rel).read_text(encoding="utf-8")
+        counts = [int(match.group(1)) for match in GATE_CODE_COUNT_RE.finditer(text)]
+        assert counts, f"{rel}: expected gate reason code count claim"
+        assert all(count == gate_code_count for count in counts), (
+            f"{rel}: gate code count mismatch {counts} != {gate_code_count}"
+        )
+
+    dashboard_text = (ROOT / "examples/showcase/build_dashboard.py").read_text(encoding="utf-8")
+    assert not re.search(r'\bor\s+"v\d+\.\d+\.\d+"', dashboard_text), (
+        "build_dashboard.py should derive its fallback tag from __version__"
+    )
+
+
+def test_documented_and_readiness_test_paths_exist() -> None:
+    for rel in ("docs/operations/quickstart.md", "examples/showcase/evaluate_readiness.py"):
+        text = (ROOT / rel).read_text(encoding="utf-8")
+        refs = sorted(set(TEST_PATH_RE.findall(text)))
+        assert refs, f"{rel}: expected test path references"
+        missing = [ref for ref in refs if not (ROOT / ref).is_file()]
+        assert not missing, f"{rel}: missing referenced test files: {missing}"
+
+    eval_script = ROOT / "examples/showcase/evaluate_readiness.py"
+    spec = importlib.util.spec_from_file_location("aiflow_eval_readiness_hygiene", eval_script)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    with schema_directory_context(ROOT / SCHEMA_RELATIVE_DIRECTORY):
+        payload = mod.evaluate_readiness(ROOT)
+
+    missing_refs: list[str] = []
+    for entry in payload["gates"]:
+        for source_ref in entry["source_refs"]:
+            if not (ROOT / source_ref).exists():
+                missing_refs.append(f"{entry['id']} source_ref: {source_ref}")
+        for test_ref in TEST_PATH_RE.findall(entry["check_cmd"]):
+            if not (ROOT / test_ref).is_file():
+                missing_refs.append(f"{entry['id']} check_cmd: {test_ref}")
+    assert not missing_refs, "Missing paths in evaluate_readiness payload:\n" + "\n".join(
+        missing_refs
+    )
