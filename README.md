@@ -4,11 +4,25 @@ Prompts ask AI agents to follow engineering discipline; `aiflow` enforces it wit
 
 ## Verified Engineering Footprint
 
-| Version / Policy | Core Footprint | Automated Tests | Core Combined Coverage | Static & AST Safety | Self-Hosted Track Record |
-|---|---|---|---|---|---|
-| `v0.6.3` · Policy `2.6.0` | `62` modules · `33.6K` non-blank SLOC (`-80.54%` slimmed) | `1,439` passed / `38` env-skipped (`TASK-0252` Linux V1 · `0` failed) · `1,450` passed / `12` env-skipped (`TASK-0245` Win64 V2 · `0` failed) | **`93%`** (`src/aiflow` `93%` combined · `86.97%` Linux V1 branch · `88.43%` Win64 V2 branch · gate `>=85%` total/branch · `>=90%` diff) | `mypy --strict` `0` err · Ruff clean · `0` code TODOs | through `TASK-0252` & `TASK-0245` · `330+` merged PRs · `5/5` safeguard mutants killed |
+`v0.6.3` · Policy `2.6.0` · `62` modules · `33,693` non-blank lines in `src/aiflow` · `0` code TODOs · `340+` merged PRs
 
-*Primary receipts: [`TASK-0252` V1 evidence](.ai/tasks/TASK-0252/evidence.json) · [`TASK-0245` V2 evidence](.ai/tasks/TASK-0245/evidence.json) · [`TASK-0249` V1 evidence](.ai/tasks/TASK-0249/evidence.json) · [`TASK-0247` V1 evidence](.ai/tasks/TASK-0247/evidence.json) · [`TASK-0241` V1 evidence](.ai/tasks/TASK-0241/evidence.json) · [`TASK-0237` V1 evidence](.ai/tasks/TASK-0237/evidence.json) · [`TASK-0235` V1 evidence](.ai/tasks/TASK-0235/evidence.json) · [`TASK-0232` V1 evidence](.ai/tasks/TASK-0232/evidence.json) · [`TASK-0230` V1 evidence](.ai/tasks/TASK-0230/evidence.json) · [`TASK-0228` V1 evidence](.ai/tasks/TASK-0228/evidence.json) · [`TASK-0227` V1 evidence](.ai/tasks/TASK-0227/evidence.json) · [`TASK-0226` V1 evidence](.ai/tasks/TASK-0226/evidence.json) · [`TASK-0224` V1 evidence](.ai/tasks/TASK-0224/evidence.json) · [`TASK-0223` V1 evidence](.ai/tasks/TASK-0223/evidence.json) · [`TASK-0221` V1 evidence](.ai/tasks/TASK-0221/evidence.json) · [`TASK-0218` V1 evidence](.ai/tasks/TASK-0218/evidence.json) · [`TASK-0216` V1 evidence](.ai/tasks/TASK-0216/evidence.json) · [`TASK-0215` V1 evidence](.ai/tasks/TASK-0215/evidence.json) · [`TASK-0213` V1 evidence](.ai/tasks/TASK-0213/evidence.json) · [`TASK-0209` V2 evidence](.ai/tasks/TASK-0209/evidence.json) · [CI quality gate](.github/workflows/ai-quality-gate.yml) · [executable hygiene suite](tests/integration/test_doc_hygiene.py).*
+| Verification | Passed | Skipped | Failed | Combined | Branch | Diff |
+|---|---:|---:|---:|---:|---:|---:|
+| [Linux V1 · TASK-0254](.ai/tasks/TASK-0254/evidence.json) | 1,462 | 38 | 0 | 92.73% | 87.01% | 100% (17/17) |
+| [Win64 V2 · TASK-0245](.ai/tasks/TASK-0245/evidence.json) (historical) | 1,450 | 12 | 0 | 93% | 88.43% | 96% (199/206) |
+
+[TASK-0254](.ai/tasks/TASK-0254/review-package.md) passed all 10 Linux V1 checks, including strict mypy and Ruff. On Windows, 38 targeted tests passed. The full Windows suite was not rerun for this change. [TASK-0245](.ai/tasks/TASK-0245/review-package.md) killed all five safeguard mutants.
+
+Both Python coverage commands now [enforce the 85% branch threshold for each source domain](docs/operations/quickstart.md#阶段二基线重放). The regression case reached 97.01% combined coverage and 100% diff coverage. Both commands failed the check because the test exercised only one of two branches.
+
+[TASK-0253](.ai/tasks/TASK-0253/review-package.md) reduced Git calls per `advise` query from 13 to 11 in two measured cases while preserving both live repository checks.
+
+<details>
+<summary>Earlier verification records and CI checks</summary>
+
+[`TASK-0253` V1 evidence](.ai/tasks/TASK-0253/evidence.json) · [`TASK-0252` V1 evidence](.ai/tasks/TASK-0252/evidence.json) · [`TASK-0249` V1 evidence](.ai/tasks/TASK-0249/evidence.json) · [`TASK-0247` V1 evidence](.ai/tasks/TASK-0247/evidence.json) · [`TASK-0241` V1 evidence](.ai/tasks/TASK-0241/evidence.json) · [`TASK-0237` V1 evidence](.ai/tasks/TASK-0237/evidence.json) · [`TASK-0235` V1 evidence](.ai/tasks/TASK-0235/evidence.json) · [`TASK-0232` V1 evidence](.ai/tasks/TASK-0232/evidence.json) · [`TASK-0230` V1 evidence](.ai/tasks/TASK-0230/evidence.json) · [`TASK-0228` V1 evidence](.ai/tasks/TASK-0228/evidence.json) · [`TASK-0227` V1 evidence](.ai/tasks/TASK-0227/evidence.json) · [`TASK-0226` V1 evidence](.ai/tasks/TASK-0226/evidence.json) · [`TASK-0224` V1 evidence](.ai/tasks/TASK-0224/evidence.json) · [`TASK-0223` V1 evidence](.ai/tasks/TASK-0223/evidence.json) · [`TASK-0221` V1 evidence](.ai/tasks/TASK-0221/evidence.json) · [`TASK-0218` V1 evidence](.ai/tasks/TASK-0218/evidence.json) · [`TASK-0216` V1 evidence](.ai/tasks/TASK-0216/evidence.json) · [`TASK-0215` V1 evidence](.ai/tasks/TASK-0215/evidence.json) · [`TASK-0213` V1 evidence](.ai/tasks/TASK-0213/evidence.json) · [`TASK-0209` V2 evidence](.ai/tasks/TASK-0209/evidence.json) · [CI quality gate](.github/workflows/ai-quality-gate.yml) · [executable hygiene suite](tests/integration/test_doc_hygiene.py).
+
+</details>
 
 ## Why `aiflow` Exists
 
@@ -137,7 +151,7 @@ python -m aiflow codex rollback --format json
 | v1.0 Shipped & Verified Scope | Explicitly Deferred (Phase 3/4 & Architectural Boundaries) |
 |---|---|
 | 14-state event-sourced ledger, 4 deterministic routes (`AUTO`/`ASK`/`REVIEW`/`BLOCK`), dynamic escalation & evidence-backed resolution | **Phase 3 / Phase 4 research**: `V3` verification, confidence auto-scoring, automatic model routing, and human-cost telemetry (`not_started`) |
-| V0 (`5` checks), V1 (`10` checks, `85%` core branch / `90%` diff coverage), and V2 (`14` checks, independent verifier + `5/5` targeted safeguard mutants) | **External Node Stage B** & **Dedicated Private Replay GitHub App (`TASK-0188`)**: explicitly paused / `HOLD` |
+| V0 (`5` checks), V1 (`10` checks, at least `85%` combined, `85%` branch and `90%` diff coverage per Python source domain), and V2 (`14` checks, independent verifier + `5/5` targeted safeguard mutants) | **External Node Stage B** & **Dedicated Private Replay GitHub App (`TASK-0188`)**: explicitly paused / `HOLD` |
 | Staged structured reviews (`design` + `implementation`), version-bound approvals, and 20-code local/CI parity Gate | **OS-level sandboxing & authenticated external `push`/`merge` enforcement**: documented runtime gap (`pre_command.py` logs and denies only; `actor` is a task-local audit label; only `targeted_mutation_v2` is single-use code-enforced) |
 | Turnkey Python cross-repo `init install / upgrade / uninstall`, `aiflow codex render\|check\|activate\|rollback` (offline preview `prepared_only_not_activated`, TOML conflict checker, and controlled repo-local `.codex/` activation with verified rollback), portable `aiflow.coverage_check` / `aiflow.closeout_check`, showcase demo & HTML Control Plane | **Removing Maintenance Mode (`.ai/bootstrap-mode.yaml`)**: strictly project-owner-only decision |
 
