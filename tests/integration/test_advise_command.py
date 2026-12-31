@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 from copy import deepcopy
 from pathlib import Path
@@ -12,7 +13,7 @@ from unittest.mock import patch
 
 import pytest
 
-from aiflow import advisory_service, verification_service
+from aiflow import advisory_service, scope, verification_service
 from aiflow.advisory_service import format_advisory_text
 from aiflow.cli import main
 from aiflow.review_service import resolve_review_finding
@@ -28,9 +29,11 @@ from tests.e2e.scenario_support import (
     base_unit,
     commit_git,
     create_test_repo,
+    make_ready_task,
     record_review_doc,
     review_package,
     snap_tree,
+    start_task_cli,
 )
 
 SPEC_TEXT = (
@@ -152,6 +155,120 @@ def _plan_builder(passed: bool) -> Any:
         )
 
     return builder
+
+
+def test_advise_reuses_only_commit_diffs_per_query(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = create_test_repo(tmp_path / "repo")
+    base = run_git(repo, "rev-parse", "HEAD")
+    start_task_cli(repo, monkeypatch, allow=("tracked.txt",))
+    make_ready_task(repo, route="REVIEW", valid_approval=True)
+    assert main(["begin", "TASK-0001", "--actor", "impl"]) == 0
+    (repo / "tracked.txt").write_text("new content\n", encoding="utf-8")
+    subject = commit_git(repo, "subject", "tracked.txt")
+    assert main(["sync", "TASK-0001", "--actor", "impl"]) == 0
+    head = commit_git(repo, "attestation", ".ai/tasks/TASK-0001")
+    capsys.readouterr()
+    before = snap_tree(repo / ".ai")
+    for fmt in ("json", "compact"):
+        with patch("subprocess.run", wraps=subprocess.run) as run:
+            assert main(["advise", "TASK-0001", "--format", fmt]) == 0
+        report = json.loads(capsys.readouterr().out)
+        assert report["execution_allowed"] is False
+        assert report["native_constraints"]["gate_passed"] is False
+        commands = [c.args[0][1:] for c in run.call_args_list if c.args[0][0] == "git"]
+        assert [c[-3:-1] for c in commands if c[0] == "diff"] == [[base, subject], [subject, head]]
+        names = [c[0] for c in commands]
+        for command in ("status", "symbolic-ref", "ls-files", "cat-file"):
+            assert names.count(command) == 2
+        assert names.count("merge-base") == 4
+
+    with patch.object(scope, "_run_git", wraps=scope._run_git) as read:
+        advisory_service.evaluate_gate(repo, "TASK-0001")
+    assert [c.args[1][-3:-1] for c in read.call_args_list] == [(base, subject), (subject, head)]
+    assert snap_tree(repo / ".ai") == before
+
+
+def test_advisory_diff_isolation_and_failed_reads(tmp_path: Path) -> None:
+    from aiflow.errors import StorageError
+
+    repo = create_test_repo(tmp_path / "repo")
+    other = create_test_repo(tmp_path / "other")
+    base = run_git(repo, "rev-parse", "HEAD")
+    (repo / "tracked.txt").write_text("subject\n", encoding="utf-8")
+    subject = commit_git(repo, "subject", "tracked.txt")
+
+    def changed(root: Path, start: str = base, end: str = subject) -> tuple[str, ...]:
+        return scope.collect_verification_changed_paths(
+            root, base_commit=start, subject_commit=end, worktree_paths=()
+        ).committed
+
+    with scope.reuse_advisory_commit_paths():
+        with patch.object(scope, "_run_git", return_value=b"incomplete"):
+            with pytest.raises(StorageError, match="Git scope output"):
+                changed(repo)
+        with patch.object(scope, "_run_git", wraps=scope._run_git) as read:
+            assert changed(repo) == ("tracked.txt",)
+            with pytest.raises(StorageError, match="Git scope changes"):
+                changed(other)  # Same SHA pair, but the subject does not exist here.
+            assert changed(repo, subject, base) == ("tracked.txt",)
+            with scope.reuse_advisory_commit_paths():
+                assert changed(repo) == ("tracked.txt",)
+            assert read.call_count == 4
+            assert changed(repo) == ("tracked.txt",)
+            assert read.call_count == 4
+
+
+@pytest.mark.parametrize("change", ["head", "branch", "untracked", "hidden", "stage", "failed"])
+def test_advise_discards_report_on_checkout_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], change: str
+) -> None:
+    repo = create_test_repo(tmp_path / "repo")
+    start_task_cli(repo, monkeypatch, allow=("tracked.txt",))
+    make_ready_task(repo, route="REVIEW", valid_approval=True)
+    if change == "stage":
+        (repo / "tracked.txt").write_text("already dirty\n", encoding="utf-8")
+    capsys.readouterr()
+    before = snap_tree(repo / ".ai")
+    gate = advisory_service.evaluate_gate
+
+    def change_then_check(root: Path, task_id: str) -> Any:
+        if change == "head":
+            run_git(
+                repo,
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@e.i",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "advance HEAD",
+            )
+        elif change == "branch":
+            run_git(repo, "checkout", "-b", "same-commit")
+        elif change == "untracked":
+            (repo / "outside.txt").write_text("new file\n", encoding="utf-8")
+        elif change == "hidden":
+            run_git(repo, "update-index", "--assume-unchanged", "tracked.txt")
+        elif change == "stage":
+            run_git(repo, "add", "tracked.txt")
+        else:
+            mp.setenv("GIT_DIR", str(repo / "missing-git-dir"))
+        return gate(root, task_id)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(advisory_service, "evaluate_gate", change_then_check)
+        fmt = "json" if change == "branch" else "compact"
+        assert main(["advise", "TASK-0001", "--format", fmt]) == 1
+    result = capsys.readouterr()
+    assert not result.out
+    expected = "ADVISE_GIT_RECHECK_FAILED" if change == "failed" else "ADVISE_GIT_DRIFT"
+    assert json.loads(result.err)["code"] == expected
+    assert main(["advise", "TASK-0001", "--format", "compact"]) == 0
+    assert json.loads(capsys.readouterr().out)["execution_allowed"] is False
+    assert snap_tree(repo / ".ai") == before
 
 
 def test_advise_across_review_lifecycle_and_deep_subdirectory(

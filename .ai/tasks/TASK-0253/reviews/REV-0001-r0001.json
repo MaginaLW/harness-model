@@ -1,0 +1,13 @@
+{
+  "context_sha256": "a877156ed7e811bb34485212dd726f10ca54ec593c048c43d06139b86f3ffcf7",
+  "findings": [],
+  "outcome": "APPROVE",
+  "recorded_at": "2026-12-31T14:13:47Z",
+  "review_id": "REV-0001",
+  "review_stage": "design",
+  "reviewer": "codex-design253",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "设计将复用限定在单次 advise 内成功解析并校验的固定提交间路径差异，以仓库根和有序完整提交标识隔离。保留两轮仓库状态与索引观测、既有对象和祖先关系复核、动态范围检查及 Gate 独立判定。发现漂移或第二轮仓库读取失败时拒绝输出建议。调用计数、耗时对照、稳定输出及真实仓库变更回归均有明确验收条件，未扩大权限或降低验证门槛。",
+  "task_id": "TASK-0253"
+}

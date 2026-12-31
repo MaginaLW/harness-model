@@ -7,7 +7,11 @@ import os
 import re
 import stat
 import subprocess
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path, PureWindowsPath
 from typing import Sequence
 
@@ -518,6 +522,36 @@ def collect_changed_paths(
     )
 
 
+def _commit_paths(root: Path, start: str, end: str) -> tuple[str, ...]:
+    diff_flags = (
+        "diff",
+        "--name-status",
+        "-z",
+        "--find-renames",
+        "--find-copies",
+        "--ignore-submodules=none",
+    )
+    raw = _run_git(root, (*diff_flags, start, end, "--"))
+    return tuple(sorted(_parse_nul_entries(raw, is_status=False)))
+
+
+_COMMIT_PATHS: ContextVar[Callable[[Path, str, str], tuple[str, ...]]] = ContextVar(
+    "commit_paths", default=_commit_paths
+)
+
+
+@contextmanager
+def reuse_advisory_commit_paths() -> Iterator[None]:
+    """Share only successful base-to-subject and subject-to-HEAD diffs in one advisory."""
+    read = lru_cache(maxsize=2)(_commit_paths)
+    token = _COMMIT_PATHS.set(read)
+    try:
+        yield
+    finally:
+        _COMMIT_PATHS.reset(token)
+        read.cache_clear()
+
+
 def collect_verification_changed_paths(
     repository_root: Path,
     *,
@@ -532,22 +566,11 @@ def collect_verification_changed_paths(
     if head_commit is not None:
         _validate_commit_sha(head_commit)
     root = repository_root.resolve()
-    diff_flags = (
-        "diff",
-        "--name-status",
-        "-z",
-        "--find-renames",
-        "--find-copies",
-        "--ignore-submodules=none",
-    )
-    committed = _parse_nul_entries(
-        _run_git(root, (*diff_flags, base_commit, subject_commit, "--")), is_status=False
-    )
-    attestation: set[str] = set()
+    read = _COMMIT_PATHS.get()
+    committed = read(root, base_commit, subject_commit)
+    attestation: tuple[str, ...] = ()
     if head_commit is not None and head_commit != subject_commit:
-        attestation = _parse_nul_entries(
-            _run_git(root, (*diff_flags, subject_commit, head_commit, "--")), is_status=False
-        )
+        attestation = read(root, subject_commit, head_commit)
     worktree = (
         {normalize_repository_path(i) for i in worktree_paths}
         if worktree_paths is not None
@@ -564,9 +587,7 @@ def collect_verification_changed_paths(
             )
         )
     )
-    return VerificationChangedPaths(
-        tuple(sorted(committed)), tuple(sorted(attestation)), tuple(sorted(worktree))
-    )
+    return VerificationChangedPaths(committed, attestation, tuple(sorted(worktree)))
 
 
 def assess_governance_only_scope(

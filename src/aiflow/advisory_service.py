@@ -8,12 +8,13 @@ from typing import Any
 
 from aiflow.errors import AiflowError, ContractError
 from aiflow.gate import GateDecision, evaluate_gate, needs_ask_renewal, needs_design_reapproval
+from aiflow.git_context import AdvisoryGitError, guard_advisory_checkout
 from aiflow.review_service import (
     latest_review_assessment,
     latest_review_event_from_log,
     list_review_records,
 )
-from aiflow.scope import assess_scope
+from aiflow.scope import assess_scope, reuse_advisory_commit_paths
 from aiflow.status_service import StatusSummary, summarize_task
 from aiflow.storage import read_task_dict
 from aiflow.task_limits import design_only
@@ -716,15 +717,18 @@ def _is_mismatch(s: StatusSummary, gate: GateDecision) -> bool:
 
 def advise_task(repository_root: Path, task_id: str) -> dict[str, Any]:
     """Compose a strictly read-only, non-scoring advisory report from native services."""
-    s = summarize_task(repository_root, task_id)
-    rec = read_task_record_strict(repository_root, task_id)
-    reviews = _latest_reviews(repository_root, task_id, rec.events)
-    gate: GateDecision | None = None
-    gate_err: AiflowError | None = None
-    try:
-        gate = evaluate_gate(repository_root, task_id)
-    except AiflowError as error:
-        gate_err = error
+    with guard_advisory_checkout(), reuse_advisory_commit_paths():
+        s = summarize_task(repository_root, task_id)
+        rec = read_task_record_strict(repository_root, task_id)
+        reviews = _latest_reviews(repository_root, task_id, rec.events)
+        gate: GateDecision | None = None
+        gate_err: AiflowError | None = None
+        try:
+            gate = evaluate_gate(repository_root, task_id)
+        except AdvisoryGitError:
+            raise
+        except AiflowError as error:
+            gate_err = error
     frozen_sha = r if isinstance((r := rec.task.get("frozen_spec_sha256")), str) else None
     policy_sha = next(
         (
