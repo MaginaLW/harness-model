@@ -12,5 +12,20 @@
     "spec_sha256": "a1db4384004a0945b53ce02b982dfa95c00adc5ef8943760e404376e9585a7ee",
     "subject_commit": "75221816dba568e416819fa1001e0cd463d0a150",
     "task_id": "TASK-0253"
+  },
+  {
+    "actor": "project-owner",
+    "approval_type": "code",
+    "approved_at": "2026-12-31T14:54:08Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "75221816dba568e416819fa1001e0cd463d0a150",
+    "decision_unit_id": "DU-001",
+    "evidence_sha256": "6021329972d76b8fbc95de343fadd97d75c668341c2d198f7d1a55af92bc1120",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "依据 AGENTS.md 常设授权，实施提交 4de0a79d 与 V1 证据绑定一致。10 项检查全部通过，核心综合、分支、差异覆盖率分别为 92.72%、87.00%、100%。两项独立实施审查 REV-0002 和 REV-0003 均为 APPROVE，无未决发现或所有者专属变更。仍须通过 Gate 和当前 PR 的必需检查。",
+    "schema_version": "1.0",
+    "spec_sha256": "a1db4384004a0945b53ce02b982dfa95c00adc5ef8943760e404376e9585a7ee",
+    "subject_commit": "4de0a79d815190edc135860e85b1bc59d8244fe7",
+    "task_id": "TASK-0253"
   }
 ]

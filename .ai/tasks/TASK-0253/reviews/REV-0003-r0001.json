@@ -1,0 +1,13 @@
+{
+  "context_sha256": "8b04bcc136b115858b906d3ad06d0e532ba073fd9aceb3dd046611d4bee36cc7",
+  "findings": [],
+  "outcome": "APPROVE",
+  "recorded_at": "2026-12-31T14:52:54Z",
+  "review_id": "REV-0003",
+  "review_stage": "implementation",
+  "reviewer": "codex-peer253",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "实现将 advise 内提交间 diff 复用限制在单次 ContextVar 上下文，并以解析后的仓库根及有序完整 SHA 隔离。异常不缓存，嵌套调用恢复独立状态。Git 状态仍进行两次完整实时观测，原始 porcelain 输出与 ls-files -v 隐藏索引标记均纳入漂移比较。漂移及第二次读取失败均阻断输出。独立 Gate、对象可用性和祖先关系复核未被预计算结果替代。对比记录显示 TASK-0253 由 19 次 Git 调用降至 17 次，TASK-0252、TASK-0246 各为 13 次降至 11 次。稳定输出一致，execution_allowed=false。V1 全量验证 1447 通过、38 跳过，覆盖率、差异覆盖率、mypy、Ruff 均通过。无代码级发现，合并前须确认当前 PR 必需检查与仓库状态。",
+  "task_id": "TASK-0253"
+}

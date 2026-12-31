@@ -1,0 +1,186 @@
+{
+  "base_commit": "75221816dba568e416819fa1001e0cd463d0a150",
+  "branch": "codex/advise-git-queries",
+  "classification_input_sha256": "c1f6e86ed5773aa70981744d335ffeaa558d26abec3584e3e2184f44d2ccca1e",
+  "content": {
+    "allowed_scope": [
+      "src/aiflow/advisory_service.py",
+      "src/aiflow/git_context.py",
+      "src/aiflow/scope.py",
+      "tests/integration/test_advise_command.py"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Reduce redundant Git queries within one advise invocation while retaining live repository checks, rejecting observed drift and preserving stable reports. Measure calls and elapsed time and cover drift with regression tests.",
+        "impact_scope": [
+          "src/aiflow/advisory_service.py",
+          "src/aiflow/git_context.py",
+          "src/aiflow/scope.py",
+          "tests/integration/test_advise_command.py"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "diff_summary": {
+      "changed_paths": [
+        ".ai/tasks/TASK-0253/approvals.json",
+        ".ai/tasks/TASK-0253/classification.json",
+        ".ai/tasks/TASK-0253/events.jsonl",
+        ".ai/tasks/TASK-0253/review-contexts/a877156ed7e811bb34485212dd726f10ca54ec593c048c43d06139b86f3ffcf7.json",
+        ".ai/tasks/TASK-0253/reviews/REV-0001-r0001.json",
+        ".ai/tasks/TASK-0253/spec.md",
+        ".ai/tasks/TASK-0253/task.yaml",
+        "src/aiflow/advisory_service.py",
+        "src/aiflow/git_context.py",
+        "src/aiflow/scope.py",
+        "tests/integration/test_advise_command.py"
+      ],
+      "files": [
+        {
+          "additions": 16,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0253/approvals.json"
+        },
+        {
+          "additions": 64,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0253/classification.json"
+        },
+        {
+          "additions": 8,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0253/events.jsonl"
+        },
+        {
+          "additions": 41,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0253/review-contexts/a877156ed7e811bb34485212dd726f10ca54ec593c048c43d06139b86f3ffcf7.json"
+        },
+        {
+          "additions": 13,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0253/reviews/REV-0001-r0001.json"
+        },
+        {
+          "additions": 34,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0253/spec.md"
+        },
+        {
+          "additions": 73,
+          "binary": false,
+          "deletions": 0,
+          "path": ".ai/tasks/TASK-0253/task.yaml"
+        },
+        {
+          "additions": 14,
+          "binary": false,
+          "deletions": 10,
+          "path": "src/aiflow/advisory_service.py"
+        },
+        {
+          "additions": 50,
+          "binary": false,
+          "deletions": 2,
+          "path": "src/aiflow/git_context.py"
+        },
+        {
+          "additions": 39,
+          "binary": false,
+          "deletions": 18,
+          "path": "src/aiflow/scope.py"
+        },
+        {
+          "additions": 118,
+          "binary": false,
+          "deletions": 1,
+          "path": "tests/integration/test_advise_command.py"
+        }
+      ],
+      "totals": {
+        "additions": 470,
+        "deletions": 31,
+        "files": 11
+      }
+    },
+    "goal": "Reduce redundant Git queries within one advise invocation while retaining live repository checks, rejecting observed drift and preserving stable reports. Measure calls and elapsed time and cover drift with regression tests.",
+    "route": "REVIEW",
+    "verification_level": "V1",
+    "verification_summary": {
+      "reproduce_command": [
+        "python",
+        "-m",
+        "aiflow",
+        "verify",
+        "TASK-0253",
+        "--actor",
+        "implementer"
+      ],
+      "required_checks": [
+        {
+          "check_id": "contract",
+          "status": "passed"
+        },
+        {
+          "check_id": "coverage_xml",
+          "status": "passed"
+        },
+        {
+          "check_id": "diff_coverage",
+          "status": "passed"
+        },
+        {
+          "check_id": "mypy",
+          "status": "passed"
+        },
+        {
+          "check_id": "regression_tests",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "ruff_format_check",
+          "status": "passed"
+        },
+        {
+          "check_id": "scope",
+          "status": "passed"
+        },
+        {
+          "check_id": "smoke",
+          "status": "passed"
+        },
+        {
+          "check_id": "unit_tests",
+          "status": "passed"
+        }
+      ],
+      "unverified_scenarios": [],
+      "verification_level": "V1"
+    }
+  },
+  "context_sha256": "8b04bcc136b115858b906d3ad06d0e532ba073fd9aceb3dd046611d4bee36cc7",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "evidence_sha256": "6021329972d76b8fbc95de343fadd97d75c668341c2d198f7d1a55af92bc1120",
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "implementation",
+  "schema_version": "1.0",
+  "spec_sha256": "a1db4384004a0945b53ce02b982dfa95c00adc5ef8943760e404376e9585a7ee",
+  "subject_commit": "4de0a79d815190edc135860e85b1bc59d8244fe7",
+  "task_id": "TASK-0253"
+}
