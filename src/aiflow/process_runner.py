@@ -290,7 +290,7 @@ def _strip_win_prefix(text: str) -> str:
     return text
 
 
-def _win_long_path(path: Path | str) -> str:
+def win_long_path(path: Path | str) -> str:
     raw = os.fspath(path)
     if os.name != "nt":
         return os.path.abspath(raw)
@@ -304,24 +304,30 @@ def _win_long_path(path: Path | str) -> str:
     return "\\\\?\\" + abs_p
 
 
-def _canon_path(path: Path | str, *, strict: bool = True) -> str:
+def canonical_path(path: Path | str, *, strict: bool = True) -> str:
     raw = os.fspath(path)
     if os.name != "nt":
         return str(Path(raw).resolve(strict=strict))
     stripped = _strip_win_prefix(raw)
-    probe = _win_long_path(stripped) if os.path.isabs(stripped) else stripped
+    probe = win_long_path(stripped) if os.path.isabs(stripped) else stripped
     resolved = str(Path(probe).resolve(strict=strict))
     return os.path.normcase(_strip_win_prefix(resolved))
 
 
-def _is_reparse_or_link(st: os.stat_result) -> bool:
+def is_reparse_or_link(st: os.stat_result) -> bool:
     return stat.S_ISLNK(st.st_mode) or bool(
         getattr(st, "st_file_attributes", 0) & _WIN_ATTR_REPARSE_POINT
     )
 
 
-def _stat_identity(st: os.stat_result) -> DirIdentity:
+def stat_identity(st: os.stat_result) -> DirIdentity:
     return (int(st.st_dev), int(st.st_ino))
+
+
+_win_long_path = win_long_path
+_canon_path = canonical_path
+_is_reparse_or_link = is_reparse_or_link
+_stat_identity = stat_identity
 
 
 def _is_direct_child_lexical(parent: Path, path: Path) -> str | None:
@@ -371,7 +377,7 @@ def _win_lstat_matches_dir(lp: str, expected_id: DirIdentity) -> bool:
     )
 
 
-def _win_handle_identity(handle: int) -> DirIdentity:
+def win_handle_identity(handle: int) -> DirIdentity:
     api = _win_fs_api()
     if sys.version_info >= (3, 12):
         fid = _FileIdInfo()
@@ -392,7 +398,7 @@ def _win_sid_to_string(api: Any, sid_ptr: Any) -> str:
         api.LocalFree(str_ptr.value)
 
 
-def _win_current_user_sid() -> str:
+def win_current_user_sid() -> str:
     api = _win_fs_api()
     tok = _H()
     _require_win(api.OpenProcessToken(api.GetCurrentProcess(), _WIN_TOKEN_QUERY, c.byref(tok)))
@@ -410,11 +416,11 @@ def _win_current_user_sid() -> str:
         api.CloseHandle(tok.value)
 
 
-def _win_private_dacl_sddl(user_sid: str) -> str:
+def win_private_dacl_sddl(user_sid: str) -> str:
     return f"D:P(A;OICI;GA;;;{user_sid})(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)"
 
 
-def _win_set_protected_dacl(handle: int, sddl: str) -> None:
+def win_set_protected_dacl(handle: int, sddl: str) -> None:
     api = _win_fs_api()
     sd = _VP()
     _require_win(
@@ -442,6 +448,12 @@ def _win_set_protected_dacl(handle: int, sddl: str) -> None:
         _require_win(rc == 0)
     finally:
         api.LocalFree(sd.value)
+
+
+_win_handle_identity = win_handle_identity
+_win_current_user_sid = win_current_user_sid
+_win_private_dacl_sddl = win_private_dacl_sddl
+_win_set_protected_dacl = win_set_protected_dacl
 
 
 def _verify_win_private_dacl(handle: int, user_sid: str) -> bool:

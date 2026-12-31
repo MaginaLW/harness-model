@@ -36,20 +36,29 @@ from aiflow.mutation_process import ProcessLifecycle, run_bounded_process
 from aiflow.mutation_protocol import classify_report, parse_report
 from aiflow.process_runner import (
     PinnedDir,
-    _canon_path,
-    _is_reparse_or_link,
-    _stat_identity,
-    _win_current_user_sid,
-    _win_handle_identity,
-    _win_long_path,
-    _win_private_dacl_sddl,
-    _win_set_protected_dacl,
+    canonical_path,
     create_private_dir,
+    is_reparse_or_link,
     pin_existing_dir,
     remove_owned_tree,
+    stat_identity,
     verify_owned_child_absent,
     verify_owned_child_dir,
+    win_current_user_sid,
+    win_handle_identity,
+    win_long_path,
+    win_private_dacl_sddl,
+    win_set_protected_dacl,
 )
+
+_canon_path = canonical_path
+_is_reparse_or_link = is_reparse_or_link
+_stat_identity = stat_identity
+_win_current_user_sid = win_current_user_sid
+_win_handle_identity = win_handle_identity
+_win_long_path = win_long_path
+_win_private_dacl_sddl = win_private_dacl_sddl
+_win_set_protected_dacl = win_set_protected_dacl
 
 _T = TypeVar("_T")
 _COMMIT = re.compile(r"^[0-9a-f]{40}$")
