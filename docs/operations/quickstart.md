@@ -229,7 +229,20 @@ python -m aiflow gate <TASK-ID> --format json
 ## 只读 observation 与 advise
 
 - **`observe`**：`python -m aiflow observe <TASK-ID> --input <CURRENT-OBSERVATION.json> --mode dry-run`（仅接受绑定当前版本的 `source: "cli"` 输入且禁止 `--actor`；有效结论固定 exit 2 且 `execution_allowed: false`，契约或绑定错误 exit 1）。
-- **`advise`**：`python -m aiflow advise <TASK-ID> [--format json]` 固定返回非评分只读解释（`probability_status="unestimated"`、`execution_allowed=false`、对 `.ai/` 零写入）。
+
+### 用 `advise` 查看任务状态和阻断原因
+
+`advise` 默认输出文本。需要读取缺失条件、下一步建议和证据引用时，可以用一条命令取得单行 JSON。
+
+```bash
+python -m aiflow advise TASK-0252 --format compact
+```
+
+把 `TASK-0252` 换成目标任务编号。先看 `lifecycle_state` 和 `native_constraints.missing_conditions`，再按顺序查看 `advice_items` 中的 `suggested_next_step`、`requires_human` 和 `evidence_refs`。同一条件可能要求先升级或暂停复核。任务处于 `BLOCKED` 或 `ESCALATED` 时，精简输出还会保留每项的 `reason`。
+
+`native_constraints.gate_passed` 的值为 `true`、`false` 或 `null`，其中 `null` 表示无法判定。合并状态以 `lifecycle_state` 为准，已合并任务无需重跑 Gate。需要完整版本绑定、解释和评分状态（`probability_status="unestimated"`）时改用 `--format json`。
+
+`advise` 只读且不评分，对 `.ai/` 零写入。两种 JSON 格式中，`execution_allowed` 始终为 `false`。查询成功不授予执行权限。`compact` 在 UTF-8 管道中直接输出 Unicode，在其他编码下使用 ASCII 转义。任务缺失等领域错误会写入标准错误流，包含 `code` 和 `message`，退出码为 `1`。
 
 ## REVIEW 双阶段审核与 V2 验证
 
