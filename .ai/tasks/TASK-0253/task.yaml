@@ -66,8 +66,8 @@ goal: Reduce redundant Git queries within one advise invocation while retaining 
 repository_id: b85e5a53-4935-4436-bdbc-c26a241bfae8
 schema_version: '1.0'
 spec_frozen_at: '2026-12-31T14:12:26Z'
-subject_commit: 75221816dba568e416819fa1001e0cd463d0a150
+subject_commit: 4de0a79d815190edc135860e85b1bc59d8244fe7
 task_id: TASK-0253
-updated_at: '2026-12-31T14:13:58Z'
+updated_at: '2026-12-31T14:22:49Z'
 worktree_dirty: false
 worktree_dirty_paths: []
