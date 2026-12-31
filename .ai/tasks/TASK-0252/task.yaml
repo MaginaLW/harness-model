@@ -5,7 +5,7 @@ allowed_scope:
 base_commit: 300b5c884ed5ef861db52c1be29f7dd91bad0bba
 branch: codex/advise-compact
 created_at: '2026-12-31T12:33:36Z'
-current_state: APPROVED_FOR_MERGE
+current_state: MERGED
 decision_units:
 - business_direction_count: 1
   change_characteristics:
@@ -66,6 +66,6 @@ schema_version: '1.0'
 spec_frozen_at: '2026-12-31T12:37:00Z'
 subject_commit: 2a6a223bf06bd9c0a09e32193914f97b602a523a
 task_id: TASK-0252
-updated_at: '2026-12-31T13:24:29Z'
+updated_at: '2026-12-31T13:35:06Z'
 worktree_dirty: false
 worktree_dirty_paths: []
