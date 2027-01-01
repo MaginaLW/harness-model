@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import atexit
+import contextlib
+import ctypes as c
 import os
 import stat
 import subprocess
 import sys
 import tempfile
 import warnings
+from collections import defaultdict
 from collections.abc import Callable
 from pathlib import Path
 
@@ -63,16 +66,186 @@ def _basetemp_still_owned(entry: _OwnedBaseTemp) -> bool:
     return checked is not None and checked[0] != "absent"
 
 
+def _unlock_internal_readonly_hardlinks_windows(entry: _OwnedBaseTemp) -> bool:
+    """Clear READONLY only on files whose every NTFS hardlink resides strictly inside entry.path."""
+    if os.name != "nt":
+        return False
+    from aiflow.process_runner import (
+        is_reparse_or_link,
+        pin_existing_dir,
+        stat_identity,
+        verify_owned_child_dir,
+        win_handle_identity,
+        win_long_path,
+    )
+
+    if (
+        verify_owned_child_dir(
+            entry.parent,
+            entry.path,
+            parent_identity=entry.parent_identity,
+            expected_identity=entry.expected_identity,
+        )
+        is None
+    ):
+        return False
+    try:
+        root_pin = pin_existing_dir(entry.path)
+    except OSError:
+        return False
+
+    class _FileTime(c.Structure):
+        _fields_ = [("lo", c.c_uint32), ("hi", c.c_uint32)]
+
+    class _ByHandleFileInfo(c.Structure):
+        _fields_ = [
+            ("attrs", c.c_uint32),
+            ("ctime", _FileTime),
+            ("atime", _FileTime),
+            ("mtime", _FileTime),
+            ("vol_sn", c.c_uint32),
+            ("size_hi", c.c_uint32),
+            ("size_lo", c.c_uint32),
+            ("links", c.c_uint32),
+            ("idx_hi", c.c_uint32),
+            ("idx_lo", c.c_uint32),
+        ]
+
+    class _FileBasicInfo(c.Structure):
+        _fields_ = [
+            ("ctime", c.c_int64),
+            ("atime", c.c_int64),
+            ("mtime", c.c_int64),
+            ("change", c.c_int64),
+            ("attrs", c.c_uint32),
+            ("_pad", c.c_uint32),
+        ]
+
+    unlocked_any = False
+    try:
+        if root_pin.identity != entry.expected_identity:
+            return False
+        groups: dict[tuple[int, int], tuple[int, list[str]]] = {}
+        seen_paths: dict[tuple[int, int], set[str]] = defaultdict(set)
+        visited_dirs: set[tuple[int, int]] = {entry.expected_identity}
+        stack: list[str] = [win_long_path(entry.path)]
+        while stack:
+            cur_lp = stack.pop()
+            try:
+                with os.scandir(cur_lp) as it:
+                    names = [e.name for e in it]
+            except OSError:
+                continue
+            for name in names:
+                child_lp = os.path.join(cur_lp, name)
+                try:
+                    st = os.lstat(child_lp)
+                except OSError:
+                    continue
+                if is_reparse_or_link(st):
+                    continue
+                ident = stat_identity(st)
+                if stat.S_ISDIR(st.st_mode):
+                    if ident not in visited_dirs:
+                        visited_dirs.add(ident)
+                        stack.append(child_lp)
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                attrs = getattr(st, "st_file_attributes", 0)
+                if (attrs & 0x1) and st.st_nlink > 1:
+                    norm = os.path.normcase(child_lp)
+                    if norm not in seen_paths[ident]:
+                        seen_paths[ident].add(norm)
+                        expected_nlink, paths = groups.get(ident, (int(st.st_nlink), []))
+                        paths.append(child_lp)
+                        groups[ident] = (max(expected_nlink, int(st.st_nlink)), paths)
+
+        kernel32 = c.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateFileW.argtypes = [
+            c.c_wchar_p,
+            c.c_uint32,
+            c.c_uint32,
+            c.c_void_p,
+            c.c_uint32,
+            c.c_uint32,
+            c.c_void_p,
+        ]
+        kernel32.CreateFileW.restype = c.c_void_p
+        kernel32.GetFileInformationByHandle.argtypes = [c.c_void_p, c.c_void_p]
+        kernel32.GetFileInformationByHandle.restype = c.c_int
+        kernel32.SetFileInformationByHandle.argtypes = [
+            c.c_void_p,
+            c.c_int,
+            c.c_void_p,
+            c.c_uint32,
+        ]
+        kernel32.SetFileInformationByHandle.restype = c.c_int
+        kernel32.CloseHandle.argtypes = [c.c_void_p]
+        kernel32.CloseHandle.restype = c.c_int
+        invalid_handle = c.c_void_p(-1).value
+
+        for ident, (expected_nlink, paths) in groups.items():
+            if len(paths) != expected_nlink:
+                continue
+            handle = kernel32.CreateFileW(
+                paths[0],
+                0x00000180,  # FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES
+                0x00000003,  # FILE_SHARE_READ | FILE_SHARE_WRITE
+                None,
+                3,  # OPEN_EXISTING
+                0x00200000,  # FILE_FLAG_OPEN_REPARSE_POINT
+                None,
+            )
+            if not handle or handle == invalid_handle:
+                continue
+            try:
+                bhfi = _ByHandleFileInfo()
+                if not kernel32.GetFileInformationByHandle(handle, c.byref(bhfi)):
+                    continue
+                attrs = int(bhfi.attrs)
+                if (
+                    (attrs & 0x410)  # DIRECTORY | REPARSE_POINT
+                    or not (attrs & 0x1)  # READONLY
+                    or int(bhfi.links) != len(paths)
+                    or win_handle_identity(handle) != ident
+                ):
+                    continue
+                fbi = _FileBasicInfo()
+                new_attrs = attrs & ~0x1
+                fbi.attrs = new_attrs if new_attrs else 0x80
+                if kernel32.SetFileInformationByHandle(handle, 0, c.byref(fbi), c.sizeof(fbi)):
+                    unlocked_any = True
+            except OSError:
+                continue
+            finally:
+                with contextlib.suppress(OSError):
+                    kernel32.CloseHandle(handle)
+    finally:
+        root_pin.close()
+    return unlocked_any
+
+
 def _remove_owned_basetemp(entry: _OwnedBaseTemp, *, attempts: int = 3) -> bool:
     from aiflow.process_runner import remove_owned_tree
 
-    return remove_owned_tree(
+    if remove_owned_tree(
         entry.parent,
         entry.path,
         parent_identity=entry.parent_identity,
         expected_identity=entry.expected_identity,
         attempts=attempts,
-    )
+    ):
+        return True
+    if os.name == "nt" and _unlock_internal_readonly_hardlinks_windows(entry):
+        return remove_owned_tree(
+            entry.parent,
+            entry.path,
+            parent_identity=entry.parent_identity,
+            expected_identity=entry.expected_identity,
+            attempts=attempts,
+        )
+    return False
 
 
 def _retry_pending_basetemps() -> None:

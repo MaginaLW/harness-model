@@ -776,3 +776,66 @@ def test_ir_cleanup_ownership_partial_copy_and_retry(
     assert partial_sidecar.is_file() and partial_clone_dir.is_dir()
     assert im._cleanup_ir_created(force=True) is True
     assert not partial_sidecar.exists() and not partial_clone_dir.exists()
+
+
+def test_basetemp_cleans_internal_readonly_hardlinks_but_preserves_external(
+    tmp_path: Path,
+) -> None:
+    """Strictly internal git-clone hardlinks are cleaned; external hardlinks stay read-only."""
+    # (1) Strictly internal read-only hardlinks (like local `git clone` .git/objects) are removed
+    scratch_internal = _mkdir_private(tmp_path / "internal-hl-scratch")
+    internal_body = (
+        "import json, os, stat\n"
+        "from pathlib import Path\n"
+        "def test_internal_ro_hardlinks(tmp_path_factory):\n"
+        "    root = tmp_path_factory.getbasetemp()\n"
+        "    a = root / 'repo-a' / '.git' / 'objects' / '01' / 'abc'\n"
+        "    b = root / 'repo-b' / '.git' / 'objects' / '01' / 'abc'\n"
+        "    a.parent.mkdir(parents=True)\n"
+        "    b.parent.mkdir(parents=True)\n"
+        "    a.write_bytes(b'git-obj')\n"
+        "    os.link(a, b)\n"
+        "    a.chmod(stat.S_IREAD)\n"
+        "    assert a.lstat().st_nlink == 2\n"
+        "    out = Path(os.environ['AIFLOW_TEMP_PROBE'])\n"
+        "    out.write_text(json.dumps(str(root)), encoding='utf-8')\n"
+    )
+    internal_root = _probe(
+        tmp_path / "run-internal-hl", tmp_parent=scratch_internal, test_body=internal_body
+    )
+    assert not internal_root.exists()
+    assert list(scratch_internal.iterdir()) == []
+
+    # (2) External read-only hardlink on Windows must NOT have its READONLY attribute cleared
+    if os.name == "nt":
+        scratch_ext = _mkdir_private(tmp_path / "external-hl-scratch")
+        external_dir = _mkdir_private(tmp_path / "external-hl-target")
+        ext_file = external_dir / "immutable.txt"
+        ext_file.write_bytes(b"outside")
+        ext_file.chmod(stat.S_IREAD)
+        ext_body = (
+            "import json, os\n"
+            "from pathlib import Path\n"
+            "def test_external_ro_hardlink(tmp_path_factory):\n"
+            "    root = tmp_path_factory.getbasetemp()\n"
+            f"    os.link({str(ext_file)!r}, str(root / 'linked.txt'))\n"
+            "    out = Path(os.environ['AIFLOW_TEMP_PROBE'])\n"
+            "    out.write_text(json.dumps(str(root)), encoding='utf-8')\n"
+        )
+        ext_root = _probe(tmp_path / "run-ext-hl", tmp_parent=scratch_ext, test_body=ext_body)
+        try:
+            ext_st = os.lstat(process_runner.win_long_path(ext_file))
+            assert bool(getattr(ext_st, "st_file_attributes", 0) & 0x1)
+            assert ext_file.read_bytes() == b"outside"
+        finally:
+            ext_file.chmod(stat.S_IWRITE | stat.S_IREAD)
+            if ext_root.exists():
+                p_id = test_support._dir_identity(scratch_ext.resolve())
+                c_id = test_support._dir_identity(ext_root)
+                if p_id is not None and c_id is not None:
+                    test_support.remove_test_tree(
+                        scratch_ext.resolve(),
+                        ext_root,
+                        parent_identity=p_id,
+                        expected_identity=c_id,
+                    )
