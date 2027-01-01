@@ -67,8 +67,8 @@ goal: Deny model read and write access to .codex/.aiflow-backups across all proj
 repository_id: b85e5a53-4935-4436-bdbc-c26a241bfae8
 schema_version: '1.0'
 spec_frozen_at: '2027-01-01T14:43:24Z'
-subject_commit: c30366be8cfc107c2ed3522713057faee69d663d
+subject_commit: 0ee55e9beba7102b9c585876b0a3abfa14c192b4
 task_id: TASK-0257
-updated_at: '2027-01-01T14:46:14Z'
+updated_at: '2027-01-01T14:47:48Z'
 worktree_dirty: false
 worktree_dirty_paths: []
