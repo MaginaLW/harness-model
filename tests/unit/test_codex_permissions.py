@@ -116,8 +116,10 @@ def test_render_codex_config_toml_profiles_and_secret_denies() -> None:
         assert fs[":minimal"] == "read"
         assert ":project_roots" not in fs
         ws = fs[":workspace_roots"]
+        assert ws[".codex/.aiflow-backups"] == "deny"
         for secret_pat in expected_secret_denies:
             assert ws[secret_pat] == "deny"
+    assert cp.check_codex_config_conflicts(text) == ()
 
     for prof_name in ("aiflow-workspace", "aiflow-safe-surface"):
         ws = perms[prof_name]["filesystem"][":workspace_roots"]
@@ -2432,6 +2434,10 @@ def test_codex_activation_plan_apply_idempotent_and_interrupt_rollback(
     assert applied["dry_run"] is False
     assert applied["activation_status"] == "activated_repo_local"
     assert (codex_dir / "config.toml").is_file()
+    activated_cfg = tomllib.loads((codex_dir / "config.toml").read_text(encoding="utf-8"))
+    for prof_name in cp.CODEX_PROFILE_NAMES:
+        ws_entries = activated_cfg["permissions"][prof_name]["filesystem"][":workspace_roots"]
+        assert ws_entries[".codex/.aiflow-backups"] == "deny"
     rules_path = codex_dir / "rules" / "aiflow-permissions.rules"
     assert rules_path.is_file()
     assert 'decision = "allow"' not in rules_path.read_text(encoding="utf-8")
