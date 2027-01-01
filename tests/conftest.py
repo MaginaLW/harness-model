@@ -253,7 +253,7 @@ def _unlock_pinned_tree_internal_hardlinks_windows(
                     if anc_key not in dir_handles:
                         dh = kernel32.CreateFileW(
                             anc_lp,
-                            0x00000080,  # FILE_READ_ATTRIBUTES
+                            0x00000081,  # FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES
                             0x00000003,  # FILE_SHARE_READ | FILE_SHARE_WRITE (no delete/rename)
                             None,
                             3,  # OPEN_EXISTING
@@ -298,7 +298,7 @@ def _unlock_pinned_tree_internal_hardlinks_windows(
                     break
                 fh = kernel32.CreateFileW(
                     file_lp,
-                    0x00000180 if idx == 0 else 0x00000080,  # write attrs on first handle only
+                    0x00000181 if idx == 0 else 0x00000081,  # FILE_READ_DATA + attrs
                     0x00000003,  # FILE_SHARE_READ | FILE_SHARE_WRITE (no delete/rename)
                     None,
                     3,  # OPEN_EXISTING
@@ -481,14 +481,14 @@ def pytest_sessionstart(session: pytest.Session) -> None:
         return
 
     def _tracked_getbasetemp() -> Path:
+        if not _basetemp_still_owned(owned_entry):
+            factory._basetemp = None
+            raise pytest.UsageError(
+                f"Isolated test temporary root was modified: {owned_entry.path}"
+            )
         current = getattr(factory, "_basetemp", None)
         if current is not None:
             return current
-        if not _basetemp_still_owned(owned_entry):
-            raise pytest.UsageError(
-                f"Isolated test temporary root was modified before initialization: "
-                f"{owned_entry.path}"
-            )
         # Initialize factory._basetemp directly to our already-created, identity-verified dir
         # instead of calling orig_getbasetemp(), eliminating pytest's path-based rm_rf + mkdir.
         factory._basetemp = owned_entry.path
@@ -498,6 +498,18 @@ def pytest_sessionstart(session: pytest.Session) -> None:
         return owned_entry.path
 
     factory.getbasetemp = _tracked_getbasetemp
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_sessionfinish(session: pytest.Session) -> None:
+    """Unbind factory._basetemp before pytest's own dead-symlink cleanup if identity mismatched."""
+    config = session.config
+    owned_entry = config.stash.get(_OWNED_BASETEMP, None) if hasattr(config, "stash") else None
+    factory = getattr(config, "_tmp_path_factory", None)
+    if owned_entry is None or factory is None:
+        return
+    if getattr(factory, "_basetemp", None) is not None and not _basetemp_still_owned(owned_entry):
+        factory._basetemp = None
 
 
 @pytest.hookimpl(trylast=True)

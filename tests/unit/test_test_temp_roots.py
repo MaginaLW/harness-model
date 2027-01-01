@@ -298,7 +298,7 @@ def test_basetemp_replacement_and_verify_fallback_link_protection(
             "    (target / 'keep-me.txt').write_text('must-survive', encoding='utf-8')\n"
             "    out = Path(os.environ['PRE_INIT_REPORT'])\n"
             "    out.write_text(json.dumps(str(target)), encoding='utf-8')\n"
-            "    with pytest.raises(pytest.UsageError, match='modified before initialization'):\n"
+            "    with pytest.raises(pytest.UsageError, match='modified'):\n"
             "        cfg._tmp_path_factory.getbasetemp()\n"
             "    assert cfg._tmp_path_factory._basetemp is None\n",
             encoding="utf-8",
@@ -342,16 +342,17 @@ def test_basetemp_replacement_and_verify_fallback_link_protection(
         pre_target = Path(json.loads(pre_report.read_text(encoding="utf-8")))
         assert (pre_target / "keep-me.txt").read_text(encoding="utf-8") == "must-survive"
 
-        # (2b) Real subprocess: getbasetemp() never invokes rm_rf/mkdir; even a race right after
-        # _basetemp_still_owned leaves the replaced dir untouched on both init and teardown.
+        # (2b) Real subprocess: getbasetemp() never invokes rm_rf/mkdir; even a mid-init race
+        # refuses subsequent mktemp() AND unbinds _basetemp before pytest_sessionfinish so neither
+        # a regular `tcurrent` file nor a dead symlink inside the replaced dir is modified.
         race_init_dir = tmp_path / "sub-replace-mid-init"
         race_init_dir.mkdir()
         (race_init_dir / "conftest.py").write_bytes(PROJECT_CONFTEST.read_bytes())
         (race_init_dir / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
         (race_init_dir / "test_mid_init.py").write_text(
-            "import json, os, sys\n"
+            "import json, os, sys, pytest\n"
             "from pathlib import Path\n"
-            "def test_no_rmrf_on_mid_init_race(request):\n"
+            "def test_no_rmrf_or_sessionfinish_on_mid_init_race(request):\n"
             "    cfg = request.config\n"
             "    target = Path(cfg.option.basetemp)\n"
             "    conftest_mod = next(\n"
@@ -365,6 +366,11 @@ def test_basetemp_replacement_and_verify_fallback_link_protection(
             "        os.rename(target, target.parent / (target.name + '-raced-orig'))\n"
             "        target.mkdir(mode=0o700)\n"
             "        (target / 'raced.txt').write_text('raced-safe', encoding='utf-8')\n"
+            "        (target / 'tcurrent').write_text('keep-tcurrent', encoding='utf-8')\n"
+            "        try:\n"
+            "            (target / 'dead-link').symlink_to(target / 'nonexistent-target')\n"
+            "        except OSError:\n"
+            "            pass\n"
             "        return True\n"
             "    conftest_mod._basetemp_still_owned = _race_check\n"
             "    try:\n"
@@ -373,6 +379,11 @@ def test_basetemp_replacement_and_verify_fallback_link_protection(
             "        conftest_mod._basetemp_still_owned = orig_check\n"
             "    assert res == target\n"
             "    assert (target / 'raced.txt').read_text(encoding='utf-8') == 'raced-safe'\n"
+            "    with pytest.raises(pytest.UsageError, match='modified'):\n"
+            "        cfg._tmp_path_factory.mktemp('t')\n"
+            "    assert cfg._tmp_path_factory._basetemp is None\n"
+            "    # Verify sessionfinish unbinds even if _basetemp were still bound on mismatch\n"
+            "    cfg._tmp_path_factory._basetemp = target\n"
             "    out = Path(os.environ['MID_INIT_REPORT'])\n"
             "    out.write_text(json.dumps(str(target)), encoding='utf-8')\n",
             encoding="utf-8",
@@ -411,6 +422,11 @@ def test_basetemp_replacement_and_verify_fallback_link_protection(
         assert mid_res.returncode == 0, (mid_res.stdout, mid_res.stderr)
         mid_target = Path(json.loads(mid_report.read_text(encoding="utf-8")))
         assert (mid_target / "raced.txt").read_text(encoding="utf-8") == "raced-safe"
+        assert (mid_target / "tcurrent").read_text(encoding="utf-8") == "keep-tcurrent"
+        if os.name != "nt":
+            assert (mid_target / "dead-link").is_symlink()
+        elif (mid_target / "dead-link").is_symlink():
+            (mid_target / "dead-link").unlink()
 
         # (3) Isolated subprocess: uninitialized basetemp replacement + verify fallback link guard
         uninit_parent = _mkdir_private(tmp_path / "uninit-parent")
@@ -839,20 +855,22 @@ def test_ir_cleanup_ownership_partial_copy_and_retry(
         def __exit__(self, *_exc):
             self._handle.close()
 
-    monkeypatch.setattr(
-        im.os,
-        "fdopen",
-        lambda fd, mode, closefd=True: _FailingWriter(real_fdopen(fd, mode, closefd=closefd)),
-    )
-    with pytest.raises(OSError, match="disk full on sidecar write"):
-        im._clone_prepared_task(seed_with_rev, fake_factory)
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            im.os,
+            "fdopen",
+            lambda fd, mode, closefd=True: _FailingWriter(real_fdopen(fd, mode, closefd=closefd)),
+        )
+        with pytest.raises(OSError, match="disk full on sidecar write"):
+            im._clone_prepared_task(seed_with_rev, fake_factory)
     partial_sidecar = ir_root / f"ir-{write_fail_uuid.hex[:12]}-prepared.json"
     partial_clone_dir = ir_root / f"ir-{write_fail_uuid.hex[:12]}"
     assert partial_sidecar.is_file() and partial_clone_dir.is_dir()
     assert im._cleanup_ir_created(force=True) is True
     assert not partial_sidecar.exists() and not partial_clone_dir.exists()
 
-    # (8) os.fdopen constructor failure still closes raw fd exactly once and cleans up sidecar
+    # (8) os.fdopen constructor failure still closes raw fd exactly once and cleans up sidecar;
+    # scope os.open/close/fdopen patches inside monkeypatch.context() so POSIX dir_fd cleanup works
     fdopen_fail_uuid = UUID("cccccccc-dddd-eeee-ffff-000000000000")
     monkeypatch.setattr(im, "uuid4", lambda: fdopen_fail_uuid)
     opened_fds: list[int] = []
@@ -860,8 +878,8 @@ def test_ir_cleanup_ownership_partial_copy_and_retry(
     real_open = im.os.open
     real_close = im.os.close
 
-    def _track_open(path, flags, mode=0o777):
-        fd = real_open(path, flags, mode)
+    def _track_open(path, flags, mode=0o777, *, dir_fd=None):
+        fd = real_open(path, flags, mode, dir_fd=dir_fd)
         opened_fds.append(fd)
         return fd
 
@@ -869,15 +887,16 @@ def test_ir_cleanup_ownership_partial_copy_and_retry(
         closed_fds.append(fd)
         return real_close(fd)
 
-    monkeypatch.setattr(im.os, "open", _track_open)
-    monkeypatch.setattr(im.os, "close", _track_close)
-    monkeypatch.setattr(
-        im.os,
-        "fdopen",
-        lambda *_a, **_k: (_ for _ in ()).throw(OSError("fdopen failed")),
-    )
-    with pytest.raises(OSError, match="fdopen failed"):
-        im._clone_prepared_task(seed_with_rev, fake_factory)
+    with monkeypatch.context() as mp:
+        mp.setattr(im.os, "open", _track_open)
+        mp.setattr(im.os, "close", _track_close)
+        mp.setattr(
+            im.os,
+            "fdopen",
+            lambda *_a, **_k: (_ for _ in ()).throw(OSError("fdopen failed")),
+        )
+        with pytest.raises(OSError, match="fdopen failed"):
+            im._clone_prepared_task(seed_with_rev, fake_factory)
     assert len(opened_fds) == 1 and closed_fds == opened_fds
     fdopen_sidecar = ir_root / f"ir-{fdopen_fail_uuid.hex[:12]}-prepared.json"
     fdopen_clone_dir = ir_root / f"ir-{fdopen_fail_uuid.hex[:12]}"
@@ -1001,3 +1020,53 @@ def test_basetemp_cleans_internal_readonly_hardlinks_but_preserves_external(
                 moved_target.chmod(stat.S_IWRITE | stat.S_IREAD)
             if link_a.exists():
                 link_a.chmod(stat.S_IWRITE | stat.S_IREAD)
+
+        # (4) Once Phase 2 opens all ancestor & link handles (FILE_LIST_DIRECTORY/FILE_READ_DATA
+        # without FILE_SHARE_DELETE), NTFS itself blocks renaming either a link or its parent dir.
+        pin_parent = _mkdir_private(tmp_path / "hl-pin-parent").resolve()
+        pin_root = _mkdir_private(pin_parent / "aiflow-pytest-hlpin001")
+        pin_outside = _mkdir_private(tmp_path / "hl-pin-outside")
+        pin_a = pin_root / "dir-a" / "obj"
+        pin_b = pin_root / "dir-b" / "obj"
+        pin_a.parent.mkdir(mode=0o700)
+        pin_b.parent.mkdir(mode=0o700)
+        pin_a.write_bytes(b"pinned-obj")
+        os.link(pin_a, pin_b)
+        pin_a.chmod(stat.S_IREAD)
+
+        rename_results: list[tuple[str, bool]] = []
+        orig_win_id = process_runner.win_handle_identity
+        pin_calls = [0]
+
+        def _probe_rename_while_pinned(handle: int):
+            pin_calls[0] += 1
+            # On the final handle identity check (all ancestor dirs + all link handles open),
+            # prove NTFS rejects renaming both pin_b and pin_b.parent.
+            res = orig_win_id(handle)
+            if pin_calls[0] == 5:
+                for label, src, dst in (
+                    ("link", pin_b, pin_outside / "stolen-link"),
+                    ("parent", pin_b.parent, pin_outside / "stolen-dir"),
+                ):
+                    blocked = False
+                    try:
+                        os.rename(src, dst)
+                    except PermissionError:
+                        blocked = True
+                    rename_results.append((label, blocked))
+            return res
+
+        pin_entry = conftest._OwnedBaseTemp(
+            pin_parent,
+            pin_root,
+            conftest._dir_identity(pin_parent),
+            conftest._dir_identity(pin_root),
+        )
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(process_runner, "win_handle_identity", _probe_rename_while_pinned)
+            assert conftest._unlock_internal_readonly_hardlinks_windows(pin_entry) is True
+        assert rename_results == [("link", True), ("parent", True)]
+        assert pin_b.is_file() and not (pin_outside / "stolen-link").exists()
+        assert not bool(
+            getattr(os.lstat(process_runner.win_long_path(pin_a)), "st_file_attributes", 0) & 0x1
+        )
