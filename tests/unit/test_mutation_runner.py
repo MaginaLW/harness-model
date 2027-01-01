@@ -31,6 +31,18 @@ _FIXED_DETECTOR = (
 )
 
 
+class _OsProxy:
+    """Module-level os proxy so cross-platform tests never mutate global os.name."""
+
+    def __init__(self, **overrides: Any) -> None:
+        self._overrides = overrides
+
+    def __getattr__(self, name: str) -> Any:
+        if name in self._overrides:
+            return self._overrides[name]
+        return getattr(os, name)
+
+
 @pytest.fixture(scope="module")
 def manifest() -> MutationManifest:
     return load_mutation_manifest(ROOT)
@@ -618,10 +630,12 @@ def _mock_orchestrator(
     cleanup_ok: bool = True,
     unchanged: bool = True,
 ) -> tuple[list[Path], list[Path]]:
+    if os.name != "nt":
+        os.chmod(tmp_path, 0o700)
     ws = (
         tmp_path / f"aiflow-mutation-unit-{sum(1 for _ in tmp_path.glob('aiflow-mutation-unit-*'))}"
     )
-    ws.mkdir()
+    ws.mkdir(mode=0o700)
     attempts: list[Path] = []
     removed: list[Path] = []
     mats = {p: b"s" for p in runner._controlled_paths(manifest)}
@@ -640,20 +654,20 @@ def _mock_orchestrator(
         wt_pin: Any = None,
         pre_worktrees: Any = None,
         on_add_spawn: Any = None,
-    ) -> tuple[Any, str | None, str | None, bool, bool]:
+    ) -> tuple[Any, str | None, str | None, bool, bool, bool]:
         attempts.append(path)
         if on_add_spawn is not None:
             on_add_spawn()
         if create_failure_at is not None and len(attempts) == create_failure_at:
             raise runner.MutationRunError("MUTATION_WORKTREE_CREATE_FAILED")
         admin_dir = tmp_path / f"admin-{len(attempts)}"
-        admin_dir.mkdir(exist_ok=True)
+        admin_dir.mkdir(mode=0o700, exist_ok=True)
         (admin_dir / "gitdir").write_text(str(path / ".git"), encoding="utf-8")
         (path / ".git").write_text(f"gitdir: {admin_dir}\n", encoding="utf-8")
         admin_pin = process_runner.pin_existing_dir(admin_dir)
         wt_c = process_runner._canon_path(path, strict=True)
         wt_git_c = process_runner._canon_path(path / ".git", strict=True)
-        return admin_pin, wt_c, wt_git_c, False, False
+        return admin_pin, wt_c, wt_git_c, False, False, False
 
     def fake_cleanup_wt(
         _r: Path, _h: Any, _ws: Any, wt: Path, wt_pin: Any, admin_pin: Any, *_rest: Any
@@ -836,9 +850,11 @@ def test_preflight_errors_clean_workspace_and_override_on_cleanup_failure(
             "MUTATION_WORKTREE_CLEANUP_FAILED",
         ),
     )
+    if os.name != "nt":
+        os.chmod(tmp_path, 0o700)
     for idx, (failure, cleanup_ok, expected) in enumerate(cases):
         ws = tmp_path / f"aiflow-mutation-unit-preflight-{idx}"
-        ws.mkdir()
+        ws.mkdir(mode=0o700)
         cleaned: list[tuple[Path, Path]] = []
 
         def make_ws(w: Path = ws) -> tuple[process_runner.PinnedDir, process_runner.PinnedDir]:
@@ -861,7 +877,7 @@ def test_preflight_errors_clean_workspace_and_override_on_cleanup_failure(
 
     # Existing hooks entry during preflight preserves existing dir and ws without deleting either.
     ws_pre = tmp_path / "aiflow-mutation-unit-hooks-exists"
-    ws_pre.mkdir()
+    ws_pre.mkdir(mode=0o700)
     existing_hooks = ws_pre / "hooks"
     existing_hooks.mkdir()
     marker = existing_hooks / "keep.txt"
@@ -1253,7 +1269,7 @@ def test_live_worktree_owned_lifecycle_freeze_unregister_and_cleanup(tmp_path: P
     repo = tmp_path / "repo"
     sha = _init_mini_git_repo(repo)
     ws_parent = tmp_path / "ws_parent"
-    ws_parent.mkdir()
+    ws_parent.mkdir(mode=0o700)
     with (
         process_runner.pin_existing_dir(ws_parent) as parent_pin,
         process_runner.create_private_dir(
@@ -1265,7 +1281,7 @@ def test_live_worktree_owned_lifecycle_freeze_unregister_and_cleanup(tmp_path: P
         wt_path = runner._validated_child(ws_pin.path, "MUT-V2-001")
         with process_runner.create_private_dir(ws_pin.path, wt_path.name) as wt_pin:
             spawned: list[bool] = []
-            admin_pin, wt_c, wt_git_c, tampered, failed = runner._create_detached_worktree(
+            admin_pin, wt_c, wt_git_c, tampered, failed, revoked = runner._create_detached_worktree(
                 repo,
                 hooks_pin.path,
                 wt_path,
@@ -1275,7 +1291,7 @@ def test_live_worktree_owned_lifecycle_freeze_unregister_and_cleanup(tmp_path: P
                 pre_worktrees=pre,
                 on_add_spawn=lambda: spawned.append(True),
             )
-            assert spawned == [True] and not tampered and not failed
+            assert spawned == [True] and not tampered and not failed and not revoked
             assert admin_pin is not None and wt_c is not None and wt_git_c is not None
             try:
                 ro = wt_path / "ro.txt"
@@ -1303,7 +1319,7 @@ def test_worktree_cleanup_safety_edges_and_snapshot_tampering_latches(
     repo = tmp_path / "repo"
     sha = _init_mini_git_repo(repo)
     ws_parent = tmp_path / "ws_parent"
-    ws_parent.mkdir()
+    ws_parent.mkdir(mode=0o700)
 
     # 1. owned_registration == False: non-empty wt preserved via require_empty=True
     with (
@@ -1355,7 +1371,7 @@ def test_worktree_cleanup_safety_edges_and_snapshot_tampering_latches(
         pre = {r.path_canon for r in runner._parse_worktree_list(repo, hooks_pin.path)}
         wt_path = runner._validated_child(ws_pin.path, "MUT-C3")
         with process_runner.create_private_dir(ws_pin.path, wt_path.name) as wt_pin:
-            admin_pin, wt_c, wt_git_c, _, failed = runner._create_detached_worktree(
+            admin_pin, wt_c, wt_git_c, _, failed, _ = runner._create_detached_worktree(
                 repo, hooks_pin.path, wt_path, sha, ws_pin=ws_pin, wt_pin=wt_pin, pre_worktrees=pre
             )
             assert not failed and admin_pin is not None and wt_c and wt_git_c
@@ -1446,11 +1462,11 @@ def test_worktree_cleanup_safety_edges_and_snapshot_tampering_latches(
         "clean_retained_deduction",
     ):
         sub = tmp_path / f"sc-{scenario}"
-        sub.mkdir()
+        sub.mkdir(mode=0o700)
         ws = sub / "aiflow-mutation-sc"
-        ws.mkdir()
+        ws.mkdir(mode=0o700)
         adm = sub / "admin-sc"
-        adm.mkdir()
+        adm.mkdir(mode=0o700)
         wt_path = ws / manifest.mutations[0].mutation_id
         wt_git_c = process_runner._canon_path(
             Path(process_runner._canon_path(ws, strict=True)) / wt_path.name / ".git", strict=False
@@ -1521,9 +1537,9 @@ def test_worktree_cleanup_safety_edges_and_snapshot_tampering_latches(
 
             def fake_create(
                 _r: Path, _h: Path, p: Path, _s: str, **_k: Any
-            ) -> tuple[Any, str, str, bool, bool]:
+            ) -> tuple[Any, str, str, bool, bool, bool]:
                 (p / ".git").write_text(f"gitdir: {adm}\n", encoding="utf-8")
-                return adm_pin, wt_c, wt_git_c, False, False
+                return adm_pin, wt_c, wt_git_c, False, False, False
 
             mp.setattr(runner, "_create_detached_worktree", fake_create)
 
@@ -1692,15 +1708,72 @@ def test_mutation_runner_extra_branches_git_freeze_and_registration(
     )
     assert runner._verify_wt_git_link(tmp_path / "missing.git", tmp_path) is False
     no_dac_pin = process_runner.PinnedDir(tmp_path, (1, 1), handle=123, allow_write_dac=False)
+    dac_pin = process_runner.PinnedDir(tmp_path, (1, 1), handle=124, allow_write_dac=True)
     with monkeypatch.context() as mp:
-        mp.setattr(runner.os, "name", "nt")
+        mp.setattr(runner, "os", _OsProxy(name="nt"))
         assert runner._freeze_ws_for_unregister(no_dac_pin) is False
+        applied_sddl: list[tuple[int, str]] = []
+        mp.setattr(runner, "_win_current_user_sid", lambda: "S-1-5-21-1000")
+        mp.setattr(runner, "_win_set_protected_dacl", lambda h, s: applied_sddl.append((h, s)))
+        assert runner._freeze_ws_for_unregister(dac_pin) is True
+        assert applied_sddl and "D:P(D;;0x00000006;;;S-1-5-21-1000)" in applied_sddl[0][1]
+        assert "0x001600A9" in applied_sddl[0][1]
+        runner._unfreeze_ws(dac_pin)
+        assert len(applied_sddl) == 2 and applied_sddl[1][1] == runner._win_private_dacl_sddl(
+            "S-1-5-21-1000"
+        )
+        mp.setattr(runner, "_win_set_protected_dacl", _raise(OSError("dacl fail")))
+        assert runner._freeze_ws_for_unregister(dac_pin) is False
+
+    # 3b. Cross-OS NT _cleanup_owned_worktree closes admin_pin immediately before git remove
+    nt_ws = tmp_path / "nt_ws_clean"
+    nt_ws.mkdir(mode=0o700)
+    nt_wt = nt_ws / "MUT-NT"
+    nt_wt.mkdir(mode=0o700)
+    nt_adm = tmp_path / "nt_adm"
+    nt_adm.mkdir(mode=0o700)
+    nt_wt_c = process_runner._canon_path(nt_wt, strict=True)
+    nt_git_c = process_runner._canon_path(
+        Path(process_runner._canon_path(nt_ws, strict=True)) / nt_wt.name / ".git", strict=False
+    )
+    (nt_adm / "gitdir").write_text(nt_git_c, encoding="utf-8")
+    (nt_wt / ".git").write_text(f"gitdir: {nt_adm}\n", encoding="utf-8")
+    with (
+        process_runner.pin_existing_dir(nt_ws) as nt_ws_p,
+        process_runner.pin_existing_dir(hooks) as nt_h_p,
+        process_runner.pin_existing_dir(nt_wt) as nt_wt_p,
+        process_runner.pin_existing_dir(nt_adm) as nt_adm_p,
+    ):
+        closed_before_git: list[bool] = []
+        with monkeypatch.context() as mp:
+            mp.setattr(runner, "os", _OsProxy(name="nt"))
+            mp.setattr(
+                runner, "verify_owned_child_dir", lambda *_a, **_k: ("dir", nt_wt_p.identity)
+            )
+            mp.setattr(runner, "_verify_owned_worktree_admin", lambda *_a: True)
+            mp.setattr(runner, "_verify_wt_git_link", lambda *_a: True)
+            mp.setattr(runner, "remove_owned_tree", lambda *_a, **_k: True)
+            mp.setattr(runner, "_freeze_ws_for_unregister", lambda *_a: True)
+            mp.setattr(runner, "_unfreeze_ws", lambda *_a: None)
+            mp.setattr(runner, "verify_owned_child_absent", lambda *_a, **_k: True)
+            mp.setattr(runner, "_worktree_is_registered", lambda *_a: False)
+
+            def check_closed_git(_r: Path, _h: Path, *a: str, **_k: Any) -> Any:
+                closed_before_git.append(nt_adm_p.is_closed)
+                return _cp(a)
+
+            mp.setattr(runner, "_git", check_closed_git)
+            cf_nt, pw_nt, tm_nt, ret_nt = runner._cleanup_owned_worktree(
+                tmp_path, nt_h_p, nt_ws_p, nt_wt, nt_wt_p, nt_adm_p, nt_wt_c, nt_git_c
+            )
+            assert (cf_nt, pw_nt, tm_nt, ret_nt) == (False, False, False, None)
+            assert closed_before_git == [True]
 
     # 4. _cleanup_owned_worktree when git worktree remove --force fails
     repo = tmp_path / "repo_fail_rm"
     sha = _init_mini_git_repo(repo)
     ws_parent = tmp_path / "ws_fail_rm"
-    ws_parent.mkdir()
+    ws_parent.mkdir(mode=0o700)
     with (
         process_runner.create_private_dir(
             ws_parent, "ws-", random_suffix=True, allow_write_dac=True
@@ -1710,7 +1783,7 @@ def test_mutation_runner_extra_branches_git_freeze_and_registration(
         pre = {r.path_canon for r in runner._parse_worktree_list(repo, hooks_pin.path)}
         wt_path = runner._validated_child(ws_pin.path, "MUT-RMFAIL")
         with process_runner.create_private_dir(ws_pin.path, wt_path.name) as wt_pin:
-            admin_pin, wt_c, wt_git_c, _, failed = runner._create_detached_worktree(
+            admin_pin, wt_c, wt_git_c, _, failed, _ = runner._create_detached_worktree(
                 repo, hooks_pin.path, wt_path, sha, ws_pin=ws_pin, wt_pin=wt_pin, pre_worktrees=pre
             )
             assert not failed and admin_pin is not None and wt_c and wt_git_c
@@ -1758,9 +1831,9 @@ def test_mutation_runner_extra_branches_git_freeze_and_registration(
 
     # 7. _establish_owned_worktree_registration rejections & post-checkout tamper
     ws2 = tmp_path / "ws_est"
-    ws2.mkdir()
+    ws2.mkdir(mode=0o700)
     wt2 = ws2 / "MUT-EST"
-    wt2.mkdir()
+    wt2.mkdir(mode=0o700)
     (wt2 / ".git").write_text("gitdir: ../outside\n", encoding="utf-8")
     (wt2 / "extra.txt").write_text("extra", encoding="utf-8")
     with (
@@ -1828,7 +1901,7 @@ def test_mutation_runner_extra_branches_git_freeze_and_registration(
                 )
                 mp.setattr(runner, "assert_no_checkout_filters", lambda *_a: None)
                 mp.setattr(runner, "_verify_owned_worktree_admin", lambda *_a: False)
-                ap, wc, wgc, tm, fl = runner._create_detached_worktree(
+                ap, wc, wgc, tm, fl, rev = runner._create_detached_worktree(
                     tmp_path,
                     hooks,
                     wt2,
@@ -1837,14 +1910,14 @@ def test_mutation_runner_extra_branches_git_freeze_and_registration(
                     wt_pin=wt2_pin,
                     pre_worktrees=set(),
                 )
-                assert ap is adm_p and tm is True and fl is True
-                # Checkout error after admin_pin established returns (admin_pin, ..., failed=True)
+                assert ap is adm_p and tm is True and fl is True and rev is True
+                # Checkout error after admin_pin returns (..., failed=True, revoked=False)
                 mp.setattr(
                     runner,
                     "assert_no_checkout_filters",
                     _raise(ContractError("x", code="MUTATION_WORKSPACE_INVALID")),
                 )
-                ap2, _, _, _, fl2 = runner._create_detached_worktree(
+                ap2, _, _, _, fl2, rev2 = runner._create_detached_worktree(
                     tmp_path,
                     hooks,
                     wt2,
@@ -1853,18 +1926,18 @@ def test_mutation_runner_extra_branches_git_freeze_and_registration(
                     wt_pin=wt2_pin,
                     pre_worktrees=set(),
                 )
-                assert ap2 is adm_p and fl2 is True
+                assert ap2 is adm_p and fl2 is True and rev2 is False
             finally:
                 adm_p.close()
 
     # 8. _cleanup_owned_worktree: benign remove_owned_tree False -> retained(expect_absent=False);
     #    Case 3 admin_ok=False -> tampered=True; freeze fail + wt reappeared -> tampered=True
     ws3 = tmp_path / "ws_c3"
-    ws3.mkdir()
+    ws3.mkdir(mode=0o700)
     wt3 = ws3 / "MUT-C3B"
-    wt3.mkdir()
+    wt3.mkdir(mode=0o700)
     adm3 = tmp_path / "adm3"
-    adm3.mkdir()
+    adm3.mkdir(mode=0o700)
     wt3_git_c = process_runner._canon_path(
         Path(process_runner._canon_path(ws3, strict=True)) / wt3.name / ".git", strict=False
     )
@@ -1903,9 +1976,9 @@ def test_mutation_runner_extra_branches_git_freeze_and_registration(
     mats = {p: b"s" for p in runner._controlled_paths(manifest)}
     decl = manifest.mutations[0]
     ws4 = tmp_path / "ws_extra"
-    ws4.mkdir()
+    ws4.mkdir(mode=0o700)
     h4 = ws4 / "hooks"
-    h4.mkdir()
+    h4.mkdir(mode=0o700)
     with (
         process_runner.pin_existing_dir(ws4) as ws4_pin,
         process_runner.pin_existing_dir(h4) as h4_pin,
@@ -1952,11 +2025,97 @@ def test_mutation_runner_extra_branches_git_freeze_and_registration(
             assert rsn == "MUTATION_WORKTREE_CREATE_FAILED" and c_fail and p_ws
             if pre_sc.exists():
                 pre_sc.rmdir()
+    # 9b. RF-003: Post-checkout check failure monotonically revokes Branch 3 cleanup/unregister
+    #     even if transient tampering reverts before finally.
+    for post_co_mode in ("transient_link_tamper", "transient_admin_tamper"):
+        ws_rev = tmp_path / f"ws_rev_{post_co_mode}"
+        ws_rev.mkdir(mode=0o700)
+        h_rev = ws_rev / "hooks"
+        h_rev.mkdir(mode=0o700)
+        adm_rev = tmp_path / f"adm_rev_{post_co_mode}"
+        adm_rev.mkdir(mode=0o700)
+        wt_rev_path = ws_rev / decl.mutation_id
+        wt_rev_c = process_runner._canon_path(
+            Path(process_runner._canon_path(ws_rev, strict=True)) / decl.mutation_id, strict=False
+        )
+        wt_rev_git_c = process_runner._canon_path(
+            Path(process_runner._canon_path(ws_rev, strict=True)) / decl.mutation_id / ".git",
+            strict=False,
+        )
+        (adm_rev / "gitdir").write_text(wt_rev_git_c, encoding="utf-8")
+        with (
+            process_runner.pin_existing_dir(ws_rev) as ws_rev_p,
+            process_runner.pin_existing_dir(h_rev) as h_rev_p,
+        ):
+            adm_rev_p = process_runner.pin_existing_dir(adm_rev)
+            cleanup_called: list[bool] = []
+            try:
+                with monkeypatch.context() as mp:
+                    mp.setattr(runner, "_parse_worktree_list", lambda *_a: [])
+                    mp.setattr(
+                        runner,
+                        "_cleanup_owned_worktree",
+                        lambda *_a: cleanup_called.append(True) or (False, False, False, None),
+                    )
+                    is_adm_tamper = post_co_mode == "transient_admin_tamper"
+
+                    def fake_rev_create(
+                        _r: Path, _h: Path, p: Path, _s: str, **_k: Any
+                    ) -> tuple[Any, str, str, bool, bool, bool]:
+                        (p / ".git").write_text(f"gitdir: {adm_rev}\n", encoding="utf-8")
+                        # Simulate transient tamper already reverted by the time finally runs!
+                        return adm_rev_p, wt_rev_c, wt_rev_git_c, is_adm_tamper, True, True
+
+                    mp.setattr(runner, "_create_detached_worktree", fake_rev_create)
+                    _, rsn_r, c_unk_r, c_fail_r, p_ws_r, tm_r, ret_r = runner._run_one_mutation(
+                        tmp_path, h_rev_p, ws_rev_p, SUBJECT, manifest, mats, decl
+                    )
+                    assert rsn_r == "MUTATION_WORKTREE_CREATE_FAILED" and not c_unk_r
+                    assert cleanup_called == [] and c_fail_r and p_ws_r
+                    assert (wt_rev_path / ".git").is_file()
+                    if is_adm_tamper:
+                        assert tm_r is True and ret_r is None and adm_rev_p.is_closed
+                    else:
+                        assert (
+                            tm_r is False
+                            and ret_r is not None
+                            and ret_r.admin_pin is adm_rev_p
+                            and not ret_r.expect_absent
+                            and not adm_rev_p.is_closed
+                        )
+            finally:
+                adm_rev_p.close()
+
+    # 9c. RF-004: Unexpected exception during run_targeted_mutations preflight closes all pins.
+    ws_leak_parent = tmp_path / "ws_leak_parent"
+    ws_leak_parent.mkdir(mode=0o700)
+    ws_leak = ws_leak_parent / "aiflow-mutation-leak"
+    ws_leak.mkdir(mode=0o700)
+    opened_pins: list[process_runner.PinnedDir] = []
+    orig_create_priv = runner.create_private_dir
+
+    def track_create_priv(parent: Path, name: str, **kw: Any) -> process_runner.PinnedDir:
+        pin = orig_create_priv(parent, name, **kw)
+        opened_pins.append(pin)
+        return pin
+
+    with monkeypatch.context() as mp:
+        ws_l_pin = process_runner.pin_existing_dir(ws_leak)
+        par_l_pin = process_runner.pin_existing_dir(ws_leak_parent)
+        opened_pins.extend([ws_l_pin, par_l_pin])
+        mp.setattr(runner, "load_mutation_manifest", lambda _r: manifest)
+        mp.setattr(runner, "_create_pinned_workspace_root", lambda: (ws_l_pin, par_l_pin))
+        mp.setattr(runner, "create_private_dir", track_create_priv)
+        mp.setattr(runner, "_validate_subject", _raise(RuntimeError("unexpected preflight crash")))
+        with pytest.raises(RuntimeError, match="unexpected preflight crash"):
+            _authorized_run(tmp_path, SUBJECT)
+        assert len(opened_pins) == 3 and all(p.is_closed for p in opened_pins)
+
     # Final _main_tree_unchanged raising ContractError -> MUTATION_MAIN_TREE_CHANGED;
     # final _cleanup_workspace_root returning False -> MUTATION_WORKTREE_CLEANUP_FAILED.
     for mode in ("snap_exc", "ws_clean_false"):
         sub = tmp_path / f"fin-{mode}"
-        sub.mkdir()
+        sub.mkdir(mode=0o700)
         with monkeypatch.context() as mp:
             _mock_orchestrator(
                 mp,

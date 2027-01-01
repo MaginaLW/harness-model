@@ -1228,7 +1228,7 @@ def _win_clear_children_iter(api: Any, root_lp: str, *, require_empty: bool) -> 
 
             entry_name = names[idx]
             frame[4] = idx + 1
-            entry_lp = f"{cur_lp}\\{entry_name}"
+            entry_lp = os.path.join(cur_lp, entry_name)
             try:
                 est = os.lstat(entry_lp)
             except FileNotFoundError:

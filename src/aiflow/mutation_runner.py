@@ -763,7 +763,7 @@ def _create_detached_worktree(
     wt_pin: PinnedDir | None = None,
     pre_worktrees: set[str] | None = None,
     on_add_spawn: Callable[[], None] | None = None,
-) -> tuple[PinnedDir | None, str | None, str | None, bool, bool]:
+) -> tuple[PinnedDir | None, str | None, str | None, bool, bool, bool]:
     admin_pin: PinnedDir | None = None
     wt_canon: str | None = None
     expected_wt_git_canon: str | None = None
@@ -810,11 +810,11 @@ def _create_detached_worktree(
             if not admin_ok:
                 tampered = True
             if not (wt_ok and admin_ok and link_ok):
-                return admin_pin, wt_canon, expected_wt_git_canon, tampered, True
-        return admin_pin, wt_canon, expected_wt_git_canon, tampered, False
+                return admin_pin, wt_canon, expected_wt_git_canon, tampered, True, True
+        return admin_pin, wt_canon, expected_wt_git_canon, tampered, False, False
     except (OSError, subprocess.SubprocessError, ContractError, MutationRunError) as err:
         if admin_pin is not None:
-            return admin_pin, wt_canon, expected_wt_git_canon, tampered, True
+            return admin_pin, wt_canon, expected_wt_git_canon, tampered, True, False
         if isinstance(err, MutationRunError):
             raise
         raise MutationRunError("MUTATION_WORKTREE_CREATE_FAILED") from err
@@ -1248,6 +1248,7 @@ def _run_one_mutation(
     expected_wt_git_canon: str | None = None
     owned_registration = False
     git_add_launched = False
+    cleanup_revoked = False
     base_rc = mut_rc = None
     to, dur, reason, c_unk, c_fail, preserve_ws, tampered = (
         False,
@@ -1292,20 +1293,27 @@ def _run_one_mutation(
         except OSError as err:
             raise MutationRunError("MUTATION_WORKTREE_CREATE_FAILED") from err
 
-        admin_pin, wt_canon, expected_wt_git_canon, create_tampered, create_failed = (
-            _create_detached_worktree(
-                root,
-                hooks_pin.path,
-                wt,
-                sub,
-                ws_pin=ws_pin,
-                wt_pin=wt_pin,
-                pre_worktrees=pre_worktrees,
-                on_add_spawn=_mark_add_launched,
-            )
+        (
+            admin_pin,
+            wt_canon,
+            expected_wt_git_canon,
+            create_tampered,
+            create_failed,
+            create_revoked,
+        ) = _create_detached_worktree(
+            root,
+            hooks_pin.path,
+            wt,
+            sub,
+            ws_pin=ws_pin,
+            wt_pin=wt_pin,
+            pre_worktrees=pre_worktrees,
+            on_add_spawn=_mark_add_launched,
         )
         if create_tampered:
             tampered = True
+        if create_revoked:
+            cleanup_revoked = True
         if admin_pin is not None and wt_canon is not None and expected_wt_git_canon is not None:
             owned_registration = True
         if create_failed or not owned_registration:
@@ -1398,19 +1406,35 @@ def _run_one_mutation(
                             and wt_canon is not None
                             and expected_wt_git_canon is not None
                         ):
-                            wt_cf, wt_pw, wt_tm, retained = _cleanup_owned_worktree(
-                                root,
-                                hooks_pin,
-                                ws_pin,
-                                wt,
-                                wt_pin,
-                                admin_pin,
-                                wt_canon,
-                                expected_wt_git_canon,
-                            )
-                            c_fail = c_fail or wt_cf
-                            preserve_ws = preserve_ws or wt_pw
-                            tampered = tampered or wt_tm
+                            if cleanup_revoked or tampered:
+                                c_fail, preserve_ws = True, True
+                                if tampered or not _verify_owned_worktree_admin(
+                                    admin_pin, expected_wt_git_canon
+                                ):
+                                    tampered = True
+                                    retained = None
+                                else:
+                                    retained = _RetainedWorktree(
+                                        wt_canon,
+                                        wt,
+                                        admin_pin,
+                                        expected_wt_git_canon,
+                                        expect_absent=False,
+                                    )
+                            else:
+                                wt_cf, wt_pw, wt_tm, retained = _cleanup_owned_worktree(
+                                    root,
+                                    hooks_pin,
+                                    ws_pin,
+                                    wt,
+                                    wt_pin,
+                                    admin_pin,
+                                    wt_canon,
+                                    expected_wt_git_canon,
+                                )
+                                c_fail = c_fail or wt_cf
+                                preserve_ws = preserve_ws or wt_pw
+                                tampered = tampered or wt_tm
                 except (ContractError, OSError, subprocess.SubprocessError):
                     c_fail, preserve_ws = True, True
         finally:
@@ -1452,6 +1476,7 @@ def run_targeted_mutations(
     parent_pin: PinnedDir | None = None
     hooks_pin: PinnedDir | None = None
     preserve_preflight_ws = False
+    preflight_ok = False
     try:
         ws_pin, parent_pin = _create_pinned_workspace_root()
         hooks = _validated_child(ws_pin.path, "hooks")
@@ -1473,25 +1498,24 @@ def run_targeted_mutations(
         if not all(material_file_matches(root, p, mats[p]) for p in paths):
             raise MutationRunError(_E_DRIFT)
         snapshot = _snapshot_main_tree(root, hooks_pin.path, paths)
+        preflight_ok = True
     except (MutationRunError, ContractError, OSError) as err:
-        try:
-            cleanup_ok = (
-                True
-                if preserve_preflight_ws
-                else _cleanup_workspace_root(ws_pin, hooks_pin, parent_pin)
-            )
-            if preserve_preflight_ws or not cleanup_ok:
-                if preserve_preflight_ws:
-                    raise _contract(_E_WS, "Workspace invalid") from err
-                raise _contract(
-                    "MUTATION_WORKTREE_CLEANUP_FAILED", "Preflight cleanup failed"
-                ) from err
-            if isinstance(err, ContractError):
-                raise
-            raise _contract(
-                err.code if isinstance(err, MutationRunError) else _E_WS, "Workspace invalid"
-            ) from err
-        finally:
+        cleanup_ok = (
+            True
+            if preserve_preflight_ws
+            else _cleanup_workspace_root(ws_pin, hooks_pin, parent_pin)
+        )
+        if preserve_preflight_ws or not cleanup_ok:
+            if preserve_preflight_ws:
+                raise _contract(_E_WS, "Workspace invalid") from err
+            raise _contract("MUTATION_WORKTREE_CLEANUP_FAILED", "Preflight cleanup failed") from err
+        if isinstance(err, ContractError):
+            raise
+        raise _contract(
+            err.code if isinstance(err, MutationRunError) else _E_WS, "Workspace invalid"
+        ) from err
+    finally:
+        if not preflight_ok:
             if hooks_pin is not None:
                 hooks_pin.close()
             if ws_pin is not None:

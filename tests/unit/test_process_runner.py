@@ -28,6 +28,18 @@ _NT_R, _NT_D = r"C:\Work\Repo", r"C:\Work\Repo\logs\run"
 _PX_R, _PX_D = "/srv/Work/repo", "/srv/Work/repo/logs/run"
 
 
+class _OsProxy:
+    """Module-level os proxy so cross-platform tests never mutate global os.name."""
+
+    def __init__(self, **overrides: Any) -> None:
+        self._overrides = overrides
+
+    def __getattr__(self, name: str) -> Any:
+        if name in self._overrides:
+            return self._overrides[name]
+        return getattr(os, name)
+
+
 def check(
     argv: tuple[str, ...], *, timeout: int = 2, environment: dict[str, str] | None = None
 ) -> VerificationCheck:
@@ -518,8 +530,8 @@ def test_environment_forwards_windows_system_variables_only_on_nt(
     expected: dict[str, str],
 ) -> None:
     run_dir, temp_root = tmp_path / "run", tmp_path / "temp"
-    run_dir.mkdir()
-    temp_root.mkdir()
+    run_dir.mkdir(mode=0o700)
+    temp_root.mkdir(mode=0o700)
     fake_root = process_runner.PinnedDir(temp_root, (1, 1))
     fake_child = process_runner.PinnedDir(temp_root / "aiflow-check-unit", (1, 2))
     monkeypatch.setattr(process_runner, "pin_existing_dir", lambda _p: fake_root)
@@ -551,7 +563,7 @@ def test_runner_gives_each_child_a_private_temp_in_selected_root(
 ) -> None:
     roots = {k: tmp_path / k.lower() for k in ("TMPDIR", "TEMP", "TMP", "default")}
     for r in roots.values():
-        r.mkdir()
+        r.mkdir(mode=0o700)
     order = ["TMPDIR", "TEMP", "TMP"]
     for idx, k in enumerate(order):
         monkeypatch.delenv(k, raising=False) if (
@@ -595,7 +607,7 @@ def test_runner_rejects_temp_and_policy_env_failures(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root = tmp_path / "selected-temp"
-    root.mkdir()
+    root.mkdir(mode=0o700)
     marker = root / "existing.txt"
     marker.write_bytes(b"preserved owned material")
     ident = root.stat()
@@ -757,7 +769,7 @@ def test_long_path_and_canon_path_normalization(
 
 def test_single_shot_verify_owned_child_dir_and_absent(tmp_path: Path) -> None:
     parent = tmp_path / "parent"
-    parent.mkdir()
+    parent.mkdir(mode=0o700)
     with process_runner.pin_existing_dir(parent) as p_pin:
         with process_runner.create_private_dir(parent, "child") as c_pin:
             ok = process_runner.verify_owned_child_dir(
@@ -1037,7 +1049,7 @@ def test_windows_live_private_dacl_long_path_junction_hardlink_and_handoff(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     parent = tmp_path / "win_parent"
-    parent.mkdir()
+    parent.mkdir(mode=0o700)
     with process_runner.pin_existing_dir(parent) as p_pin:
         # 1. Both 0x00020081 and 0x00060081 pass live GetSecurityInfo(OWNER|DACL) & block rename.
         for write_dac in (False, True):
@@ -1218,12 +1230,15 @@ def test_posix_live_deep_locked_tree_hardlink_and_sticky_parent(
             l1 = d_pin.path / "l1"
             l2 = l1 / "l2"
             l3 = l2 / "l3"
-            l3.mkdir(parents=True)
-            os.link(outside_hl, l3 / "shared.txt")
+            l4 = l3 / "l4"
+            l4.mkdir(parents=True)
+            os.link(outside_hl, l4 / "shared.txt")
+            os.chmod(l4, 0o000)
             os.chmod(l3, 0o000)
             os.chmod(l2, 0o400)
             os.chmod(l1, 0o555)
             # Exhausting max_unlock_passes=1 stops cleanly without deleting
+            # (l1/l2 unlock in-place on pass 1, l3 triggers retry 1, l4 exhausts pass limit)
             assert not process_runner.remove_owned_tree(
                 parent,
                 d_pin.path,
@@ -1555,7 +1570,7 @@ def test_run_child_posix_and_run_execution_fail_closed_cleanup(
 
     # 3. run_execution preserves tdir when cleanup=="unknown" or _run_child raises RuntimeError
     root = tmp_path / "temp_root"
-    root.mkdir()
+    root.mkdir(mode=0o700)
     monkeypatch.setenv("TMPDIR", str(root))
     with monkeypatch.context() as mp:
         mp.setattr(
@@ -1605,7 +1620,7 @@ def test_windows_synthetic_create_pin_and_remove_tree_cross_platform(
 ) -> None:
     """Exercise Windows create_private_dir, pin_existing_dir, and remove_owned_tree on all OSes."""
     real_dir = tmp_path / "win_syn"
-    real_dir.mkdir()
+    real_dir.mkdir(mode=0o700)
     child = real_dir / "target"
     sub = child / "sub"
     sub.mkdir(parents=True)
@@ -1628,9 +1643,13 @@ def test_windows_synthetic_create_pin_and_remove_tree_cross_platform(
     state: dict[str, Any] = {
         "last_err": 0,
         "fail_del_mismatch": False,
+        "fail_del_open": False,
+        "fail_del_dispose": False,
+        "recreate_on_del_open": False,
         "post_tamper": False,
         "create_exists": False,
         "sub_share_once": True,
+        "clear_ro_calls": 0,
     }
 
     def _norm(lp: str) -> str:
@@ -1688,9 +1707,22 @@ def test_windows_synthetic_create_pin_and_remove_tree_cross_platform(
                 state["sub_share_once"] = False
                 state["last_err"] = 32
                 return c.c_void_p(-1).value
+            if (
+                state["fail_del_open"]
+                and access == process_runner._WIN_DELETE_ACCESS
+                and k == _norm(str(child))
+            ):
+                state["last_err"] = 32
+                return c.c_void_p(-1).value
             h = next_h[0]
             next_h[0] += 1
             ident, attrs, links = path_meta[k]
+            if (
+                state["recreate_on_del_open"]
+                and access == process_runner._WIN_DELETE_ACCESS
+                and k == _norm(str(child))
+            ):
+                (child / "sneaky.txt").write_text("x", encoding="utf-8")
             if (
                 state["fail_del_mismatch"]
                 and access == process_runner._WIN_DELETE_ACCESS
@@ -1728,14 +1760,18 @@ def test_windows_synthetic_create_pin_and_remove_tree_cross_platform(
                 return 0
             lp, ident, attrs, links = handles[h]
             if cls == process_runner._WIN_FILE_BASIC_INFO:
+                state["clear_ro_calls"] += 1
                 handles[h] = (lp, ident, int(buf_p._obj.attrs), links)
                 return 1
             if cls == process_runner._WIN_FILE_DISPOSITION_INFO:
+                if state["fail_del_dispose"] and _norm(lp) == _norm(str(child)):
+                    state["last_err"] = 5
+                    return 0
                 p = Path(process_runner._strip_win_prefix(lp))
-                if p.is_dir():
-                    p.rmdir()
-                elif p.exists():
+                if p.is_symlink() or p.is_file():
                     p.unlink()
+                elif p.is_dir():
+                    p.rmdir()
                 deleted.add(_norm(lp))
                 if state["post_tamper"] and _norm(lp) == _norm(str(child)):
                     p.mkdir()
@@ -1749,14 +1785,16 @@ def test_windows_synthetic_create_pin_and_remove_tree_cross_platform(
             return 1
 
     syn_api = _SynWinApi()
+    real_is_nt = os.name == "nt"
     with monkeypatch.context() as mp:
         mp.setattr(process_runner, "_win_fs_api", lambda: syn_api)
         mp.setattr(process_runner, "_win_current_user_sid", lambda: "S-1-5-21-1000")
         mp.setattr(process_runner, "_verify_win_private_dacl", lambda *_a: True)
         mp.setattr(process_runner, "sleep", lambda _s: None)
-        mp.setattr(process_runner.os, "name", "nt")
-        if os.name != "nt":
+        mp.setattr(process_runner, "os", _OsProxy(name="nt"))
+        if not real_is_nt:
             mp.setattr(process_runner, "_win_long_path", lambda p: os.path.abspath(os.fspath(p)))
+            mp.setattr(process_runner, "win_long_path", lambda p: os.path.abspath(os.fspath(p)))
 
         # 1. create_private_dir (fixed & random) and pin_existing_dir
         new_pin = process_runner.create_private_dir(real_dir, "priv-", random_suffix=True)
@@ -1827,7 +1865,153 @@ def test_windows_synthetic_create_pin_and_remove_tree_cross_platform(
             on_tampering=lambda: tamp.append(True),
         )
         assert tamp == [True] and child.is_dir()
+        state["post_tamper"] = False
+
+        # 5. Cross-OS coverage of Windows branches skipped on Linux:
+        #    reparse entry delete, readonly multi-hardlink abort, require_empty, del_h failures.
+        def _refresh_child() -> tuple[int, int]:
+            if not child.exists():
+                child.mkdir()
+            st_c = os.lstat(child)
+            cid_now = (int(st_c.st_dev), int(st_c.st_ino))
+            deleted.discard(_norm(str(child)))
+            path_meta[_norm(str(child))] = (cid_now, process_runner._WIN_ATTR_DIRECTORY, 1)
+            return cid_now
+
+        # 5a. require_empty=True rejects non-empty dir
+        cid_now = _refresh_child()
+        f_ne = child / "ne.txt"
+        f_ne.write_text("x", encoding="utf-8")
+        st_ne = os.lstat(f_ne)
+        path_meta[_norm(str(f_ne))] = ((int(st_ne.st_dev), int(st_ne.st_ino)), 0, 1)
+        ne_pin = process_runner.pin_existing_dir(child)
+        assert not process_runner.remove_owned_tree(
+            real_dir,
+            child,
+            parent_identity=p_id,
+            expected_identity=cid_now,
+            pin=ne_pin,
+            parent_pin=ex_pin,
+            require_empty=True,
+        )
+        ne_pin.close()
+        assert f_ne.exists()
+        f_ne.unlink()
+
+        # 5b. Readonly multi-hardlink file (links=2) aborts without clearing readonly bit
+        f_hl = child / "hl.txt"
+        f_hl.write_text("hl", encoding="utf-8")
+        st_hl = os.lstat(f_hl)
+        path_meta[_norm(str(f_hl))] = (
+            (int(st_hl.st_dev), int(st_hl.st_ino)),
+            process_runner._WIN_ATTR_READONLY,
+            2,
+        )
+        ro_before = state["clear_ro_calls"]
+        hl_pin = process_runner.pin_existing_dir(child)
+        assert not process_runner.remove_owned_tree(
+            real_dir,
+            child,
+            parent_identity=p_id,
+            expected_identity=cid_now,
+            pin=hl_pin,
+            parent_pin=ex_pin,
+        )
+        hl_pin.close()
+        assert state["clear_ro_calls"] == ro_before and f_hl.exists()
+        f_hl.unlink()
+
+        # 5c. Reparse entry deleted directly via _win_delete_object(kind="reparse")
+        rp = child / "rp_entry"
+        rp.write_text("rp", encoding="utf-8")
+        st_rp = os.lstat(rp)
+        path_meta[_norm(str(rp))] = (
+            (int(st_rp.st_dev), int(st_rp.st_ino)),
+            process_runner._WIN_ATTR_REPARSE_POINT,
+            1,
+        )
+        orig_is_rp = process_runner._is_reparse_or_link
+        with monkeypatch.context() as mp_rp:
+            mp_rp.setattr(
+                process_runner,
+                "_is_reparse_or_link",
+                lambda st_obj: (
+                    True
+                    if (int(st_obj.st_dev), int(st_obj.st_ino))
+                    == (int(st_rp.st_dev), int(st_rp.st_ino))
+                    else orig_is_rp(st_obj)
+                ),
+            )
+            rp_pin = process_runner.pin_existing_dir(child)
+            assert process_runner.remove_owned_tree(
+                real_dir,
+                child,
+                parent_identity=p_id,
+                expected_identity=cid_now,
+                pin=rp_pin,
+                parent_pin=ex_pin,
+            )
+            assert not child.exists()
+
+        # 5d. del_h CreateFileW sharing error -> immediate stop without retry
+        cid_now = _refresh_child()
+        state["fail_del_open"] = True
+        d1_pin = process_runner.pin_existing_dir(child)
+        assert not process_runner.remove_owned_tree(
+            real_dir,
+            child,
+            parent_identity=p_id,
+            expected_identity=cid_now,
+            pin=d1_pin,
+            parent_pin=ex_pin,
+            attempts=3,
+        )
+        state["fail_del_open"] = False
+        assert d1_pin.is_closed and child.is_dir()
+
+        # 5e. del_h observes newly created entry in scandir -> abort without dispose
+        state["recreate_on_del_open"] = True
+        d2_pin = process_runner.pin_existing_dir(child)
+        assert not process_runner.remove_owned_tree(
+            real_dir,
+            child,
+            parent_identity=p_id,
+            expected_identity=cid_now,
+            pin=d2_pin,
+            parent_pin=ex_pin,
+        )
+        state["recreate_on_del_open"] = False
+        assert (child / "sneaky.txt").exists()
+        (child / "sneaky.txt").unlink()
+
+        # 5f. del_h FileDispositionInfo fails (OSError) -> returns False & closes handle
+        state["fail_del_dispose"] = True
+        d3_pin = process_runner.pin_existing_dir(child)
+        assert not process_runner.remove_owned_tree(
+            real_dir,
+            child,
+            parent_identity=p_id,
+            expected_identity=cid_now,
+            pin=d3_pin,
+            parent_pin=ex_pin,
+        )
+        state["fail_del_dispose"] = False
+        assert child.is_dir()
+
+        # 5g. Final clean delete with require_empty=True succeeds and leaves zero leaked handles
+        d4_pin = process_runner.pin_existing_dir(child)
+        assert process_runner.remove_owned_tree(
+            real_dir,
+            child,
+            parent_identity=p_id,
+            expected_identity=cid_now,
+            pin=d4_pin,
+            parent_pin=ex_pin,
+            require_empty=True,
+        )
+        assert not child.exists()
         ex_pin.close()
+        assert handles == {}
 
 
 def test_remove_owned_tree_invalid_inputs_and_posix_extra_branches(
@@ -2018,9 +2202,9 @@ def test_cross_platform_edge_branches_for_high_coverage(
     # 3. verify_owned_child_dir / verify_owned_child_absent / _pin_matches OSError branches
     with monkeypatch.context() as mp:
         mp.setattr(
-            process_runner.os,
-            "lstat",
-            lambda *_a: (_ for _ in ()).throw(OSError("io")),
+            process_runner,
+            "os",
+            _OsProxy(lstat=lambda *_a: (_ for _ in ()).throw(OSError("io"))),
         )
         assert (
             process_runner.verify_owned_child_dir(
@@ -2307,7 +2491,7 @@ def test_cross_platform_edge_branches_for_high_coverage(
 
     # Synthetic Windows: no-parent-pin, closed pin, transient retry exhaustion, create error 5
     real_p = tmp_path / "wp_nop"
-    real_p.mkdir()
+    real_p.mkdir(mode=0o700)
     real_c = real_p / "wc"
     real_c.mkdir()
     pst_w, cst_w = os.lstat(real_p), os.lstat(real_c)
@@ -2367,13 +2551,15 @@ def test_cross_platform_edge_branches_for_high_coverage(
                 fid.file_id[i] = bv
             return 1
 
+    real_is_nt = os.name == "nt"
     with monkeypatch.context() as mp:
         mp.setattr(process_runner, "_win_fs_api", lambda: _WinEdge2())
         mp.setattr(process_runner, "_win_current_user_sid", lambda: "S-1-5-21-1000")
         mp.setattr(process_runner, "sleep", lambda _s: None)
-        if os.name != "nt":
-            mp.setattr(process_runner.os, "name", "nt")
+        mp.setattr(process_runner, "os", _OsProxy(name="nt"))
+        if not real_is_nt:
             mp.setattr(process_runner, "_win_long_path", lambda p: os.path.abspath(os.fspath(p)))
+            mp.setattr(process_runner, "win_long_path", lambda p: os.path.abspath(os.fspath(p)))
         # CreateDirectoryW non-183 error -> OSError; 183 random exhaustion -> FileExistsError
         win_err[0] = 5
         with pytest.raises(OSError):
@@ -2460,23 +2646,25 @@ def test_cross_platform_edge_branches_for_high_coverage(
         mp.setattr(
             process_runner, "_win_handle_identity", lambda _h: (_ for _ in ()).throw(OSError("h"))
         )
-        mp.setattr(process_runner.os, "name", "nt")
+        mp.setattr(process_runner, "os", _OsProxy(name="nt"))
         assert not process_runner._pin_matches(
             process_runner.PinnedDir(tmp_path, (1, 1), handle=5), (1, 1)
         )
     parent_e = tmp_path / "p_err"
-    parent_e.mkdir()
+    parent_e.mkdir(mode=0o700)
     pe_st = os.lstat(parent_e)
     pe_id = (int(pe_st.st_dev), int(pe_st.st_ino))
     orig_lstat = os.lstat
     with monkeypatch.context() as mp:
         mp.setattr(
-            process_runner.os,
-            "lstat",
-            lambda p: (
-                (_ for _ in ()).throw(PermissionError("no"))
-                if str(p).endswith("boom")
-                else orig_lstat(p)
+            process_runner,
+            "os",
+            _OsProxy(
+                lstat=lambda p: (
+                    (_ for _ in ()).throw(PermissionError("no"))
+                    if str(p).endswith("boom")
+                    else orig_lstat(p)
+                )
             ),
         )
         assert (
