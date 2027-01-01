@@ -1,0 +1,47 @@
+{
+  "base_commit": "532edcefd9aac778ab07a81584a43b36e5849c02",
+  "branch": "codex/release-v1.0.0",
+  "classification_input_sha256": "9787525de79d03bee1d4c43ba9d93cd646d37182870a9dea158f044f6971c19c",
+  "content": {
+    "allowed_scope": [
+      "pyproject.toml",
+      "uv.lock",
+      "src/aiflow/__init__.py",
+      "src/aiflow/resource_bundle.py",
+      "tests/unit/test_cli.py",
+      "tests/unit/test_resource_bundle.py",
+      "README.md"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Bump aiflow release baseline from 0.6.3 to 1.0.0 (5 - Production/Stable) across the 7 tightly-coupled version files without creating git tag or Release",
+        "impact_scope": [
+          "pyproject.toml",
+          "uv.lock",
+          "src/aiflow/__init__.py",
+          "src/aiflow/resource_bundle.py",
+          "tests/unit/test_cli.py",
+          "tests/unit/test_resource_bundle.py",
+          "README.md"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "goal": "Bump aiflow release baseline from 0.6.3 to 1.0.0 (5 - Production/Stable) across the 7 tightly-coupled version files without creating git tag or Release",
+    "route": "REVIEW",
+    "verification_level": "V1"
+  },
+  "context_sha256": "29f26d47cdecb7cfc4a5f9d3f0fc6f12cef5b4ed25971122f3094d5f4d9cc757",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "design",
+  "schema_version": "1.0",
+  "spec_sha256": "6fbd2aba14d2ff7b41cad5e517c104eccfaa1fb2862e47fffa5592d2d9130d0f",
+  "task_id": "TASK-0258"
+}
