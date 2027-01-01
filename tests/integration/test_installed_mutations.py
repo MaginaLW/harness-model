@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import atexit
-import contextlib
 import hashlib
 import json
 import os
@@ -13,9 +12,11 @@ import subprocess
 import sys
 import tempfile
 import threading
+import warnings
 import zipfile
 from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import uuid4
 
@@ -29,7 +30,7 @@ from test_resource_bundle_distribution import (
     _wheelhouse,
 )
 
-from tests._support import OwnedTempDir, remove_test_tree
+from tests._support import OwnedTempDir, _dir_identity, remove_test_tree
 
 ROOT = Path(__file__).resolve().parents[2]
 MODULES = ("installed_mutations.py", "installed_probe.py")
@@ -308,24 +309,116 @@ _FACTS = (
 )
 
 
+@dataclass
+class _OwnedIrRecord:
+    parent: Path
+    target: Path
+    parent_identity: tuple[int, int]
+    target_identity: tuple[int, int]
+    sidecars: list[tuple[Path, tuple[int, int]]] = field(default_factory=list)
+
+
 _IR_LOCK = threading.Lock()
-_IR_CREATED: list[Path] = []
+_IR_CREATED: list[_OwnedIrRecord] = []
 
 
-def _cleanup_ir_created() -> None:
+def _file_identity(path: Path) -> tuple[int, int] | None:
+    from aiflow.process_runner import is_reparse_or_link, stat_identity, win_long_path
+
+    try:
+        st = os.lstat(win_long_path(path))
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or is_reparse_or_link(st):
+        return None
+    return stat_identity(st)
+
+
+def _unlink_owned_file(path: Path, expected_identity: tuple[int, int]) -> bool:
+    from aiflow.process_runner import is_reparse_or_link, stat_identity, win_long_path
+
+    lp = win_long_path(path)
+    try:
+        st = os.lstat(lp)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    if (
+        not stat.S_ISREG(st.st_mode)
+        or is_reparse_or_link(st)
+        or stat_identity(st) != expected_identity
+    ):
+        return False
+    try:
+        os.unlink(lp)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _ir_dir_still_owned(rec: _OwnedIrRecord) -> bool:
+    from aiflow.process_runner import verify_owned_child_dir
+
+    checked = verify_owned_child_dir(
+        rec.parent,
+        rec.target,
+        parent_identity=rec.parent_identity,
+        expected_identity=rec.target_identity,
+    )
+    return checked is not None and checked[0] != "absent"
+
+
+def _cleanup_ir_created(*, force: bool = False, warn_remaining: bool = False) -> bool:
+    if not force and os.environ.get("AIFLOW_KEEP_TEST_TEMP") == "1":
+        return True
     with _IR_LOCK:
-        targets = list(reversed(_IR_CREATED))
+        records = list(reversed(_IR_CREATED))
         _IR_CREATED.clear()
-    for target in targets:
-        parent = target.parent.resolve()
-        candidate = parent / target.name
-        remove_test_tree(parent, candidate)
-        for suffix in ("-prepared.json", "-facts.json"):
-            with contextlib.suppress(OSError):
-                parent.joinpath(f"{target.name}{suffix}").unlink(missing_ok=True)
+    remaining: list[_OwnedIrRecord] = []
+    for rec in records:
+        dir_ok = remove_test_tree(
+            rec.parent,
+            rec.target,
+            parent_identity=rec.parent_identity,
+            expected_identity=rec.target_identity,
+        )
+        dir_still_owned = False if dir_ok else _ir_dir_still_owned(rec)
+        remaining_sidecars: list[tuple[Path, tuple[int, int]]] = []
+        for sc_path, sc_id in rec.sidecars:
+            if not _unlink_owned_file(sc_path, sc_id) and _file_identity(sc_path) == sc_id:
+                remaining_sidecars.append((sc_path, sc_id))
+        if dir_still_owned or remaining_sidecars:
+            remaining.append(
+                _OwnedIrRecord(
+                    parent=rec.parent,
+                    target=rec.target,
+                    parent_identity=rec.parent_identity,
+                    target_identity=rec.target_identity,
+                    sidecars=remaining_sidecars,
+                )
+            )
+    if remaining:
+        with _IR_LOCK:
+            _IR_CREATED.extend(reversed(remaining))
+        if warn_remaining:
+            paths = ", ".join(str(rec.target) for rec in remaining)
+            warnings.warn(
+                f"Owned installed-mutation temp directories could not be removed: {paths}",
+                ResourceWarning,
+                stacklevel=2,
+            )
+        return False
+    return True
 
 
-atexit.register(_cleanup_ir_created)
+def _atexit_cleanup_ir_created() -> None:
+    _cleanup_ir_created(warn_remaining=True)
+
+
+atexit.register(_atexit_cleanup_ir_created)
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -333,13 +426,40 @@ def _ir_cleanup(request: pytest.FixtureRequest) -> None:
     request.addfinalizer(_cleanup_ir_created)
 
 
-def _prepare_task(engine: OrdinaryEngine, tmp_path_factory: pytest.TempPathFactory) -> PreparedTask:
-    target = Path(tempfile.mkdtemp(prefix="ir", dir=_ir_parent(tmp_path_factory)))
+def _record_owned_sidecar(rec: _OwnedIrRecord, path: Path) -> None:
+    sc_id = _file_identity(path)
+    if sc_id is None:
+        return
     with _IR_LOCK:
-        _IR_CREATED.append(target)
-    prepared = engine.run(
-        target, PREPARE, str(engine.git), specification(), _FACTS, original_git=True
+        rec.sidecars = [(p, fid) for p, fid in rec.sidecars if p != path]
+        rec.sidecars.append((path, sc_id))
+
+
+def _prepare_task(engine: OrdinaryEngine, tmp_path_factory: pytest.TempPathFactory) -> PreparedTask:
+    parent = _ir_parent(tmp_path_factory).resolve()
+    parent_id = _dir_identity(parent)
+    if parent_id is None:
+        raise OSError(f"IR parent is not a verified directory: {parent}")
+    target = Path(tempfile.mkdtemp(prefix="ir", dir=parent))
+    target_id = _dir_identity(target)
+    if target_id is None:
+        raise OSError(f"Created IR directory failed identity check: {target}")
+    rec = _OwnedIrRecord(
+        parent=parent, target=target, parent_identity=parent_id, target_identity=target_id
     )
+    with _IR_LOCK:
+        _IR_CREATED.append(rec)
+    candidate_sidecars = [
+        parent / f"{target.name}{suffix}" for suffix in ("-facts.json", "-prepared.json")
+    ]
+    missing_before = [p for p in candidate_sidecars if not p.exists() and not p.is_symlink()]
+    try:
+        prepared = engine.run(
+            target, PREPARE, str(engine.git), specification(), _FACTS, original_git=True
+        )
+    finally:
+        for sc in missing_before:
+            _record_owned_sidecar(rec, sc)
     assert prepared["state"] == "IMPLEMENTING" and len(prepared["inputs_sha256"]) == 64
     rev_path = Path(prepared["review"])
     review = json.loads(rev_path.read_bytes())
@@ -355,23 +475,42 @@ def _prepare_task(engine: OrdinaryEngine, tmp_path_factory: pytest.TempPathFacto
     rev_path.write_text(
         json.dumps(review, ensure_ascii=False, sort_keys=True, indent=2), encoding="utf8"
     )
+    if rev_path in missing_before:
+        _record_owned_sidecar(rec, rev_path)
     return PreparedTask(engine, target, prepared)
 
 
 def _clone_prepared_task(
     seed: PreparedTask, tmp_path_factory: pytest.TempPathFactory
 ) -> PreparedTask:
-    target = _ir_parent(tmp_path_factory) / f"ir-{uuid4().hex[:12]}"
+    if not seed.root.is_dir():
+        raise FileNotFoundError(seed.root)
+    parent = _ir_parent(tmp_path_factory).resolve()
+    parent_id = _dir_identity(parent)
+    if parent_id is None:
+        raise OSError(f"IR parent is not a verified directory: {parent}")
+    target = parent / f"ir-{uuid4().hex[:12]}"
+    os.mkdir(target, 0o700)
+    target_id = _dir_identity(target)
+    if target_id is None:
+        raise OSError(f"Created IR clone directory failed identity check: {target}")
+    rec = _OwnedIrRecord(
+        parent=parent, target=target, parent_identity=parent_id, target_identity=target_id
+    )
     with _IR_LOCK:
-        _IR_CREATED.append(target)
-    shutil.copytree(seed.root, target, copy_function=shutil.copyfile)
+        _IR_CREATED.append(rec)
+    shutil.copytree(seed.root, target, copy_function=shutil.copyfile, dirs_exist_ok=True)
     cloned = dict(seed.prepared)
     cloned["action"] = str(
         target / ".ai/tasks" / TASK / "action-installed-engine-mutation-fixture.json"
     )
-    rev_src, rev_dst = Path(seed.prepared["review"]), target.parent / f"{target.name}-prepared.json"
+    rev_src, rev_dst = Path(seed.prepared["review"]), parent / f"{target.name}-prepared.json"
     if rev_src.is_file():
-        shutil.copyfile(rev_src, rev_dst)
+        data = rev_src.read_bytes()
+        fd = os.open(rev_dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        _record_owned_sidecar(rec, rev_dst)
     cloned["review"] = str(rev_dst)
     return PreparedTask(seed.engine, target, cloned)
 

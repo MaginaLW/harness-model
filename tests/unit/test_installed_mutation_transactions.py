@@ -336,9 +336,14 @@ def _verify_seed_bundle_immutability(bundle: SimpleNamespace) -> None:
     assert hashlib.sha256(POLICY_SOURCE.read_bytes()).hexdigest() == bundle.policy_sha256
 
 
+def _reset_seed_bundle_cache() -> None:
+    _SEED_BUNDLE_CACHE.clear()
+    _GUARDED_MODULES.clear()
+
+
 def _get_model_seed_bundle(request: pytest.FixtureRequest | None = None) -> SimpleNamespace:
     if not _SEED_BUNDLE_CACHE:
-        seed_dir = OwnedTempDir(prefix="mt-")
+        seed_dir = OwnedTempDir(prefix="mt-", on_cleanup=_reset_seed_bundle_cache)
         seed_root = Path(seed_dir.name)
         prefix, base, mat, mat_bytes = _build_engine_seed(seed_root)
         policy_bytes, policy_seed = POLICY_SOURCE.read_bytes(), seed_root / "policy.py"

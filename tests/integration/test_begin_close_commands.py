@@ -54,7 +54,7 @@ def _populate_repository(path: Path) -> Path:
 
 def create_repository(path: Path) -> Path:
     if not _TEMPLATE:
-        tmp = OwnedTempDir(prefix="aiflow-tpl-")
+        tmp = OwnedTempDir(prefix="aiflow-tpl-", on_cleanup=_TEMPLATE.clear)
         _populate_repository(Path(tmp.name))
         _TEMPLATE.append(tmp)
     return Path(shutil.copytree(_TEMPLATE[0].name, path, copy_function=shutil.copyfile))

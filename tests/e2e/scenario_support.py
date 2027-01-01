@@ -262,7 +262,7 @@ def populate_test_repo(path: Path, *, repo_id: str = DEFAULT_REPO_ID) -> Path:
 
 def create_test_repo(path: Path) -> Path:
     if not _BASE_TEMPLATE:
-        tmp = OwnedTempDir(prefix="aiflow-base-tpl-")
+        tmp = OwnedTempDir(prefix="aiflow-base-tpl-", on_cleanup=_BASE_TEMPLATE.clear)
         populate_test_repo(Path(tmp.name))
         _BASE_TEMPLATE.append(tmp)
     copied = Path(shutil.copytree(_BASE_TEMPLATE[0].name, path, copy_function=shutil.copyfile))

@@ -520,7 +520,10 @@ def _get_negative_material_payload_seed() -> Path:
         return _NEGATIVE_MATERIAL_PAYLOAD_SEED_CACHE[0]
     import aiflow.node_execution as runtime
 
-    seed_dir = OwnedTempDir(prefix="aiflow-neg-mat-seed-")
+    seed_dir = OwnedTempDir(
+        prefix="aiflow-neg-mat-seed-",
+        on_cleanup=_NEGATIVE_MATERIAL_PAYLOAD_SEED_CACHE.clear,
+    )
     payload = Path(seed_dir.name) / "preparation"
     pe = bytearray(128)
     for off, val in ((0, b"MZ"), (60, b"@\0\0\0PE\0\0d\x86"), (88, b"\x0b\x02")):
@@ -841,7 +844,10 @@ def _get_negative_transaction_git_seed(
         return _NEGATIVE_TRANSACTION_GIT_SEEDS[key]
     import aiflow.node_execution as runtime
 
-    seed_dir = OwnedTempDir(prefix=f"aiflow-neg-tx-seed-r{revision}-")
+    seed_dir = OwnedTempDir(
+        prefix=f"aiflow-neg-tx-seed-r{revision}-",
+        on_cleanup=_NEGATIVE_TRANSACTION_GIT_SEEDS.clear,
+    )
     root = Path(seed_dir.name)
     ts_opts = {
         "outDir": "dist",

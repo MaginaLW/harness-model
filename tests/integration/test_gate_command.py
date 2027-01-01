@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import atexit
 import json
+import os
 import shutil
 from collections.abc import Iterator
 from pathlib import Path
@@ -37,9 +38,22 @@ _GATE_FALLBACK_TEMPDIRS: list[OwnedTempDir] = []
 _GATE_ATEXIT = False
 
 
-def _cleanup_fallback() -> None:
+def _clear_gate_fallback_caches() -> None:
+    _GATE_SEED_ENTRIES.clear()
+
+
+def _cleanup_fallback(*, force: bool = False) -> bool:
+    if not force and os.environ.get("AIFLOW_KEEP_TEST_TEMP") == "1":
+        return True
+    remaining: list[OwnedTempDir] = []
     while _GATE_FALLBACK_TEMPDIRS:
-        _GATE_FALLBACK_TEMPDIRS.pop().cleanup()
+        td = _GATE_FALLBACK_TEMPDIRS.pop()
+        if not td.cleanup(force=force) and td.is_still_owned():
+            remaining.append(td)
+    if remaining:
+        _GATE_FALLBACK_TEMPDIRS.extend(reversed(remaining))
+        return False
+    return True
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -124,7 +138,7 @@ def _get_gate_seed(review: bool, implementation_path: str | None) -> Path:
     if key in _GATE_SEED_ENTRIES:
         return _GATE_SEED_ENTRIES[key][0]
     if _GATE_SEED_BASE_DIR is None:
-        td = OwnedTempDir(prefix="gate-cmd-seeds-")
+        td = OwnedTempDir(prefix="gate-cmd-seeds-", on_cleanup=_clear_gate_fallback_caches)
         _GATE_FALLBACK_TEMPDIRS.append(td)
         if not _GATE_ATEXIT:
             atexit.register(_cleanup_fallback)
