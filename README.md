@@ -4,7 +4,7 @@ Prompts ask AI agents to follow engineering discipline; `aiflow` enforces it wit
 
 ## Verified Engineering Footprint
 
-`v1.0.0` · Policy `2.6.0` · `62` modules · `35,726` non-blank lines in `src/aiflow` · `0` code TODOs · `375+` merged PRs
+`v1.0.0` · Policy `2.6.0` · `62` modules · `35,726` non-blank lines in `src/aiflow` · `0` code TODOs · `350+` merged PRs
 
 | Verification | Passed | Skipped | Failed | Combined | Branch | Diff |
 |---|---:|---:|---:|---:|---:|---:|
