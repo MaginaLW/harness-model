@@ -1,0 +1,13 @@
+{
+  "context_sha256": "69cdc9967e25fbb8d27eec0de3935e0f23c0f2735453535a8e2f250504b58e5e",
+  "findings": [],
+  "outcome": "APPROVE",
+  "recorded_at": "2027-01-01T02:58:00Z",
+  "review_id": "REV-0012",
+  "review_stage": "implementation",
+  "reviewer": "antigravity-reviewer255-r2",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "对 TASK-0255 更新候选提交 806422b15a4d1bab6b83a04459ca887c73b023b5（基于 38a9a47b 的增量修复）完成独立敌意复审，裁决 APPROVE。逐项复核 REV-0011 全部 5 项发现均已实质闭环且无新回归：(1) RF-001：两份单测已零残留全局 os.name 改写（改用模块级 _OsProxy），在非 NT 下按正确顺序遮蔽 win_long_path/_win_long_path，process_runner.py:1231 改用 os.path.join，且新增重解析点、多重硬链接、require_empty、del_h 失败路径与 mutation_runner NT 冻结/解冻/释放 admin_pin 合成覆盖（确认零句柄泄漏 handles == {}）；(2) RF-002：原生 Linux 测试已改为 4 层嵌套（l1=0o555/l2=0o400/l3=0o000/l4=0o000），逐 syscall 核验 l3 消耗首轮 O_PATH 重试、l4 真实耗尽 max_unlock_passes=1 后返回 False 且保留现场，二次全量清理成功且不改硬链接 0o444 权限；(3) RF-003：_create_detached_worktree 返回显式 6 元组 post-checkout 撤销位，_run_one_mutation finally 在 cleanup_revoked 或 tampered 时单调跳过 _cleanup_owned_worktree 并严格遵守 Branch 3，双场景回归测试覆盖瞬态 .git 与 admin 篡改还原；(4) RF-004：run_targeted_mutations 预检改用 preflight_ok 配外层 finally，全部 BaseException 路径无条件关闭 hooks_pin/ws_pin/parent_pin 并具 RuntimeError 零泄漏单测；(5) RF-005：测试父/工作区目录统一使用 mode=0o700（含 POSIX tmp_path 0o700 保障），消除 umask 0002 敏感性。全量范围与契约复核通过：仅改动授权 4 文件及本任务账本、git diff --check / ruff check / ruff format --check / mypy 全 0 退出、5/5 REVIEWED_INPUT_SHA256 零改动、双模块 loaded_engine_matches 返回 True、79 passed / 1 skipped（原生 Linux 实测及 ubuntu-latest 远端覆盖率留待 PR 必需检查实证，当前证据完整无隐私/本机路径泄露）。",
+  "task_id": "TASK-0255"
+}

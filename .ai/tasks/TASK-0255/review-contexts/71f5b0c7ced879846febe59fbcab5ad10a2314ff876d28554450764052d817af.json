@@ -1,0 +1,41 @@
+{
+  "base_commit": "8a6a37d460a9a08a44d78af2be86d14aebc5a5bd",
+  "branch": "codex/task-0255-runner-temp-cleanup",
+  "classification_input_sha256": "235ea98ae3078b888ec79edfbbb5d8cdbb6dd5a162b7ea7af036c998d96903d9",
+  "content": {
+    "allowed_scope": [
+      "src/aiflow/process_runner.py",
+      "src/aiflow/mutation_runner.py",
+      "tests/unit/test_process_runner.py",
+      "tests/unit/test_mutation_runner.py"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Clean up owned child temp directories in process_runner and unify remove_owned_tree in mutation_runner",
+        "impact_scope": [
+          "src/aiflow/process_runner.py",
+          "src/aiflow/mutation_runner.py",
+          "tests/unit/test_process_runner.py",
+          "tests/unit/test_mutation_runner.py"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "goal": "Clean up owned child temp directories in process_runner and unify remove_owned_tree in mutation_runner",
+    "route": "REVIEW",
+    "verification_level": "V1"
+  },
+  "context_sha256": "71f5b0c7ced879846febe59fbcab5ad10a2314ff876d28554450764052d817af",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "design",
+  "schema_version": "1.0",
+  "spec_sha256": "686a0e983d9a560140f7629951250ee0f3aa45f42e8058263df67bc32124b4bf",
+  "task_id": "TASK-0255"
+}

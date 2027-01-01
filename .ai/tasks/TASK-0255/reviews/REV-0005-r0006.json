@@ -1,0 +1,186 @@
+{
+  "context_sha256": "216065f80700a9ab98f05c0ed4891e7a93e32f946d9692adc2a327e54fc7a90a",
+  "findings": [
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0255/spec.md:32-34",
+        ".ai/tasks/TASK-0255/spec.md:78",
+        ".ai/tasks/TASK-0255/spec.md:105",
+        "Win32 GetSecurityInfo, READ_CONTROL"
+      ],
+      "finding_id": "RF-001",
+      "location": {
+        "line": 32,
+        "path": ".ai/tasks/TASK-0255/spec.md"
+      },
+      "resolution": {
+        "actor": "implementer",
+        "reason": "spec.md 将 create_private_dir Windows 常规锚定句柄权限由 0x81 修订为 0x00020081（含 READ_CONTROL），实测 GetSecurityInfo(OWNER|DACL) 返回 0 且保留不可继承与禁止共享删除约束。",
+        "resolved_at": "2026-12-31T18:37:45Z"
+      },
+      "severity": "high",
+      "status": "resolved",
+      "title": "上轮 RF-002 所用的 0x81 句柄缺少 READ_CONTROL。Windows 上用 Python 3.11.9 和 3.12.14 对同一目录实测，GetSecurityInfo(OWNER | DACL) 均返回错误码 5，改用 0x20081 均返回 0。按第 105 行正常创建也会中止并遗留目录。应在首开时申请 READ_CONTROL，保留不可继承和禁止共享删除的约束。"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0255/spec.md:32-34",
+        ".ai/tasks/TASK-0255/spec.md:59",
+        ".ai/tasks/TASK-0255/spec.md:68-72",
+        "Win32 SetSecurityInfo, DACL_SECURITY_INFORMATION"
+      ],
+      "finding_id": "RF-002",
+      "location": {
+        "line": 68,
+        "path": ".ai/tasks/TASK-0255/spec.md"
+      },
+      "resolution": {
+        "actor": "implementer",
+        "reason": "spec.md 新增 allow_write_dac=True 为工作区根 ws 申请 0x00060081（含 READ_CONTROL|WRITE_DAC）供冻结与恢复 DACL，并补 Windows 冻结-注销-恢复成功路径实测。",
+        "resolved_at": "2026-12-31T18:37:45Z"
+      },
+      "severity": "high",
+      "status": "resolved",
+      "title": "上轮 RF-005 要求用 ws_pin.handle 冻结和恢复 DACL，但创建句柄未申请 WRITE_DAC。即使补上 READ_CONTROL，DACL 给用户的 GA 也不会增加已打开句柄的权限。应为 ws 句柄申请 WRITE_DAC，并在 Windows 实测冻结、注销和恢复成功路径。"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0255/spec.md:34",
+        ".ai/tasks/TASK-0255/spec.md:41-44",
+        ".ai/tasks/TASK-0255/spec.md:47-51",
+        ".ai/tasks/TASK-0255/spec.md:104"
+      ],
+      "finding_id": "RF-003",
+      "location": {
+        "line": 47,
+        "path": ".ai/tasks/TASK-0255/spec.md"
+      },
+      "resolution": {
+        "actor": "implementer",
+        "reason": "spec.md 明确 POSIX 保持创建期 pin.fd 打开贯穿 rmdir 及 EBUSY 重试直至删除结果确定；Windows 保持 pin.handle 打开贯穿子项清理与子项瞬错重试，而在最终空目录关闭 pin.handle 交接 del_h 遇 WinError 32 等错误时立即止损不重试且保留目录，补测两处瞬错。",
+        "resolved_at": "2026-12-31T18:37:46Z"
+      },
+      "severity": "high",
+      "status": "resolved",
+      "title": "上轮 RF-004 与 RF-008 的重试契约仍冲突。第 44 行在 rmdir 前关闭 pin.fd，第 47 行在打开 del_h 前关闭 pin.handle。若前者报 EBUSY 或后者报共享冲突 32，下一轮已经无法用原句柄核验连续性。应保留 POSIX 创建期描述符至删除结果确定，并明确 Windows 句柄交接失败时如何保持身份证据，补测这两处瞬错。"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0255/spec.md:34",
+        ".ai/tasks/TASK-0255/spec.md:63-66",
+        ".ai/tasks/TASK-0255/spec.md:70-72",
+        ".ai/tasks/TASK-0255/spec.md:79",
+        ".ai/tasks/TASK-0255/spec.md:108"
+      ],
+      "finding_id": "RF-004",
+      "location": {
+        "line": 71,
+        "path": ".ai/tasks/TASK-0255/spec.md"
+      },
+      "resolution": {
+        "actor": "implementer",
+        "reason": "spec.md 写入显式四分支清理与注销决策表，清晰区分 wt_pin 未创建、add 失败/未证实归属、归属确立后入口失配、以及归属确立且磁盘已确认缺失四种状态，消除条款冲突。",
+        "resolved_at": "2026-12-31T18:37:47Z"
+      },
+      "severity": "high",
+      "status": "resolved",
+      "title": "上轮 RF-003 与 RF-006 对失败 add 留下的缺失注册给出相反指令。add 前必有 wt_pin，若失败后原目录已移除，POSIX 的 st_nlink 为 0。第 66、108 行要求撤销清树权限并保留注册，第 71、72、79 行却要求凭据充分时注销。应区分已证实缺失、入口失配和从未取得 pin，逐项规定能否仅注销。"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0255/spec.md:64",
+        ".ai/tasks/TASK-0255/spec.md:71",
+        ".ai/tasks/TASK-0255/spec.md:79",
+        "src/aiflow/mutation_runner.py:255-271",
+        "src/aiflow/mutation_runner.py:390-396"
+      ],
+      "finding_id": "RF-005",
+      "location": {
+        "line": 64,
+        "path": ".ai/tasks/TASK-0255/spec.md"
+      },
+      "resolution": {
+        "actor": "implementer",
+        "reason": "spec.md 要求仅在 hooks 预检通过且底层 subprocess.Popen 成功返回活动进程后经回调置 git_add_launched=True，预检或启动失败时保持 False 并禁止注销。",
+        "resolved_at": "2026-12-31T18:37:48Z"
+      },
+      "severity": "high",
+      "status": "resolved",
+      "title": "上轮 RF-006 的 git_add_launched 在调用 Git 前置真，不能证明启动成功。基线 _git 在 hooks 预检失败时直接抛错，只读模拟确认 subprocess.run 调用为零。应在确认子进程创建成功后才置真，启动失败或无法确认时禁止注销。"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0255/spec.md:63-65",
+        ".ai/tasks/TASK-0255/spec.md:71-75",
+        ".ai/tasks/TASK-0255/spec.md:79",
+        ".ai/tasks/TASK-0255/spec.md:108",
+        "src/aiflow/mutation_runner.py:354-366"
+      ],
+      "finding_id": "RF-006",
+      "location": {
+        "line": 71,
+        "path": ".ai/tasks/TASK-0255/spec.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "上轮 RF-006、RF-007 的注册归属证据仍不充分。两个操作针对同一路径和 subject 时，即使本次 add 已启动但失败，另一操作新增的注册也可满足差集、HEAD 和 admin 回指条件。按第 71 行注销或按第 74 行扣除都会掩盖真实漂移。应要求能归因于本次 add 的注册证据，归属不清时保留并参与完整快照比较。"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0255/spec.md:33-34",
+        ".ai/tasks/TASK-0255/spec.md:64-66",
+        ".ai/tasks/TASK-0255/spec.md:79",
+        ".ai/tasks/TASK-0255/spec.md:86",
+        "POSIX rename(), rmdir(), open()"
+      ],
+      "finding_id": "RF-007",
+      "location": {
+        "line": 64,
+        "path": ".ai/tasks/TASK-0255/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "上轮 RF-003、RF-004 的 POSIX 保证表述不实。打开目录描述符能保留原对象引用，O_CLOEXEC 只控制执行新程序时关闭描述符，均不阻止重命名或移除目录项。应修正第 64 行，并补测 add 和 checkout 各自返回时连续性失效后不交付清树。"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0255/spec.md:68-72",
+        ".ai/tasks/TASK-0255/spec.md:79",
+        ".ai/tasks/TASK-0255/spec.md:86",
+        "Linux capabilities(7), CAP_DAC_OVERRIDE"
+      ],
+      "finding_id": "RF-008",
+      "location": {
+        "line": 68,
+        "path": ".ai/tasks/TASK-0255/spec.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "上轮 RF-005 把 fchmod 成功等同于冻结生效。具有 CAP_DAC_OVERRIDE 的 Linux 运行身份在 0o500 下仍可写入 ws。此时一次缺失检查不能满足注销期间持续缺失的前提。应在无法保证写入已被阻断时按冻结失败处理，并补测该分支不调用 Git 注销。"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0255/spec.md:35-37",
+        ".ai/tasks/TASK-0255/spec.md:78",
+        ".ai/tasks/TASK-0255/spec.md:103-104"
+      ],
+      "finding_id": "RF-009",
+      "location": {
+        "line": 36,
+        "path": ".ai/tasks/TASK-0255/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "上轮 RF-008 的单次核验只定义了缺失和失败返回值，未定义目录存在且身份匹配时的成功值。应明确成功元组及其身份来源，并覆盖成功、缺失、失败三种结果均不重试。"
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-31T18:37:48Z",
+  "review_id": "REV-0005",
+  "review_stage": "design",
+  "reviewer": "codex-design255-r5",
+  "revision": 6,
+  "schema_version": "1.0",
+  "summary": "已逐项核对上轮 8 项。冻结规格、重建上下文及基线双模块身份一致。上轮 RF-001 的限制和测试要求已落实，RF-008 已区分单次核验与首次打开重试。Windows 句柄权限、锚点交接、冻结和注册归属仍有阻断问题。本轮只读，未执行实施阶段 V1。",
+  "task_id": "TASK-0255"
+}

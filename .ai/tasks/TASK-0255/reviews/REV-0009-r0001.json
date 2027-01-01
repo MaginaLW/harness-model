@@ -1,0 +1,32 @@
+{
+  "context_sha256": "8d4cba76f2276d10ae78f5dc046260a5acdb97c77dde6c083f07237cea71b1b7",
+  "findings": [
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0255/spec.md:70",
+        ".ai/tasks/TASK-0255/spec.md:82-88",
+        ".ai/tasks/TASK-0255/spec.md:92",
+        ".ai/tasks/TASK-0255/spec.md:121",
+        "src/aiflow/mutation_runner.py:354-366",
+        "src/aiflow/mutation_runner.py:848-853"
+      ],
+      "finding_id": "RF-001",
+      "location": {
+        "line": 88,
+        "path": ".ai/tasks/TASK-0255/spec.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "第 70 行明确区分 admin_pin 有效与 gitdir 回指正确。第 87 行仅在快照比较前明确要求完整的 _verify_owned_worktree_admin，第 88 行取样后只要求入口仍缺失及 admin_pin 仍有效。冻结失败保留注册后，若在 worktree list 取样完成、受控文件摘要计算期间仅改写 gitdir 回指，原目录身份与句柄仍有效，wt 仍缺失，扣除已取样注册后快照可与基线一致，误报 MUTATION_WORKTREE_CLEANUP_FAILED。应明确在快照取样前后均调用完整的 _verify_owned_worktree_admin 和 verify_owned_child_absent，任一失败立即锁存 main_tree_tampered、禁止扣除并报 MUTATION_MAIN_TREE_CHANGED，补测取样期间仅改变 gitdir 回指的情形。"
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2026-12-31T19:15:00Z",
+  "review_id": "REV-0009",
+  "review_stage": "design",
+  "reviewer": "codex-design255-r9",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "冻结规格与重建设计上下文一致。REV-0008 RF-001 的回调、锁存、禁扣及回归用例已明确。RF-002 已补充入口缺失复核，但快照取样后仍未明确要求完整核验 gitdir 回指。内存模拟确认该遗漏可能导致主树变动误报为清理失败。本轮仅审设计，未执行 V1。",
+  "task_id": "TASK-0255"
+}
