@@ -12,5 +12,20 @@
     "spec_sha256": "79ef3ac0903f747653e5da89be839da16fcba40d4d179d6fb0f5975f37e9b0a8",
     "subject_commit": "532edcefd9aac778ab07a81584a43b36e5849c02",
     "task_id": "TASK-0258"
+  },
+  {
+    "actor": "project-owner",
+    "approval_type": "code",
+    "approved_at": "2027-01-01T16:35:07Z",
+    "authorization_mode": "standing_delegation",
+    "base_commit": "532edcefd9aac778ab07a81584a43b36e5849c02",
+    "decision_unit_id": "DU-001",
+    "evidence_sha256": "3a3f08b5ba3d7130cf1d8bbf5629075bc7cf68af44be3b1dc642e13873e94212",
+    "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+    "reason": "常设授权: TASK-0258 current subject 5c1752a2 passed full Colab non-root Linux CPython 3.11 V1 (10/10, 1480 passed/39 skipped, 93% combined, 87.16% branch, 100% diff on src/aiflow/__init__.py & resource_bundle.py), local 52/52 targeted tests + uv.lock +1/-1 + zero residual 0.6.3, and independent implementation re-review REV-0004 APPROVE (0 open findings; REV-0003 RF-001 closed), no owner-only items; Gate determines merge readiness.",
+    "schema_version": "1.0",
+    "spec_sha256": "79ef3ac0903f747653e5da89be839da16fcba40d4d179d6fb0f5975f37e9b0a8",
+    "subject_commit": "5c1752a299f9fe83be191b7aabe24ea199257549",
+    "task_id": "TASK-0258"
   }
 ]
