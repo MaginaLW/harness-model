@@ -129,7 +129,7 @@ python -m aiflow codex check --config <PATH-TO-CONFIG.TOML>
 | `aiflow-safe-surface` | 可读写 | 只读 |
 | `aiflow-workspace`（默认） | 可读写 | 只读 |
 
-两个可写档当前权限相同。`.git` 和 `.codex` 保持只读，不能靠切档获得提交或写入任务账本的权限。三个档都关闭沙箱网络，保留七条敏感文件拒绝规则。`glob_scan_max_depth = 6` 限制递归扫描深度，更深层的匹配没有保证。
+两个可写档当前权限相同。`.git` 和 `.codex` 保持只读，`.codex/.aiflow-backups` 在三个档均设为拒绝读写，不能靠切档获得提交、读取备份或写入任务账本的权限。三个档都关闭沙箱网络，保留七条敏感文件拒绝规则。`glob_scan_max_depth = 6` 限制递归扫描深度，更深层的匹配没有保证。
 
 受治理源码编辑、桌面试用与多工作根隔离仍待验证。后续方案见[Codex「自定义」权限接入计划与验收标准](../superpowers/plans/codex-custom-permissions.md)（待审）。
 
@@ -148,7 +148,7 @@ python -m aiflow codex check --config .codex/config.toml --user-config <USER-CON
 
 ### 在临时仓库验证 Codex 后端
 
-以下 PowerShell 示例使用本机 Codex 可执行文件、临时仓库和独立的 `CODEX_HOME`，不发送模型请求。已在 Codex 0.177.1 验证。App Server 用临时会话检查默认档和三个显式档位，Windows 测试从临时沙箱日志确认 MXC 完成执行，并核对普通文档、受治理目录和测试 `.env` 的访问。缺少可执行文件设置或 MXC 不可用时，检查跳过的原因，跳过项不算实测通过。
+以下 PowerShell 示例使用本机 Codex 可执行文件、临时仓库和独立的 `CODEX_HOME`，不发送模型请求。已在 Codex 0.177.1 与 0.177.3 验证。App Server 用临时会话检查默认档和三个显式档位，Windows 测试从临时沙箱日志确认 MXC 完成执行，并核对普通文档、受治理目录、测试 `.env`、`.codex/config.toml` 可读对照及 `.codex/.aiflow-backups` 真实备份的读/覆写/新建拒绝。缺少可执行文件设置或 MXC 不可用时，检查跳过的原因，跳过项不算实测通过。
 
 ```powershell
 $env:CODEX_TEST_BINARY = (Get-Command codex.exe -CommandType Application).Source
