@@ -299,7 +299,8 @@ def test_basetemp_replacement_and_verify_fallback_link_protection(
             "    out = Path(os.environ['PRE_INIT_REPORT'])\n"
             "    out.write_text(json.dumps(str(target)), encoding='utf-8')\n"
             "    with pytest.raises(pytest.UsageError, match='modified before initialization'):\n"
-            "        cfg._tmp_path_factory.getbasetemp()\n",
+            "        cfg._tmp_path_factory.getbasetemp()\n"
+            "    assert cfg._tmp_path_factory._basetemp is None\n",
             encoding="utf-8",
         )
         pre_scratch = _mkdir_private(tmp_path / "replace-before-init")
@@ -340,6 +341,76 @@ def test_basetemp_replacement_and_verify_fallback_link_protection(
         assert pre_res.returncode == 0, (pre_res.stdout, pre_res.stderr)
         pre_target = Path(json.loads(pre_report.read_text(encoding="utf-8")))
         assert (pre_target / "keep-me.txt").read_text(encoding="utf-8") == "must-survive"
+
+        # (2b) Real subprocess: getbasetemp() never invokes rm_rf/mkdir; even a race right after
+        # _basetemp_still_owned leaves the replaced dir untouched on both init and teardown.
+        race_init_dir = tmp_path / "sub-replace-mid-init"
+        race_init_dir.mkdir()
+        (race_init_dir / "conftest.py").write_bytes(PROJECT_CONFTEST.read_bytes())
+        (race_init_dir / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+        (race_init_dir / "test_mid_init.py").write_text(
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            "def test_no_rmrf_on_mid_init_race(request):\n"
+            "    cfg = request.config\n"
+            "    target = Path(cfg.option.basetemp)\n"
+            "    conftest_mod = next(\n"
+            "        m for m in sys.modules.values()\n"
+            "        if getattr(m, '__file__', '') and Path(m.__file__).resolve() == "
+            "(Path(__file__).parent / 'conftest.py').resolve()\n"
+            "    )\n"
+            "    orig_check = conftest_mod._basetemp_still_owned\n"
+            "    def _race_check(entry):\n"
+            "        assert orig_check(entry) is True\n"
+            "        os.rename(target, target.parent / (target.name + '-raced-orig'))\n"
+            "        target.mkdir(mode=0o700)\n"
+            "        (target / 'raced.txt').write_text('raced-safe', encoding='utf-8')\n"
+            "        return True\n"
+            "    conftest_mod._basetemp_still_owned = _race_check\n"
+            "    try:\n"
+            "        res = cfg._tmp_path_factory.getbasetemp()\n"
+            "    finally:\n"
+            "        conftest_mod._basetemp_still_owned = orig_check\n"
+            "    assert res == target\n"
+            "    assert (target / 'raced.txt').read_text(encoding='utf-8') == 'raced-safe'\n"
+            "    out = Path(os.environ['MID_INIT_REPORT'])\n"
+            "    out.write_text(json.dumps(str(target)), encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        mid_scratch = _mkdir_private(tmp_path / "replace-mid-init")
+        mid_report = race_init_dir / "mid-init.json"
+        mid_env = {
+            **pre_env,
+            "TEMP": str(mid_scratch),
+            "TMP": str(mid_scratch),
+            "TMPDIR": str(mid_scratch),
+            "MID_INIT_REPORT": str(mid_report),
+        }
+        mid_res = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "-q",
+                "-p",
+                "no:cacheprovider",
+                "-c",
+                str(race_init_dir / "pytest.ini"),
+                "--confcutdir",
+                str(race_init_dir),
+                str(race_init_dir / "test_mid_init.py"),
+            ],
+            cwd=race_init_dir,
+            env=mid_env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+            timeout=30,
+        )
+        assert mid_res.returncode == 0, (mid_res.stdout, mid_res.stderr)
+        mid_target = Path(json.loads(mid_report.read_text(encoding="utf-8")))
+        assert (mid_target / "raced.txt").read_text(encoding="utf-8") == "raced-safe"
 
         # (3) Isolated subprocess: uninitialized basetemp replacement + verify fallback link guard
         uninit_parent = _mkdir_private(tmp_path / "uninit-parent")
@@ -768,7 +839,11 @@ def test_ir_cleanup_ownership_partial_copy_and_retry(
         def __exit__(self, *_exc):
             self._handle.close()
 
-    monkeypatch.setattr(im.os, "fdopen", lambda fd, mode: _FailingWriter(real_fdopen(fd, mode)))
+    monkeypatch.setattr(
+        im.os,
+        "fdopen",
+        lambda fd, mode, closefd=True: _FailingWriter(real_fdopen(fd, mode, closefd=closefd)),
+    )
     with pytest.raises(OSError, match="disk full on sidecar write"):
         im._clone_prepared_task(seed_with_rev, fake_factory)
     partial_sidecar = ir_root / f"ir-{write_fail_uuid.hex[:12]}-prepared.json"
@@ -776,6 +851,39 @@ def test_ir_cleanup_ownership_partial_copy_and_retry(
     assert partial_sidecar.is_file() and partial_clone_dir.is_dir()
     assert im._cleanup_ir_created(force=True) is True
     assert not partial_sidecar.exists() and not partial_clone_dir.exists()
+
+    # (8) os.fdopen constructor failure still closes raw fd exactly once and cleans up sidecar
+    fdopen_fail_uuid = UUID("cccccccc-dddd-eeee-ffff-000000000000")
+    monkeypatch.setattr(im, "uuid4", lambda: fdopen_fail_uuid)
+    opened_fds: list[int] = []
+    closed_fds: list[int] = []
+    real_open = im.os.open
+    real_close = im.os.close
+
+    def _track_open(path, flags, mode=0o777):
+        fd = real_open(path, flags, mode)
+        opened_fds.append(fd)
+        return fd
+
+    def _track_close(fd):
+        closed_fds.append(fd)
+        return real_close(fd)
+
+    monkeypatch.setattr(im.os, "open", _track_open)
+    monkeypatch.setattr(im.os, "close", _track_close)
+    monkeypatch.setattr(
+        im.os,
+        "fdopen",
+        lambda *_a, **_k: (_ for _ in ()).throw(OSError("fdopen failed")),
+    )
+    with pytest.raises(OSError, match="fdopen failed"):
+        im._clone_prepared_task(seed_with_rev, fake_factory)
+    assert len(opened_fds) == 1 and closed_fds == opened_fds
+    fdopen_sidecar = ir_root / f"ir-{fdopen_fail_uuid.hex[:12]}-prepared.json"
+    fdopen_clone_dir = ir_root / f"ir-{fdopen_fail_uuid.hex[:12]}"
+    assert fdopen_sidecar.is_file() and fdopen_clone_dir.is_dir()
+    assert im._cleanup_ir_created(force=True) is True
+    assert not fdopen_sidecar.exists() and not fdopen_clone_dir.exists()
 
 
 def test_basetemp_cleans_internal_readonly_hardlinks_but_preserves_external(
@@ -839,3 +947,57 @@ def test_basetemp_cleans_internal_readonly_hardlinks_but_preserves_external(
                         parent_identity=p_id,
                         expected_identity=c_id,
                     )
+
+        # (3) Link moved out of basetemp AFTER scan must skip unlock and keep moved file READONLY
+        conftest = _load_conftest_module("conftest_hl_race")
+        race_parent = _mkdir_private(tmp_path / "hl-race-parent").resolve()
+        race_root = _mkdir_private(race_parent / "aiflow-pytest-hlrace01")
+        moved_outside = _mkdir_private(tmp_path / "hl-moved-outside")
+        link_a = race_root / "sub-a" / "obj"
+        link_b = race_root / "sub-b" / "obj"
+        link_a.parent.mkdir(mode=0o700)
+        link_b.parent.mkdir(mode=0o700)
+        link_a.write_bytes(b"race-obj")
+        os.link(link_a, link_b)
+        link_a.chmod(stat.S_IREAD)
+        moved_target = moved_outside / "escaped.obj"
+        real_scandir = conftest.os.scandir
+        moved_done = [False]
+
+        def _scandir_then_move(path):
+            ctx = real_scandir(path)
+            if not moved_done[0] and os.path.normcase(str(path)).endswith("sub-b"):
+                moved_done[0] = True
+
+                class _MovingScandir:
+                    def __enter__(self):
+                        return ctx.__enter__()
+
+                    def __exit__(self, *exc):
+                        res = ctx.__exit__(*exc)
+                        os.rename(link_b, moved_target)
+                        return res
+
+                return _MovingScandir()
+            return ctx
+
+        race_entry = conftest._OwnedBaseTemp(
+            race_parent,
+            race_root,
+            conftest._dir_identity(race_parent),
+            conftest._dir_identity(race_root),
+        )
+        old_scandir = conftest.os.scandir
+        conftest.os.scandir = _scandir_then_move
+        try:
+            assert conftest._unlock_internal_readonly_hardlinks_windows(race_entry) is False
+            assert moved_done[0] is True
+            escaped_st = os.lstat(process_runner.win_long_path(moved_target))
+            assert bool(getattr(escaped_st, "st_file_attributes", 0) & 0x1)
+            assert moved_target.read_bytes() == b"race-obj"
+        finally:
+            conftest.os.scandir = old_scandir
+            if moved_target.exists():
+                moved_target.chmod(stat.S_IWRITE | stat.S_IREAD)
+            if link_a.exists():
+                link_a.chmod(stat.S_IWRITE | stat.S_IREAD)

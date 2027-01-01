@@ -447,15 +447,14 @@ def _create_exclusive_sidecar(
     try:
         st = os.fstat(fd)
         sc_id = (int(st.st_dev), int(st.st_ino))
-    except Exception:
+        with _IR_LOCK:
+            rec.sidecars = [(p, fid) for p, fid in rec.sidecars if p != path]
+            rec.sidecars.append((path, sc_id))
+        with os.fdopen(fd, "wb", closefd=False) as handle:
+            if payload:
+                handle.write(payload)
+    finally:
         os.close(fd)
-        raise
-    with _IR_LOCK:
-        rec.sidecars = [(p, fid) for p, fid in rec.sidecars if p != path]
-        rec.sidecars.append((path, sc_id))
-    with os.fdopen(fd, "wb") as handle:
-        if payload:
-            handle.write(payload)
     return sc_id
 
 
@@ -469,12 +468,10 @@ def _overwrite_owned_sidecar(
         if (int(st.st_dev), int(st.st_ino)) != expected_identity:
             raise OSError(f"Owned sidecar identity changed before write: {path}")
         os.ftruncate(fd, 0)
-        with os.fdopen(fd, "wb") as handle:
-            fd = -1
+        with os.fdopen(fd, "wb", closefd=False) as handle:
             handle.write(payload)
     finally:
-        if fd >= 0:
-            os.close(fd)
+        os.close(fd)
 
 
 def _prepare_task(engine: OrdinaryEngine, tmp_path_factory: pytest.TempPathFactory) -> PreparedTask:
