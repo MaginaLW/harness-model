@@ -342,9 +342,11 @@ def test_basetemp_replacement_and_verify_fallback_link_protection(
         pre_target = Path(json.loads(pre_report.read_text(encoding="utf-8")))
         assert (pre_target / "keep-me.txt").read_text(encoding="utf-8") == "must-survive"
 
-        # (2b) Real subprocess: getbasetemp() never invokes rm_rf/mkdir; even a mid-init race
-        # refuses subsequent mktemp() AND unbinds _basetemp before pytest_sessionfinish so neither
-        # a regular `tcurrent` file nor a dead symlink inside the replaced dir is modified.
+        # (2b) Real subprocess: verify (i) mid-init race refuses mktemp() and leaves `tcurrent`
+        # + dead symlink intact, (ii) replacement AFTER conftest.pytest_sessionfinish but BEFORE
+        # pytest's native sessionfinish still preserves dead symlinks (unconditional unbind), and
+        # (iii) replacement attempted during mktemp() itself is blocked (NTFS pin) or isolated
+        # (POSIX dir_fd + UsageError) without touching `tcurrent`.
         race_init_dir = tmp_path / "sub-replace-mid-init"
         race_init_dir.mkdir()
         (race_init_dir / "conftest.py").write_bytes(PROJECT_CONFTEST.read_bytes())
@@ -352,40 +354,84 @@ def test_basetemp_replacement_and_verify_fallback_link_protection(
         (race_init_dir / "test_mid_init.py").write_text(
             "import json, os, sys, pytest\n"
             "from pathlib import Path\n"
-            "def test_no_rmrf_or_sessionfinish_on_mid_init_race(request):\n"
-            "    cfg = request.config\n"
-            "    target = Path(cfg.option.basetemp)\n"
-            "    conftest_mod = next(\n"
+            "from aiflow import process_runner\n"
+            "def _find_conftest():\n"
+            "    return next(\n"
             "        m for m in sys.modules.values()\n"
             "        if getattr(m, '__file__', '') and Path(m.__file__).resolve() == "
             "(Path(__file__).parent / 'conftest.py').resolve()\n"
             "    )\n"
-            "    orig_check = conftest_mod._basetemp_still_owned\n"
-            "    def _race_check(entry):\n"
-            "        assert orig_check(entry) is True\n"
-            "        os.rename(target, target.parent / (target.name + '-raced-orig'))\n"
-            "        target.mkdir(mode=0o700)\n"
-            "        (target / 'raced.txt').write_text('raced-safe', encoding='utf-8')\n"
-            "        (target / 'tcurrent').write_text('keep-tcurrent', encoding='utf-8')\n"
+            "def test_mktemp_pin_and_sessionfinish_unbind(request):\n"
+            "    cfg = request.config\n"
+            "    target = Path(cfg.option.basetemp)\n"
+            "    conftest_mod = _find_conftest()\n"
+            "    # (A) Prove mktemp() protects against replacement after final pre-check\n"
+            "    mktemp_rename_blocked = False\n"
+            "    if os.name == 'nt':\n"
+            "        orig_v = process_runner.verify_owned_child_dir\n"
+            "        probed = [False]\n"
+            "        def _probe_nt_mktemp(*a, **kw):\n"
+            "            res = orig_v(*a, **kw)\n"
+            "            if not probed[0] and kw.get('pin') is not None:\n"
+            "                probed[0] = True\n"
+            "                try:\n"
+            "                    os.rename(target, target.parent / (target.name + '-nt-race'))\n"
+            "                except PermissionError:\n"
+            "                    nonlocal mktemp_rename_blocked\n"
+            "                    mktemp_rename_blocked = True\n"
+            "            return res\n"
+            "        process_runner.verify_owned_child_dir = _probe_nt_mktemp\n"
             "        try:\n"
-            "            (target / 'dead-link').symlink_to(target / 'nonexistent-target')\n"
-            "        except OSError:\n"
-            "            pass\n"
-            "        return True\n"
-            "    conftest_mod._basetemp_still_owned = _race_check\n"
-            "    try:\n"
-            "        res = cfg._tmp_path_factory.getbasetemp()\n"
-            "    finally:\n"
-            "        conftest_mod._basetemp_still_owned = orig_check\n"
-            "    assert res == target\n"
-            "    assert (target / 'raced.txt').read_text(encoding='utf-8') == 'raced-safe'\n"
-            "    with pytest.raises(pytest.UsageError, match='modified'):\n"
-            "        cfg._tmp_path_factory.mktemp('t')\n"
-            "    assert cfg._tmp_path_factory._basetemp is None\n"
-            "    # Verify sessionfinish unbinds even if _basetemp were still bound on mismatch\n"
-            "    cfg._tmp_path_factory._basetemp = target\n"
-            "    out = Path(os.environ['MID_INIT_REPORT'])\n"
-            "    out.write_text(json.dumps(str(target)), encoding='utf-8')\n",
+            "            created = cfg._tmp_path_factory.mktemp('t')\n"
+            "            assert created.is_dir() and created.parent == target\n"
+            "        finally:\n"
+            "            process_runner.verify_owned_child_dir = orig_v\n"
+            "        assert mktemp_rename_blocked is True\n"
+            "    else:\n"
+            "        # On POSIX, simulate replacement after root_pin opens, before dir_fd mkdir\n"
+            "        orig_posix_mk = conftest_mod._posix_mktemp_in_fd\n"
+            "        def _race_posix_mk(root_fd, root_path, basename, *, numbered):\n"
+            "            backup = root_path.parent / (root_path.name + '-px-orig')\n"
+            "            os.rename(root_path, backup)\n"
+            "            root_path.mkdir(mode=0o700)\n"
+            "            (root_path / 'tcurrent').write_text('px-keep', encoding='utf-8')\n"
+            "            return orig_posix_mk(root_fd, root_path, basename, numbered=numbered)\n"
+            "        conftest_mod._posix_mktemp_in_fd = _race_posix_mk\n"
+            "        try:\n"
+            "            with pytest.raises(pytest.UsageError, match='modified'):\n"
+            "                cfg._tmp_path_factory.mktemp('t')\n"
+            "        finally:\n"
+            "            conftest_mod._posix_mktemp_in_fd = orig_posix_mk\n"
+            "        assert (target / 'tcurrent').read_text(encoding='utf-8') == 'px-keep'\n"
+            "        assert not any(p.name.startswith('t0') for p in target.iterdir())\n"
+            "        # Restore original owned dir for sessionfinish replacement check below\n"
+            "        os.rename(target, target.parent / (target.name + '-px-rep'))\n"
+            "        os.rename(target.parent / (target.name + '-px-orig'), target)\n"
+            "        assert cfg._tmp_path_factory.getbasetemp() == target\n"
+            "    # (B) Replace basetemp after conftest sessionfinish, before native cleanup\n"
+            "    dead_link_created = [False]\n"
+            "    class _PostUnbindReplacer:\n"
+            "        @pytest.hookimpl(trylast=False)\n"
+            "        def pytest_sessionfinish(self, session):\n"
+            "            assert session.config._tmp_path_factory._basetemp is None\n"
+            "            os.rename(target, target.parent / (target.name + '-sf-orig'))\n"
+            "            target.mkdir(mode=0o700)\n"
+            "            (target / 'raced.txt').write_text('raced-safe', encoding='utf-8')\n"
+            "            (target / 'tcurrent').write_text('keep-tcurrent', encoding='utf-8')\n"
+            "            try:\n"
+            "                (target / 'dead-link').symlink_to(target / 'nonexistent-target')\n"
+            "                dead_link_created[0] = True\n"
+            "            except OSError:\n"
+            "                dead_link_created[0] = False\n"
+            "            out = Path(os.environ['MID_INIT_REPORT'])\n"
+            "            out.write_text(\n"
+            "                json.dumps({\n"
+            "                    'target': str(target),\n"
+            "                    'dead_link_created': dead_link_created[0],\n"
+            "                }),\n"
+            "                encoding='utf-8',\n"
+            "            )\n"
+            "    cfg.pluginmanager.register(_PostUnbindReplacer())\n",
             encoding="utf-8",
         )
         mid_scratch = _mkdir_private(tmp_path / "replace-mid-init")
@@ -420,12 +466,14 @@ def test_basetemp_replacement_and_verify_fallback_link_protection(
             timeout=30,
         )
         assert mid_res.returncode == 0, (mid_res.stdout, mid_res.stderr)
-        mid_target = Path(json.loads(mid_report.read_text(encoding="utf-8")))
+        mid_payload = json.loads(mid_report.read_text(encoding="utf-8"))
+        mid_target = Path(mid_payload["target"])
         assert (mid_target / "raced.txt").read_text(encoding="utf-8") == "raced-safe"
         assert (mid_target / "tcurrent").read_text(encoding="utf-8") == "keep-tcurrent"
         if os.name != "nt":
+            assert mid_payload["dead_link_created"] is True
+        if mid_payload["dead_link_created"]:
             assert (mid_target / "dead-link").is_symlink()
-        elif (mid_target / "dead-link").is_symlink():
             (mid_target / "dead-link").unlink()
 
         # (3) Isolated subprocess: uninitialized basetemp replacement + verify fallback link guard

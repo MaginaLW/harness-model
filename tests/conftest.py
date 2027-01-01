@@ -469,9 +469,36 @@ def pytest_configure(config: pytest.Config) -> None:
                 )
 
 
+def _validate_mktemp_basename(basename: str) -> str:
+    norm = os.path.normpath(basename)
+    if not norm or norm in {".", ".."} or "/" in norm or "\\" in norm or os.path.isabs(norm):
+        raise ValueError(f"{basename} is not a normalized and relative path")
+    return norm
+
+
+def _posix_mktemp_in_fd(root_fd: int, root_path: Path, basename: str, *, numbered: bool) -> Path:
+    if not numbered:
+        os.mkdir(basename, 0o700, dir_fd=root_fd)
+        return root_path / basename
+    max_num = -1
+    for entry in os.listdir(root_fd):
+        if entry.startswith(basename):
+            suffix = entry[len(basename) :]
+            if suffix.isascii() and suffix.isdigit():
+                max_num = max(max_num, int(suffix))
+    next_num = max_num + 1
+    while True:
+        candidate = f"{basename}{next_num}"
+        try:
+            os.mkdir(candidate, 0o700, dir_fd=root_fd)
+            return root_path / candidate
+        except FileExistsError:
+            next_num += 1
+
+
 @pytest.hookimpl(tryfirst=True)
 def pytest_sessionstart(session: pytest.Session) -> None:
-    """Bind pytest's TempPathFactory directly to our verified basetemp without rm_rf/mkdir."""
+    """Bind pytest's TempPathFactory to our verified basetemp with pinned mktemp protection."""
     config = session.config
     owned_entry = config.stash.get(_OWNED_BASETEMP, None) if hasattr(config, "stash") else None
     factory = getattr(config, "_tmp_path_factory", None)
@@ -479,6 +506,7 @@ def pytest_sessionstart(session: pytest.Session) -> None:
         return
     if getattr(factory, "_basetemp", None) is not None:
         return
+    orig_mktemp = factory.mktemp
 
     def _tracked_getbasetemp() -> Path:
         if not _basetemp_still_owned(owned_entry):
@@ -497,19 +525,84 @@ def pytest_sessionstart(session: pytest.Session) -> None:
             trace("new basetemp", owned_entry.path)
         return owned_entry.path
 
+    def _tracked_mktemp(basename: str, numbered: bool = True) -> Path:
+        from aiflow.process_runner import pin_existing_dir, verify_owned_child_dir
+
+        norm = _validate_mktemp_basename(basename)
+        _tracked_getbasetemp()
+        try:
+            parent_pin = pin_existing_dir(owned_entry.parent)
+        except OSError as err:
+            factory._basetemp = None
+            raise pytest.UsageError(
+                f"Isolated test temporary root was modified: {owned_entry.path}"
+            ) from err
+        try:
+            if parent_pin.identity != owned_entry.parent_identity:
+                factory._basetemp = None
+                raise pytest.UsageError(
+                    f"Isolated test temporary root was modified: {owned_entry.path}"
+                )
+            try:
+                root_pin = pin_existing_dir(owned_entry.path)
+            except OSError as err:
+                factory._basetemp = None
+                raise pytest.UsageError(
+                    f"Isolated test temporary root was modified: {owned_entry.path}"
+                ) from err
+            try:
+                checked = verify_owned_child_dir(
+                    owned_entry.parent,
+                    owned_entry.path,
+                    parent_identity=owned_entry.parent_identity,
+                    expected_identity=owned_entry.expected_identity,
+                    pin=root_pin,
+                )
+                if checked is None or checked[0] == "absent":
+                    factory._basetemp = None
+                    raise pytest.UsageError(
+                        f"Isolated test temporary root was modified: {owned_entry.path}"
+                    )
+                if os.name == "nt":
+                    # Holding parent_pin + root_pin without FILE_SHARE_DELETE blocks NTFS rename.
+                    return orig_mktemp(norm, numbered=numbered)
+                created = _posix_mktemp_in_fd(
+                    root_pin.fd, owned_entry.path, norm, numbered=numbered
+                )
+                post = verify_owned_child_dir(
+                    owned_entry.parent,
+                    owned_entry.path,
+                    parent_identity=owned_entry.parent_identity,
+                    expected_identity=owned_entry.expected_identity,
+                    pin=root_pin,
+                )
+                if post is None or post[0] == "absent":
+                    factory._basetemp = None
+                    raise pytest.UsageError(
+                        f"Isolated test temporary root was modified: {owned_entry.path}"
+                    )
+                trace = getattr(factory, "_trace", None)
+                if numbered and callable(trace):
+                    trace("mktemp", created)
+                return created
+            finally:
+                root_pin.close()
+        finally:
+            parent_pin.close()
+
     factory.getbasetemp = _tracked_getbasetemp
+    factory.mktemp = _tracked_mktemp
 
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_sessionfinish(session: pytest.Session) -> None:
-    """Unbind factory._basetemp before pytest's own dead-symlink cleanup if identity mismatched."""
+    """Unconditionally unbind conftest-owned basetemp before pytest's native symlink cleanup."""
     config = session.config
     owned_entry = config.stash.get(_OWNED_BASETEMP, None) if hasattr(config, "stash") else None
     factory = getattr(config, "_tmp_path_factory", None)
     if owned_entry is None or factory is None:
         return
-    if getattr(factory, "_basetemp", None) is not None and not _basetemp_still_owned(owned_entry):
-        factory._basetemp = None
+    factory._basetemp = None
 
 
 @pytest.hookimpl(trylast=True)
