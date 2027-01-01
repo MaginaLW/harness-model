@@ -230,6 +230,10 @@ def test_unowned_same_prefix_entries_and_links_are_preserved(tmp_path: Path) -> 
     ext_file.write_text("keep", encoding="utf-8")
     link_path = scratch / "aiflow-check-junc0001"
     _make_dir_link(link_path, external)
+    if os.name != "nt":
+        os.utime(link_path, (old_ts, old_ts), follow_symlinks=False)
+    before_link_st = os.lstat(process_runner.win_long_path(link_path))
+    assert process_runner.is_reparse_or_link(before_link_st)
 
     try:
         owned_root = _probe(tmp_path / "probe-run", tmp_parent=scratch)
@@ -238,6 +242,11 @@ def test_unowned_same_prefix_entries_and_links_are_preserved(tmp_path: Path) -> 
             assert (directory / "keep.txt").read_text(encoding="utf-8") == "keep"
         for file_path in preserved_files:
             assert file_path.is_file()
+        after_link_st = os.lstat(process_runner.win_long_path(link_path))
+        assert process_runner.is_reparse_or_link(after_link_st)
+        assert process_runner.stat_identity(after_link_st) == process_runner.stat_identity(
+            before_link_st
+        )
         assert ext_file.read_text(encoding="utf-8") == "keep"
     finally:
         _remove_dir_link(link_path)
@@ -246,88 +255,184 @@ def test_unowned_same_prefix_entries_and_links_are_preserved(tmp_path: Path) -> 
 def test_basetemp_replacement_and_verify_fallback_link_protection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Replaced basetemps (real dir or link) and replaced verify fallbacks must stay intact."""
-    # (1) Real subprocess: replace basetemp after getbasetemp() with a new real directory
-    scratch = _mkdir_private(tmp_path / "replace-after-init")
-    replace_body = (
-        "import json, os\n"
-        "from pathlib import Path\n"
-        "def test_replace_basetemp(tmp_path_factory):\n"
-        "    root = tmp_path_factory.getbasetemp()\n"
-        "    backup = root.parent / (root.name + '-moved')\n"
-        "    os.rename(root, backup)\n"
-        "    root.mkdir(mode=0o700)\n"
-        "    (root / 'sentinel.txt').write_text('replacement', encoding='utf-8')\n"
-        "    out = Path(os.environ['AIFLOW_TEMP_PROBE'])\n"
-        "    out.write_text(json.dumps(str(root)), encoding='utf-8')\n"
-    )
-    replaced = _probe(tmp_path / "sub-replace", tmp_parent=scratch, test_body=replace_body)
-    assert (replaced / "sentinel.txt").read_text(encoding="utf-8") == "replacement"
-    moved = replaced.parent / f"{replaced.name}-moved"
-    assert moved.is_dir()
-
-    # (2) Uninitialized basetemp replaced with a different real dir before pytest_unconfigure
-    conftest = _load_conftest_module("conftest_replace_uninit")
-    uninit_parent = _mkdir_private(tmp_path / "uninit-parent")
-    monkeypatch.setenv("TEMP", str(uninit_parent))
-    monkeypatch.setenv("TMP", str(uninit_parent))
-    monkeypatch.setenv("TMPDIR", str(uninit_parent))
-    monkeypatch.delenv("AIFLOW_KEEP_TEST_TEMP", raising=False)
-    monkeypatch.setattr(conftest.tempfile, "tempdir", str(uninit_parent))
-
-    stash: dict[object, object] = {}
-
-    class _FakeStash:
-        def __setitem__(self, key: object, value: object) -> None:
-            stash[key] = value
-
-        def get(self, key: object, default: object = None) -> object:
-            return stash.get(key, default)
-
-    cfg = SimpleNamespace(option=SimpleNamespace(basetemp=None), stash=_FakeStash())
-    conftest.pytest_configure(cfg)
-    created = Path(cfg.option.basetemp)
-    assert created.is_dir()
-    created_old = created.parent / f"{created.name}-old"
-    os.rename(created, created_old)
-    created.mkdir(mode=0o700)
-    (created / "fresh.txt").write_text("do-not-delete", encoding="utf-8")
-    conftest.pytest_unconfigure(cfg)
-    assert (created / "fresh.txt").read_text(encoding="utf-8") == "do-not-delete"
-    assert created_old.is_dir()
-
-    # (3) Locked test_verify_command._FALLBACK_TEMPDIRS link replacement protection
-    external = _mkdir_private(tmp_path / "verify-external-target")
-    ext_marker = external / "safe.txt"
-    ext_marker.write_text("intact", encoding="utf-8")
-    fallback_parent = _mkdir_private(tmp_path / "verify-fallback-parent")
-    fallback_td = tempfile.TemporaryDirectory(
-        prefix="verify-cmd-seeds-", dir=fallback_parent, ignore_cleanup_errors=True
-    )
-    fallback_path = Path(fallback_td.name)
-    fallback_path.rmdir()
-    _make_dir_link(fallback_path, external)
-
-    unverified_real_td = tempfile.TemporaryDirectory(
-        prefix="verify-cmd-seeds-", dir=fallback_parent, ignore_cleanup_errors=True
-    )
-    unverified_real_marker = Path(unverified_real_td.name) / "kept.txt"
-    unverified_real_marker.write_text("real", encoding="utf-8")
-
-    fake_verify_mod = SimpleNamespace(_FALLBACK_TEMPDIRS=[fallback_td, unverified_real_td])
-    monkeypatch.setitem(sys.modules, "test_verify_command", fake_verify_mod)
+    """Replaced basetemps (pre/post init) and replaced verify fallbacks must stay intact."""
+    # Track an outer-session OwnedTempDir + env flag to confirm this test never perturbs outer state
+    outer_parent = _mkdir_private(tmp_path / "outer-session-parent")
+    outer_sentinel = OwnedTempDir(prefix="aiflow-outer-", dir=outer_parent)
+    (outer_sentinel.path / "outer.txt").write_text("outer-alive", encoding="utf-8")
+    outer_keep_before = os.environ.get("AIFLOW_KEEP_TEST_TEMP")
     try:
-        empty_cfg = SimpleNamespace(option=SimpleNamespace(basetemp=None), stash=_FakeStash())
-        stash.clear()
-        conftest.pytest_unconfigure(empty_cfg)
-        assert ext_marker.read_text(encoding="utf-8") == "intact"
-        assert fallback_td not in fake_verify_mod._FALLBACK_TEMPDIRS
-        # Plain TemporaryDirectory without creation-time identity is skipped (not claimed)
-        assert unverified_real_td in fake_verify_mod._FALLBACK_TEMPDIRS
-        assert unverified_real_marker.read_text(encoding="utf-8") == "real"
+        # (1) Real subprocess: replace basetemp after getbasetemp() with a new real directory
+        scratch = _mkdir_private(tmp_path / "replace-after-init")
+        replace_body = (
+            "import json, os\n"
+            "from pathlib import Path\n"
+            "def test_replace_basetemp(tmp_path_factory):\n"
+            "    root = tmp_path_factory.getbasetemp()\n"
+            "    backup = root.parent / (root.name + '-moved')\n"
+            "    os.rename(root, backup)\n"
+            "    root.mkdir(mode=0o700)\n"
+            "    (root / 'sentinel.txt').write_text('replacement', encoding='utf-8')\n"
+            "    out = Path(os.environ['AIFLOW_TEMP_PROBE'])\n"
+            "    out.write_text(json.dumps(str(root)), encoding='utf-8')\n"
+        )
+        replaced = _probe(tmp_path / "sub-replace", tmp_parent=scratch, test_body=replace_body)
+        assert (replaced / "sentinel.txt").read_text(encoding="utf-8") == "replacement"
+        moved = replaced.parent / f"{replaced.name}-moved"
+        assert moved.is_dir()
+
+        # (2) Replace basetemp BEFORE first getbasetemp() -> fails closed without rm_rf
+        pre_init_dir = tmp_path / "sub-replace-pre-init"
+        pre_init_dir.mkdir()
+        (pre_init_dir / "conftest.py").write_bytes(PROJECT_CONFTEST.read_bytes())
+        (pre_init_dir / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+        (pre_init_dir / "test_pre_init.py").write_text(
+            "import json, os, pytest\n"
+            "from pathlib import Path\n"
+            "def test_fail_closed_before_getbasetemp(request):\n"
+            "    cfg = request.config\n"
+            "    target = Path(cfg.option.basetemp)\n"
+            "    backup = target.parent / (target.name + '-orig')\n"
+            "    os.rename(target, backup)\n"
+            "    target.mkdir(mode=0o700)\n"
+            "    (target / 'keep-me.txt').write_text('must-survive', encoding='utf-8')\n"
+            "    out = Path(os.environ['PRE_INIT_REPORT'])\n"
+            "    out.write_text(json.dumps(str(target)), encoding='utf-8')\n"
+            "    with pytest.raises(pytest.UsageError, match='modified before initialization'):\n"
+            "        cfg._tmp_path_factory.getbasetemp()\n",
+            encoding="utf-8",
+        )
+        pre_scratch = _mkdir_private(tmp_path / "replace-before-init")
+        pre_report = pre_init_dir / "pre-init.json"
+        pre_env = {k: os.environ[k] for k in ("PATH", "SystemRoot") if k in os.environ}
+        pre_env.update(
+            PYTHONPATH=str(SOURCE_ROOT),
+            TEMP=str(pre_scratch),
+            TMP=str(pre_scratch),
+            TMPDIR=str(pre_scratch),
+            PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
+            PYTHONDONTWRITEBYTECODE="1",
+            PYTHONNOUSERSITE="1",
+            PRE_INIT_REPORT=str(pre_report),
+        )
+        pre_res = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "-q",
+                "-p",
+                "no:cacheprovider",
+                "-c",
+                str(pre_init_dir / "pytest.ini"),
+                "--confcutdir",
+                str(pre_init_dir),
+                str(pre_init_dir / "test_pre_init.py"),
+            ],
+            cwd=pre_init_dir,
+            env=pre_env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+            timeout=30,
+        )
+        assert pre_res.returncode == 0, (pre_res.stdout, pre_res.stderr)
+        pre_target = Path(json.loads(pre_report.read_text(encoding="utf-8")))
+        assert (pre_target / "keep-me.txt").read_text(encoding="utf-8") == "must-survive"
+
+        # (3) Isolated subprocess: uninitialized basetemp replacement + verify fallback link guard
+        uninit_parent = _mkdir_private(tmp_path / "uninit-parent")
+        external = _mkdir_private(tmp_path / "verify-external-target")
+        ext_marker = external / "safe.txt"
+        ext_marker.write_text("intact", encoding="utf-8")
+        fallback_parent = _mkdir_private(tmp_path / "verify-fallback-parent")
+        fallback_td = tempfile.TemporaryDirectory(
+            prefix="verify-cmd-seeds-", dir=fallback_parent, ignore_cleanup_errors=True
+        )
+        fallback_path = Path(fallback_td.name)
+        fallback_path.rmdir()
+        _make_dir_link(fallback_path, external)
+
+        unverified_real_td = tempfile.TemporaryDirectory(
+            prefix="verify-cmd-seeds-", dir=fallback_parent, ignore_cleanup_errors=True
+        )
+        unverified_real_marker = Path(unverified_real_td.name) / "kept.txt"
+        unverified_real_marker.write_text("real", encoding="utf-8")
+
+        iso_script = (
+            "import importlib.util, os, sys\n"
+            "from pathlib import Path\n"
+            "from types import SimpleNamespace\n"
+            "conftest_path, uninit_parent, fb_link, fb_real = sys.argv[1:5]\n"
+            "spec = importlib.util.spec_from_file_location('iso_conftest', conftest_path)\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(mod)\n"
+            "stash = {}\n"
+            "class _S:\n"
+            "    def __setitem__(self, k, v): stash[k] = v\n"
+            "    def get(self, k, d=None): return stash.get(k, d)\n"
+            "cfg = SimpleNamespace(option=SimpleNamespace(basetemp=None), stash=_S())\n"
+            "mod.pytest_configure(cfg)\n"
+            "created = Path(cfg.option.basetemp)\n"
+            "created_old = created.parent / (created.name + '-old')\n"
+            "os.rename(created, created_old)\n"
+            "created.mkdir(mode=0o700)\n"
+            "(created / 'fresh.txt').write_text('do-not-delete', encoding='utf-8')\n"
+            "mod.pytest_unconfigure(cfg)\n"
+            "assert (created / 'fresh.txt').read_text(encoding='utf-8') == 'do-not-delete'\n"
+            "assert created_old.is_dir()\n"
+            "td_link = SimpleNamespace(name=fb_link)\n"
+            "td_real = SimpleNamespace(name=fb_real)\n"
+            "fake_verify = SimpleNamespace(_FALLBACK_TEMPDIRS=[td_link, td_real])\n"
+            "sys.modules['test_verify_command'] = fake_verify\n"
+            "stash.clear()\n"
+            "empty_cfg = SimpleNamespace(option=SimpleNamespace(basetemp=None), stash=_S())\n"
+            "mod.pytest_unconfigure(empty_cfg)\n"
+            "assert td_link not in fake_verify._FALLBACK_TEMPDIRS\n"
+            "assert td_real in fake_verify._FALLBACK_TEMPDIRS\n"
+        )
+        iso_env = {k: os.environ[k] for k in ("PATH", "SystemRoot") if k in os.environ}
+        iso_env.update(
+            PYTHONPATH=str(SOURCE_ROOT),
+            TEMP=str(uninit_parent),
+            TMP=str(uninit_parent),
+            TMPDIR=str(uninit_parent),
+            PYTHONDONTWRITEBYTECODE="1",
+            PYTHONNOUSERSITE="1",
+        )
+        try:
+            iso_res = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    iso_script,
+                    str(PROJECT_CONFTEST),
+                    str(uninit_parent),
+                    str(fallback_path),
+                    str(unverified_real_td.name),
+                ],
+                cwd=REPO_ROOT,
+                env=iso_env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+                timeout=30,
+            )
+            assert iso_res.returncode == 0, (iso_res.stdout, iso_res.stderr)
+            assert ext_marker.read_text(encoding="utf-8") == "intact"
+            assert unverified_real_marker.read_text(encoding="utf-8") == "real"
+        finally:
+            _remove_dir_link(fallback_path)
+            unverified_real_td.cleanup()
+
+        # Verify outer session registry and AIFLOW_KEEP_TEST_TEMP were completely untouched
+        assert (outer_sentinel.path / "outer.txt").read_text(encoding="utf-8") == "outer-alive"
+        assert outer_sentinel._entry in test_support._OWNED_TEMPDIRS
+        assert os.environ.get("AIFLOW_KEEP_TEST_TEMP") == outer_keep_before
     finally:
-        _remove_dir_link(fallback_path)
-        unverified_real_td.cleanup()
+        outer_sentinel.cleanup(force=True)
 
 
 def test_owned_tempdir_retry_cache_invalidation_and_keep_flag(
@@ -595,3 +700,79 @@ def test_ir_cleanup_ownership_partial_copy_and_retry(
     assert partial_target.is_dir() and len(im._IR_CREATED) == 1
     assert im._cleanup_ir_created(force=True) is True
     assert not partial_target.exists() and im._IR_CREATED == []
+
+    # (6) _prepare_task rejects pre-existing sidecar and never claims externally replaced files
+    monkeypatch.undo()
+    monkeypatch.syspath_prepend(str(PROJECT_CONFTEST.parent / "integration"))
+    monkeypatch.setattr(im, "_IR_CREATED", [])
+    pre_ir = ir_root / "ir-preexist01"
+    pre_facts = ir_root / "ir-preexist01-facts.json"
+    pre_facts.write_text('{"external": true}', encoding="utf-8")
+    monkeypatch.setattr(
+        im.tempfile,
+        "mkdtemp",
+        lambda prefix="", dir=None: (pre_ir.mkdir(mode=0o700), str(pre_ir))[1],
+    )
+    fake_engine = SimpleNamespace(
+        git=ir_root, run=lambda *_a, **_k: (_ for _ in ()).throw(AssertionError())
+    )
+    with pytest.raises(FileExistsError):
+        im._prepare_task(fake_engine, fake_factory)
+    assert im._cleanup_ir_created(force=True) is True
+    assert not pre_ir.exists()
+    assert pre_facts.read_text(encoding="utf-8") == '{"external": true}'
+
+    # External file replacing an owned sidecar during failed engine.run is preserved on cleanup
+    ext_ir = ir_root / "ir-extfail001"
+    monkeypatch.setattr(
+        im.tempfile,
+        "mkdtemp",
+        lambda prefix="", dir=None: (ext_ir.mkdir(mode=0o700), str(ext_ir))[1],
+    )
+    ext_prepared = ir_root / "ir-extfail001-prepared.json"
+
+    def _failing_engine_run(*_a, **_k):
+        old_p = ir_root / "ir-extfail001-prepared-moved.json"
+        os.rename(ext_prepared, old_p)
+        ext_prepared.write_text('{"foreign": true}', encoding="utf-8")
+        raise RuntimeError("prepare failed")
+
+    with pytest.raises(RuntimeError, match="prepare failed"):
+        im._prepare_task(SimpleNamespace(git=ir_root, run=_failing_engine_run), fake_factory)
+    assert im._cleanup_ir_created(force=True) is True
+    assert not ext_ir.exists()
+    assert ext_prepared.read_text(encoding="utf-8") == '{"foreign": true}'
+    assert not (ir_root / "ir-extfail001-facts.json").exists()
+
+    # (7) _clone_prepared_task records sidecar fd identity before write; write failure cleans up
+    write_fail_uuid = UUID("bbbbbbbb-cccc-dddd-eeee-ffffffffffff")
+    monkeypatch.setattr(im, "uuid4", lambda: write_fail_uuid)
+    seed_rev = tmp_path / "seed-prepared.json"
+    seed_rev.write_text('{"ok": true}', encoding="utf-8")
+    seed_with_rev = SimpleNamespace(
+        engine=None, root=valid_seed_dir, prepared={"review": str(seed_rev)}
+    )
+    real_fdopen = im.os.fdopen
+
+    class _FailingWriter:
+        def __init__(self, real_handle):
+            self._handle = real_handle
+
+        def __enter__(self):
+            return self
+
+        def write(self, data: bytes) -> int:
+            self._handle.write(data[:2])
+            raise OSError("disk full on sidecar write")
+
+        def __exit__(self, *_exc):
+            self._handle.close()
+
+    monkeypatch.setattr(im.os, "fdopen", lambda fd, mode: _FailingWriter(real_fdopen(fd, mode)))
+    with pytest.raises(OSError, match="disk full on sidecar write"):
+        im._clone_prepared_task(seed_with_rev, fake_factory)
+    partial_sidecar = ir_root / f"ir-{write_fail_uuid.hex[:12]}-prepared.json"
+    partial_clone_dir = ir_root / f"ir-{write_fail_uuid.hex[:12]}"
+    assert partial_sidecar.is_file() and partial_clone_dir.is_dir()
+    assert im._cleanup_ir_created(force=True) is True
+    assert not partial_sidecar.exists() and not partial_clone_dir.exists()

@@ -178,6 +178,11 @@ def pytest_sessionstart(session: pytest.Session) -> None:
 
     def _tracked_getbasetemp() -> Path:
         was_uninitialized = getattr(factory, "_basetemp", None) is None
+        if was_uninitialized and not _basetemp_still_owned(owned_entry):
+            raise pytest.UsageError(
+                f"Isolated test temporary root was modified before initialization: "
+                f"{owned_entry.path}"
+            )
         result = orig_getbasetemp()
         if was_uninitialized and result == owned_entry.path:
             recreated_id = _dir_identity(owned_entry.path)

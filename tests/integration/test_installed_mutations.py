@@ -226,7 +226,9 @@ from aiflow.review_service import build_review_context, record_review
 from aiflow.storage import read_task_yaml, resolve_task_path
 from aiflow.task_service import start_task, freeze_task, begin_task
 from aiflow.verifier_service import build_verifier_context, save_verifier_context
-root, copied_git, frozen_spec, facts_json = Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+root, copied_git, frozen_spec, rp_dev, rp_ino = (
+    Path(sys.argv[1]), sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5])
+)
 git = lambda *a: subprocess.run(
     ['git', '-c', 'core.fsmonitor=false', *a], cwd=root, capture_output=True, text=True, check=True
 ).stdout.strip()
@@ -246,7 +248,7 @@ assert apply_initialization(root, pv, rev)['phase'] == 'installed'
 git('add', '.ai'); cm('initialize independent fixture identity')
 task = start_task(root, objective='installed-engine fixture',
     allowed_scope=['src/aiflow/fixture.py'], forbidden_actions=['push', 'deploy']).task_id
-ip = root.parent / (root.name + '-facts.json'); ip.write_text(facts_json, 'utf8')
+ip = root.parent / (root.name + '-facts.json')
 assert task == 'TASK-0001'
 record_risk_facts(root, task, decision_unit_id='DU-001', input_path=ip, actor='fixture-classifier')
 resolve_task_path(root, task, 'spec.md').write_text(frozen_spec, 'utf8')
@@ -279,7 +281,18 @@ rev = asdict(inputs) | dict(materials=json.loads(inputs.materials),
     materials_sha256=hashlib.sha256(inputs.materials).hexdigest(), inputs_sha256=inputs.sha256,
     action=action, action_sha256=canonical_action_sha256(action))
 rp = root.parent / (root.name + '-prepared.json')
-rp.write_text(json.dumps(rev, ensure_ascii=False, sort_keys=True, indent=2), 'utf8')
+payload = json.dumps(rev, ensure_ascii=False, sort_keys=True, indent=2).encode('utf8')
+rfd = os.open(rp, os.O_WRONLY)
+try:
+    rst = os.fstat(rfd)
+    assert (int(rst.st_dev), int(rst.st_ino)) == (rp_dev, rp_ino), 'sidecar identity mismatch'
+    os.ftruncate(rfd, 0)
+    with os.fdopen(rfd, 'wb') as rhandle:
+        rfd = -1
+        rhandle.write(payload)
+finally:
+    if rfd >= 0:
+        os.close(rfd)
 print(json.dumps(dict(task=task, inputs_sha256=inputs.sha256, action=str(draft), review=str(rp),
     action_sha256=rev['action_sha256'], subject=inputs.subject_commit,
     verifier=inputs.verifier_actor, state='IMPLEMENTING')))
@@ -426,13 +439,42 @@ def _ir_cleanup(request: pytest.FixtureRequest) -> None:
     request.addfinalizer(_cleanup_ir_created)
 
 
-def _record_owned_sidecar(rec: _OwnedIrRecord, path: Path) -> None:
-    sc_id = _file_identity(path)
-    if sc_id is None:
-        return
+def _create_exclusive_sidecar(
+    rec: _OwnedIrRecord, path: Path, payload: bytes | None = None
+) -> tuple[int, int]:
+    """Exclusively create a sidecar, record its fd identity immediately, then write payload."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        st = os.fstat(fd)
+        sc_id = (int(st.st_dev), int(st.st_ino))
+    except Exception:
+        os.close(fd)
+        raise
     with _IR_LOCK:
         rec.sidecars = [(p, fid) for p, fid in rec.sidecars if p != path]
         rec.sidecars.append((path, sc_id))
+    with os.fdopen(fd, "wb") as handle:
+        if payload:
+            handle.write(payload)
+    return sc_id
+
+
+def _overwrite_owned_sidecar(
+    path: Path, expected_identity: tuple[int, int], payload: bytes
+) -> None:
+    """Overwrite an already-owned sidecar only if its open fd still matches expected_identity."""
+    fd = os.open(path, os.O_WRONLY)
+    try:
+        st = os.fstat(fd)
+        if (int(st.st_dev), int(st.st_ino)) != expected_identity:
+            raise OSError(f"Owned sidecar identity changed before write: {path}")
+        os.ftruncate(fd, 0)
+        with os.fdopen(fd, "wb") as handle:
+            fd = -1
+            handle.write(payload)
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
 
 def _prepare_task(engine: OrdinaryEngine, tmp_path_factory: pytest.TempPathFactory) -> PreparedTask:
@@ -449,19 +491,22 @@ def _prepare_task(engine: OrdinaryEngine, tmp_path_factory: pytest.TempPathFacto
     )
     with _IR_LOCK:
         _IR_CREATED.append(rec)
-    candidate_sidecars = [
-        parent / f"{target.name}{suffix}" for suffix in ("-facts.json", "-prepared.json")
-    ]
-    missing_before = [p for p in candidate_sidecars if not p.exists() and not p.is_symlink()]
-    try:
-        prepared = engine.run(
-            target, PREPARE, str(engine.git), specification(), _FACTS, original_git=True
-        )
-    finally:
-        for sc in missing_before:
-            _record_owned_sidecar(rec, sc)
+    facts_path = parent / f"{target.name}-facts.json"
+    prepared_path = parent / f"{target.name}-prepared.json"
+    _create_exclusive_sidecar(rec, facts_path, _FACTS.encode("utf-8"))
+    prepared_id = _create_exclusive_sidecar(rec, prepared_path)
+    prepared = engine.run(
+        target,
+        PREPARE,
+        str(engine.git),
+        specification(),
+        str(prepared_id[0]),
+        str(prepared_id[1]),
+        original_git=True,
+    )
     assert prepared["state"] == "IMPLEMENTING" and len(prepared["inputs_sha256"]) == 64
     rev_path = Path(prepared["review"])
+    assert rev_path == prepared_path
     review = json.loads(rev_path.read_bytes())
     review["candidate"] = {
         "origin": engine.origin,
@@ -472,11 +517,11 @@ def _prepare_task(engine: OrdinaryEngine, tmp_path_factory: pytest.TempPathFacto
             n: hashlib.sha256((ROOT / "src/aiflow" / n).read_bytes()).hexdigest() for n in MODULES
         },
     }
-    rev_path.write_text(
-        json.dumps(review, ensure_ascii=False, sort_keys=True, indent=2), encoding="utf8"
+    _overwrite_owned_sidecar(
+        prepared_path,
+        prepared_id,
+        json.dumps(review, ensure_ascii=False, sort_keys=True, indent=2).encode("utf-8"),
     )
-    if rev_path in missing_before:
-        _record_owned_sidecar(rec, rev_path)
     return PreparedTask(engine, target, prepared)
 
 
@@ -506,11 +551,7 @@ def _clone_prepared_task(
     )
     rev_src, rev_dst = Path(seed.prepared["review"]), parent / f"{target.name}-prepared.json"
     if rev_src.is_file():
-        data = rev_src.read_bytes()
-        fd = os.open(rev_dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
-        _record_owned_sidecar(rec, rev_dst)
+        _create_exclusive_sidecar(rec, rev_dst, rev_src.read_bytes())
     cloned["review"] = str(rev_dst)
     return PreparedTask(seed.engine, target, cloned)
 
