@@ -4,7 +4,13 @@
 
 ## Unreleased
 
-- **安全面文档基线收口与 Codex W2.0 D1–D6 设计定稿同步**。将 [Codex 自定义权限计划与验收标准](docs/superpowers/plans/codex-custom-permissions.md) 同步至 W2.0 已确认的 D1–D6 权限边界、15 分钟跨回合限时与 T05/T10 强制撤权验收标准（实施方案仍待立项与审查），并更新 `README.md` 工程足迹与 `CHANGELOG.md` 近期合并记录。
+## 1.0.0 - 2027-01-01
+
+- **版本基线正式升级至 `1.0.0`（`TASK-0258`，`PR #377` / `#378`）**：将 `pyproject.toml`（同步升级分类器为 `Development Status :: 5 - Production/Stable`）、`uv.lock`（严格 `+1/-1`，第三方依赖零漂移）、`src/aiflow/__init__.py`、`src/aiflow/resource_bundle.py`、`tests/unit/test_cli.py`、`tests/unit/test_resource_bundle.py` 与 `README.md` 版本声明统一升至 `1.0.0`，收敛纳入自 `v0.6.3` 以来的全部已合入变更（`TASK-0245`–`TASK-0257`、`PR #350`–`#376`）；保持 `POLICY_VERSION = "2.6.0"`、`BUNDLE_VERSION = "1.0"` 与 `.ai/bootstrap-mode.yaml`（`active`）不变。经独立跨家族设计复审 `REV-0001`→`REV-0002 APPROVE` 与实施复审 `REV-0003`→`REV-0004 APPROVE`（0 未决发现）、外部隔离非 root Linux CPython 3.11 完整 V1（`10/10`、`1,480 passed / 39 skipped / 0 failed`、核心综合覆盖率 `93%`、分支覆盖率 `87.16%` `5120/5874`、差异覆盖率 `100%` `2/2`、严格 `mypy` 68 源文件 0 错）、`aiflow gate PASS` 与远端 `ubuntu-latest` `ai-quality-gate` 全绿合入（`8d7fe6e4`）并完成 `MERGED` 收尾（`d75bd952`），`main` 基线 `evaluate_readiness.py` 达成 `7/7 PASS`（`READY_TO_FREEZE_V1_0_0`）。Codex W2.1+ 动态单文件/限时授权与 deterministic-first P2 探索项正式移入 post-v1.0 延迟轨道；`v1.0.0` annotated tag 与 GitHub Release 严格留待全部 PR 合入后由项目所有者办理。
+
+- **Codex 激活备份路径 `.codex/.aiflow-backups` 三档拒绝加固与文档/实测回归（`TASK-0257`，`PR #374` / `#375`；安全面 `PR #376`）**：在 `src/aiflow/codex_permissions.py` 复用 `_ACTIVATION_BACKUPS_DIR` 定义 `_CONTROL_PLANE_DENY_PATHS` 并在全部 3 个投影权限档（`aiflow-workspace`、`aiflow-safe-surface`、`aiflow-readonly`）显式写入 `".codex/.aiflow-backups" = "deny"`（保持 `.codex = "read"`、默认档、7 条通用敏感模式与 `glob_scan_max_depth = 6` 不变；按规原样保留前序阻塞账本 `TASK-0256`）。经隔离真实 Windows MXC 三档读/覆写/新建三项拒绝与正向对照实测、外部隔离非 root Linux CPython 3.11 完整 V1（`10/10`、`1,480 passed / 39 skipped`、核心 `93%`、分支 `87.16%`、差异 `100%` `3/3`）、独立复审 `REV-0001` / `REV-0003 APPROVE` 与远端 `ai-quality-gate` 合入（`5bdae311`）并完成 `MERGED` 收尾（`f52d44f5`）；随后通过独立安全面 `PR #376`（`532edcef`）更新 `docs/operations/quickstart.md` 并在 `tests/integration/test_codex_permissions_runtime.py` 补齐三档备份拒绝运行时集成回归（真实 Windows MXC + App Server `4 passed / 0 skipped`）。
+
+- **安全面文档基线收口与 Codex W2.0 D1–D6 设计定稿同步（安全面，`PR #373`）**。将 [Codex 自定义权限计划与验收标准](docs/superpowers/plans/codex-custom-permissions.md) 同步至 W2.0 已确认的 D1–D6 权限边界、15 分钟跨回合限时与 T05/T10 强制撤权验收标准（W2.1+ 已移入 post-v1.0 延迟轨道），并更新 `README.md` 工程足迹与 `CHANGELOG.md` 近期合并记录（合入于 `c30366be`）。
 
 - **测试临时目录统一经 `remove_owned_tree` 清理（安全面，`PR #372`）**。覆盖 `tests/_support.py`、`tests/conftest.py`、`tests/unit/test_test_temp_roots.py` 等 9 份测试基础设施文件，按身份锚定回收 `aiflow-pytest-*` 根、模块级模板/种子目录及独占创建的安装变异 sidecar，支持 `AIFLOW_KEEP_TEST_TEMP=1`、失败重试保留与 Windows 内部只读硬链接受控解锁，且零扫描共享系统临时目录；远端 Linux CI `ai-quality-gate` 全量通过（`1,480 passed / 39 skipped / 0 failed`，核心覆盖率 `93%`），合入于 `16205e50`。
 
