@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import shutil
 import subprocess
-import tempfile
 from collections.abc import Iterator
 from copy import deepcopy
 from pathlib import Path
@@ -21,7 +20,7 @@ from aiflow.policy import load_policy_bundle
 from aiflow.status_service import summarize_task
 from aiflow.storage import atomic_write_json, atomic_write_yaml, read_task_json, resolve_task_path
 from aiflow.task_service import freeze_task, load_task_record, transition_task_record
-from tests._support import run_git, seed_tree_sha256
+from tests._support import OwnedTempDir, run_git, seed_tree_sha256
 from tests.e2e.scenario_support import (
     complete_spec,
     scenario_expected,
@@ -31,7 +30,7 @@ from tests.e2e.scenario_support import (
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 REPOSITORY_ID = "123e4567-e89b-42d3-a456-426614174000"
-_TEMPLATE: list[tempfile.TemporaryDirectory[str]] = []
+_TEMPLATE: list[OwnedTempDir] = []
 _SEED_BASE: Path | None = None
 _SEEDS: dict[str, tuple[Path, str]] = {}
 
@@ -55,7 +54,7 @@ def _populate_repository(path: Path) -> Path:
 
 def create_repository(path: Path) -> Path:
     if not _TEMPLATE:
-        tmp = tempfile.TemporaryDirectory(prefix="aiflow-tpl-", ignore_cleanup_errors=True)
+        tmp = OwnedTempDir(prefix="aiflow-tpl-", on_cleanup=_TEMPLATE.clear)
         _populate_repository(Path(tmp.name))
         _TEMPLATE.append(tmp)
     return Path(shutil.copytree(_TEMPLATE[0].name, path, copy_function=shutil.copyfile))
