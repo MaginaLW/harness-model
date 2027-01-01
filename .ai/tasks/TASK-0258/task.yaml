@@ -75,8 +75,8 @@ goal: Bump aiflow release baseline from 0.6.3 to 1.0.0 (5 - Production/Stable) a
 repository_id: b85e5a53-4935-4436-bdbc-c26a241bfae8
 schema_version: '1.0'
 spec_frozen_at: '2027-01-01T15:53:26Z'
-subject_commit: 532edcefd9aac778ab07a81584a43b36e5849c02
+subject_commit: 5c1752a299f9fe83be191b7aabe24ea199257549
 task_id: TASK-0258
-updated_at: '2027-01-01T15:55:04Z'
+updated_at: '2027-01-01T15:58:36Z'
 worktree_dirty: false
 worktree_dirty_paths: []
