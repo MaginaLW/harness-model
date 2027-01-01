@@ -4,6 +4,12 @@
 
 ## Unreleased
 
+- **安全面文档基线收口与 Codex W2.0 D1–D6 设计定稿同步**。将 [Codex 自定义权限计划与验收标准](docs/superpowers/plans/codex-custom-permissions.md) 同步至 W2.0 已确认的 D1–D6 权限边界、15 分钟跨回合限时与 T05/T10 强制撤权验收标准（实施方案仍待立项与审查），并更新 `README.md` 工程足迹与 `CHANGELOG.md` 近期合并记录。
+
+- **测试临时目录统一经 `remove_owned_tree` 清理（安全面，`PR #372`）**。覆盖 `tests/_support.py`、`tests/conftest.py`、`tests/unit/test_test_temp_roots.py` 等 9 份测试基础设施文件，按身份锚定回收 `aiflow-pytest-*` 根、模块级模板/种子目录及独占创建的安装变异 sidecar，支持 `AIFLOW_KEEP_TEST_TEMP=1`、失败重试保留与 Windows 内部只读硬链接受控解锁，且零扫描共享系统临时目录；远端 Linux CI `ai-quality-gate` 全量通过（`1,480 passed / 39 skipped / 0 failed`，核心覆盖率 `93%`），合入于 `16205e50`。
+
+- **清理 `process_runner` 私有临时目录并统一 `mutation_runner` 树清理原语（`TASK-0255`，`PR #370` / `#371`）**。在 `src/aiflow/process_runner.py` 落地创建期句柄/描述符持续锚定与对象绑定迭代删除原语 `remove_owned_tree`（Windows `D:P` 私有受保护 DACL、POSIX `0o700`+`O_CLOEXEC`），自动回收验证子进程产生的私有 `aiflow-check-*` 目录并补齐 `_run_child_posix` 启动后进程组清空核验；在 `src/aiflow/mutation_runner.py` 统一复用 `remove_owned_tree` 替代路径式 `shutil.rmtree`，并收紧工作树归属锚定、冻结注销与单调 `main_tree_tampered` 锁存；经本地 Win64 V1 全量验证（`10/10`、`1,501 passed / 13 skipped / 0 failed`、核心覆盖率 `93%`、差异覆盖率 `93%`）、远端 Linux CI `ai-quality-gate`（核心覆盖率 `93%`、差异覆盖率 `92%`）及独立复审合入（`d218c9b2`）并完成 `MERGED` 收尾（`6489db40`）。
+
 - **Python 覆盖率检查会单独校验分支覆盖率（`TASK-0254`，`PR #366`）**。仓库 CI 和便携入口都按源码域检查实际分支命中数。即使综合和变更覆盖率达标，分支覆盖率低于 85% 仍会失败。三项[覆盖率门槛](docs/operations/quickstart.md#阶段二基线重放)保持不变。
 
 - **`aiflow advise` 减少重复的 Git 查询（`TASK-0253`，`PR #363`）**。单次查询会复用同一仓库中相同起止提交之间已成功读取的路径差异。工作区和索引仍会复核。若观测不一致或复核失败，命令将[停止输出建议](docs/operations/quickstart.md#只读-observation-与-advise)。
