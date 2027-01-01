@@ -1,0 +1,73 @@
+{
+  "context_sha256": "5d73837809644bf83a486cc2abbf1de3376e5a72cee834557c4cd07df4412cd8",
+  "findings": [
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0256/task.yaml:37",
+        ".ai/tasks/TASK-0256/spec.md:37-42",
+        ".ai/policy/hard-rules.yaml:73-83"
+      ],
+      "finding_id": "RF-001",
+      "location": {
+        "line": 37,
+        "path": ".ai/tasks/TASK-0256/task.yaml"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "[D1] external_side_effects 与 permission_requirements 声明为空，但规格要求向 Colab 传输 Git bundle 并执行远端交付，导致分类遗漏 HARD-REVIEW-REAL-EXTERNAL-ACTION 且缺少外传内容与授权边界说明。"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0256/task.yaml:11-15",
+        ".ai/tasks/TASK-0256/spec.md:42",
+        "AGENTS.md:8"
+      ],
+      "finding_id": "RF-002",
+      "location": {
+        "line": 11,
+        "path": ".ai/tasks/TASK-0256/task.yaml"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "[D2] allowed_scope 与规格将受治理源码与安全面文档、运行测试纳入同一任务和同一实施 PR，与 AGENTS.md 要求安全面与受治理变更分任务/分 PR 的约定冲突。"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0256/spec.md:58",
+        ".ai/tasks/TASK-0256/task.yaml:16-20",
+        "AGENTS.md:19"
+      ],
+      "finding_id": "RF-003",
+      "location": {
+        "line": 58,
+        "path": ".ai/tasks/TASK-0256/spec.md"
+      },
+      "severity": "high",
+      "status": "open",
+      "title": "[D3] 规格回滚条款允许合入前直接丢弃分支，与任务禁止 delete 及 AGENTS.md 未归档工作删除需所有者授权的要求冲突。"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0256/spec.md:19",
+        ".ai/tasks/TASK-0256/spec.md:36"
+      ],
+      "finding_id": "RF-004",
+      "location": {
+        "line": 19,
+        "path": ".ai/tasks/TASK-0256/spec.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "[D4] Windows MXC 运行时验证方案仅尝试在 .codex/.aiflow-backups/ 创建新文件，未验证对已有真实备份文件的覆写拒绝，无法完整支撑“拒绝读写备份文件”的结论。"
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2027-01-01T14:38:51Z",
+  "review_id": "REV-0001",
+  "review_stage": "design",
+  "reviewer": "codex-cli-0.177.3-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "权限投影方案技术上可行，四个文件足以完成实现、测试与说明。冻结规格仍有三项治理与授权问题（D1 external_side_effects/Colab 外传与远端交付未如实登记分类、D2 治理面源码与安全面文档/测试混装同一 PR、D3 回滚措辞含丢弃分支与 delete 禁令冲突），以及一项运行时验证缺口（D4 Windows MXC 需补齐已有备份文件覆写拒绝对照），需修订后重新冻结并独立复审。（注：codex-cli 0.177.3 运行环境未暴露精确 served_model，记为 unknown）",
+  "task_id": "TASK-0256"
+}

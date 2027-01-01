@@ -1,0 +1,41 @@
+{
+  "base_commit": "c30366be8cfc107c2ed3522713057faee69d663d",
+  "branch": "codex/task-0256-codex-backup-deny",
+  "classification_input_sha256": "1b734e557744c913f4cec1a7cd12b07a0736374eecc1b0b039fcd21c349220f8",
+  "content": {
+    "allowed_scope": [
+      "src/aiflow/codex_permissions.py",
+      "tests/unit/test_codex_permissions.py",
+      "tests/integration/test_codex_permissions_runtime.py",
+      "docs/operations/quickstart.md"
+    ],
+    "decision_units": [
+      {
+        "decision_unit_id": "DU-001",
+        "goal": "Deny model read and write access to .codex/.aiflow-backups across all projected Codex permission profiles",
+        "impact_scope": [
+          "src/aiflow/codex_permissions.py",
+          "tests/unit/test_codex_permissions.py",
+          "tests/integration/test_codex_permissions_runtime.py",
+          "docs/operations/quickstart.md"
+        ],
+        "planned_actions": [
+          "Implement the bounded task objective"
+        ]
+      }
+    ],
+    "goal": "Deny model read and write access to .codex/.aiflow-backups across all projected Codex permission profiles",
+    "route": "REVIEW",
+    "verification_level": "V1"
+  },
+  "context_sha256": "5d73837809644bf83a486cc2abbf1de3376e5a72cee834557c4cd07df4412cd8",
+  "decision_unit_ids": [
+    "DU-001"
+  ],
+  "policy_sha256": "d664125e3ff172ab4e9ffb0b142eaa21f96953c6e067618dc4434f3ca4b039ff",
+  "repository_id": "b85e5a53-4935-4436-bdbc-c26a241bfae8",
+  "review_stage": "design",
+  "schema_version": "1.0",
+  "spec_sha256": "692442386cc360d38181985b8fe9b0890a9530a7e6bc3547623df9f5f62bc4f3",
+  "task_id": "TASK-0256"
+}
