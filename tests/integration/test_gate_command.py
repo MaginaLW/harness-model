@@ -5,7 +5,6 @@ from __future__ import annotations
 import atexit
 import json
 import shutil
-import tempfile
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -29,12 +28,12 @@ from aiflow.storage import (
     resolve_task_path,
 )
 from aiflow.task_service import freeze_task, load_task_record, transition_task_record
-from tests._support import seed_tree_sha256
+from tests._support import OwnedTempDir, seed_tree_sha256
 from tests.e2e.scenario_support import record_review_doc
 
 _GATE_SEED_BASE_DIR: Path | None = None
 _GATE_SEED_ENTRIES: dict[tuple[bool, str | None], tuple[Path, str]] = {}
-_GATE_FALLBACK_TEMPDIRS: list[tempfile.TemporaryDirectory[str]] = []
+_GATE_FALLBACK_TEMPDIRS: list[OwnedTempDir] = []
 _GATE_ATEXIT = False
 
 
@@ -125,7 +124,7 @@ def _get_gate_seed(review: bool, implementation_path: str | None) -> Path:
     if key in _GATE_SEED_ENTRIES:
         return _GATE_SEED_ENTRIES[key][0]
     if _GATE_SEED_BASE_DIR is None:
-        td = tempfile.TemporaryDirectory(prefix="gate-cmd-seeds-", ignore_cleanup_errors=True)
+        td = OwnedTempDir(prefix="gate-cmd-seeds-")
         _GATE_FALLBACK_TEMPDIRS.append(td)
         if not _GATE_ATEXIT:
             atexit.register(_cleanup_fallback)

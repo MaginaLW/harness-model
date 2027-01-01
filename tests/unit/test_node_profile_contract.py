@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-import atexit
 import base64
 import hashlib
 import json
 import shutil
 import subprocess
 import sys
-import tempfile
 from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
@@ -18,7 +16,7 @@ from typing import Any
 
 import pytest
 import yaml
-from _support import run_git
+from _support import OwnedTempDir, run_git
 from node_helpers import (
     LOW_RISK,
     PRODUCT_CASES,
@@ -522,10 +520,7 @@ def _get_negative_material_payload_seed() -> Path:
         return _NEGATIVE_MATERIAL_PAYLOAD_SEED_CACHE[0]
     import aiflow.node_execution as runtime
 
-    seed_dir = tempfile.TemporaryDirectory(
-        prefix="aiflow-neg-mat-seed-", ignore_cleanup_errors=True
-    )
-    atexit.register(seed_dir.cleanup)
+    seed_dir = OwnedTempDir(prefix="aiflow-neg-mat-seed-")
     payload = Path(seed_dir.name) / "preparation"
     pe = bytearray(128)
     for off, val in ((0, b"MZ"), (60, b"@\0\0\0PE\0\0d\x86"), (88, b"\x0b\x02")):
@@ -846,10 +841,7 @@ def _get_negative_transaction_git_seed(
         return _NEGATIVE_TRANSACTION_GIT_SEEDS[key]
     import aiflow.node_execution as runtime
 
-    seed_dir = tempfile.TemporaryDirectory(
-        prefix=f"aiflow-neg-tx-seed-r{revision}-", ignore_cleanup_errors=True
-    )
-    atexit.register(seed_dir.cleanup)
+    seed_dir = OwnedTempDir(prefix=f"aiflow-neg-tx-seed-r{revision}-")
     root = Path(seed_dir.name)
     ts_opts = {
         "outDir": "dist",

@@ -7,7 +7,6 @@ import json
 import shutil
 import subprocess
 import sys
-import tempfile
 from collections.abc import Sequence
 from copy import deepcopy
 from pathlib import Path
@@ -37,6 +36,7 @@ from aiflow.verification import (
     VerificationExecution,
     VerificationPlan,
 )
+from tests._support import OwnedTempDir
 from tests._support import run_git as git
 from tests.e2e.scenario_runner import prepare_scenario_repository
 
@@ -245,7 +245,7 @@ def commit_git(repo: Path, message: str, *paths: str) -> str:
 
 
 DEFAULT_REPO_ID = "123e4567-e89b-42d3-a456-426614174000"
-_BASE_TEMPLATE: list[tempfile.TemporaryDirectory[str]] = []
+_BASE_TEMPLATE: list[OwnedTempDir] = []
 
 
 def populate_test_repo(path: Path, *, repo_id: str = DEFAULT_REPO_ID) -> Path:
@@ -262,7 +262,7 @@ def populate_test_repo(path: Path, *, repo_id: str = DEFAULT_REPO_ID) -> Path:
 
 def create_test_repo(path: Path) -> Path:
     if not _BASE_TEMPLATE:
-        tmp = tempfile.TemporaryDirectory(prefix="aiflow-base-tpl-", ignore_cleanup_errors=True)
+        tmp = OwnedTempDir(prefix="aiflow-base-tpl-")
         populate_test_repo(Path(tmp.name))
         _BASE_TEMPLATE.append(tmp)
     copied = Path(shutil.copytree(_BASE_TEMPLATE[0].name, path, copy_function=shutil.copyfile))

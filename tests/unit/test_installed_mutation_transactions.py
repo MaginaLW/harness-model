@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ast
-import atexit
 import builtins
 import hashlib
 import io
@@ -13,7 +12,6 @@ import shutil
 import stat
 import subprocess
 import sys
-import tempfile
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from copy import deepcopy
@@ -49,7 +47,7 @@ from aiflow.task_service import (
     transition_task_record,
 )
 from aiflow.verifier_service import build_verifier_context, save_verifier_context
-from tests._support import seed_tree_sha256
+from tests._support import OwnedTempDir, seed_tree_sha256
 
 ROOT = Path(__file__).resolve().parents[2]
 TASK, ACTOR, PROBE = "TASK-0001", "fixture-independent-verifier", "MUT-V2-001"
@@ -286,8 +284,8 @@ def _create_task_seed_repo(seed_base: Path, variant: str) -> tuple[Path, dict[st
     return root, vctx
 
 
-def _build_model_seed(variant: str) -> tuple[tempfile.TemporaryDirectory[str], dict[str, Any]]:
-    seed_dir = tempfile.TemporaryDirectory(prefix="aiflow-model-seed-", ignore_cleanup_errors=True)
+def _build_model_seed(variant: str) -> tuple[OwnedTempDir, dict[str, Any]]:
+    seed_dir = OwnedTempDir(prefix="aiflow-model-seed-")
     _, verifier_context = _create_task_seed_repo(Path(seed_dir.name), variant)
     return seed_dir, verifier_context
 
@@ -340,8 +338,7 @@ def _verify_seed_bundle_immutability(bundle: SimpleNamespace) -> None:
 
 def _get_model_seed_bundle(request: pytest.FixtureRequest | None = None) -> SimpleNamespace:
     if not _SEED_BUNDLE_CACHE:
-        seed_dir = tempfile.TemporaryDirectory(prefix="mt-", ignore_cleanup_errors=True)
-        atexit.register(seed_dir.cleanup)
+        seed_dir = OwnedTempDir(prefix="mt-")
         seed_root = Path(seed_dir.name)
         prefix, base, mat, mat_bytes = _build_engine_seed(seed_root)
         policy_bytes, policy_seed = POLICY_SOURCE.read_bytes(), seed_root / "policy.py"

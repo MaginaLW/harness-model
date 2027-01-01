@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import atexit
+import contextlib
 import hashlib
 import json
 import os
@@ -26,6 +28,8 @@ from test_resource_bundle_distribution import (
     _source,
     _wheelhouse,
 )
+
+from tests._support import OwnedTempDir, remove_test_tree
 
 ROOT = Path(__file__).resolve().parents[2]
 MODULES = ("installed_mutations.py", "installed_probe.py")
@@ -94,12 +98,12 @@ finally: cov.stop(); cov.save()
         orig_git = shutil.which("git") if original_git else None
         assert not original_git or orig_git
         git = Path(orig_git).absolute().parent if orig_git else self.git
-        temp_env = (
-            tempfile.TemporaryDirectory(prefix="env-", dir=self.root, ignore_cleanup_errors=True)
+        owned_env = (
+            OwnedTempDir(prefix="env-", dir=self.root, auto_cleanup=False)
             if env_root is None
             else None
         )
-        iso_root = Path(temp_env.name) if temp_env is not None else env_root
+        iso_root = owned_env.path if owned_env is not None else env_root
         assert iso_root is not None
         try:
             env = {
@@ -121,8 +125,8 @@ finally: cov.stop(); cov.save()
                 check=False,
             )
         finally:
-            if temp_env is not None:
-                temp_env.cleanup()
+            if owned_env is not None:
+                owned_env.cleanup()
         if active is not None and data_file.exists():
             measured = coverage.CoverageData(basename=str(data_file))
             measured.read()
@@ -304,8 +308,35 @@ _FACTS = (
 )
 
 
+_IR_LOCK = threading.Lock()
+_IR_CREATED: list[Path] = []
+
+
+def _cleanup_ir_created() -> None:
+    with _IR_LOCK:
+        targets = list(reversed(_IR_CREATED))
+        _IR_CREATED.clear()
+    for target in targets:
+        parent = target.parent.resolve()
+        candidate = parent / target.name
+        remove_test_tree(parent, candidate)
+        for suffix in ("-prepared.json", "-facts.json"):
+            with contextlib.suppress(OSError):
+                parent.joinpath(f"{target.name}{suffix}").unlink(missing_ok=True)
+
+
+atexit.register(_cleanup_ir_created)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _ir_cleanup(request: pytest.FixtureRequest) -> None:
+    request.addfinalizer(_cleanup_ir_created)
+
+
 def _prepare_task(engine: OrdinaryEngine, tmp_path_factory: pytest.TempPathFactory) -> PreparedTask:
     target = Path(tempfile.mkdtemp(prefix="ir", dir=_ir_parent(tmp_path_factory)))
+    with _IR_LOCK:
+        _IR_CREATED.append(target)
     prepared = engine.run(
         target, PREPARE, str(engine.git), specification(), _FACTS, original_git=True
     )
@@ -331,6 +362,8 @@ def _clone_prepared_task(
     seed: PreparedTask, tmp_path_factory: pytest.TempPathFactory
 ) -> PreparedTask:
     target = _ir_parent(tmp_path_factory) / f"ir-{uuid4().hex[:12]}"
+    with _IR_LOCK:
+        _IR_CREATED.append(target)
     shutil.copytree(seed.root, target, copy_function=shutil.copyfile)
     cloned = dict(seed.prepared)
     cloned["action"] = str(
