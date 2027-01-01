@@ -4,7 +4,7 @@ Prompts ask AI agents to follow engineering discipline; `aiflow` enforces it wit
 
 ## Verified Engineering Footprint
 
-`v0.6.3` · Policy `2.6.0` · `62` modules · `35,723` non-blank lines in `src/aiflow` · `0` code TODOs · `350+` merged PRs
+`v1.0.0` · Policy `2.6.0` · `62` modules · `35,723` non-blank lines in `src/aiflow` · `0` code TODOs · `350+` merged PRs
 
 | Verification | Passed | Skipped | Failed | Combined | Branch | Diff |
 |---|---:|---:|---:|---:|---:|---:|
@@ -73,7 +73,7 @@ python examples/showcase/evaluate_readiness.py --format json
 Authentic output shape (`--fast` runs in `< 4s` cross-platform; full live mode executes all 5 safeguard detectors on Windows Python 3.11 / pytest 9.1.1):
 
 ```text
-aiflow live proof · v0.6.3 · Policy 2.6.0 · offline sandbox (0 host files touched)
+aiflow live proof · v1.0.0 · Policy 2.6.0 · offline sandbox (0 host files touched)
 ====================================================================================
 [ACT 1/3] Fail-Closed BLOCK & Zero-Mutation Proof (PILOT-BLOCK contract)
   Policy rule hit  : HARD-BLOCK-IRREVERSIBLE-NO-BACKUP -> state=BLOCKED
