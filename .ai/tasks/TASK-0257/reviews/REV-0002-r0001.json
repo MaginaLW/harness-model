@@ -1,0 +1,42 @@
+{
+  "context_sha256": "4607ad9c562631ce95b717c17a4acb0656ffc787fe68457a8aff3e3ff3b86006",
+  "findings": [
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0257/spec.md:52",
+        ".ai/tasks/TASK-0257/review-package.md:34"
+      ],
+      "finding_id": "RF-001",
+      "location": {
+        "line": 34,
+        "path": ".ai/tasks/TASK-0257/review-package.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "[I1] 规格要求记录激活收据路径及原始备份字节 SHA-256，但审核包未记录收据路径且仅提供截断摘要 1a9a168f...78a2d0。"
+    },
+    {
+      "evidence_refs": [
+        ".ai/tasks/TASK-0257/spec.md:59",
+        ".ai/tasks/TASK-0257/review-package.md:38"
+      ],
+      "finding_id": "RF-002",
+      "location": {
+        "line": 38,
+        "path": ".ai/tasks/TASK-0257/review-package.md"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "[I2] 规格要求记录上传 bundle 的完整 SHA-256，但审核包仅提供截断摘要 329b1c76...61cfd8b2。"
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2027-01-01T15:14:42Z",
+  "review_id": "REV-0002",
+  "review_stage": "implementation",
+  "reviewer": "codex-cli-0.177.3-reviewer",
+  "revision": 1,
+  "schema_version": "1.0",
+  "summary": "实现与单测符合冻结规格，范围、前序账本、审查上下文及 Linux V1 结果均核验通过。两项冻结规格明确要求的证据记录不完整（I1 未记录收据相对路径及完整 64 位备份 SHA-256；I2 未记录完整 64 位上传 bundle SHA-256），补齐后可复审。（注：codex-cli 0.177.3 运行环境未暴露精确 served_model，记为 unknown）",
+  "task_id": "TASK-0257"
+}

@@ -64,6 +64,7 @@ _ALL_MANAGED_MARKERS = (
 )
 _ACTIVATION_RECEIPT_NAME = ".aiflow-activation-receipt.json"
 _ACTIVATION_BACKUPS_DIR = ".aiflow-backups"
+_CONTROL_PLANE_DENY_PATHS: tuple[str, ...] = (f".codex/{_ACTIVATION_BACKUPS_DIR}",)
 _MANAGED_CONFIG_REL = "config.toml"
 _MANAGED_RULES_REL = "rules/aiflow-permissions.rules"
 _MANAGED_ACTIVATION_FILES = (_MANAGED_CONFIG_REL, _MANAGED_RULES_REL)
@@ -312,6 +313,8 @@ def _build_codex_profiles(
         entries: dict[str, str] = {".": base_access}
         for path in readonly_paths:
             entries[path] = "read"
+        for deny_path in _CONTROL_PLANE_DENY_PATHS:
+            entries[deny_path] = "deny"
         for secret in _SECRET_DENY_PATTERNS:
             entries[secret] = "deny"
         return entries

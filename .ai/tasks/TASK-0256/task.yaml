@@ -1,0 +1,65 @@
+schema_version: '1.0'
+task_id: TASK-0256
+goal: Deny model read and write access to .codex/.aiflow-backups across all projected
+  Codex permission profiles
+repository_id: b85e5a53-4935-4436-bdbc-c26a241bfae8
+branch: codex/task-0256-codex-backup-deny
+base_commit: c30366be8cfc107c2ed3522713057faee69d663d
+subject_commit: c30366be8cfc107c2ed3522713057faee69d663d
+worktree_dirty: false
+worktree_dirty_paths: []
+allowed_scope: &id001
+- src/aiflow/codex_permissions.py
+- tests/unit/test_codex_permissions.py
+- tests/integration/test_codex_permissions_runtime.py
+- docs/operations/quickstart.md
+forbidden_actions:
+- deploy
+- delete
+- secret_export
+- paid_external_call
+current_state: BLOCKED
+created_at: '2027-01-01T14:35:18Z'
+updated_at: '2027-01-01T14:41:10Z'
+decision_units:
+- schema_version: '1.0'
+  task_id: TASK-0256
+  decision_unit_id: DU-001
+  goal: Deny model read and write access to .codex/.aiflow-backups across all projected
+    Codex permission profiles
+  inputs: []
+  planned_actions:
+  - Implement the bounded task objective
+  impact_scope: *id001
+  reversibility: reversible
+  verification_methods:
+  - Define and run executable verification
+  external_side_effects: []
+  permission_requirements: []
+  scope:
+    clear: true
+  impact:
+    level: medium
+  protections:
+    dry_run: true
+    verified_backup: true
+  verification:
+    automatic: true
+    tools_missing: false
+  impact_categories: []
+  controlled_actions: []
+  business_direction_count: 1
+  change_characteristics:
+    mechanical: false
+    behavior_changed: true
+    code_modified: true
+    interaction_scope: cross_file
+    regression_risk: true
+    error_detectability: high
+  verification_requirements:
+    acceptance_required: false
+    integration_required: false
+    targeted_mutation_required: false
+    independent_verifier_required: false
+frozen_spec_sha256: 692442386cc360d38181985b8fe9b0890a9530a7e6bc3547623df9f5f62bc4f3
+spec_frozen_at: '2027-01-01T14:35:46Z'
