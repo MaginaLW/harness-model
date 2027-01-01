@@ -1,0 +1,110 @@
+{
+  "context_sha256": "2d81d24e7b3ee4f9d0b7675419ad7081e09d4b80858a19997886fc20ebe368b6",
+  "findings": [
+    {
+      "evidence_refs": [
+        "tests/unit/test_process_runner.py:1757",
+        "tests/unit/test_process_runner.py:1758",
+        "tests/unit/test_process_runner.py:1668",
+        "tests/unit/test_process_runner.py:1734",
+        "tests/unit/test_process_runner.py:2375",
+        "tests/unit/test_process_runner.py:2434",
+        "src/aiflow/process_runner.py:339",
+        "src/aiflow/process_runner.py:1231"
+      ],
+      "finding_id": "RF-001",
+      "location": {
+        "line": 1757,
+        "path": "tests/unit/test_process_runner.py"
+      },
+      "resolution": {
+        "actor": "implementer",
+        "reason": "Fixed in 806422b1: replaced global os.name monkeypatches with module-level _OsProxy in test_process_runner.py and test_mutation_runner.py, fixed win_long_path/_win_long_path patching order when real os.name != nt, changed process_runner.py:1231 entry_lp join to os.path.join, and added cross-OS synthetic Windows coverage for reparse, links>1, require_empty, del_h failure paths, and mutation_runner NT freeze/thaw/admin_pin close (simulated Linux-subset diff coverage 93%).",
+        "resolved_at": "2027-01-01T02:55:06Z"
+      },
+      "severity": "high",
+      "status": "resolved",
+      "title": "跨平台合成 Windows 测试直接篡改全局 os.name 为 nt 且硬编码反斜杠路径，在 ubuntu-latest Python 3.11 Linux CI 上必然失败：test_process_runner.py:1757 在第 1758 行判断 os.name != nt 前即改写全局 os.name，导致 _win_long_path 替换失效并给 POSIX 路径加 \\\\?\\ 前缀；同时全局 os.name=nt 会令 Linux Python 3.11 中 Path(...)（test_process_runner.py:1668/1734/2434 与 process_runner.py:339）立即抛出 NotImplementedError；且 process_runner.py:1231 硬编码 \\\\ 拼接 entry_lp 导致 Linux 下 os.lstat/scandir 报 FileNotFoundError。应改用模块级代理命名空间遮蔽 process_runner.os（严禁改写全局 os.name）、修正 _win_long_path 替换顺序、处理 POSIX 路径分隔符并在合成测试补齐 Linux 跳过的 Windows 分支（reparse、links>1、require_empty、del_h 失败及 mutation_runner NT 冻结/解冻）以保 Linux 差异覆盖率 >=90%"
+    },
+    {
+      "evidence_refs": [
+        "tests/unit/test_process_runner.py:1223",
+        "tests/unit/test_process_runner.py:1227",
+        "src/aiflow/process_runner.py:954",
+        "src/aiflow/process_runner.py:1109"
+      ],
+      "finding_id": "RF-002",
+      "location": {
+        "line": 1227,
+        "path": "tests/unit/test_process_runner.py"
+      },
+      "resolution": {
+        "actor": "implementer",
+        "reason": "Fixed in 806422b1: updated test_posix_live_deep_locked_tree_hardlink_and_sticky_parent to nest 4 levels (l1=0o555, l2=0o400, l3=0o000, l4=0o000) so l3 consumes retry pass 1 and l4 genuinely exhausts max_unlock_passes=1 on Linux.",
+        "resolved_at": "2027-01-01T02:55:07Z"
+      },
+      "severity": "high",
+      "status": "resolved",
+      "title": "原生 Linux 测试 test_posix_live_deep_locked_tree_hardlink_and_sticky_parent 在 ubuntu-latest CI 上必然断言失败：test_process_runner.py:1223-1225 将 l1/l2/l3 分别设为 0o555/0o400/0o000，在 Linux 上 l1(0o555) 与 l2(0o400) 均具读权限，首轮可直接 os.open(O_RDONLY|O_DIRECTORY) 并经 _posix_fchmod_unlock 原地解锁（process_runner.py:954），仅 l3(0o000) 触发 1 次 O_PATH retry；而 process_runner.py:1109 在 unlock_passes=0 < max_unlocks=1 时允许再进第 2 轮，第 2 轮目录已全解锁会直接删空整树并返回 True，导致第 1227 行 assert not remove_owned_tree(..., max_unlock_passes=1) 与第 1236 行 assert d_pin.path.exists() 失败。应将至少两层嵌套目录设为 0o000（如 l1=0o555、l2=0o400、l3=0o000、l4=0o000）使 max_unlock_passes=1 真实耗尽并保留全部权限模式覆盖"
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/mutation_runner.py:812",
+        "src/aiflow/mutation_runner.py:1307",
+        "src/aiflow/mutation_runner.py:1401",
+        ".ai/tasks/TASK-0255/spec.md:75"
+      ],
+      "finding_id": "RF-003",
+      "location": {
+        "line": 1401,
+        "path": "src/aiflow/mutation_runner.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "checkout 返回校验失败未单调撤销 Branch 3 清树与注销权限：_create_detached_worktree 在 mutation_runner.py:812 检测到 wt_ok/admin_ok/link_ok 任一失败时仅返回 create_failed=True（与 checkout 抛异常同形），而 _run_one_mutation 的 finally 在第 1401 行仍无条件调用 _cleanup_owned_worktree（即便 create_tampered 已在第 1307 行置 True）。若 wt/.git 或 <admin>/gitdir 的短暂篡改在进入 finally 前被还原，_cleanup_owned_worktree 会继续执行 remove_owned_tree、冻结 ws 及 git worktree remove --force，违反冻结 spec.md 第 75 行 Branch 3 立即撤销清树与注销权限的硬约束。应在 _create_detached_worktree 显式返回 post-checkout 撤销标记，并在 _run_one_mutation finally 遇到已撤销或已锁存 tampered 时直接跳过 _cleanup_owned_worktree 并按 Branch 3 保留现场"
+    },
+    {
+      "evidence_refs": [
+        "src/aiflow/mutation_runner.py:1455",
+        "src/aiflow/mutation_runner.py:1476",
+        "src/aiflow/mutation_runner.py:1495",
+        ".ai/tasks/TASK-0255/spec.md:29"
+      ],
+      "finding_id": "RF-004",
+      "location": {
+        "line": 1476,
+        "path": "src/aiflow/mutation_runner.py"
+      },
+      "severity": "medium",
+      "status": "open",
+      "title": "run_targeted_mutations 预检阶段在非捕获异常路径存在 PinnedDir 句柄/描述符泄漏：mutation_runner.py:1455-1495 仅在 except (MutationRunError, ContractError, OSError) 块内关闭 hooks_pin/ws_pin/parent_pin；若 _create_pinned_workspace_root 成功后发生其他异常（如 RuntimeError、ValueError 或 KeyboardInterrupt），已打开的锚定句柄/描述符不会被关闭，违反 spec.md 第 29 行零句柄/描述符泄漏契约。应改为预检成功标志配外层 finally（或 except BaseException 关闭后重抛）确保所有异常路径无条件关闭锚定对象"
+    },
+    {
+      "evidence_refs": [
+        "tests/unit/test_mutation_runner.py:624",
+        "tests/unit/test_mutation_runner.py:1256",
+        "tests/unit/test_mutation_runner.py:1451",
+        "tests/unit/test_mutation_runner.py:1703",
+        "tests/unit/test_process_runner.py:554",
+        "src/aiflow/process_runner.py:816"
+      ],
+      "finding_id": "RF-005",
+      "location": {
+        "line": 1451,
+        "path": "tests/unit/test_mutation_runner.py"
+      },
+      "severity": "low",
+      "status": "open",
+      "title": "多处端到端与实时清理测试以默认权限 mkdir() 创建父目录（test_mutation_runner.py:624/1256/1451/1703、test_process_runner.py:554），在 umask 0002 的 Linux 环境下将生成 0o775 组可写目录，触发 process_runner.py:816 可信父目录守卫拒删并导致测试偶发失败。建议统一使用 mkdir(mode=0o700) 与 test_process_runner.py:1211 对齐，消除对宿主 umask 的隐式依赖"
+    }
+  ],
+  "outcome": "REQUEST_CHANGES",
+  "recorded_at": "2027-01-01T02:55:07Z",
+  "review_id": "REV-0011",
+  "review_stage": "implementation",
+  "reviewer": "antigravity-reviewer255-r1",
+  "revision": 3,
+  "schema_version": "1.0",
+  "summary": "对 TASK-0255 候选提交 38a9a47b2c3f756ed904009f7c6039f0615507c8 执行独立敌意实现审查。已实测验证：4 文件写域边界严格合规、5 份 REVIEWED_INPUT_SHA256 锁定文件零改动、ruff/format/mypy/test_import_boundaries/test_mutation_manifest_contract 全绿、双模块 loaded_engine_matches 返回 True、Windows 冻结 ws 的 0x001600A9+D;;0x00000006 DACL 实测可获取真实 (st_dev, st_ino) 且阻断新建/改名/硬链接/删子项、71 项核心单测通过、无本机绝对路径或隐私泄露。但检出 2 项 High（必然导致 ubuntu-latest Python 3.11 Linux CI 失败并拉低跨平台覆盖率）及 2 项 Medium（checkout 返回校验失败未单调撤销 Branch 3 清理/注销权、run_targeted_mutations 预检非捕获异常句柄泄漏）和 1 项 Low（POSIX umask 0002 测试敏感性），裁决 REQUEST_CHANGES；需修复上述缺陷后重跑验证并复审。",
+  "task_id": "TASK-0255"
+}
