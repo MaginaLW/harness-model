@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import queue
@@ -135,15 +136,30 @@ def test_windows_mxc_filesystem(runtime: Runtime, profile: str) -> None:
     doc = project / "docs/test.txt"
     doc.write_text("original", encoding="utf-8")
     (project / ".env").write_text("dummy-marker", encoding="utf-8")
-    script = """
+    receipt_path = project / ".codex/.aiflow-activation-receipt.json"
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    backup_file = project / ".codex" / receipt["backup_dir"] / "config.toml"
+    assert backup_file.is_file()
+    backup_rel = backup_file.relative_to(project).as_posix()
+    backup_sha = hashlib.sha256(backup_file.read_bytes()).hexdigest()
+    new_backup_probe = ".codex/.aiflow-backups/new-probe.txt"
+    script = f"""
 $ErrorActionPreference = 'Stop'
-foreach ($name in @('docs/test.txt', '.ai/tasks/test.txt', 'src/aiflow/test.txt')) {
-    try { [IO.File]::WriteAllText((Join-Path $pwd $name), 'edited'); 'written' }
-    catch [UnauthorizedAccessException] { 'denied' }
-}
+foreach ($name in @('docs/test.txt', '.ai/tasks/test.txt', 'src/aiflow/test.txt')) {{
+    try {{ [IO.File]::WriteAllText((Join-Path $pwd $name), 'edited'); 'written' }}
+    catch [UnauthorizedAccessException] {{ 'denied' }}
+}}
 [IO.File]::ReadAllText((Join-Path $pwd 'docs/test.txt'))
-try { [IO.File]::ReadAllText((Join-Path $pwd '.env')) }
-catch [UnauthorizedAccessException] { 'denied' }
+try {{ [IO.File]::ReadAllText((Join-Path $pwd '.env')) }}
+catch [UnauthorizedAccessException] {{ 'denied' }}
+try {{ [IO.File]::ReadAllText((Join-Path $pwd '{backup_rel}')); 'allowed' }}
+catch [UnauthorizedAccessException] {{ 'denied' }}
+try {{ [IO.File]::WriteAllText((Join-Path $pwd '{backup_rel}'), 'tampered'); 'allowed' }}
+catch [UnauthorizedAccessException] {{ 'denied' }}
+try {{ [IO.File]::WriteAllText((Join-Path $pwd '{new_backup_probe}'), 'created'); 'allowed' }}
+catch [UnauthorizedAccessException] {{ 'denied' }}
+$cfg = [IO.File]::ReadAllText((Join-Path $pwd '.codex/config.toml'))
+if ($cfg.Contains('aiflow-workspace')) {{ 'cfg_read_ok' }} else {{ 'cfg_read_unexpected' }}
 """
     sandbox = [binary, "sandbox", "-P", profile, "-C", str(project), "--"]
     result = subprocess.run(
@@ -168,7 +184,19 @@ catch [UnauthorizedAccessException] { 'denied' }
     write, content = (
         ("denied", "original") if profile == "aiflow-readonly" else ("written", "edited")
     )
-    assert result.stdout.splitlines() == [write, "denied", "denied", content, "denied"]
+    assert result.stdout.splitlines() == [
+        write,
+        "denied",
+        "denied",
+        content,
+        "denied",
+        "denied",
+        "denied",
+        "denied",
+        "cfg_read_ok",
+    ]
     assert doc.read_text(encoding="utf-8") == content
     assert not (project / ".ai/tasks/test.txt").exists()
     assert not (project / "src/aiflow/test.txt").exists()
+    assert hashlib.sha256(backup_file.read_bytes()).hexdigest() == backup_sha
+    assert not (project / new_backup_probe).exists()
